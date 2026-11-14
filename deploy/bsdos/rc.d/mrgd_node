@@ -1,0 +1,183 @@
+#!/bin/sh
+# mrgd_node — matrix-hs node service, runs unprivileged under its own user.
+#
+# daemon(8) -r -R 5: respawn a child that exits (e.g. carrier blink at boot).
+# STOP PITFALL (kept from the previous version of this service): with -r,
+# killing the child (what -p records) makes the supervisor respawn it — "stop"
+# did not stop. -P records the supervisor too; stop kills BOTH. Restart is
+# clean, no AddrInUse race.
+#
+# PROVIDE: mrgd_node
+# REQUIRE: NETWORKING DAEMON
+# KEYWORD: shutdown
+#
+# ── rc.conf ──────────────────────────────────────────────────────────────────
+#   mrgd_node_enable="YES"
+#   mrgd_node_user="mrgd"                 # account the node runs as
+#   mrgd_node_home=""                     # default: that account's home dir
+#   mrgd_node_bin=""                      # default: <home>/bin/matrix-hs
+#   mrgd_node_env=""                      # default: <home>/mrgd.env
+#   mrgd_node_log=""                      # default: <home>/mrgd-node.log
+#   mrgd_node_memprobe=""                 # default: <home>/memprobe.csv
+#
+# ── Refusals before start (same rules as scripts/stand-lift.sh) ──────────────
+#   1. MATRIX_HS_LISTEN missing, or bound to a wildcard address;
+#   2. plaintext tcp/ Zenoh on anything but loopback (use obfs/ or TLS);
+#   3. hubd bridge directories present in the env;
+#   4. the env asks for Zenoh but the binary has no cluster layer
+#      (cluster is an OPTIONAL cargo feature; without it the node starts,
+#      listens, and silently runs without a Zenoh listener);
+#   5. ZENOH_CONNECT set, ZENOH_LISTEN empty and mode not "client": a peer
+#      then opens a listener on all interfaces by default;
+#   6. a wildcard (0.0.0.0, ::, [::]) in ZENOH_LISTEN, any protocol;
+#   7. a cluster binary with ZENOH_SCOUTING on/1/true/yes (multicast scouting
+#      listens on every interface).
+#
+# The env file is read as DATA (never sourced by root): the refusals above
+# are checked on parsed KEY=VALUE lines; the process itself sources the env
+# as the unprivileged user.
+
+. /etc/rc.subr
+
+name="mrgd_node"
+rcvar="mrgd_node_enable"
+pidfile="/var/run/mrgd-node.pid"
+sup_pidfile="/var/run/mrgd-node.sup.pid"
+start_precmd="${name}_precheck"
+start_cmd="${name}_start"
+stop_cmd="${name}_stop"
+
+load_rc_config ${name}
+
+: ${mrgd_node_enable:="NO"}
+: ${mrgd_node_user:="mrgd"}
+if [ -z "${mrgd_node_home}" ]; then
+	mrgd_node_home=$(eval echo "~${mrgd_node_user}")
+fi
+: ${mrgd_node_bin:="${mrgd_node_home}/bin/matrix-hs"}
+: ${mrgd_node_env:="${mrgd_node_home}/mrgd.env"}
+: ${mrgd_node_log:="${mrgd_node_home}/mrgd-node.log"}
+: ${mrgd_node_memprobe:="${mrgd_node_home}/memprobe.csv"}
+command="${mrgd_node_bin}"
+
+# Value of KEY from the env file, parsed as data: last assignment wins, an
+# optional leading `export`, trailing "  # comment" and one pair of quotes
+# stripped. Empty output means unset or empty.
+mrgd_node_envval()
+{
+	sed -n -E "s/^[[:space:]]*(export[[:space:]]+)?$1=//p" "${mrgd_node_env}" \
+		| tail -n 1 \
+		| sed -E "s/[[:space:]]+#.*\$//; s/^[\"']//; s/[\"']\$//"
+}
+
+mrgd_node_precheck()
+{
+	if [ ! -x "${mrgd_node_bin}" ]; then
+		warn "binary missing or not executable: ${mrgd_node_bin}"
+		return 1
+	fi
+	if [ ! -r "${mrgd_node_env}" ]; then
+		warn "env not readable: ${mrgd_node_env}"
+		return 1
+	fi
+
+	_listen=$(mrgd_node_envval MATRIX_HS_LISTEN)
+	if [ -z "${_listen}" ]; then
+		warn "MATRIX_HS_LISTEN not set in env — refusing to start."
+		return 1
+	fi
+	case "${_listen%:*}" in
+	0.0.0.0|'[::]'|'')
+		warn "MATRIX_HS_LISTEN='${_listen}' — listening outward is forbidden."
+		return 1 ;;
+	esac
+
+	_zl=$(mrgd_node_envval MATRIX_HS_ZENOH_LISTEN)
+	_zc=$(mrgd_node_envval MATRIX_HS_ZENOH_CONNECT)
+	_zm=$(mrgd_node_envval MATRIX_HS_ZENOH_MODE)
+	for _zen in "${_zl}" "${_zc}"; do
+		[ -z "${_zen}" ] && continue
+		for _ep in $(echo "${_zen}" | tr ',' ' '); do
+			case "${_ep}" in
+			tcp/127.0.0.1:*|tcp/localhost:*|tcp/\[::1]:*|tcp/::1:*) ;;
+			tcp/*)
+				warn "plaintext tcp/ Zenoh on '${_ep#tcp/}' — forbidden; use obfs/ or TLS."
+				return 1 ;;
+			esac
+		done
+	done
+
+	# Peer mode with CONNECT but no explicit LISTEN: zenoh peers listen on all
+	# interfaces by default. Mode is compared trimmed and lowercased.
+	_zmode=$(printf '%s' "${_zm}" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
+	if [ -n "${_zc}" ] && [ -z "${_zl}" ] && [ "${_zmode}" != client ]; then
+		warn "ZENOH_CONNECT without ZENOH_LISTEN and mode not client — a peer would listen on all interfaces."
+		return 1
+	fi
+
+	# Wildcard listen, any protocol (tcp/udp/tls/obfs...).
+	for _ep in $(echo "${_zl}" | tr ',' ' '); do
+		_a=${_ep#*/}
+		_a=${_a%%#*}
+		case "${_a}" in
+		0.0.0.0|0.0.0.0:*|'[::]'|'[::]:'*|'[0:0:0:0:0:0:0:0]'|'[0:0:0:0:0:0:0:0]:'*|::|::0)
+			warn "ZENOH_LISTEN endpoint '${_ep}' listens on all interfaces — forbidden."
+			return 1 ;;
+		esac
+	done
+
+	if [ -n "$(mrgd_node_envval MATRIX_HS_HUBD_QUEUES_DIR)$(mrgd_node_envval MATRIX_HS_HUBD_HUB_DIR)" ]; then
+		warn "hubd bridge directories in env — the bridge must not be enabled."
+		return 1
+	fi
+
+	_cluster=0
+	if strings -a "${mrgd_node_bin}" 2>/dev/null | grep -q 'cluster mode: connect='; then
+		_cluster=1
+	fi
+	if [ -n "${_zl}${_zc}" ] || [ "${_zmode}" = client ]; then
+		if [ "${_cluster}" = 0 ]; then
+			warn "binary has no cluster layer but the env asks for Zenoh; rebuild with --features cluster."
+			return 1
+		fi
+	fi
+
+	# Cluster binary with scouting explicitly on: multicast scouting listens on
+	# every interface.
+	_zsc=$(mrgd_node_envval MATRIX_HS_ZENOH_SCOUTING | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
+	case "${_zsc}" in
+	on|1|true|yes)
+		if [ "${_cluster}" = 1 ]; then
+			warn "ZENOH_SCOUTING on with a cluster binary — scouting listens on all interfaces."
+			return 1
+		fi ;;
+	esac
+	return 0
+}
+
+mrgd_node_start()
+{
+	echo "Starting ${name}."
+	# Paths travel as positional arguments, not spliced into the command text.
+	/usr/sbin/daemon -r -R 5 \
+		-P "${sup_pidfile}" -p "${pidfile}" -u "${mrgd_node_user}" -o "${mrgd_node_log}" \
+		/bin/sh -c 'set -a; . "$1"; set +a
+			MATRIX_HS_MEMPROBE_LOG=${MATRIX_HS_MEMPROBE_LOG-$3}
+			MALLOC_CONF="${MALLOC_CONF-retain:false,background_thread:true,dirty_decay_ms:1000}"
+			export MATRIX_HS_MEMPROBE_LOG MALLOC_CONF
+			exec "$2"' \
+		mrgd_node "${mrgd_node_env}" "${mrgd_node_bin}" "${mrgd_node_memprobe}"
+}
+
+mrgd_node_stop()
+{
+	for f in ${sup_pidfile} ${pidfile}; do
+		if [ -f $f ]; then
+			kill $(cat $f) 2>/dev/null
+			rm -f $f
+		fi
+	done
+	sleep 1
+}
+
+run_rc_command "$1"
