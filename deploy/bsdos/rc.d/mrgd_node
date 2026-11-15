@@ -13,14 +13,28 @@
 #
 # ── rc.conf ──────────────────────────────────────────────────────────────────
 #   mrgd_node_enable="YES"
-#   mrgd_node_user="mrgd"                 # account the node runs as
+#   mrgd_node_user="mrgd"                 # account the node runs as (see NAMES)
 #   mrgd_node_home=""                     # default: that account's home dir
 #   mrgd_node_bin=""                      # default: <home>/bin/matrix-hs
-#   mrgd_node_env=""                      # default: <home>/mrgd.env
+#   mrgd_node_config=""                   # env file; default: <home>/mrgd.env
 #   mrgd_node_log=""                      # default: <home>/mrgd-node.log
 #   mrgd_node_memprobe=""                 # default: <home>/memprobe.csv
 #   mrgd_node_live_hub_paths=""           # live hub dirs, ':'-separated; empty =
 #                                         # any HUBD path in the env is refused
+#
+# ── NAMES: rc.subr reserved variables ────────────────────────────────────────
+# rc.subr(8) reserves ${name}_{env,env_file,user,group,groups,chdir,chroot,
+# nice,fib,flags,program,limits,login_class,umask,oomprotect,prepend,setup,
+# audit_user,cpuset,console,svcj*,offcmd,var,...}. In particular:
+#   ${name}_env       is exported by rc.subr as a list of VAR=value;
+#   ${name}_env_file  is sourced by rc.subr as root.
+# Hence the node's env-file path lives in mrgd_node_config, NOT *_env/*_env_file
+# (it was mrgd_node_env: "export: <path>: bad variable name", no start).
+# mrgd_node_user IS reserved, but is harmless here: rc.subr acts on it (su -m)
+# only in its DEFAULT start/stop/kill methods; start_cmd and stop_cmd are our
+# own, so the user switch is done solely by daemon -u. Nothing else may be
+# named after the reserved list; mrgd_node_{home,bin,config,log,memprobe,
+# live_hub_paths} are free.
 #
 # ── Refusals before start (same rules as scripts/stand-lift.sh) ──────────────
 #   1. MATRIX_HS_LISTEN missing, or bound to a wildcard address;
@@ -62,7 +76,7 @@ if [ -z "${mrgd_node_home}" ]; then
 	mrgd_node_home=$(eval echo "~${mrgd_node_user}")
 fi
 : ${mrgd_node_bin:="${mrgd_node_home}/bin/matrix-hs"}
-: ${mrgd_node_env:="${mrgd_node_home}/mrgd.env"}
+: ${mrgd_node_config:="${mrgd_node_home}/mrgd.env"}
 : ${mrgd_node_log:="${mrgd_node_home}/mrgd-node.log"}
 : ${mrgd_node_memprobe:="${mrgd_node_home}/memprobe.csv"}
 : ${mrgd_node_live_hub_paths:=""}
@@ -73,7 +87,7 @@ command="${mrgd_node_bin}"
 # stripped. Empty output means unset or empty.
 mrgd_node_envval()
 {
-	sed -n -E "s/^[[:space:]]*(export[[:space:]]+)?$1=//p" "${mrgd_node_env}" \
+	sed -n -E "s/^[[:space:]]*(export[[:space:]]+)?$1=//p" "${mrgd_node_config}" \
 		| tail -n 1 \
 		| sed -E "s/[[:space:]]+#.*\$//; s/^[\"']//; s/[\"']\$//"
 }
@@ -170,8 +184,8 @@ mrgd_node_precheck()
 		warn "binary missing or not executable: ${mrgd_node_bin}"
 		return 1
 	fi
-	if [ ! -r "${mrgd_node_env}" ]; then
-		warn "env not readable: ${mrgd_node_env}"
+	if [ ! -r "${mrgd_node_config}" ]; then
+		warn "env not readable: ${mrgd_node_config}"
 		return 1
 	fi
 
@@ -259,7 +273,7 @@ mrgd_node_start()
 			MALLOC_CONF="${MALLOC_CONF-retain:false,background_thread:true,dirty_decay_ms:1000}"
 			export MATRIX_HS_MEMPROBE_LOG MALLOC_CONF
 			exec "$2"' \
-		mrgd_node "${mrgd_node_env}" "${mrgd_node_bin}" "${mrgd_node_memprobe}"
+		mrgd_node "${mrgd_node_config}" "${mrgd_node_bin}" "${mrgd_node_memprobe}"
 }
 
 mrgd_node_stop()
