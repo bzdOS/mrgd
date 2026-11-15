@@ -54,6 +54,17 @@
 #   7. a cluster binary with ZENOH_SCOUTING on/1/true/yes (multicast scouting
 #      listens on every interface).
 #
+# ── Log file ─────────────────────────────────────────────────────────────────
+# daemon(8) -o only APPENDS to an existing file (it never recreates or
+# truncates it) and creates a missing one with mode 0600 (-M changes that),
+# owned by root, so the node user could not read it. Hence the log is prepared
+# before daemon as root:<primary group of mrgd_node_user> 0640 (the user reads
+# it, the world gets nothing); no umask is needed, and none is set because it
+# would leak into the node process. The log directory belongs to the node
+# user, so the log path is untrusted: a symlink or a non-regular file is
+# refused (root must never chown through a user-planted link), and chown and
+# chmod use -h as a second line of defence.
+#
 # The env file is read as DATA (never sourced by root): the refusals above
 # are checked on parsed KEY=VALUE lines; the process itself sources the env
 # as the unprivileged user.
@@ -262,8 +273,34 @@ mrgd_node_precheck()
 	return 0
 }
 
+# Prepare the log: root:<node user's primary group> 0640. Refuses a symlink
+# or a non-regular file (the directory is user-writable).
+mrgd_node_logprep()
+{
+	_lg=$(id -gn "${mrgd_node_user}") && [ -n "${_lg}" ] || {
+		warn "cannot determine primary group of ${mrgd_node_user}"
+		return 1
+	}
+	if [ -L "${mrgd_node_log}" ]; then
+		warn "log ${mrgd_node_log} is a symlink — refusing."
+		return 1
+	fi
+	if [ -e "${mrgd_node_log}" ]; then
+		if [ ! -f "${mrgd_node_log}" ]; then
+			warn "log ${mrgd_node_log} is not a regular file — refusing."
+			return 1
+		fi
+		chown -h "root:${_lg}" "${mrgd_node_log}" &&
+			chmod -h 0640 "${mrgd_node_log}" || return 1
+	else
+		install -m 0640 -o root -g "${_lg}" /dev/null "${mrgd_node_log}" || return 1
+	fi
+	return 0
+}
+
 mrgd_node_start()
 {
+	mrgd_node_logprep || return 1
 	echo "Starting ${name}."
 	# Paths travel as positional arguments, not spliced into the command text.
 	/usr/sbin/daemon -r -R 5 \
