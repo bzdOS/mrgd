@@ -1,4 +1,28 @@
 #!/bin/sh
+# START_AI_HEADER
+# MODULE: deploy/bsdos/scripts/mrgd_node-gate-selftest.sh
+# VERSION: 1
+# PURPOSE: Rootless selftest of the gates in rc.d/mrgd_node (hubd bridge, Zenoh
+#          allow-list, MATRIX_HS_LISTEN, rotation wiring).
+# INTENT: Prove every refusal and every allowed case without installing or starting
+#         anything: the gate functions are cut out of the rc script and sourced here.
+#
+# START_INVARIANTS
+# - only tmp dirs are touched; /etc, /usr/local/etc and services are never used
+# - exit 0 only when every case gave the expected rc; the last line is
+#   "OK: all gate cases as expected"
+# - the cut range is mrgd_node_envval up to (not including) mrgd_node_precheck in the rc script
+# END_INVARIANTS
+#
+# START_DEPENDENCIES
+# - deploy/bsdos/rc.d/mrgd_node, deploy/bsdos/newsyslog.d/mrgd_node.conf
+# - mktemp, awk, grep, sed
+# END_DEPENDENCIES
+#
+# START_PUBLIC_API
+# - sh mrgd_node-gate-selftest.sh [path-to-rc-script]  -> rc 0 ok / 1 fail / 2 setup error
+# END_PUBLIC_API
+# END_AI_HEADER
 # Selftest of the hubd-bridge gate in rc.d/mrgd_node (mrgd_node_hubd_gate and its
 # helpers), run without root and without starting anything: the functions are cut
 # out of the rc script and sourced here; `warn` is stubbed. Only tmp dirs are used.
@@ -27,7 +51,16 @@ RC=${1:-$HERE/../rc.d/mrgd_node}
 T=$(mktemp -d "${TMPDIR:-/tmp}/mrgd-node-gate.XXXXXX")
 trap 'rm -rf "$T"' EXIT INT TERM
 
+# warn:start
+#   purpose: Stub of the rc.subr warn(), so the sourced gate functions can report.
+#   input:
+#     $*: message text
+#   output: none
+#   sideEffects: writes "warn: <message>" to stderr
+# START_WARN_BODY
 warn() { echo "warn: $*" >&2; }
+# END_WARN_BODY
+# warn:end
 awk '/^mrgd_node_envval\(\)/{p=1} /^mrgd_node_precheck\(\)/{p=0} p' "$RC" > "$T/funcs.sh"
 grep -q mrgd_node_hubd_gate "$T/funcs.sh" || { echo "selftest: gate functions not found in $RC" >&2; exit 2; }
 # shellcheck disable=SC1090
@@ -36,7 +69,19 @@ grep -q mrgd_node_hubd_gate "$T/funcs.sh" || { echo "selftest: gate functions no
 LIVE="$T/live/hub"; COPY="$T/copy/hub"; DATA="$T/data"
 mkdir -p "$LIVE/queues" "$LIVE/state" "$COPY/queues" "$DATA"
 fail=0
-check() { # name, expected rc, live paths, ro flag, cursor dir, hub dir, queues dir
+# check:start
+#   purpose: Run mrgd_node_hubd_gate on one case and compare its rc with the expected one.
+#   input:
+#     $1: case name
+#     $2: expected rc
+#     $3: live hub paths (mrgd_node_live_hub_paths)
+#     $4: READONLY flag
+#     $5: cursor dir
+#     $6: hub dir
+#     $7: queues dir
+#   output: stdout case line "(name) rc=N <last warning>"; sets fail=1 on mismatch
+#   sideEffects: sets mrgd_node_live_hub_paths; writes $T/err; prints FAIL to stderr
+check() {
 	mrgd_node_live_hub_paths=$3
 	set +e
 	mrgd_node_hubd_gate "$7" "$6" "$4" "$5" 2> "$T/err"
@@ -45,7 +90,9 @@ check() { # name, expected rc, live paths, ro flag, cursor dir, hub dir, queues 
 	echo "($1) rc=$_rc $(tail -n 1 "$T/err")"
 	[ "$_rc" -eq "$2" ] || { echo "  FAIL: expected rc=$2" >&2; fail=1; }
 }
+# check:end
 
+# START_HUBD_CASES
 check live-ro        0 "$LIVE" 1     "$DATA" "$LIVE" "$LIVE/queues"
 check live-noflag    1 "$LIVE" ""    "$DATA" "$LIVE" "$LIVE/queues"
 check live-flag0     1 "$LIVE" 0     "$DATA" "$LIVE" "$LIVE/queues"
@@ -60,6 +107,9 @@ check empty-live-noflag   1 ""    ""  "$DATA" "$COPY" "$COPY/queues"
 check empty-live-ro       0 ""    1   "$DATA" "$LIVE" "$LIVE/queues"
 check ro-queues-outside   1 "$LIVE" 1 "$DATA" "$COPY" "$T/data"
 
+# END_HUBD_CASES
+
+# START_ENVVAL_CASES
 # the flag as precheck reads it: parsed data, last assignment wins
 mrgd_node_config="$T/env"
 printf 'MATRIX_HS_HUBD_READONLY=0\nexport MATRIX_HS_HUBD_READONLY="1"  # note\n' > "$mrgd_node_config"
@@ -67,8 +117,18 @@ printf 'MATRIX_HS_HUBD_READONLY=0\nexport MATRIX_HS_HUBD_READONLY="1"  # note\n'
 printf 'MATRIX_HS_HUBD_READONLY=1\nMATRIX_HS_HUBD_READONLY=yes\n' > "$mrgd_node_config"
 [ "$(mrgd_node_envval MATRIX_HS_HUBD_READONLY)" = yes ] || { echo "  FAIL: envval last-wins" >&2; fail=1; }
 
+# END_ENVVAL_CASES
 
-# Zenoh allow-list: name, expected rc (0 ok / 1 refused), kind, value, expected warn substring
+# zcheck:start
+#   purpose: Run mrgd_node_zenoh_gate on one case, compare rc and (optionally) a warning substring.
+#   input:
+#     $1: case name
+#     $2: expected rc (0 ok / 1 refused)
+#     $3: kind (listen|connect)
+#     $4: endpoint list value
+#     $5: expected warn substring (optional)
+#   output: stdout case line; sets fail=1 on mismatch
+#   sideEffects: writes $T/err; prints FAIL to stderr
 zcheck() {
 	set +e
 	mrgd_node_zenoh_gate "ZV" "$3" "$4" 2> "$T/err"
@@ -80,6 +140,9 @@ zcheck() {
 		grep -qF -- "$5" "$T/err" || { echo "  FAIL: no '$5' in warning" >&2; fail=1; }
 	fi
 }
+# zcheck:end
+
+# START_ZENOH_CASES
 for k in listen connect; do
 	zcheck udp           1 $k 'udp/203.0.113.1:7447'              "'udp/203.0.113.1:7447'"
 	zcheck ws            1 $k 'ws/203.0.113.1:7447'               "'ws/203.0.113.1:7447'"
@@ -111,8 +174,17 @@ zcheck obfs-wild     1 listen  'obfs/0.0.0.0:7447'            "listens on all in
 zcheck tls-wild6     1 listen  'tls/[::]:7447'                "listens on all interfaces"
 zcheck quic-star     1 listen  'quic/*:7447'                  "listens on all interfaces"
 zcheck obfs-wild-c   0 connect 'obfs/0.0.0.0:7447'
+# END_ZENOH_CASES
 
-# MATRIX_HS_LISTEN: name, expected rc, value, forbidden-hosts list
+# lcheck:start
+#   purpose: Run mrgd_node_listen_gate on one MATRIX_HS_LISTEN value and compare its rc.
+#   input:
+#     $1: case name
+#     $2: expected rc
+#     $3: MATRIX_HS_LISTEN value
+#     $4: forbidden hosts list (mrgd_node_forbidden_listen_hosts)
+#   output: stdout case line; sets fail=1 on mismatch
+#   sideEffects: sets mrgd_node_forbidden_listen_hosts; writes $T/err; prints FAIL to stderr
 lcheck() {
 	mrgd_node_forbidden_listen_hosts=$4
 	set +e
@@ -122,6 +194,9 @@ lcheck() {
 	echo "(listen $1) rc=$_rc $(tail -n 1 "$T/err")"
 	[ "$_rc" -eq "$2" ] || { echo "  FAIL: expected rc=$2" >&2; fail=1; }
 }
+# lcheck:end
+
+# START_LISTEN_CASES
 lcheck l-0000     1 '0.0.0.0:8008' ''
 lcheck l-v6       1 '[::]:8008' ''
 lcheck l-v6-bare  1 '[::]' ''
@@ -143,6 +218,9 @@ lcheck l-forb-v6  1 '[fd00::7]:8008' 'x.example [fd00::7]'
 lcheck l-forb-glob 0 '203.0.113.7:8008' '*'
 lcheck l-forb-oth 0 '203.0.113.7:8008' '192.0.2.1:198.51.100.2'
 
+# END_LISTEN_CASES
+
+# START_ROTATION_WIRING
 # rotation wiring (static): daemon -H, newsyslog signals the supervisor pid file
 grep -Eq 'daemon -r -R 5' "$RC" && awk '/\/usr\/sbin\/daemon/{p=1} p&&/-H /{f=1} /mrgd_node "\$\{mrgd_node_config\}"/{p=0} END{exit !f}' "$RC" \
 	|| { echo "  FAIL: daemon is not started with -H" >&2; fail=1; }
@@ -154,6 +232,9 @@ set -f; set -- $_line; set +f
 { [ "$#" -eq 9 ] && [ "$2" = root:mrgd ] && [ "$3" = 640 ] && [ "$8" = "$SUP" ] && [ "$9" = SIGHUP ]; } \
 	|| { echo "  FAIL: newsyslog line is not '<log> root:mrgd 640 .. flags $SUP SIGHUP'" >&2; fail=1; }
 case "$7" in *N*) echo "  FAIL: N flag still set" >&2; fail=1 ;; esac
+# END_ROTATION_WIRING
 
+# START_VERDICT
 if [ "$fail" -eq 0 ]; then echo "OK: all gate cases as expected"; else echo "FAIL" >&2; fi
 exit "$fail"
+# END_VERDICT
