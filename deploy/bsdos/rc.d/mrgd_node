@@ -1,6 +1,8 @@
 #!/bin/sh
 # mrgd_node — matrix-hs node service, runs unprivileged under its own user.
 #
+# Gates are a guard against operator mistakes, not against a malicious owner of the env file.
+#
 # daemon(8) -r -R 5: respawn a child that exits (e.g. carrier blink at boot).
 # STOP PITFALL (kept from the previous version of this service): with -r,
 # killing the child (what -p records) makes the supervisor respawn it — "stop"
@@ -21,6 +23,10 @@
 #   mrgd_node_memprobe=""                 # default: <home>/memprobe.csv
 #   mrgd_node_live_hub_paths=""           # live hub dirs, ':'-separated; empty =
 #                                         # any HUBD path in the env is refused
+#   mrgd_node_forbidden_listen_hosts=""   # extra hosts MATRIX_HS_LISTEN must not
+#                                         # use; space- or ':'-separated (a
+#                                         # [v6] entry is kept whole); empty =
+#                                         # only the wildcards are refused
 #
 # ── NAMES: rc.subr reserved variables ────────────────────────────────────────
 # rc.subr(8) reserves ${name}_{env,env_file,user,group,groups,chdir,chroot,
@@ -37,8 +43,15 @@
 # live_hub_paths} are free.
 #
 # ── Refusals before start (same rules as scripts/stand-lift.sh) ──────────────
-#   1. MATRIX_HS_LISTEN missing, or bound to a wildcard address;
-#   2. plaintext tcp/ Zenoh on anything but loopback (use obfs/ or TLS);
+#   1. MATRIX_HS_LISTEN missing, or bound to a wildcard (empty host, *, 0,
+#      0.0.0.0, ::, [::], any of them with :port) or to a host listed in
+#      mrgd_node_forbidden_listen_hosts (nothing is hardcoded; default empty);
+#   2. MATRIX_HS_ZENOH_LISTEN / _CONNECT: ALLOW-LIST, per comma-separated
+#      element. Allowed: obfs/ tls/ quic/ with a named host:port (a wildcard
+#      host is refused in LISTEN), and tcp/ only on loopback (127.0.0.1,
+#      [::1], localhost). Everything else is refused with the endpoint named:
+#      udp/, ws/, unixsock-stream/, serial/, vsock/, unknown schemes, an empty
+#      element, malformed host:port;
 #   3. hubd bridge directories in the env that touch a LIVE hub (a copy of the
 #      hub is allowed). Live paths: mrgd_node_live_hub_paths; all paths are
 #      compared by realpath (a symlink to a live hub is refused). Refused: a
@@ -55,7 +68,8 @@
 #      listens, and silently runs without a Zenoh listener);
 #   5. ZENOH_CONNECT set, ZENOH_LISTEN empty and mode not "client": a peer
 #      then opens a listener on all interfaces by default;
-#   6. a wildcard (0.0.0.0, ::, [::]) in ZENOH_LISTEN, any protocol;
+#   6. a wildcard (0.0.0.0, ::, [::], *) in ZENOH_LISTEN, any protocol (part
+#      of the allow-list in 2);
 #   7. a cluster binary with ZENOH_SCOUTING on/1/true/yes (multicast scouting
 #      listens on every interface).
 #
@@ -66,6 +80,15 @@
 # before daemon as root:<primary group of mrgd_node_user> 0640 (the user reads
 # it, the world gets nothing); no umask is needed, and none is set because it
 # would leak into the node process.
+# ROTATION: daemon runs with -H (--sighup): on SIGHUP the supervisor (which
+# stays root; only the child drops to mrgd_node_user) closes the output file
+# and open()s the same path again with O_CREAT|O_APPEND. newsyslog creates the
+# new file first (owner:group and mode from its config) and only then sends
+# SIGHUP to the supervisor pid file, so daemon just opens the existing file:
+# open() on an existing file never changes its owner or mode. Only if the file
+# were missing would daemon create it (0600 root:wheel; -M 0640 would make it
+# 0640 but still group wheel, not mrgd, so the node user could not read it) —
+# no -M is passed on purpose: the more restrictive default is the safe one.
 # WHY /var/log (root:wheel 0755) and not the node user's home: root chowns and
 # chmods the log on every start, so the log must live where the node user
 # cannot plant anything. In the user's own directory the user could drop a
@@ -77,7 +100,8 @@
 #   - the log has more than one hard link (nlink > 1);
 #   - an existing log is not owned by root;
 #   - the log is a symlink or not a regular file; chown/chmod use -h too.
-# Rotation: deploy/bsdos/newsyslog.d/mrgd_node.conf (640 root:mrgd).
+# Rotation: deploy/bsdos/newsyslog.d/mrgd_node.conf (640 root:mrgd, SIGHUP to
+# ${sup_pidfile}).
 #
 # The env file is read as DATA (never sourced by root): the refusals above
 # are checked on parsed KEY=VALUE lines; the process itself sources the env
@@ -105,6 +129,7 @@ fi
 : ${mrgd_node_log:="/var/log/mrgd_node.log"}
 : ${mrgd_node_memprobe:="${mrgd_node_home}/memprobe.csv"}
 : ${mrgd_node_live_hub_paths:=""}
+: ${mrgd_node_forbidden_listen_hosts:=""}
 command="${mrgd_node_bin}"
 
 # Value of KEY from the env file, parsed as data: last assignment wins, an
@@ -226,6 +251,121 @@ EOT
 	return 0
 }
 
+# $1 is a wildcard host: empty, '*', or made only of the characters [ ] : . 0
+# (0, 0.0.0.0, ::, [::], [0:0:0:0:0:0:0:0], ...).
+mrgd_node_is_wild()
+{
+	[ "$1" = '*' ] && return 0
+	[ -z "$(printf '%s' "$1" | tr -d '[]:.0')" ]
+}
+
+# lowercase, brackets stripped: the form hosts are compared in.
+mrgd_node_hostnorm()
+{
+	printf '%s' "$1" | tr -d '[]' | tr '[:upper:]' '[:lower:]'
+}
+
+# MATRIX_HS_LISTEN gate, $1 = the value. Refused: a wildcard host (with or
+# without :port) and any host in mrgd_node_forbidden_listen_hosts.
+mrgd_node_listen_gate()
+{
+	case "$1" in
+	'['*']'*) _lh="${1%%]*}]" ;;
+	*:*:*) _lh=$1 ;;	# bare v6 (or v6 + :port): wildcard checked both ways
+	*:*) _lh=${1%:*} ;;
+	*) _lh=$1 ;;
+	esac
+	if mrgd_node_is_wild "${_lh}" || { case "$1" in
+		[!\[]*:*:*) mrgd_node_is_wild "${1%:*}" ;;
+		*) false ;;
+		esac; }; then
+		warn "MATRIX_HS_LISTEN='$1' — listening outward is forbidden."
+		return 1
+	fi
+	_lhn=$(mrgd_node_hostnorm "${_lh}")
+	_ftok=
+	set -f
+	for _f in $(printf '%s' "${mrgd_node_forbidden_listen_hosts}" | tr -s '[:space:]' ' '); do
+		case "${_f}" in
+		*'['*) _ftok="${_ftok}${_f}
+" ;;
+		*) _ftok="${_ftok}$(printf '%s' "${_f}" | tr ':' '\n')
+" ;;
+		esac
+	done
+	set +f
+	while IFS= read -r _f; do
+		[ -n "${_f}" ] || continue
+		if [ "${_lhn}" = "$(mrgd_node_hostnorm "${_f}")" ]; then
+			warn "MATRIX_HS_LISTEN='$1' — host '${_lh}' is in mrgd_node_forbidden_listen_hosts."
+			return 1
+		fi
+	done <<EOT
+${_ftok}
+EOT
+	return 0
+}
+
+# Zenoh endpoint allow-list, $1 = variable name, $2 = listen|connect,
+# $3 = the comma-separated value. Allowed per element: obfs/ tls/ quic/
+# <host>:<port>[#...] (a wildcard host is refused for listen) and tcp/ on
+# loopback only. Anything else — udp/, ws/, unixsock-stream/, serial/, vsock/,
+# an unknown scheme, an empty element, a malformed host:port — is refused.
+mrgd_node_zenoh_gate()
+{
+	_zrest=$3
+	while :; do
+		_ep=${_zrest%%,*}
+		_ep=$(printf '%s' "${_ep}" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')
+		if [ -z "${_ep}" ]; then
+			warn "$1 has an empty endpoint element in '$3' — refusing."
+			return 1
+		fi
+		case "${_ep}" in
+		*/*) ;;
+		*)
+			warn "$1 endpoint '${_ep}' is not allowed (obfs/ tls/ quic/ with a host, tcp/ on loopback only)."
+			return 1 ;;
+		esac
+		_za=${_ep#*/}
+		_za=${_za%%#*}
+		case "${_ep%%/*}" in
+		obfs|tls|quic)
+			_zbad=0
+			case "${_za}" in
+			'['*']:'?*) _zh="${_za%%]*}]" ;;
+			*:?*)
+				_zh=${_za%:*}
+				case "${_za}" in *:*:*|'['*) _zbad=1; _zh=${_za} ;; esac ;;
+			*) _zbad=1; _zh=${_za} ;;
+			esac
+			if [ "$2" = listen ] && mrgd_node_is_wild "${_zh}"; then
+				warn "$1 endpoint '${_ep}' listens on all interfaces — forbidden."
+				return 1
+			fi
+			if [ "${_zbad}" = 1 ] || [ -z "${_zh}" ]; then
+				warn "$1 endpoint '${_ep}' is not allowed (needs <host>:<port>)."
+				return 1
+			fi ;;
+		tcp)
+			case "${_za}" in
+			127.0.0.1:?*|localhost:?*|'[::1]:'?*) ;;
+			*)
+				warn "plaintext tcp/ Zenoh in $1 endpoint '${_ep}' — forbidden except on loopback; use obfs/, tls/ or quic/."
+				return 1 ;;
+			esac ;;
+		*)
+			warn "$1 endpoint '${_ep}' is not allowed (obfs/ tls/ quic/ with a host, tcp/ on loopback only)."
+			return 1 ;;
+		esac
+		case "${_zrest}" in
+		*,*) _zrest=${_zrest#*,} ;;
+		*) break ;;
+		esac
+	done
+	return 0
+}
+
 mrgd_node_precheck()
 {
 	if [ ! -x "${mrgd_node_bin}" ]; then
@@ -242,26 +382,13 @@ mrgd_node_precheck()
 		warn "MATRIX_HS_LISTEN not set in env — refusing to start."
 		return 1
 	fi
-	case "${_listen%:*}" in
-	0.0.0.0|'[::]'|'')
-		warn "MATRIX_HS_LISTEN='${_listen}' — listening outward is forbidden."
-		return 1 ;;
-	esac
+	mrgd_node_listen_gate "${_listen}" || return 1
 
 	_zl=$(mrgd_node_envval MATRIX_HS_ZENOH_LISTEN)
 	_zc=$(mrgd_node_envval MATRIX_HS_ZENOH_CONNECT)
 	_zm=$(mrgd_node_envval MATRIX_HS_ZENOH_MODE)
-	for _zen in "${_zl}" "${_zc}"; do
-		[ -z "${_zen}" ] && continue
-		for _ep in $(echo "${_zen}" | tr ',' ' '); do
-			case "${_ep}" in
-			tcp/127.0.0.1:*|tcp/localhost:*|tcp/\[::1]:*|tcp/::1:*) ;;
-			tcp/*)
-				warn "plaintext tcp/ Zenoh on '${_ep#tcp/}' — forbidden; use obfs/ or TLS."
-				return 1 ;;
-			esac
-		done
-	done
+	[ -z "${_zl}" ] || mrgd_node_zenoh_gate MATRIX_HS_ZENOH_LISTEN listen "${_zl}" || return 1
+	[ -z "${_zc}" ] || mrgd_node_zenoh_gate MATRIX_HS_ZENOH_CONNECT connect "${_zc}" || return 1
 
 	# Peer mode with CONNECT but no explicit LISTEN: zenoh peers listen on all
 	# interfaces by default. Mode is compared trimmed and lowercased.
@@ -270,17 +397,6 @@ mrgd_node_precheck()
 		warn "ZENOH_CONNECT without ZENOH_LISTEN and mode not client — a peer would listen on all interfaces."
 		return 1
 	fi
-
-	# Wildcard listen, any protocol (tcp/udp/tls/obfs...).
-	for _ep in $(echo "${_zl}" | tr ',' ' '); do
-		_a=${_ep#*/}
-		_a=${_a%%#*}
-		case "${_a}" in
-		0.0.0.0|0.0.0.0:*|'[::]'|'[::]:'*|'[0:0:0:0:0:0:0:0]'|'[0:0:0:0:0:0:0:0]:'*|::|::0)
-			warn "ZENOH_LISTEN endpoint '${_ep}' listens on all interfaces — forbidden."
-			return 1 ;;
-		esac
-	done
 
 	mrgd_node_hubd_gate \
 		"$(mrgd_node_envval MATRIX_HS_HUBD_QUEUES_DIR)" \
@@ -373,7 +489,7 @@ mrgd_node_start()
 	echo "Starting ${name}."
 	# Paths travel as positional arguments, not spliced into the command text.
 	/usr/sbin/daemon -r -R 5 \
-		-P "${sup_pidfile}" -p "${pidfile}" -u "${mrgd_node_user}" -o "${mrgd_node_log}" \
+		-H -P "${sup_pidfile}" -p "${pidfile}" -u "${mrgd_node_user}" -o "${mrgd_node_log}" \
 		/bin/sh -c 'set -a; . "$1"; set +a
 			MATRIX_HS_MEMPROBE_LOG=${MATRIX_HS_MEMPROBE_LOG-$3}
 			MALLOC_CONF="${MALLOC_CONF-retain:false,background_thread:true,dirty_decay_ms:1000}"
