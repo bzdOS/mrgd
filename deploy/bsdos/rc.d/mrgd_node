@@ -19,11 +19,18 @@
 #   mrgd_node_env=""                      # default: <home>/mrgd.env
 #   mrgd_node_log=""                      # default: <home>/mrgd-node.log
 #   mrgd_node_memprobe=""                 # default: <home>/memprobe.csv
+#   mrgd_node_live_hub_paths=""           # live hub dirs, ':'-separated; empty =
+#                                         # any HUBD path in the env is refused
 #
 # ── Refusals before start (same rules as scripts/stand-lift.sh) ──────────────
 #   1. MATRIX_HS_LISTEN missing, or bound to a wildcard address;
 #   2. plaintext tcp/ Zenoh on anything but loopback (use obfs/ or TLS);
-#   3. hubd bridge directories present in the env;
+#   3. hubd bridge directories in the env that touch a LIVE hub (a copy of the
+#      hub is allowed). Live paths: mrgd_node_live_hub_paths; all paths are
+#      compared by realpath (a symlink to a live hub is refused). Refused: a
+#      path equal to / inside a live path, a live path inside it, QUEUES_DIR
+#      outside HUB_DIR, a path that does not exist. Empty
+#      mrgd_node_live_hub_paths = fail-safe, any HUBD path is refused;
 #   4. the env asks for Zenoh but the binary has no cluster layer
 #      (cluster is an OPTIONAL cargo feature; without it the node starts,
 #      listens, and silently runs without a Zenoh listener);
@@ -58,6 +65,7 @@ fi
 : ${mrgd_node_env:="${mrgd_node_home}/mrgd.env"}
 : ${mrgd_node_log:="${mrgd_node_home}/mrgd-node.log"}
 : ${mrgd_node_memprobe:="${mrgd_node_home}/memprobe.csv"}
+: ${mrgd_node_live_hub_paths:=""}
 command="${mrgd_node_bin}"
 
 # Value of KEY from the env file, parsed as data: last assignment wins, an
@@ -68,6 +76,92 @@ mrgd_node_envval()
 	sed -n -E "s/^[[:space:]]*(export[[:space:]]+)?$1=//p" "${mrgd_node_env}" \
 		| tail -n 1 \
 		| sed -E "s/[[:space:]]+#.*\$//; s/^[\"']//; s/[\"']\$//"
+}
+
+# realpath of $1 into _r; fails if the path does not exist.
+mrgd_node_rp()
+{
+	_r=$(realpath -- "$1" 2>/dev/null) && [ -n "${_r}" ]
+}
+
+# $1 equals $2 or lies inside it.
+mrgd_node_within()
+{
+	[ "$2" = / ] && return 0
+	[ "$1" = "$2" ] && return 0
+	case "$1" in
+	"$2"/*) return 0 ;;
+	esac
+	return 1
+}
+
+# $1 label, $2 realpath of the checked path; _lr holds resolved live paths.
+mrgd_node_vs_live()
+{
+	while IFS= read -r _l; do
+		[ -n "${_l}" ] || continue
+		if mrgd_node_within "$2" "${_l}"; then
+			warn "hubd bridge: $1 (${2}) equals or lies inside a live hub (${_l}) — refusing."
+			return 1
+		fi
+		if mrgd_node_within "${_l}" "$2"; then
+			warn "hubd bridge: live hub (${_l}) lies inside $1 (${2}) — refusing."
+			return 1
+		fi
+	done <<EOT
+${_lr}
+EOT
+	return 0
+}
+
+# Hubd bridge gate: $1 QUEUES_DIR, $2 HUB_DIR (as parsed from the env).
+# Only LIVE hub paths are forbidden; a copy is fine. Everything by realpath.
+mrgd_node_hubd_gate()
+{
+	_q=$1
+	_h=$2
+	[ -n "${_q}${_h}" ] || return 0
+	if [ -z "$(printf '%s' "${mrgd_node_live_hub_paths}" | tr -d ':[:space:]')" ]; then
+		warn "hubd bridge: mrgd_node_live_hub_paths is empty — cannot tell a copy from the live hub, refusing (fail-safe)."
+		return 1
+	fi
+	_lr=
+	while IFS= read -r _p; do
+		[ -n "${_p}" ] || continue
+		if ! mrgd_node_rp "${_p}"; then
+			warn "hubd bridge: live path '${_p}' from mrgd_node_live_hub_paths does not exist — cannot verify, refusing."
+			return 1
+		fi
+		_lr="${_lr}${_r}
+"
+	done <<EOT
+$(printf '%s' "${mrgd_node_live_hub_paths}" | tr ':' '\n')
+EOT
+	_hr=
+	_qr=
+	if [ -n "${_h}" ]; then
+		if ! mrgd_node_rp "${_h}"; then
+			warn "hubd bridge: MATRIX_HS_HUBD_HUB_DIR '${_h}' does not exist — refusing."
+			return 1
+		fi
+		_hr=${_r}
+		mrgd_node_vs_live HUB_DIR "${_hr}" || return 1
+	fi
+	if [ -n "${_q}" ]; then
+		if ! mrgd_node_rp "${_q}"; then
+			warn "hubd bridge: MATRIX_HS_HUBD_QUEUES_DIR '${_q}' does not exist — refusing."
+			return 1
+		fi
+		_qr=${_r}
+		mrgd_node_vs_live QUEUES_DIR "${_qr}" || return 1
+		# the bridge keeps its state in <parent of QUEUES_DIR>/.mxstate
+		mrgd_node_vs_live "QUEUES_DIR parent (.mxstate)" "$(dirname "${_qr}")" || return 1
+		if [ -n "${_hr}" ] && ! mrgd_node_within "${_qr}" "${_hr}"; then
+			warn "hubd bridge: QUEUES_DIR (${_qr}) is not inside HUB_DIR (${_hr}) — refusing."
+			return 1
+		fi
+	fi
+	return 0
 }
 
 mrgd_node_precheck()
@@ -126,10 +220,9 @@ mrgd_node_precheck()
 		esac
 	done
 
-	if [ -n "$(mrgd_node_envval MATRIX_HS_HUBD_QUEUES_DIR)$(mrgd_node_envval MATRIX_HS_HUBD_HUB_DIR)" ]; then
-		warn "hubd bridge directories in env — the bridge must not be enabled."
-		return 1
-	fi
+	mrgd_node_hubd_gate \
+		"$(mrgd_node_envval MATRIX_HS_HUBD_QUEUES_DIR)" \
+		"$(mrgd_node_envval MATRIX_HS_HUBD_HUB_DIR)" || return 1
 
 	_cluster=0
 	if strings -a "${mrgd_node_bin}" 2>/dev/null | grep -q 'cluster mode: connect='; then
