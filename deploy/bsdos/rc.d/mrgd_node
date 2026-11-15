@@ -17,7 +17,7 @@
 #   mrgd_node_home=""                     # default: that account's home dir
 #   mrgd_node_bin=""                      # default: <home>/bin/matrix-hs
 #   mrgd_node_config=""                   # env file; default: <home>/mrgd.env
-#   mrgd_node_log=""                      # default: <home>/mrgd-node.log
+#   mrgd_node_log=""                      # default: /var/log/mrgd_node.log
 #   mrgd_node_memprobe=""                 # default: <home>/memprobe.csv
 #   mrgd_node_live_hub_paths=""           # live hub dirs, ':'-separated; empty =
 #                                         # any HUBD path in the env is refused
@@ -60,10 +60,19 @@
 # owned by root, so the node user could not read it. Hence the log is prepared
 # before daemon as root:<primary group of mrgd_node_user> 0640 (the user reads
 # it, the world gets nothing); no umask is needed, and none is set because it
-# would leak into the node process. The log directory belongs to the node
-# user, so the log path is untrusted: a symlink or a non-regular file is
-# refused (root must never chown through a user-planted link), and chown and
-# chmod use -h as a second line of defence.
+# would leak into the node process.
+# WHY /var/log (root:wheel 0755) and not the node user's home: root chowns and
+# chmods the log on every start, so the log must live where the node user
+# cannot plant anything. In the user's own directory the user could drop a
+# HARD LINK to a foreign file (e.g. /etc/master.passwd); with
+# security.bsd.hardlink_check_uid=0 and hardlink_check_gid=0 the kernel allows
+# that, and the -L test does not see a hard link — root would then make the
+# foreign file group-readable. Defence in depth, all refusals in logprep:
+#   - the log's directory is not owned by root or is group/other-writable;
+#   - the log has more than one hard link (nlink > 1);
+#   - an existing log is not owned by root;
+#   - the log is a symlink or not a regular file; chown/chmod use -h too.
+# Rotation: deploy/bsdos/newsyslog.d/mrgd_node.conf (640 root:mrgd).
 #
 # The env file is read as DATA (never sourced by root): the refusals above
 # are checked on parsed KEY=VALUE lines; the process itself sources the env
@@ -88,7 +97,7 @@ if [ -z "${mrgd_node_home}" ]; then
 fi
 : ${mrgd_node_bin:="${mrgd_node_home}/bin/matrix-hs"}
 : ${mrgd_node_config:="${mrgd_node_home}/mrgd.env"}
-: ${mrgd_node_log:="${mrgd_node_home}/mrgd-node.log"}
+: ${mrgd_node_log:="/var/log/mrgd_node.log"}
 : ${mrgd_node_memprobe:="${mrgd_node_home}/memprobe.csv"}
 : ${mrgd_node_live_hub_paths:=""}
 command="${mrgd_node_bin}"
@@ -273,14 +282,34 @@ mrgd_node_precheck()
 	return 0
 }
 
-# Prepare the log: root:<node user's primary group> 0640. Refuses a symlink
-# or a non-regular file (the directory is user-writable).
+# Prepare the log: root:<node user's primary group> 0640. The log must sit in
+# a root-owned, non-group/other-writable directory; refuses a symlink, a
+# non-regular file, a hard-linked file (nlink > 1) and a non-root-owned file.
 mrgd_node_logprep()
 {
 	_lg=$(id -gn "${mrgd_node_user}") && [ -n "${_lg}" ] || {
 		warn "cannot determine primary group of ${mrgd_node_user}"
 		return 1
 	}
+	_ld=$(dirname -- "${mrgd_node_log}")
+	_st=$(stat -f '%Su %Lp' -- "${_ld}" 2>/dev/null) || {
+		warn "cannot stat log directory ${_ld} — refusing."
+		return 1
+	}
+	_dow=${_st% *}
+	_dmo=${_st#* }
+	if [ "${_dow}" != root ]; then
+		warn "log directory ${_ld} is owned by ${_dow}, not root — refusing."
+		return 1
+	fi
+	# mode is octal digits (last three: user, group, other); group/other
+	# must not have the write bit (2)
+	_dmo=$(printf '%04d' "${_dmo}")
+	case "${_dmo}" in
+	*[2367]?|*[2367])
+		warn "log directory ${_ld} is group/other-writable (${_dmo}) — refusing."
+		return 1 ;;
+	esac
 	if [ -L "${mrgd_node_log}" ]; then
 		warn "log ${mrgd_node_log} is a symlink — refusing."
 		return 1
@@ -288,6 +317,16 @@ mrgd_node_logprep()
 	if [ -e "${mrgd_node_log}" ]; then
 		if [ ! -f "${mrgd_node_log}" ]; then
 			warn "log ${mrgd_node_log} is not a regular file — refusing."
+			return 1
+		fi
+		_nl=$(stat -f %l -- "${mrgd_node_log}") || return 1
+		if [ "${_nl}" != 1 ]; then
+			warn "log ${mrgd_node_log} has ${_nl} hard links — refusing."
+			return 1
+		fi
+		_ow=$(stat -f %Su -- "${mrgd_node_log}") || return 1
+		if [ "${_ow}" != root ]; then
+			warn "log ${mrgd_node_log} is owned by ${_ow}, not root — refusing."
 			return 1
 		fi
 		chown -h "root:${_lg}" "${mrgd_node_log}" &&
