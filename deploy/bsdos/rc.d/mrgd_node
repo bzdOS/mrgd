@@ -44,7 +44,12 @@
 #      compared by realpath (a symlink to a live hub is refused). Refused: a
 #      path equal to / inside a live path, a live path inside it, QUEUES_DIR
 #      outside HUB_DIR, a path that does not exist. Empty
-#      mrgd_node_live_hub_paths = fail-safe, any HUBD path is refused;
+#      mrgd_node_live_hub_paths = fail-safe, any HUBD path is refused.
+#      EXCEPTION: MATRIX_HS_HUBD_READONLY=1 in the env (exactly "1") — the
+#      bridge then only READS the hub (cursors live in the data dir), so a
+#      live path is allowed. The gate then instead requires an existing
+#      MATRIX_HS_DATA_DIR (or MATRIX_HS_HUBD_STATE_DIR) that is not inside
+#      HUB_DIR, QUEUES_DIR or their parents. Without the flag: refused as above;
 #   4. the env asks for Zenoh but the binary has no cluster layer
 #      (cluster is an OPTIONAL cargo feature; without it the node starts,
 #      listens, and silently runs without a Zenoh listener);
@@ -132,6 +137,7 @@ mrgd_node_within()
 # $1 label, $2 realpath of the checked path; _lr holds resolved live paths.
 mrgd_node_vs_live()
 {
+	[ "${_ro:-0}" = 1 ] && return 0	# readonly: a live path is allowed
 	while IFS= read -r _l; do
 		[ -n "${_l}" ] || continue
 		if mrgd_node_within "$2" "${_l}"; then
@@ -148,20 +154,26 @@ EOT
 	return 0
 }
 
-# Hubd bridge gate: $1 QUEUES_DIR, $2 HUB_DIR (as parsed from the env).
-# Only LIVE hub paths are forbidden; a copy is fine. Everything by realpath.
+# Hubd bridge gate: $1 QUEUES_DIR, $2 HUB_DIR, $3 READONLY, $4 cursor dir
+# (STATE_DIR or DATA_DIR) — all as parsed from the env.
+# Only LIVE hub paths are forbidden, and only without READONLY=1; a copy is
+# fine. Everything by realpath.
 mrgd_node_hubd_gate()
 {
 	_q=$1
 	_h=$2
+	_ro=0
+	[ "$3" = 1 ] && _ro=1
+	_sd=$4
 	[ -n "${_q}${_h}" ] || return 0
-	if [ -z "$(printf '%s' "${mrgd_node_live_hub_paths}" | tr -d ':[:space:]')" ]; then
+	if [ "${_ro}" != 1 ] && [ -z "$(printf '%s' "${mrgd_node_live_hub_paths}" | tr -d ':[:space:]')" ]; then
 		warn "hubd bridge: mrgd_node_live_hub_paths is empty — cannot tell a copy from the live hub, refusing (fail-safe)."
 		return 1
 	fi
 	_lr=
 	while IFS= read -r _p; do
 		[ -n "${_p}" ] || continue
+		[ "${_ro}" = 1 ] && continue
 		if ! mrgd_node_rp "${_p}"; then
 			warn "hubd bridge: live path '${_p}' from mrgd_node_live_hub_paths does not exist — cannot verify, refusing."
 			return 1
@@ -194,6 +206,22 @@ EOT
 			warn "hubd bridge: QUEUES_DIR (${_qr}) is not inside HUB_DIR (${_hr}) — refusing."
 			return 1
 		fi
+	fi
+	if [ "${_ro}" = 1 ]; then
+		if [ -z "${_sd}" ] || ! mrgd_node_rp "${_sd}"; then
+			warn "hubd bridge: READONLY=1 needs an existing MATRIX_HS_DATA_DIR (or MATRIX_HS_HUBD_STATE_DIR) for its cursors — refusing."
+			return 1
+		fi
+		_sdr=${_r}
+		for _w in "${_hr}" "${_qr}"; do
+			[ -n "${_w}" ] || continue
+			for _x in "${_w}" "$(dirname "${_w}")"; do
+				if mrgd_node_within "${_sdr}" "${_x}"; then
+					warn "hubd bridge: cursor dir (${_sdr}) lies inside the hub or its parent (${_x}) — readonly would write into the hub, refusing."
+					return 1
+				fi
+			done
+		done
 	fi
 	return 0
 }
@@ -256,7 +284,9 @@ mrgd_node_precheck()
 
 	mrgd_node_hubd_gate \
 		"$(mrgd_node_envval MATRIX_HS_HUBD_QUEUES_DIR)" \
-		"$(mrgd_node_envval MATRIX_HS_HUBD_HUB_DIR)" || return 1
+		"$(mrgd_node_envval MATRIX_HS_HUBD_HUB_DIR)" \
+		"$(mrgd_node_envval MATRIX_HS_HUBD_READONLY)" \
+		"$(_s=$(mrgd_node_envval MATRIX_HS_HUBD_STATE_DIR); if [ -n "${_s}" ]; then echo "${_s}"; else mrgd_node_envval MATRIX_HS_DATA_DIR; fi)" || return 1
 
 	_cluster=0
 	if strings -a "${mrgd_node_bin}" 2>/dev/null | grep -q 'cluster mode: connect='; then
