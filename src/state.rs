@@ -2739,7 +2739,7 @@ impl AppState {
     //   sideEffects: may insert a new empty RoomLog into self.rooms
     // AppState::ensure_room:end
     pub fn ensure_room(&self, room_id: &str) {
-        let mut rooms = self.rooms.lock().expect("rooms mutex poisoned");
+        let mut rooms = self.lock_rooms();
         rooms.entry(room_id.to_string()).or_default();
     }
 
@@ -3450,6 +3450,21 @@ impl AppState {
     //            Exists so the collection path can be exercised without setting a
     //            process-global environment variable, which parallel tests cannot do
     //            safely. Production calls it through collect_room_log.
+    //
+    //            RULE for events ordered() leaves out (a prev_event that is neither
+    //            present nor below the watermark, i.e. a forward reference): the
+    //            collection works on the log as the log IS, not on the linearisation.
+    //            Every held event counts toward the cap and is ranked by its own depth;
+    //            ones at or below the cut are collected together with everything else
+    //            (they sit under the new watermark, so they could never come back
+    //            anyway); ones above the cut SURVIVE, in memory and in the journal and
+    //            pdumeta files, so a forward reference whose parent arrives later is
+    //            still there to be ordered. The survivor set handed to the disk prune
+    //            is therefore taken from the log itself, never from ordered(): using
+    //            ordered() there would have erased the deferred events from disk.
+    //            Because the decision is made on the same count the hysteresis test in
+    //            collect_room_log reads (log.len()), a run always brings log.len() down
+    //            to about the cap and cannot be re-triggered by deferred events.
     //   input:  room_id; cap — how many events to keep (0 disables collection)
     //   output: number of events collected
     //   sideEffects: as collect_room_log; the journal/pdumeta/marker rewrite runs
@@ -3460,25 +3475,20 @@ impl AppState {
         if cap == 0 {
             return 0;
         }
-        let Ok(mut rooms) = self.rooms.lock() else {
-            return 0;
-        };
+        let mut rooms = self.lock_rooms();
         let Some(log) = rooms.get_mut(room_id) else {
             return 0;
         };
-        if log.len() <= cap {
+        // Cut below the depth of the newest event we intend to drop. The rank is over
+        // every held event; len() > cap guarantees the index is in range.
+        let Some(cut) = log.depth_cut_keeping(cap) else {
             return 0;
-        }
-        // Cut below the depth of the newest event we intend to drop.
-        let mut depths: Vec<u64> = log.ordered().iter().map(|p| p.depth).collect();
-        depths.sort_unstable();
-        let cut = depths[depths.len() - cap - 1];
+        };
         let dropped = log.collect_below(cut);
         if dropped == 0 {
             return 0;
         }
-        let survivors: std::collections::HashSet<String> =
-            log.ordered().iter().map(|p| p.event_id.clone()).collect();
+        let survivors: std::collections::HashSet<String> = log.event_ids();
         drop(rooms);
 
         // Persist the decision and shrink the journal to match. Memory is bounded by
@@ -3500,6 +3510,32 @@ impl AppState {
         dropped
     }
 
+    // AppState::lock_rooms:start
+    //   purpose: Take the rooms mutex, surviving poison. A panic in any handler that
+    //            holds the lock marks a std Mutex poisoned for good, and every later
+    //            `lock().expect(..)` then panics too: one bad room would turn the whole
+    //            node into M_UNKNOWN. The map is a set of grow-only RoomLogs whose
+    //            mutations are single inserts/retains, so a half-finished critical
+    //            section cannot leave an invariant broken that a reader could trip
+    //            over; the right response is to log once, clear the flag and carry on.
+    //   input:  none
+    //   output: the MutexGuard over the rooms map (never fails)
+    //   sideEffects: on poison, writes one stderr line and clears the poison flag
+    // AppState::lock_rooms:end
+    pub fn lock_rooms(&self) -> std::sync::MutexGuard<'_, HashMap<String, RoomLog>> {
+        match self.rooms.lock() {
+            Ok(g) => g,
+            Err(poisoned) => {
+                eprintln!(
+                    "matrix-hs: rooms mutex was poisoned by a panic in another handler; \
+                     recovering and continuing"
+                );
+                self.rooms.clear_poison();
+                poisoned.into_inner()
+            }
+        }
+    }
+
     // AppState::room_log_depth:start
     //   purpose: How many events the room's RoomLog holds right now. This is the
     //            UNTRIMMED depth: room_timeline may hold fewer because
@@ -3510,9 +3546,7 @@ impl AppState {
     //   sideEffects: none (locks rooms, then releases)
     // AppState::room_log_depth:end
     pub fn room_log_depth(&self, room_id: &str) -> usize {
-        let Ok(rooms) = self.rooms.lock() else {
-            return 0;
-        };
+        let rooms = self.lock_rooms();
         rooms.get(room_id).map(|log| log.len()).unwrap_or(0)
     }
 
@@ -3544,9 +3578,7 @@ impl AppState {
         room_id: &str,
         stop_at_event_id: Option<&str>,
     ) -> Vec<serde_json::Value> {
-        let Ok(rooms) = self.rooms.lock() else {
-            return Vec::new();
-        };
+        let rooms = self.lock_rooms();
         let Some(log) = rooms.get(room_id) else {
             return Vec::new();
         };

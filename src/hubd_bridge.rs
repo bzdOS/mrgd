@@ -968,7 +968,8 @@ fn discover_roles(state: &Arc<AppState>, cfg: &BridgeConfig) -> Vec<String> {
     // Rooms this node holds that are queue rooms. Prefer the role recorded in event
     // content — the id only carries the slug, which equals the role for every role
     // that needed no sanitising but not for one that did.
-    if let Ok(rooms) = state.rooms.lock() {
+    {
+        let rooms = state.lock_rooms();
         for (room_id, log) in rooms.iter() {
             let Some(slug) = role_from_room_id(room_id) else {
                 continue;
@@ -1030,9 +1031,7 @@ pub fn block_content_id(role: &str, origin: &str, ts: &str, from: &str, body: &s
 // room_block_ids:end
 fn room_block_ids(state: &Arc<AppState>, room_id: &str) -> HashSet<String> {
     let mut ids = HashSet::new();
-    let Ok(rooms) = state.rooms.lock() else {
-        return ids;
-    };
+    let rooms = state.lock_rooms();
     let Some(log) = rooms.get(room_id) else {
         return ids;
     };
@@ -1211,9 +1210,7 @@ pub(crate) fn materialize_role(
     // Collect per-origin blocks under the rooms lock, then release it before any I/O.
     let mut by_origin: HashMap<String, Vec<Block>> = HashMap::new();
     {
-        let Ok(rooms) = state.rooms.lock() else {
-            return 0;
-        };
+        let rooms = state.lock_rooms();
         let Some(log) = rooms.get(&room_id) else {
             return 0;
         };
@@ -1342,9 +1339,7 @@ pub(crate) fn send_role(
     let room_id = queue_room_id(role);
     let mut eligible: Vec<(String, String, String)> = Vec::new(); // (event_id, from, body)
     {
-        let Ok(rooms) = state.rooms.lock() else {
-            return 0;
-        };
+        let rooms = state.lock_rooms();
         let Some(log) = rooms.get(&room_id) else {
             return 0;
         };

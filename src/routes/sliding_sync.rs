@@ -255,7 +255,8 @@ fn build_account_data_extension(
     let global = state.account_data_global_events(user_id);
 
     let mut rooms = Map::new();
-    if let Ok(guard) = state.rooms.lock() {
+    {
+        let guard = state.lock_rooms();
         for room_id in guard.keys() {
             let events = state.account_data_room_events(user_id, room_id);
             if !events.is_empty() {

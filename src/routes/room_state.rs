@@ -1451,7 +1451,7 @@ pub(crate) fn room_is_known(state: &Arc<AppState>, room_id: &str) -> bool {
     if state.room_state.lock().map(|rs| rs.contains_key(room_id)).unwrap_or(false) {
         return true;
     }
-    if state.rooms.lock().map(|r| r.contains_key(room_id)).unwrap_or(false) {
+    if state.lock_rooms().contains_key(room_id) {
         return true;
     }
     #[cfg(feature = "cluster")]

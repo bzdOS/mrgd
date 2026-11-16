@@ -371,6 +371,40 @@ impl RoomLog {
         before - self.events.len()
     }
 
+    // RoomLog::depth_cut_keeping:start
+    //   purpose: Pick the GC cut that keeps roughly the newest `keep` events. Ranks
+    //            EVERY held event by depth — including those ordered() defers for a
+    //            missing ancestor — because collect_below removes by depth over the
+    //            whole map, so the count and the removal must see the same set.
+    //   input:  keep — how many events to aim to keep
+    //   output: Some(depth) of the newest event to drop (collect_below(depth) leaves
+    //           at most `keep` events plus ties at the next depth); None when the log
+    //           holds `keep` events or fewer, i.e. there is nothing to cut. Total:
+    //           no input can make it index out of range.
+    //   sideEffects: none
+    // RoomLog::depth_cut_keeping:end
+    pub fn depth_cut_keeping(&self, keep: usize) -> Option<u64> {
+        let n = self.events.len();
+        if n <= keep {
+            return None;
+        }
+        let mut depths: Vec<u64> = self.events.values().map(|p| p.depth).collect();
+        depths.sort_unstable();
+        depths.get(n - keep - 1).copied()
+    }
+
+    // RoomLog::event_ids:start
+    //   purpose: The ids of every event the log holds, deferred ones included. Used as
+    //            the survivor set when the journal and pdumeta files are pruned after
+    //            a GC run, so nothing ordered() merely defers is erased from disk.
+    //   input:  none
+    //   output: owned set of event ids
+    //   sideEffects: none
+    // RoomLog::event_ids:end
+    pub fn event_ids(&self) -> HashSet<String> {
+        self.events.keys().cloned().collect()
+    }
+
     // RoomLog::merge:start
     //   purpose: Join this RoomLog with another (union of event sets).
     //            Satisfies join-semilattice laws:

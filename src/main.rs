@@ -706,13 +706,7 @@ async fn build_state() -> Result<std::sync::Arc<AppState>, Box<dyn std::error::E
             let prefix_clone = prefix.clone();
             let qable_task = tokio::spawn(async move {
                 while let Ok(query) = handler.recv_async().await {
-                    let known: Vec<String> = match state_clone.rooms.lock() {
-                        Ok(rooms) => rooms.keys().cloned().collect(),
-                        Err(e) => {
-                            eprintln!("[matrix-hs] history queryable: rooms lock: {e}");
-                            continue;
-                        }
-                    };
+                    let known: Vec<String> = state_clone.lock_rooms().keys().cloned().collect();
                     let wanted = ClusterState::rooms_for_query(
                         query.key_expr().as_str(),
                         &prefix_clone,
@@ -720,16 +714,11 @@ async fn build_state() -> Result<std::sync::Arc<AppState>, Box<dyn std::error::E
                         known,
                     );
                     for room_id in wanted {
-                        let delta_bytes: Vec<u8> = match state_clone.rooms.lock() {
-                            Ok(rooms) => rooms
-                                .get(&room_id)
-                                .map(|log| delta_to_bytes(&log.delta_signed()))
-                                .unwrap_or_default(),
-                            Err(e) => {
-                                eprintln!("[matrix-hs] history queryable: rooms lock: {e}");
-                                continue;
-                            }
-                        };
+                        let delta_bytes: Vec<u8> = state_clone
+                            .lock_rooms()
+                            .get(&room_id)
+                            .map(|log| delta_to_bytes(&log.delta_signed()))
+                            .unwrap_or_default();
                         // A known room with no events still replies, with an empty
                         // delta (0 PDUs = 4 zero bytes).
                         let payload = if delta_bytes.is_empty() {
@@ -1459,22 +1448,17 @@ fn merge_catchup_delta(
     // sweep — where the peer re-sends what we already have — allocates nothing at all here,
     // and `known_ids` below is never even consulted.
     let candidates: Vec<&mrgd::substrate::matrix_events::Pdu> = {
-        match state.rooms.lock() {
-            Ok(r) => r
-                .get(room_id)
-                .map(|log| {
-                    delta
-                        .pdus
-                        .iter()
-                        .filter(|p| !log.contains_event_id(&p.event_id))
-                        .collect()
-                })
-                .unwrap_or_else(|| delta.pdus.iter().collect()),
-            Err(e) => {
-                eprintln!("[matrix-hs] catch-up merge: rooms lock (candidates): {e}");
-                return;
-            }
-        }
+        state
+            .lock_rooms()
+            .get(room_id)
+            .map(|log| {
+                delta
+                    .pdus
+                    .iter()
+                    .filter(|p| !log.contains_event_id(&p.event_id))
+                    .collect()
+            })
+            .unwrap_or_else(|| delta.pdus.iter().collect())
     };
     mrgd::sweep_alloc::add(
         mrgd::sweep_alloc::Site::CandidateRefs,
@@ -1488,22 +1472,18 @@ fn merge_catchup_delta(
     // (not previously known AND actually present in the log after verification — a
     // rejected PDU must never surface to room_timeline/persistence).
     let (new_pdus, rejected): (Vec<&mrgd::substrate::matrix_events::Pdu>, usize) = {
-        let rejected_count = match state.rooms.lock() {
-            Ok(mut rooms) => {
-                let log = rooms.entry(room_id.to_string()).or_default();
-                let (_accepted, rejected) = log.apply_delta_verified(delta, &state.key_store);
-                rejected
-            }
-            Err(e) => {
-                eprintln!("[matrix-hs] catch-up merge: rooms lock (apply): {e}");
-                return;
-            }
+        let rejected_count = {
+            let mut rooms = state.lock_rooms();
+            let log = rooms.entry(room_id.to_string()).or_default();
+            let (_accepted, rejected) = log.apply_delta_verified(delta, &state.key_store);
+            rejected
         };
 
         // Re-check presence AFTER verification: a PDU that failed signature/sender-binding
         // is in neither the log nor the timeline and must not surface.
-        let new_pdus: Vec<&mrgd::substrate::matrix_events::Pdu> = match state.rooms.lock() {
-            Ok(r) => {
+        let new_pdus: Vec<&mrgd::substrate::matrix_events::Pdu> = {
+            let r = state.lock_rooms();
+            {
                 let present: Vec<&mrgd::substrate::matrix_events::Pdu> = candidates
                     .iter()
                     .copied()
@@ -1548,10 +1528,6 @@ fn merge_catchup_delta(
                         .filter(|p| !known.contains(&p.event_id))
                         .collect()
                 }
-            }
-            Err(e) => {
-                eprintln!("[matrix-hs] catch-up merge: rooms lock (after): {e}");
-                return;
             }
         };
         (new_pdus, rejected_count)

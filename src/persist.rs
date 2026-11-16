@@ -2307,7 +2307,8 @@ fn replay_room_journal(state: &std::sync::Arc<AppState>, path: &Path) {
                 },
             };
 
-            if let Ok(mut rooms) = state.rooms.lock() {
+            {
+            let mut rooms = state.lock_rooms();
                 let log = rooms.entry(room_id.clone()).or_default();
                 log.add(pdu);
             }
@@ -2329,7 +2330,8 @@ fn replay_room_journal(state: &std::sync::Arc<AppState>, path: &Path) {
     if let (Some(room_id), Some(dir)) = (journal_room, path.parent().and_then(|p| p.parent())) {
         let watermark = read_room_gc(dir, &room_id);
         if watermark > 0 {
-            if let Ok(mut rooms) = state.rooms.lock() {
+            {
+            let mut rooms = state.lock_rooms();
                 if let Some(log) = rooms.get_mut(&room_id) {
                     let dropped = log.collect_below(watermark);
                     if dropped > 0 {

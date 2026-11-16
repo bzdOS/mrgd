@@ -663,10 +663,7 @@ fn apply_event_to_disk(hub_dir: &Path, ev: &HubEventView) -> Result<(), String> 
 //   sideEffects: none
 // room_events:end
 fn room_events(state: &Arc<AppState>) -> Vec<Value> {
-    let rooms = match state.rooms.lock() {
-        Ok(g) => g,
-        Err(_) => return Vec::new(),
-    };
+    let rooms = state.lock_rooms();
     let Some(log) = rooms.get(&hub_room_id()) else {
         return Vec::new();
     };
