@@ -16,7 +16,7 @@
 #   REPRO_SRC_DIR / REPRO_TARGET_DIR  build the candidate from this checkout into this target dir
 #                                     (cargo release, feature cluster); the result is the candidate
 #   REPRO_BIN              candidate binary, used when REPRO_SRC_DIR is not set
-#   REPRO_CONTROL_BIN      optional older binary; run after the candidate; it must stall
+#   REPRO_CONTROL_BIN      optional older binary; run after the candidate; it must time out or slow down (max >= 1 s)
 #   REPRO_DATA_SRC         pristine data directory; every run works on a fresh copy
 #   REPRO_WORK             scratch directory for copies, logs and the CSV
 #   REPRO_USER_PREFIX      localpart prefix of the existing accounts to use as clients
@@ -25,10 +25,13 @@
 #   REPRO_PORT             HTTP port on 127.0.0.1 (default 18431)
 #   REPRO_SECONDS          candidate run length (default 900); REPRO_CONTROL_SECONDS (default 600)
 #   REPRO_CLIENTS          number of clients (default 30)
+#   REPRO_ROOMLOG_CAP      per-room event cap given to the node (default 100): a low cap makes the
+#                          room-log collection run constantly, which is what the incident hit
+#   REPRO_SEND_INTERVAL    seconds between sends of one client (default 1)
 # Output: per run a line "RUN tag=... n=.. timeouts=.. max=.. csv=PATH", then the last line
 #   REPRO verdict=PASS|FAIL n=<probes> timeouts=<k> max=<seconds>   (of the candidate)
 # Exit: 0 when the candidate passes (all 200, no timeout, max < 2 s) and the control, if given,
-#   did stall; 1 otherwise; 2 on a usage error. Listens on 127.0.0.1 only. Tokens are never printed.
+#   stalled or slowed; 1 otherwise; 2 on a usage error. Listens on 127.0.0.1 only. Tokens are never printed.
 
 set -u
 umask 077
@@ -37,6 +40,8 @@ PORT=${REPRO_PORT:-18431}
 SECS=${REPRO_SECONDS:-900}
 CSECS=${REPRO_CONTROL_SECONDS:-600}
 NCLI=${REPRO_CLIENTS:-30}
+CAP=${REPRO_ROOMLOG_CAP:-100}
+SENDI=${REPRO_SEND_INTERVAL:-1}
 B="http://127.0.0.1:$PORT"
 SRV_PID=""
 CLI_PIDS=""
@@ -94,7 +99,7 @@ stop_all() {
 trap 'stop_all; exit 1' INT TERM
 
 # client_loop:start
-#   purpose: one client: log in, send a message every 3 s in one joined room, and in a second
+#   purpose: one client: log in, send a message every REPRO_SEND_INTERVAL s in one joined room, and in a second
 #            loop hold a long-poll /sync (timeout 30000) from the last next_batch
 #   input:   $1 localpart, $2 index, $3 run dir
 #   output:  none (a token file in the run dir, mode 0600)
@@ -120,7 +125,7 @@ client_loop() {
 			curl -s -m 20 -o /dev/null -X PUT -H @"$h" -H 'Content-Type: application/json' \
 				-d '{"msgtype":"m.text","body":"repro"}' \
 				"$B/_matrix/client/v3/rooms/$room/send/m.room.message/r$i-$$-$seq"
-			sleep 3
+			sleep "$SENDI"
 		done
 	) &
 	sp=$!
@@ -151,6 +156,7 @@ one_run() {
 		# and the node keeps dialing an absent peer.
 		MATRIX_HS_DATA_DIR="$rd/data" MATRIX_HS_LISTEN="127.0.0.1:$PORT" \
 		MATRIX_HS_NODE_ID="repro-a" \
+		MATRIX_HS_TIMELINE_MAX_EVENTS="$CAP" MATRIX_HS_ROOMLOG_MAX_EVENTS="$CAP" \
 		MATRIX_HS_ZENOH_LISTEN="tcp/127.0.0.1:$((PORT+1000))" \
 		MATRIX_HS_ZENOH_CONNECT="tcp/127.0.0.1:$((PORT+2000))" \
 		MATRIX_HS_ZENOH_SCOUTING=off \
@@ -202,8 +208,8 @@ verdict=PASS
 if [ -n "${REPRO_CONTROL_BIN:-}" ]; then
 	[ -x "$REPRO_CONTROL_BIN" ] || die "REPRO_CONTROL_BIN is not executable"
 	one_run control "$REPRO_CONTROL_BIN" "$CSECS"
-	if [ "$RUN_TO" -eq 0 ]; then
-		echo "control did not stall: the scenario does not catch the bug" >&2
+	if [ "$RUN_TO" -eq 0 ] && awk -v m="$RUN_MAX" 'BEGIN{exit !(m<1)}'; then
+		echo "control neither timed out nor slowed down (max < 1 s): the scenario does not catch the bug" >&2
 		verdict=FAIL
 	fi
 fi
