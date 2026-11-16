@@ -118,4 +118,37 @@ mod materialise_tests {
         assert!(dir.join(".mxstate/hubrep-applied").exists(), "applied set is persisted after migration");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    // test:applied_set_replacement_same_count:start
+    //   purpose: Replacing the room's event set with a different one of EQUAL size
+    //            must update hubrep-applied — a count-only dirty check (lines ==
+    //            all_ids.len()) would see 2 == 2 and skip, leaving a stale id
+    //            marked "applied" after restart so the new peer event is missed.
+    //            Simulate by corrupting the applied file to a same-size wrong set.
+    // test:applied_set_replacement_same_count:end
+    #[tokio::test]
+    async fn applied_set_replacement_same_count() {
+        let dir = tmp("repl");
+        let (state, cfg) = (AppState::new(), cfg(&dir));
+        let e1 = add(&state, "A\n", &[], 1, 100);
+        let e2 = add(&state, "B\n", &[&e1], 2, 200);
+        materialise_for_test(&state, &cfg).await;
+        let applied_before = std::fs::read_to_string(dir.join(".mxstate/hubrep-applied")).unwrap();
+        assert!(applied_before.contains(&e1));
+        assert!(applied_before.contains(&e2));
+
+        // Corrupt applied to a same-size wrong set: one id is stale, the other
+        // is foreign. Room still has [e1, e2] (len 2). Count check sees 2 == 2
+        // and would NOT rewrite — set check must.
+        let fake = "$fake0000000000000000000000000000000000000000000000";
+        std::fs::write(dir.join(".mxstate/hubrep-applied"), format!("{e1}\n{fake}")).unwrap();
+        materialise_for_test(&state, &cfg).await;
+        let applied_after = std::fs::read_to_string(dir.join(".mxstate/hubrep-applied")).unwrap();
+        let lines: std::collections::HashSet<String> = applied_after.lines().map(|l| l.to_string()).collect();
+        assert_eq!(lines.len(), 2, "applied set must still have 2 ids after fix: {applied_after:?}");
+        assert!(!lines.contains(fake), "stale fake id must be gone: {applied_after:?}");
+        assert!(lines.contains(&e2), "real e2 must be present after fix: {applied_after:?}");
+        assert!(lines.contains(&e1), "e1 must still be present: {applied_after:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

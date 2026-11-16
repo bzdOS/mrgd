@@ -823,20 +823,50 @@ async fn materialise(state: &Arc<AppState>, cfg: &HubReplicConfig, mem: &mut Car
     }
 
     // Everything in the room is now considered; persist the id set (pruned to
-    // ids still present). Written only when it changed.
+    // ids still present). Written only when it changed — compare the set, not
+    // just the count, so a replacement with equal size is not missed.
     let all_ids: Vec<String> = events.iter().filter_map(&ev_id).collect();
-    if rebuild || std::fs::read_to_string(&applied_path).ok().map(|s| s.lines().count()) != Some(all_ids.len()) {
-        let _ = std::fs::create_dir_all(&cfg.state_dir);
-        let _ = std::fs::write(&applied_path, all_ids.join("\n"));
+    let all_set: HashSet<String> = all_ids.iter().cloned().collect();
+    let existing_set: Option<HashSet<String>> = std::fs::read_to_string(&applied_path)
+        .ok()
+        .map(|s| s.lines().map(|l| l.to_string()).collect());
+    let need_write = rebuild || existing_set.as_ref() != Some(&all_set);
+    if need_write {
+        if let Err(e) = std::fs::create_dir_all(&cfg.state_dir) {
+            eprintln!("[matrix-hs] hub-replic: create state dir {}: {e}", cfg.state_dir.display());
+        } else {
+            let tmp = applied_path.with_extension("tmp");
+            match std::fs::write(&tmp, all_ids.join("\n")) {
+                Ok(()) => {
+                    if let Err(e) = std::fs::rename(&tmp, &applied_path) {
+                        eprintln!("[matrix-hs] hub-replic: rename applied {}: {e}", applied_path.display());
+                        let _ = std::fs::remove_file(&tmp);
+                    }
+                }
+                Err(e) => eprintln!("[matrix-hs] hub-replic: write applied {}: {e}", applied_path.display()),
+            }
+        }
     }
-    // Advance the cursor to the last event id we considered.
+    // Advance the cursor to the last event id we considered — temp+rename, log errors.
     if let Some(id) = events
         .last()
         .and_then(|e| e.get("event_id"))
         .and_then(|v| v.as_str())
     {
-        let _ = std::fs::create_dir_all(&cfg.state_dir);
-        let _ = std::fs::write(&cursor_path, id);
+        if let Err(e) = std::fs::create_dir_all(&cfg.state_dir) {
+            eprintln!("[matrix-hs] hub-replic: create state dir {}: {e}", cfg.state_dir.display());
+        } else {
+            let tmp = cursor_path.with_extension("tmp");
+            match std::fs::write(&tmp, id) {
+                Ok(()) => {
+                    if let Err(e) = std::fs::rename(&tmp, &cursor_path) {
+                        eprintln!("[matrix-hs] hub-replic: rename cursor {}: {e}", cursor_path.display());
+                        let _ = std::fs::remove_file(&tmp);
+                    }
+                }
+                Err(e) => eprintln!("[matrix-hs] hub-replic: write cursor {}: {e}", cursor_path.display()),
+            }
+        }
     }
     if mem.dirty {
         save_card_mem(&cfg.state_dir, mem);
