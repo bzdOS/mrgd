@@ -6,7 +6,7 @@
 #          cluster gate armed with no peer, many clients sending into the room whose journal is closest to
 #          its cap (so the room-log collection runs under load) and long-polling /sync, a /versions probe
 #          every 5 s. Optionally the data lives on a deliberately slow-to-write disk.
-# DEPENDENCIES: sh, curl, awk, sed, cp, sockstat; sudo + mdconfig + gnop + newfs + mount only for
+# DEPENDENCIES: sh, curl, awk, sed, cp, sockstat, sibling file stall-lib.sh; sudo + mdconfig + gnop + newfs + mount only for
 #          REPRO_SLOW_DISK=gnop:<ms>; cargo only when REPRO_SRC_DIR is set
 # PUBLIC_API: script (env: REPRO_DATA_SRC, REPRO_ENV_FILE, REPRO_CONTROL_BIN, REPRO_BIN or
 #             REPRO_SRC_DIR+REPRO_TARGET_DIR, REPRO_WORK, REPRO_USER_PREFIX, REPRO_USER_PASSWORD,
@@ -97,16 +97,6 @@ build_candidate() {
 	[ -n "$BIN" ] && [ -x "$BIN" ] || die "no candidate binary (REPRO_BIN or REPRO_SRC_DIR)"
 }
 
-# port_free:start
-#   purpose: tell whether anything still listens on the repro port
-#   input:   PORT
-#   output:  exit 0 when free
-#   sideEffects: none
-# port_free:end
-port_free() {
-	! sockstat -46l 2>/dev/null | awk -v p=":$PORT" 'index($0,p){f=1} END{exit !f}'
-}
-
 # disk_down:start
 #   purpose: undo disk_up: unmount, destroy the gnop provider and the md device of the current run
 #   input:   MNT, MD
@@ -167,70 +157,10 @@ stop_all() {
 }
 trap 'stop_all; exit 1' INT TERM
 
-# env_value:start
-#   purpose: read one variable of the env file without printing the rest of it
-#   input:   $1 variable name
-#   output:  the value on stdout
-#   sideEffects: none (sourced in a subshell)
-# env_value:end
-env_value() {
-	( set -a; . "$REPRO_ENV_FILE"; set +a; eval "printf '%s' \"\${$1:-}\"" )
-}
-
-# pick_room:start
-#   purpose: choose the room to write into: the journal with the most lines still below the room-log cap
-#   input:   REPRO_ROOM, REPRO_DATA_SRC, env file cap, REPRO_ROOMLOG_CAP
-#   output:  sets ROOM (room id) and ROOM_LINES; exit 2 when no room qualifies
-#   sideEffects: reads journal files of the source data (through sudo when REPRO_DATA_SUDO=1)
-# pick_room:end
-pick_room() {
-	if [ -n "${REPRO_ROOM:-}" ]; then ROOM=$REPRO_ROOM; ROOM_LINES=0; return 0; fi
-	cap=${REPRO_ROOMLOG_CAP:-$(env_value MATRIX_HS_ROOMLOG_MAX_EVENTS)}
-	[ -n "$cap" ] || die "no room-log cap in the env file and no REPRO_ROOMLOG_CAP"
-	best=$($SU sh -c 'cd "$1" && for f in *.jsonl; do case $f in *pdumeta*) continue;; esac; echo "$(wc -l < "$f") $f"; done' sh "$REPRO_DATA_SRC/rooms" |
-		awk -v c="$cap" '$1<c && $1>m{m=$1; f=$2} END{if(f!="") print m, f}')
-	[ -n "$best" ] || die "no room journal below the cap"
-	ROOM_LINES=${best%% *}
-	ROOM=$(echo "${best#* }" | sed -e 's/\.jsonl$//' -e 's/%21/!/' -e 's/%3[aA]/:/g')
-}
-
-# client_loop:start
-#   purpose: one client: log in, join ROOM, send a message every REPRO_SEND_INTERVAL s, and in a second loop
-#            hold a long-poll /sync (timeout 30000) from the last next_batch
-#   input:   $1 localpart, $2 index, $3 run dir, ROOM
-#   output:  none (a token header file in the run dir, mode 0600)
-#   sideEffects: HTTP requests to the node; runs until killed
-# client_loop:end
-client_loop() {
-	u=$1; i=$2; d=$3; h="$d/hdr.$i"; seq=0
-	enc=$(echo "$ROOM" | sed -e 's/!/%21/' -e 's/:/%3A/g')
-	tok=$(curl -s -m 60 -X POST "$B/_matrix/client/v3/login" -H 'Content-Type: application/json' \
-		-d "{\"type\":\"m.login.password\",\"identifier\":{\"type\":\"m.id.user\",\"user\":\"$u\"},\"password\":\"$REPRO_USER_PASSWORD\"}" |
-		sed -n 's/.*"access_token":"\([^"]*\)".*/\1/p')
-	[ -n "$tok" ] || { echo "login failed user=$i" >> "$d/clients.log"; return 1; }
-	printf 'Authorization: Bearer %s\n' "$tok" > "$h"
-	curl -s -m 60 -o /dev/null -X POST -H @"$h" -H 'Content-Type: application/json' -d '{}' \
-		"$B/_matrix/client/v3/join/$enc"
-	since=$(curl -s -m 120 -H @"$h" "$B/_matrix/client/v3/sync?timeout=0" |
-		grep -o '"next_batch":"[^"]*"' | head -1 | cut -d'"' -f4)
-	: > "$d/ready.$i"
-	(
-		while :; do
-			seq=$((seq+1))
-			curl -s -m 20 -o /dev/null -X PUT -H @"$h" -H 'Content-Type: application/json' \
-				-d '{"msgtype":"m.text","body":"repro"}' \
-				"$B/_matrix/client/v3/rooms/$enc/send/m.room.message/r$i-$$-$seq"
-			sleep "$SENDI"
-		done
-	) &
-	sp=$!
-	trap 'kill $sp 2>/dev/null; exit 0' TERM INT
-	while :; do
-		n=$(curl -s -m 40 -H @"$h" "$B/_matrix/client/v3/sync?timeout=30000&since=$since" |
-			grep -o '"next_batch":"[^"]*"' | head -1 | cut -d'"' -f4)
-		[ -n "$n" ] && since=$n || sleep 1
-	done
-}
+# Shared helpers (env_value, pick_room, client_loop) read these neutral names.
+ENV_FILE=$REPRO_ENV_FILE; DATA_SRC=$REPRO_DATA_SRC; PASSWORD=$REPRO_USER_PASSWORD
+ROOMLOG_CAP=${REPRO_ROOMLOG_CAP:-}; ROOM_OVERRIDE=${REPRO_ROOM:-}
+. "$(dirname "$0")/stall-lib.sh"
 
 # one_run:start
 #   purpose: run one binary for N seconds under load and probe /versions every 5 s; a control run ends early
@@ -252,14 +182,9 @@ one_run() {
 	RUN_CSV="$rd/probes.csv"; echo "epoch,code,time_total" > "$RUN_CSV"
 	(
 		set -a; . "$REPRO_ENV_FILE"; set +a
-		_ls=${MATRIX_HS_ZENOH_LISTEN%%/*}; case "$MATRIX_HS_ZENOH_LISTEN" in */*) ;; *) _ls=tcp ;; esac
-		_cs=${MATRIX_HS_ZENOH_CONNECT:-}; _cs=${_cs%%/*}; [ -n "$_cs" ] || _cs=$_ls
-		unset MATRIX_HS_HUBD_QUEUES_DIR MATRIX_HS_HUBD_HUB_DIR
 		# peer never started: the connect target is a closed local port, so the grow-set gate stays armed
 		# and the node keeps dialing an absent peer.
-		export MATRIX_HS_DATA_DIR="$dd_dir" MATRIX_HS_LISTEN="127.0.0.1:$PORT"
-		export MATRIX_HS_ZENOH_LISTEN="$_ls/127.0.0.1:$((PORT+1000))"
-		export MATRIX_HS_ZENOH_CONNECT="$_cs/127.0.0.1:$((PORT+2000))"
+		loopback_env "$dd_dir"
 		if [ -n "${REPRO_ROOMLOG_CAP:-}" ]; then
 			export MATRIX_HS_TIMELINE_MAX_EVENTS="$REPRO_ROOMLOG_CAP" MATRIX_HS_ROOMLOG_MAX_EVENTS="$REPRO_ROOMLOG_CAP"
 		fi
