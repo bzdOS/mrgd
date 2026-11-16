@@ -39,7 +39,8 @@
 #   REHEARSE_KEEP_DATA      1 keeps the data copy
 # Output: progress lines "STEP ...", then the last line
 #   REHEARSE verdict=PASS|FAIL new_sha=<12 hex> probes=n timeouts=k max=s login=ok|fail history=ok|fail
-#            stop_s=s rollback_s=s switch_s=s listen=ok|fail kills=a,b panics=n [reason=...]
+#            stop_s=s rollback_s=s switch_s=s listen=ok|fail kills=a,b panics=n old_panics=n [reason=...]
+#   (panics = panics in the new binary's log, decides the verdict; old_panics = the replaced/rollback binary, informational)
 # Exit: 0 on PASS, 1 on FAIL, 2 on a usage error. Listens on 127.0.0.1 only. Tokens and the test password
 #   are never printed.
 
@@ -173,10 +174,17 @@ finish() {
 	_ss=$STOP_S
 	stop_all
 	STOP_S=$_ss
-	PANICS=0
+	# panics counts the binary under test only (node-new*.log). The binary being replaced and the rollback
+	# target is not under test: it may be the very build whose defect the new one fixes, and its panics are
+	# reported separately as old_panics without deciding the verdict.
+	PANICS=0; OLD_PANICS=0
 	for _f in "$WORK"/node-*.log; do
 		[ -f "$_f" ] || continue
-		_p=$(grep -c 'panicked at' "$_f" 2>/dev/null); PANICS=$((PANICS + ${_p:-0}))
+		_p=$(grep -c 'panicked at' "$_f" 2>/dev/null)
+		case $_f in
+			*/node-new*.log) PANICS=$((PANICS + ${_p:-0})) ;;
+			*) OLD_PANICS=$((OLD_PANICS + ${_p:-0})) ;;
+		esac
 	done
 	_v=PASS
 	[ -z "$_reason" ] || _v=FAIL
@@ -184,7 +192,7 @@ finish() {
 		[ "$PANICS" -eq 0 ] || _v=FAIL
 	echo "REHEARSE verdict=$_v new_sha=$NEW_SHA probes=$N timeouts=$TO max=$MAX login=$LOGIN history=$HIST" \
 		"stop_s=$STOP_S rollback_s=$RB_S switch_s=$SW_S listen=$LISTEN kills=$KILLS_OLD,$KILLS_NEW" \
-		"panics=$PANICS${_reason:+ reason=$_reason}"
+		"panics=$PANICS old_panics=$OLD_PANICS${_reason:+ reason=$_reason}"
 	[ "$_v" = PASS ] && exit 0
 	exit 1
 }
