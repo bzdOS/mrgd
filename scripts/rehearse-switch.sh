@@ -156,6 +156,7 @@ stop_all() {
 	[ -n "$SRV_PID" ] && stop_node
 	for p in $CLI_PIDS; do wait "$p" 2>/dev/null; done
 	CLI_PIDS=""
+	rm -f "$WORK"/hdr.* "$WORK"/thdr "$WORK"/resp "$WORK"/ready.*
 	[ "${REHEARSE_KEEP_DATA:-0}" = 1 ] || { [ -n "$DDIR" ] && rm -rf "$DDIR"; }
 }
 
