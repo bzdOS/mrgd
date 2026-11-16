@@ -2,11 +2,12 @@
 # START_AI_HEADER
 # MODULE: scripts/stall-lib.sh
 # PURPOSE: Shared helpers of the node-on-a-data-copy rehearsal scripts: read one variable of a node env
-#          file, pick the room whose journal is closest to its cap, and run one load client (login, join,
-#          send once per interval, hold a long-poll /sync). Sourced, never run on its own.
+#          file, pick the room whose journal is closest to its cap and the one with the largest journal,
+#          and run one load client (login, join, send once per interval, hold a long-poll /sync).
+#          Sourced, never run on its own.
 # DEPENDENCIES: sh, curl, sed, awk, grep, wc; sudo only when SU is set
-# PUBLIC_API: env_value, pick_room, client_loop, port_free, loopback_env (globals read: ENV_FILE, DATA_SRC, SU, PASSWORD,
-#             ROOMLOG_CAP, ROOM_OVERRIDE, B, SENDI, ROOM; the caller defines die)
+# PUBLIC_API: env_value, pick_room, pick_room_largest, client_loop, port_free, loopback_env (globals read: ENV_FILE, DATA_SRC, SU, PASSWORD,
+#             ROOMLOG_CAP, ROOM_OVERRIDE, B, SENDI, ROOM, ROOM2; the caller defines die)
 # END_AI_HEADER
 
 # env_value:start
@@ -36,8 +37,25 @@ pick_room() {
 	ROOM=$(echo "${best#* }" | sed -e 's/\.jsonl$//' -e 's/%21/!/' -e 's/%3[aA]/:/g')
 }
 
+# pick_room_largest:start
+#   purpose: choose a second room to write into: the journal with the most lines, whatever its size
+#            relative to the cap. A room already over the cap is where the garbage-collection path runs
+#            at once, and one with unresolvable events is where its input is least regular.
+#   input:   DATA_SRC, ROOM (the room pick_room chose)
+#   output:  sets ROOM2 to the largest room, or to empty when that is ROOM itself
+#   sideEffects: reads journal files of the source data (through sudo when SU is set)
+# pick_room_largest:end
+pick_room_largest() {
+	ROOM2=""
+	big=$($SU sh -c 'cd "$1" && for f in *.jsonl; do case $f in *pdumeta*) continue;; esac; echo "$(wc -l < "$f") $f"; done' sh "$DATA_SRC/rooms" |
+		awk '$1>m{m=$1; f=$2} END{if(f!="") print f}')
+	[ -n "$big" ] || return 0
+	big=$(echo "$big" | sed -e 's/\.jsonl$//' -e 's/%21/!/' -e 's/%3[aA]/:/g')
+	[ "$big" = "$ROOM" ] || ROOM2=$big
+}
+
 # client_loop:start
-#   purpose: one client: log in, join ROOM, send a message every SENDI s, and in a second loop
+#   purpose: one client: log in, join ROOM (clients with an even index use ROOM2 when it is set), send a message every SENDI s, and in a second loop
 #            hold a long-poll /sync (timeout 30000) from the last next_batch
 #   input:   $1 localpart, $2 index, $3 run dir, ROOM
 #   output:  none (a token header file in the run dir, mode 0600)
@@ -45,6 +63,7 @@ pick_room() {
 # client_loop:end
 client_loop() {
 	u=$1; i=$2; d=$3; h="$d/hdr.$i"; seq=0
+	[ -n "${ROOM2:-}" ] && [ $((i % 2)) -eq 0 ] && ROOM=$ROOM2
 	enc=$(echo "$ROOM" | sed -e 's/!/%21/' -e 's/:/%3A/g')
 	tok=$(curl -s -m 60 -X POST "$B/_matrix/client/v3/login" -H 'Content-Type: application/json' \
 		-d "{\"type\":\"m.login.password\",\"identifier\":{\"type\":\"m.id.user\",\"user\":\"$u\"},\"password\":\"$PASSWORD\"}" |

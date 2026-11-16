@@ -33,7 +33,9 @@
 #   REHEARSE_CLIENTS        number of load clients (default 50); REHEARSE_SEND_INTERVAL (default 1 s)
 #   REHEARSE_ACCEPT_SECONDS length of the acceptance window (default 600), probes every 5 s, 5 s timeout
 #   REHEARSE_DRAIN_SECONDS  wait after SIGTERM before SIGKILL (default 10)
-#   REHEARSE_ROOM           room the load clients write into (default: picked like repro-http-stall.sh)
+#   REHEARSE_ROOM           room the load clients write into. Default: BOTH the room whose journal is closest
+#                           below the room-log cap and the room with the largest journal; the clients split
+#                           between them (even-numbered ones write to the largest). Set it to force one room.
 #   REHEARSE_KEEP_DATA      1 keeps the data copy
 # Output: progress lines "STEP ...", then the last line
 #   REHEARSE verdict=PASS|FAIL new_sha=<12 hex> probes=n timeouts=k max=s login=ok|fail history=ok|fail
@@ -77,7 +79,7 @@ done
 mkdir -p "$WORK" || die "cannot create REHEARSE_WORK"
 
 ENV_FILE=$REHEARSE_ENV_FILE; DATA_SRC=$REHEARSE_DATA_SRC; PASSWORD=$REHEARSE_USER_PASSWORD
-ROOMLOG_CAP=""; ROOM_OVERRIDE=${REHEARSE_ROOM:-}
+ROOMLOG_CAP=""; ROOM_OVERRIDE=${REHEARSE_ROOM:-}; ROOM2=""
 . "$(dirname "$0")/stall-lib.sh"
 
 # node_alive:start
@@ -316,6 +318,7 @@ probe_window() {
 port_free || die "port $PORT is busy before the run"
 NEW_SHA=$( (sha256 -q "$REHEARSE_NEW_BIN" 2>/dev/null || sha256sum "$REHEARSE_NEW_BIN" | cut -d' ' -f1) | cut -c1-12)
 pick_room
+[ -n "$ROOM_OVERRIDE" ] || pick_room_largest
 CSV="$WORK/probes.csv"; echo "epoch,code,time_total" > "$CSV"
 rm -f "$WORK"/node-*.log
 
@@ -341,7 +344,7 @@ while [ $t -lt 180 ]; do
 	[ "$(ls "$WORK" | grep -c '^ready\.')" -ge "$i" ] && break
 	sleep 1; t=$((t+1))
 done
-echo "STEP load running clients=$i room=$ROOM"
+echo "STEP load running clients=$i room=$ROOM${ROOM2:+ room2=$ROOM2}"
 sleep 20
 
 echo "STEP switch"
