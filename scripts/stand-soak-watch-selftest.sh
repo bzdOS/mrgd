@@ -42,6 +42,29 @@ done
 grep -q '^testq soak alert .* --from selftest$' "$W/sent.txt" || OK=0
 # --status works on the same CSV
 SOAK_WORK="$W/work" SOAK_MAX_RSS_MIB_H=1 SOAK_MAX_CPU_S_H=1 SOAK_MAX_CONSEC=3 sh "$HERE/stand-soak-watch.sh" --status | grep -q 'verdict_so_far=FAIL' || OK=0
+# rate window: synthetic CSVs, default minimum window (30 min); growth is 60 MiB/h in both
+# mk_csv:start
+#   purpose: write a synthetic soak.csv with one sample per minute and linear RSS growth
+#   input:   $1 dir, $2 minutes, $3 rss growth in KiB per minute
+#   output:  none
+#   sideEffects: writes $1/soak.csv
+# mk_csv:end
+mk_csv() {
+	mkdir -p "$1"
+	echo "iso,epoch,kind,http,consec,timeouts,rss_kib,cpu_s,panics,listeners,alive" > "$1/soak.csv"
+	awk -v n="$2" -v g="$3" 'BEGIN{for(i=0;i<=n;i++) printf "x,%d,sample,,,,%d,1.00,0,ok,1\n", 1000000+i*60, 128000+i*g}' >> "$1/soak.csv"
+}
+RT="SOAK_MAX_RSS_MIB_H=20 SOAK_MAX_CPU_S_H=600 SOAK_MAX_CONSEC=3"
+mk_csv "$W/short" 11 1024
+mk_csv "$W/long" 40 1024
+env $RT SOAK_WORK="$W/short" sh "$HERE/stand-soak-watch.sh" --status | grep -q 'verdict_so_far=PASS' || OK=0
+env $RT SOAK_WORK="$W/long" sh "$HERE/stand-soak-watch.sh" --status | grep -q 'verdict_so_far=FAIL' || OK=0
+# --recompute: ignores a latch, writes a new file, refuses to overwrite it
+echo rss > "$W/short/fired"
+env $RT sh "$HERE/stand-soak-watch.sh" --recompute "$W/short" | grep -q '^SOAK verdict=PASS ' || OK=0
+[ "$(cat "$W/short/fired")" = rss ] && [ -s "$W/short/recompute-verdict" ] || OK=0
+env $RT sh "$HERE/stand-soak-watch.sh" --recompute "$W/short" >/dev/null 2>&1 && OK=0
+env $RT sh "$HERE/stand-soak-watch.sh" --recompute "$W/long" | grep -q '^SOAK verdict=FAIL ' || OK=0
 if [ "$OK" = 1 ]; then echo "SELFTEST stand-soak-watch result=ok"; exit 0; fi
 echo "SELFTEST stand-soak-watch result=fail rc=$RC"; tail -3 "$W/out.txt" >&2; cat "$W/sent.txt" >&2 2>/dev/null
 exit 1

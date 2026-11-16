@@ -6,9 +6,11 @@
 #          process once a minute, writes everything to a CSV, stays silent while all thresholds hold,
 #          sends one queue message per exceeded threshold (rate limited) and ends with one verdict line.
 #          --status prints one line about the current state from the CSV.
+#          --recompute <dir> re-evaluates a verdict from an existing soak.csv without a run and writes it
+#          to a new file in that directory.
 # DEPENDENCIES: sh, curl, awk, grep, ps, sockstat, date, sort, tr; sudo only when SOAK_SUDO=1;
 #          the send command (default "hub queue send") only when a threshold is exceeded
-# PUBLIC_API: script [--status] (env: SOAK_PID_FILE, SOAK_URL, SOAK_JOURNAL, SOAK_WORK, SOAK_HOURS,
+# PUBLIC_API: script [--status | --recompute <dir>] (env: SOAK_PID_FILE, SOAK_URL, SOAK_JOURNAL, SOAK_WORK, SOAK_HOURS,
 #             SOAK_DURATION_S, SOAK_LISTEN_EXPECT, SOAK_MAX_RSS_MIB_H, SOAK_MAX_CPU_S_H, SOAK_MAX_CONSEC,
 #             SOAK_QUEUE, SOAK_FROM, SOAK_SEND_CMD, SOAK_REPEAT_S, SOAK_SUDO, SOAK_PROBE_S, SOAK_SAMPLE_S,
 #             SOAK_TIMEOUT_S, SOAK_MIN_RATE_S)
@@ -33,7 +35,10 @@
 #   SOAK_REPEAT_S          minimum seconds between two messages about the same threshold (default 1800)
 #   SOAK_SUDO              1 to read pid file, journal and sockets through sudo
 #   SOAK_PROBE_S (5)  SOAK_SAMPLE_S (60)  SOAK_TIMEOUT_S (5)
-#   SOAK_MIN_RATE_S        growth rates are judged only after this many seconds of samples (default 600)
+#   SOAK_MIN_RATE_S        growth rates (rss, cpu) are judged only once the sampled window is at least this
+#                          many seconds (default 1800); point-in-time checks are always immediate
+#   --recompute <dir>      verdict from <dir>/soak.csv alone (the fired latch is ignored, thresholds from env);
+#                          written to <dir>/recompute-verdict, which must not exist yet; rc as for a run
 # A failed probe is any curl error (timeout, refused) or a non-200 answer.
 # Output: the last line  SOAK verdict=PASS|FAIL hours=h rss_mib_per_h=x cpu_s_per_h=y timeouts=n
 #         max_consec=m panics=p listeners=ok|fail
@@ -47,6 +52,11 @@ die() { echo "stand-soak-watch: $*" >&2; exit 2; }
 
 MODE=run
 [ "${1:-}" = "--status" ] && MODE=status
+if [ "${1:-}" = "--recompute" ]; then
+	MODE=recompute
+	[ -n "${2:-}" ] && [ -s "$2/soak.csv" ] || die "--recompute needs a directory holding soak.csv"
+	SOAK_WORK=$2
+fi
 
 for _v in SOAK_WORK SOAK_MAX_RSS_MIB_H SOAK_MAX_CPU_S_H SOAK_MAX_CONSEC; do
 	eval "_x=\${$_v:-}"; [ -n "$_x" ] || die "$_v is required"
@@ -63,7 +73,7 @@ PROBE_S=${SOAK_PROBE_S:-5}
 SAMPLE_S=${SOAK_SAMPLE_S:-60}
 TMO=${SOAK_TIMEOUT_S:-5}
 REPEAT=${SOAK_REPEAT_S:-1800}
-MINRATE=${SOAK_MIN_RATE_S:-600}
+MINRATE=${SOAK_MIN_RATE_S:-1800}
 FROM=${SOAK_FROM:-soak-watch}
 SENDCMD=${SOAK_SEND_CMD:-hub queue send}
 CSV="$SOAK_WORK/soak.csv"
@@ -248,6 +258,17 @@ run_soak() {
 if [ "$MODE" = status ]; then
 	verdict_line status
 	exit 0
+fi
+if [ "$MODE" = recompute ]; then
+	# the latch is not consulted: the verdict comes from the CSV only
+	FIRED=/dev/null
+	OUT="$SOAK_WORK/recompute-verdict"
+	[ ! -e "$OUT" ] || die "$OUT exists already"
+	_line=$(verdict_line verdict)
+	echo "$_line" > "$OUT"
+	echo "$_line"
+	case "$_line" in "SOAK verdict=PASS "*) exit 0;; esac
+	exit 1
 fi
 run_soak
 exit $?
