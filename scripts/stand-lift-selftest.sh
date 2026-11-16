@@ -40,6 +40,7 @@
 #   некластерном бинаре — отказ гейта 4; на кластерном SKIP)
 #   w1..w5 MATRIX_HS_LISTEN: '*', '::', '[::]:p', '0:p', хост из
 #   STAND_FORBIDDEN_LISTEN_HOSTS -> отказ; w6 то же значение без запрета -> поднят
+#   v1..v4 ZENOH_LISTEN (obfs/tls/tcp/v6) на хосте из STAND_FORBIDDEN_LISTEN_HOSTS -> отказ до старта
 #   i  ZENOH_SCOUTING=on, кластерный бинарь -> отказ гейта 4b (на некластерном SKIP)
 # f/g/h — отказ ДО запуска бинаря: ни pid-файла, ни слушателя на порту.
 # Случай d пропускается (SKIP), если бинарь кластерный.
@@ -298,6 +299,28 @@ refused_before_start
 write_env "STAND_FORBIDDEN_LISTEN_HOSTS=203.0.113.9:192.0.2.9"
 run w6 0 'ПОДНЯТ'
 _pid=$(cat "$PIDFILE"); kill "$_pid" 2>/dev/null || :; sleep 1; rm -f "$PIDFILE"
+
+# ZENOH_LISTEN: запрещённый хост (STAND_FORBIDDEN_LISTEN_HOSTS) отказ для любой
+# схемы, как и для MATRIX_HS_LISTEN; чужой хост в списке не мешает.
+# selftest_zenoh_forbidden:start
+#   purpose: Zenoh listen endpoints of every scheme are refused on a forbidden host before start.
+# selftest_zenoh_forbidden:end
+write_env "STAND_FORBIDDEN_LISTEN_HOSTS=\"203.0.113.9 127.0.0.1\"
+MATRIX_HS_ZENOH_LISTEN=obfs/203.0.113.9:7999"
+run v1 1 "STAND_FORBIDDEN_LISTEN_HOSTS"
+refused_before_start
+write_env "STAND_FORBIDDEN_LISTEN_HOSTS=203.0.113.9:192.0.2.9
+MATRIX_HS_ZENOH_LISTEN=tls/192.0.2.9:7999,quic/127.0.0.1:7998"
+run v2 1 "STAND_FORBIDDEN_LISTEN_HOSTS"
+refused_before_start
+write_env "STAND_FORBIDDEN_LISTEN_HOSTS=127.0.0.1
+MATRIX_HS_ZENOH_LISTEN=tcp/127.0.0.1:7999"
+run v3 1 "STAND_FORBIDDEN_LISTEN_HOSTS"
+refused_before_start
+write_env "STAND_FORBIDDEN_LISTEN_HOSTS=\"[2001:db8::9]\"
+MATRIX_HS_ZENOH_LISTEN=obfs/[2001:db8::9]:7999"
+run v4 1 "STAND_FORBIDDEN_LISTEN_HOSTS"
+refused_before_start
 
 # Базовый env несёт SCOUTING=off, чтобы самотест сам ничего не биндил вне
 # loopback; последняя строка env побеждает при source, поэтому on идёт после.

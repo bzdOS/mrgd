@@ -100,6 +100,34 @@ is_wild() {
 # CONTRACT: Lower-case a host and strip square brackets.
 hostnorm() { printf '%s' "$1" | tr -d '[]' | tr '[:upper:]' '[:lower:]'; }
 
+# host_forbidden:start
+#   purpose: True when a host is in STAND_FORBIDDEN_LISTEN_HOSTS; shared by every listener gate.
+#   input:  $1: host (brackets and case ignored)
+#   output: returns 0 when the host is forbidden, 1 otherwise
+#   sideEffects: none
+# host_forbidden:end
+host_forbidden() {
+	_lhn=$(hostnorm "$1")
+	_ftok=
+	set -f
+	for _f in $(printf '%s' "${STAND_FORBIDDEN_LISTEN_HOSTS:-}" | tr -s '[:space:]' ' '); do
+		case "$_f" in
+			*'['*) _ftok="$_ftok$_f
+" ;;
+			*)     _ftok="$_ftok$(printf '%s' "$_f" | tr ':' '\n')
+" ;;
+		esac
+	done
+	set +f
+	while IFS= read -r _f; do
+		[ -n "$_f" ] || continue
+		[ "$_lhn" = "$(hostnorm "$_f")" ] && return 0
+	done <<-EOF
+	$_ftok
+	EOF
+	return 1
+}
+
 # MATRIX_HS_LISTEN gate: a wildcard host (with or without :port) and any host
 # in STAND_FORBIDDEN_LISTEN_HOSTS (space- or ':'-separated, a [v6] entry is
 # kept whole; env file or environment; nothing is hardcoded, default empty).
@@ -123,27 +151,10 @@ listen_gate() {
 		echo "stand-lift: MATRIX_HS_LISTEN='$1' — наружу слушать нельзя." >&2
 		return 1
 	fi
-	_lhn=$(hostnorm "$_lh")
-	_ftok=
-	set -f
-	for _f in $(printf '%s' "${STAND_FORBIDDEN_LISTEN_HOSTS:-}" | tr -s '[:space:]' ' '); do
-		case "$_f" in
-			*'['*) _ftok="$_ftok$_f
-" ;;
-			*)     _ftok="$_ftok$(printf '%s' "$_f" | tr ':' '\n')
-" ;;
-		esac
-	done
-	set +f
-	while IFS= read -r _f; do
-		[ -n "$_f" ] || continue
-		if [ "$_lhn" = "$(hostnorm "$_f")" ]; then
-			echo "stand-lift: MATRIX_HS_LISTEN='$1' — host '$_lh' is in STAND_FORBIDDEN_LISTEN_HOSTS." >&2
-			return 1
-		fi
-	done <<-EOF
-	$_ftok
-	EOF
+	if host_forbidden "$_lh"; then
+		echo "stand-lift: MATRIX_HS_LISTEN='$1' — host '$_lh' is in STAND_FORBIDDEN_LISTEN_HOSTS." >&2
+		return 1
+	fi
 	return 0
 }
 listen_gate "$MATRIX_HS_LISTEN" || exit 1
@@ -199,8 +210,16 @@ zenoh_gate() { # $1 variable name, $2 listen|connect, $3 comma-separated value
 				if [ "$_zbad" = 1 ] || [ -z "$_zh" ]; then
 					echo "stand-lift: $1 endpoint '$_ep' is not allowed (needs <host>:<port>)." >&2
 					return 1
+				fi
+				if [ "$2" = listen ] && host_forbidden "$_zh"; then
+					echo "stand-lift: $1 endpoint '$_ep' — host '$_zh' is in STAND_FORBIDDEN_LISTEN_HOSTS." >&2
+					return 1
 				fi ;;
 			tcp)
+				if [ "$2" = listen ] && host_forbidden "${_za%:*}"; then
+					echo "stand-lift: $1 endpoint '$_ep' — host '${_za%:*}' is in STAND_FORBIDDEN_LISTEN_HOSTS." >&2
+					return 1
+				fi
 				case "$_za" in
 					127.0.0.1:?*|localhost:?*|'[::1]:'?*) ;;
 					*) echo "stand-lift: plaintext tcp/ Zenoh in $1 endpoint '$_ep' — forbidden except on loopback; use obfs/, tls/ or quic/." >&2
