@@ -39,6 +39,7 @@
 #   REHEARSE_KEEP_DATA      1 keeps the data copy
 # Output: progress lines "STEP ...", then the last line
 #   REHEARSE verdict=PASS|FAIL new_sha=<12 hex> probes=n timeouts=k max=s login=ok|fail history=ok|fail
+#            reg=ok|fail reg_new=<http code> reg_rb=<http code>
 #            stop_s=s rollback_s=s switch_s=s listen=ok|fail kills=a,b panics=n old_panics=n [reason=...]
 #   (panics = panics in the new binary's log, decides the verdict; old_panics = the replaced/rollback binary, informational)
 # Exit: 0 on PASS, 1 on FAIL, 2 on a usage error. Listens on 127.0.0.1 only. Tokens and the test password
@@ -61,7 +62,7 @@ WORK=${REHEARSE_WORK:-}
 DDIR=""
 NEW_SHA="-"
 N=0; TO=0; MAX=0
-LOGIN=fail; HIST=fail; LISTEN=fail
+LOGIN=fail; HIST=fail; LISTEN=fail; REG_NEW=fail; REG_RB=fail; REGC_NEW=-; REGC_RB=-; LABEL=$(date +%s)
 STOP_S=-; RB_S=-; SW_S=-; KILLS_OLD=0; KILLS_NEW=0; PANICS=0
 STOP_KILLED=0
 TSTEP=
@@ -189,8 +190,11 @@ finish() {
 	_v=PASS
 	[ -z "$_reason" ] || _v=FAIL
 	[ "$N" -gt 0 ] && [ "$TO" -eq 0 ] && [ "$LOGIN" = ok ] && [ "$HIST" = ok ] && [ "$LISTEN" = ok ] &&
-		[ "$PANICS" -eq 0 ] || _v=FAIL
+		[ "$REG_NEW" = ok ] && [ "$REG_RB" = ok ] && [ "$PANICS" -eq 0 ] || _v=FAIL
+	_reg=fail
+	[ "$REG_NEW" = ok ] && [ "$REG_RB" = ok ] && _reg=ok
 	echo "REHEARSE verdict=$_v new_sha=$NEW_SHA probes=$N timeouts=$TO max=$MAX login=$LOGIN history=$HIST" \
+		"reg=$_reg reg_new=$REGC_NEW reg_rb=$REGC_RB" \
 		"stop_s=$STOP_S rollback_s=$RB_S switch_s=$SW_S listen=$LISTEN kills=$KILLS_OLD,$KILLS_NEW" \
 		"panics=$PANICS old_panics=$OLD_PANICS${_reason:+ reason=$_reason}"
 	[ "$_v" = PASS ] && exit 0
@@ -289,6 +293,31 @@ check_account() {
 	fi
 }
 
+# reg_probe:start
+#   purpose: register a brand-new account right now, the way tester_setup does (200, or 401 session then
+#            m.login.dummy), and require a 200 with an access_token
+#   input:   $1 suffix (new|rb), LABEL, WORK
+#   output:  sets REG_<NEW|RB> to ok|fail and REGC_<NEW|RB> to the final HTTP code; no retry, so a gate that
+#            answers 503 shows up as fail
+#   sideEffects: HTTP requests; the account bc_rh_<LABEL>_<suffix> appears in the data copy only
+# reg_probe:end
+reg_probe() {
+	_u="bc_rh_${LABEL}_$1"
+	_pw=$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')
+	_c=$(api POST /_matrix/client/v3/register "{\"username\":\"$_u\",\"password\":\"$_pw\"}")
+	if [ "$_c" = 401 ]; then
+		_s=$(jget session)
+		_c=$(api POST /_matrix/client/v3/register \
+			"{\"username\":\"$_u\",\"password\":\"$_pw\",\"auth\":{\"type\":\"m.login.dummy\",\"session\":\"$_s\"}}")
+	fi
+	_r=fail
+	[ "$_c" = 200 ] && [ -n "$(jget access_token)" ] && _r=ok
+	case $1 in
+		new) REG_NEW=$_r; REGC_NEW=$_c ;;
+		*) REG_RB=$_r; REGC_RB=$_c ;;
+	esac
+}
+
 # check_listen:start
 #   purpose: the node pid listens on TCP only on 127.0.0.1 and only on the two ports of this run
 #   input:   SRV_PID, PORT
@@ -363,6 +392,7 @@ start_node "$REHEARSE_NEW_BIN" new
 wait_versions 180 || finish "new-not-up"
 SW_S=$(( $(date +%s) - SW0 ))
 STOP_S=$STOP_S_SW
+reg_probe new
 
 echo "STEP acceptance window ${ASECS}s"
 LOGIN=ok; HIST=ok
@@ -379,6 +409,7 @@ KILLS_NEW=$STOP_KILLED
 start_node "$REHEARSE_OLD_BIN" old2
 wait_versions 60 || finish "rollback-not-up"
 RB_S=$(( $(date +%s) - RB0 ))
+reg_probe rb
 check_account
 
 eval "$(awk -F, 'NR>1{n++; if($2!="200")k++; if($3+0>m)m=$3+0} END{printf "N=%d TO=%d MAX=%.3f", n, k, m}' "$CSV")"
