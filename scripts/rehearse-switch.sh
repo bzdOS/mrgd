@@ -39,7 +39,7 @@
 #   REHEARSE_KEEP_DATA      1 keeps the data copy
 # Output: progress lines "STEP ...", then the last line
 #   REHEARSE verdict=PASS|FAIL new_sha=<12 hex> probes=n timeouts=k max=s login=ok|fail history=ok|fail
-#            reg=ok|fail reg_new=<http code> reg_rb=<http code>
+#            reg=ok|fail reg_new=<http code> reg_rb=<http code> reg_new_wait_s=<s> reg_rb_wait_s=<s>
 #            stop_s=s rollback_s=s switch_s=s listen=ok|fail kills=a,b panics=n old_panics=n [reason=...]
 #   (panics = panics in the new binary's log, decides the verdict; old_panics = the replaced/rollback binary, informational)
 # Exit: 0 on PASS, 1 on FAIL, 2 on a usage error. Listens on 127.0.0.1 only. Tokens and the test password
@@ -62,7 +62,7 @@ WORK=${REHEARSE_WORK:-}
 DDIR=""
 NEW_SHA="-"
 N=0; TO=0; MAX=0
-LOGIN=fail; HIST=fail; LISTEN=fail; REG_NEW=fail; REG_RB=fail; REGC_NEW=-; REGC_RB=-; LABEL=$(date +%s)
+LOGIN=fail; HIST=fail; LISTEN=fail; REG_NEW=fail; REG_RB=fail; REGC_NEW=-; REGC_RB=-; REGW_NEW=0; REGW_RB=0; LABEL=$(date +%s)
 STOP_S=-; RB_S=-; SW_S=-; KILLS_OLD=0; KILLS_NEW=0; PANICS=0
 STOP_KILLED=0
 TSTEP=
@@ -194,7 +194,7 @@ finish() {
 	_reg=fail
 	[ "$REG_NEW" = ok ] && [ "$REG_RB" = ok ] && _reg=ok
 	echo "REHEARSE verdict=$_v new_sha=$NEW_SHA probes=$N timeouts=$TO max=$MAX login=$LOGIN history=$HIST" \
-		"reg=$_reg reg_new=$REGC_NEW reg_rb=$REGC_RB" \
+		"reg=$_reg reg_new=$REGC_NEW reg_rb=$REGC_RB reg_new_wait_s=$REGW_NEW reg_rb_wait_s=$REGW_RB" \
 		"stop_s=$STOP_S rollback_s=$RB_S switch_s=$SW_S listen=$LISTEN kills=$KILLS_OLD,$KILLS_NEW" \
 		"panics=$PANICS old_panics=$OLD_PANICS${_reason:+ reason=$_reason}"
 	[ "$_v" = PASS ] && exit 0
@@ -294,27 +294,37 @@ check_account() {
 }
 
 # reg_probe:start
-#   purpose: register a brand-new account right now, the way tester_setup does (200, or 401 session then
-#            m.login.dummy), and require a 200 with an access_token
+#   purpose: register a brand-new account the way tester_setup does (200, or 401 session then m.login.dummy)
+#            and require a 200 with an access_token; a 503/429 M_LIMIT_EXCEEDED (the cluster gate closing
+#            registration while the peer is unreachable) is waited out for retry_after_ms (1 s if absent)
+#            and retried, 45 s in total from the first attempt; any other code fails at once
 #   input:   $1 suffix (new|rb), LABEL, WORK
-#   output:  sets REG_<NEW|RB> to ok|fail and REGC_<NEW|RB> to the final HTTP code; no retry, so a gate that
-#            answers 503 shows up as fail
-#   sideEffects: HTTP requests; the account bc_rh_<LABEL>_<suffix> appears in the data copy only
+#   output:  sets REG_<NEW|RB> to ok|fail, REGC_<NEW|RB> to the final HTTP code and REG_<NEW|RB>_WAIT to the
+#            seconds from the first attempt to success (or to giving up)
+#   sideEffects: HTTP requests, sleeps up to 45 s; the account bc_rh_<LABEL>_<suffix> appears in the data copy only
 # reg_probe:end
 reg_probe() {
 	_u="bc_rh_${LABEL}_$1"
 	_pw=$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')
-	_c=$(api POST /_matrix/client/v3/register "{\"username\":\"$_u\",\"password\":\"$_pw\"}")
-	if [ "$_c" = 401 ]; then
-		_s=$(jget session)
-		_c=$(api POST /_matrix/client/v3/register \
-			"{\"username\":\"$_u\",\"password\":\"$_pw\",\"auth\":{\"type\":\"m.login.dummy\",\"session\":\"$_s\"}}")
-	fi
-	_r=fail
-	[ "$_c" = 200 ] && [ -n "$(jget access_token)" ] && _r=ok
+	_t0=$(date +%s); _r=fail
+	while :; do
+		_c=$(api POST /_matrix/client/v3/register "{\"username\":\"$_u\",\"password\":\"$_pw\"}")
+		if [ "$_c" = 401 ]; then
+			_s=$(jget session)
+			_c=$(api POST /_matrix/client/v3/register \
+				"{\"username\":\"$_u\",\"password\":\"$_pw\",\"auth\":{\"type\":\"m.login.dummy\",\"session\":\"$_s\"}}")
+		fi
+		if [ "$_c" = 200 ] && [ -n "$(jget access_token)" ]; then _r=ok; break; fi
+		case $_c in 503|429) grep -q '"errcode":"M_LIMIT_EXCEEDED"' "$WORK/resp" || break ;; *) break ;; esac
+		_ms=$(sed -n 's/.*"retry_after_ms":\([0-9][0-9]*\).*/\1/p' "$WORK/resp" | head -1)
+		_w=$(( ${_ms:-1000} / 1000 )); [ "$_w" -ge 1 ] || _w=1
+		[ $(( $(date +%s) - _t0 + _w )) -le 45 ] || break
+		sleep "$_w"
+	done
+	_wt=$(( $(date +%s) - _t0 ))
 	case $1 in
-		new) REG_NEW=$_r; REGC_NEW=$_c ;;
-		*) REG_RB=$_r; REGC_RB=$_c ;;
+		new) REG_NEW=$_r; REGC_NEW=$_c; REGW_NEW=$_wt ;;
+		*) REG_RB=$_r; REGC_RB=$_c; REGW_RB=$_wt ;;
 	esac
 }
 
