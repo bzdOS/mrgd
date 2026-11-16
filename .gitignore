@@ -22,3 +22,13 @@
 /runtime-verity-zenoh-guard.log
 
 .hubd
+
+# Tool-generated runtime state
+/outbox/
+/.fleet-inbox/
+/.commandcode/
+/.scratch-*/
+/.fleet*.log
+/.fleetd-spawn*.log
+*.pid
+__pycache__/
