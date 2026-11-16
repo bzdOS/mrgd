@@ -108,15 +108,21 @@ port_free() {
 #            derived from PORT, point the peer address at a closed port (the cluster gate stays armed), switch
 #            the data dir to a copy and drop the hubd bridge; everything else of the env stays as it is
 #   input:   $1 data dir, PORT, the sourced env
-#   output:  exported MATRIX_HS_DATA_DIR, MATRIX_HS_LISTEN, MATRIX_HS_ZENOH_LISTEN, MATRIX_HS_ZENOH_CONNECT
+#   output:  exported MATRIX_HS_DATA_DIR, MATRIX_HS_LISTEN, MATRIX_HS_ZENOH_LISTEN, and MATRIX_HS_ZENOH_CONNECT only
+#            when the env file sets it (never invented)
 #   sideEffects: changes the environment of the calling subshell only
 # loopback_env:end
 loopback_env() {
 	_zl=${MATRIX_HS_ZENOH_LISTEN:-}
 	_ls=${_zl%%/*}; case "$_zl" in */*) ;; *) _ls=tcp ;; esac
-	_cs=${MATRIX_HS_ZENOH_CONNECT:-}; _cs=${_cs%%/*}; [ -n "$_cs" ] || _cs=$_ls
+	_cc=${MATRIX_HS_ZENOH_CONNECT:-}; _cs=${_cc%%/*}; [ -n "$_cs" ] || _cs=$_ls
 	unset MATRIX_HS_HUBD_QUEUES_DIR MATRIX_HS_HUBD_HUB_DIR
 	export MATRIX_HS_DATA_DIR="$1" MATRIX_HS_LISTEN="127.0.0.1:$PORT"
 	export MATRIX_HS_ZENOH_LISTEN="$_ls/127.0.0.1:$((PORT+1000))"
-	export MATRIX_HS_ZENOH_CONNECT="$_cs/127.0.0.1:$((PORT+2000))"
+	# the peer address is injected only when the env file has one; without it none is set (and an inherited one is dropped)
+	if [ -n "$_cc" ]; then
+		export MATRIX_HS_ZENOH_CONNECT="$_cs/127.0.0.1:$((PORT+2000))"
+	else
+		unset MATRIX_HS_ZENOH_CONNECT
+	fi
 }
