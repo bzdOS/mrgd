@@ -187,8 +187,12 @@ mod tests {
     fn fragment_variable_names_match_the_code() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
 
-        let source = std::fs::read_to_string(root.join("src/state.rs"))
-            .expect("readable src/state.rs");
+        let mut source = std::fs::read_to_string(root.join("src/state/mod.rs"))
+            .expect("readable src/state/mod.rs");
+        source.push_str(
+            &std::fs::read_to_string(root.join("src/state/roomlog.rs"))
+                .expect("readable src/state/roomlog.rs"),
+        );
         let fragment = std::fs::read_to_string(root.join("deploy/soak-caps.env.example"))
             .expect("readable deploy/soak-caps.env.example");
 
