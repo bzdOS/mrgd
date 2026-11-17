@@ -1,60 +1,56 @@
 #!/bin/sh
 # dev-stale-selftest.sh: proves the stale shared-target artifact gate of dev.sh.
-# Builds a throwaway git tree in a temp dir with fake artifacts and a fake cargo JSON, then
-# runs `dev.sh stale-verify`. An artifact older than the sources (or HEAD) must FAIL, a
-# fresh one must PASS. Uses touch -t on the temp copies only; no cargo, no real target dir.
-# Output: STALE-SELFTEST verdict=PASS|FAIL stale_exe=FAIL|PASS stale_rlib=FAIL|PASS fresh=PASS|FAIL
+# Builds a throwaway tree in a temp dir (base: TMPDIR, required, no default) with fake
+# artifacts and a fake cargo JSON, then runs `dev.sh stale-verify <tree> <json> <T0>`.
+# Three cases, all with touch -t on temp copies only (no cargo, no real target dir):
+#   old:  artifact older than T0 -> FAIL
+#   new:  artifact newer than T0 -> PASS
+#   hole: artifact newer than the tree's sources but older than T0 (built by another
+#         tree) -> FAIL
+# Output: STALE-SELFTEST verdict=PASS|FAIL old=FAIL|PASS new=PASS|FAIL hole=FAIL|PASS
 REPO="$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)"
-base="${SELFTEST_TMP_ROOT:-/var/tmp/mrgd-dev}"
-mkdir -p "$base" || exit 2
-D=$(mktemp -d "$base/stale-selftest.XXXXXX") || exit 2
+if [ -z "${TMPDIR:-}" ]; then
+    echo "STALE-SELFTEST verdict=FAIL (TMPDIR must be set to a scratch directory)"
+    exit 2
+fi
+mkdir -p "$TMPDIR" || exit 2
+D=$(mktemp -d "$TMPDIR/stale-selftest.XXXXXX") || exit 2
 trap 'rm -rf "$D"' EXIT
 export DEV_LOG_DIR="$D/logs"
 T="$D/tree"
-mkdir -p "$T/src" "$T/tests" "$D/target/debug/deps"
-(
-    cd "$T" || exit 2
-    git init -q . && git config user.email t@example.invalid && git config user.name t
-    echo 'fn main(){}' >src/main.rs
-    echo 'fn x(){}' >tests/t.rs
-    printf '[package]\nname="x"\n' >Cargo.toml
-    : >Cargo.lock
-    git add -A && git commit -q -m init
-) || exit 2
-EXE="$D/target/debug/deps/t-1234"
-RLIB="$D/target/debug/deps/libx-1234.rlib"
-: >"$EXE"
-: >"$RLIB"
+mkdir -p "$T/src" "$T/tests" "$D/target/deps"
+echo 'fn main(){}' >"$T/src/main.rs"
+echo 'fn x(){}' >"$T/tests/t.rs"
+EXE="$D/target/deps/t-1234"
+RLIB="$D/target/deps/libx-1234.rlib"
+DEP="$D/target/deps/libdep-1.rlib"
+: >"$EXE"; : >"$RLIB"; : >"$DEP"
 J="$D/cargo.json"
 printf '%s\n' \
   "{\"reason\":\"compiler-artifact\",\"target\":{\"src_path\":\"$T/tests/t.rs\"},\"executable\":\"$EXE\",\"filenames\":[\"$EXE\"]}" \
-  "{\"reason\":\"compiler-artifact\",\"target\":{\"src_path\":\"$T/src/lib.rs\"},\"executable\":null,\"filenames\":[\"$RLIB\",\"${RLIB%.rlib}.rmeta\"]}" \
-  "{\"reason\":\"compiler-artifact\",\"target\":{\"src_path\":\"$D/elsewhere/dep/src/lib.rs\"},\"executable\":null,\"filenames\":[\"$D/missing-dep.rlib\"]}" \
+  "{\"reason\":\"compiler-artifact\",\"target\":{\"src_path\":\"$T/src/lib.rs\"},\"executable\":null,\"filenames\":[\"$RLIB\"]}" \
+  "{\"reason\":\"compiler-artifact\",\"target\":{\"src_path\":\"$T/vendor/dep/src/lib.rs\"},\"executable\":null,\"filenames\":[\"$DEP\"]}" \
   >"$J"
-run() { sh "$REPO/scripts/dev.sh" stale-verify "$T" "$J"; }
+# Timeline: sources 2025-01-01, hole artifact 2025-06-01, T0 2026-01-01 (epoch below), new 2026-06-01.
+T0=$(date -j -f %Y%m%d%H%M%S 20260101000000 +%s 2>/dev/null || date -d 2026-01-01 +%s)
+touch -t 202501010000 "$T/src/main.rs" "$T/tests/t.rs"
+run() { sh "$REPO/scripts/dev.sh" stale-verify "$T" "$J" "$T0"; }
 
-# Sources: now. Commit: now. Artifacts: a year old (as if built by an older tree).
-touch -t 202501010000 "$EXE" "$RLIB"
-echo "--- stale executable and rlib:"
-sx="$(run)"; rc=$?
-echo "$sx"
-stale_exe=PASS; [ "$rc" -ne 0 ] && stale_exe=FAIL
-# Only the rlib stale, the executable fresh.
-touch "$EXE"
-echo "--- stale rlib only:"
-sr="$(run)"; rc=$?
-echo "$sr"
-stale_rlib=PASS; [ "$rc" -ne 0 ] && stale_rlib=FAIL
-# Both fresh.
-touch "$RLIB"
-echo "--- fresh:"
-fr="$(run)"; rc=$?
-echo "$fr"
-fresh=FAIL; [ "$rc" -eq 0 ] && fresh=PASS
-# The path and both times must be on the FAIL line.
-case "$sx" in *"stale shared-target artifact path=$EXE"*"newest_source="*"head_time="*) ;; *) stale_exe=PASS ;; esac
+touch -t 202412010000 "$EXE" "$RLIB"; touch -t 202412010000 "$DEP"
+echo "--- old (older than T0 and than sources):"
+o="$(run)"; rc=$?; echo "$o"
+old=PASS; [ "$rc" -ne 0 ] && old=FAIL
+touch -t 202506010000 "$EXE" "$RLIB"
+echo "--- hole (newer than sources, older than T0; the dependency stays old and is ignored):"
+h="$(run)"; rc=$?; echo "$h"
+hole=PASS; [ "$rc" -ne 0 ] && hole=FAIL
+touch -t 202606010000 "$EXE" "$RLIB"
+echo "--- new (newer than T0):"
+n="$(run)"; rc=$?; echo "$n"
+new=FAIL; [ "$rc" -eq 0 ] && new=PASS
+case "$o" in *"stale shared-target artifact path=$EXE mtime="*"t0="*) ;; *) old=PASS ;; esac
 verdict=FAIL
-[ "$stale_exe" = FAIL ] && [ "$stale_rlib" = FAIL ] && [ "$fresh" = PASS ] && verdict=PASS
+[ "$old" = FAIL ] && [ "$hole" = FAIL ] && [ "$new" = PASS ] && verdict=PASS
 rm -rf "$D"
-echo "STALE-SELFTEST verdict=$verdict stale_exe=$stale_exe stale_rlib=$stale_rlib fresh=$fresh"
+echo "STALE-SELFTEST verdict=$verdict old=$old new=$new hole=$hole"
 [ "$verdict" = PASS ]

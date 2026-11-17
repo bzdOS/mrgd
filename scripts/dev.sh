@@ -92,34 +92,24 @@ fi
 #   purpose: stale shared-target artifact gate. The shared target dir is used by every
 #            worktree; cargo's unit hash ignores the tree path and judges freshness by
 #            source mtime, so a tree with older sources can link an artifact another tree
-#            built. This check reads the cargo JSON of the run just made and compares the
-#            mtime of each artifact OF THAT RUN (compiler-artifact messages whose source
-#            lies in this tree: the `executable` of test and bin targets, and the .rlib
-#            files) with two moments: the newest tracked source (src, tests, build.rs,
-#            Cargo.toml, Cargo.lock) and the HEAD commit time.
-#   input:   $1 tree dir, $2 file with `cargo ... --message-format=json` stdout
-#   output:  "STALE-GATE OK artifacts=N" or one "FAIL stale shared-target artifact ..."
-#            line per stale file with its path and both times; exit 0/1
-#   sideEffects: reads git and file mtimes
+#            built, even one newer than this tree's sources. So the criterion is time T0,
+#            taken before the build: sources are touched after T0, the build runs, and
+#            every artifact of THIS tree's crate (compiler-artifact messages whose source
+#            is under src/, tests/ or build.rs: the `executable` of test and bin targets
+#            and the .rlib files) must have mtime >= T0. Dependencies are not checked.
+#   input:   $1 tree dir, $2 file with `cargo ... --message-format=json` stdout, $3 T0
+#            (epoch seconds)
+#   output:  "STALE-GATE OK artifacts=N t0=..." or one "FAIL stale shared-target artifact ..."
+#            line per old file with its path, its mtime and T0; exit 0/1
+#   sideEffects: reads file mtimes
 # stale_verify:end
 stale_verify() {
     python3 -I -c '
-import sys, os, json, time, subprocess
-repo = os.path.realpath(sys.argv[1]); jf = sys.argv[2]
-def git(*a):
-    return subprocess.run(["git", "-C", repo] + list(a), capture_output=True, text=True).stdout
+import sys, os, json, time
+repo = os.path.realpath(sys.argv[1]); jf = sys.argv[2]; t0 = int(sys.argv[3])
 def iso(t):
     return time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(t))
-newest, newest_f = 0, "-"
-for f in git("ls-files", "-z", "--", "src", "tests", "build.rs", "Cargo.toml", "Cargo.lock").split("\0"):
-    if f and os.path.exists(os.path.join(repo, f)):
-        m = os.stat(os.path.join(repo, f)).st_mtime
-        if m > newest:
-            newest, newest_f = m, f
-try:
-    head_t = float(git("log", "-1", "--format=%ct").strip())
-except ValueError:
-    head_t = 0.0
+roots = [os.path.join(repo, "src") + os.sep, os.path.join(repo, "tests") + os.sep, os.path.join(repo, "build.rs")]
 arts = set()
 for line in open(jf, errors="replace"):
     try:
@@ -129,7 +119,7 @@ for line in open(jf, errors="replace"):
     if m.get("reason") != "compiler-artifact":
         continue
     src = os.path.realpath(m.get("target", {}).get("src_path", ""))
-    if not src.startswith(repo + os.sep):
+    if not any(src.startswith(r) or src == r for r in roots):
         continue
     if m.get("executable"):
         arts.add(m["executable"])
@@ -144,31 +134,34 @@ for a in sorted(arts):
         print("FAIL stale shared-target artifact missing path=" + a)
         bad += 1
         continue
-    if int(mt) < int(newest) or int(mt) < int(head_t):
-        print("FAIL stale shared-target artifact path=%s mtime=%s newest_source=%s (%s) head_time=%s" % (a, iso(mt), iso(newest), newest_f, iso(head_t)))
+    if int(mt) < t0:
+        print("FAIL stale shared-target artifact path=%s mtime=%s t0=%s" % (a, iso(mt), iso(t0)))
         bad += 1
 if not arts:
     print("FAIL stale shared-target artifact check found no artifact of this tree in " + jf)
     bad += 1
 if bad:
     sys.exit(1)
-print("STALE-GATE OK artifacts=%d newest_source=%s head_time=%s" % (len(arts), iso(newest), iso(head_t)))
-' "$1" "$2"
+print("STALE-GATE OK artifacts=%d t0=%s" % (len(arts), iso(t0)))
+' "$1" "$2" "$3"
 }
 
 # stale_gate:start
-#   purpose: run a cargo command with JSON messages, then stale_verify its artifacts.
-#            DEV_STALE_TOUCH=1 touches the tracked sources first (forces a rebuild of the
-#            tree's own crates); the verdict is still given by the check, not by the touch.
+#   purpose: touch the tree's tracked sources (always), run a cargo command with JSON
+#            messages, then stale_verify its artifacts against T0. T0 is DEV_STALE_T0
+#            when the caller set it (accept, test), else taken now.
 #   input:   $1 label, rest = cargo arguments (without --message-format)
 #   output:  the stale_verify lines, or "stale-gate: cargo FAIL (...)"; exit 0/1
-#   sideEffects: runs cargo, writes stale-<label>.json and .err in DEV_LOG_DIR
+#   sideEffects: touches sources, runs cargo, writes stale-<label>.json and .err in DEV_LOG_DIR
 # stale_gate:end
 stale_gate() {
     _label="$1"
     shift
-    if [ "${DEV_STALE_TOUCH:-}" = 1 ]; then
+    _t0="${DEV_STALE_T0:-$(date +%s)}"
+    if [ -z "${DEV_STALE_TOUCHED:-}" ]; then
         git ls-files -z -- src tests build.rs Cargo.toml Cargo.lock | xargs -0 touch
+        DEV_STALE_TOUCHED=1
+        export DEV_STALE_TOUCHED
     fi
     _jf="$DEV_LOG_DIR/stale-$_label.json"
     _el="$DEV_LOG_DIR/stale-$_label.err"
@@ -176,7 +169,7 @@ stale_gate() {
         echo "stale-gate: cargo FAIL ($_label, see $_el and $_jf)"
         return 1
     fi
-    stale_verify "$REPO" "$_jf"
+    stale_verify "$REPO" "$_jf" "$_t0"
 }
 
 # cmd_build:start
@@ -211,6 +204,8 @@ cmd_test() {
     rc_lib=0
     : >"$log_lib"
     if [ -z "${DEV_STALE_DONE:-}" ]; then
+        DEV_STALE_T0="${DEV_STALE_T0:-$(date +%s)}"
+        export DEV_STALE_T0
         stale_gate test-bin test --features cluster --no-run || return 1
         if [ -z "${DEV_TEST_FILTER:-}" ]; then
             stale_gate test-lib test --lib --no-run || return 1
@@ -334,6 +329,8 @@ cmd_privgate() {
 cmd_psklog() {
     log="$DEV_LOG_DIR/psklog-node.log"
     blog="$DEV_LOG_DIR/psklog-build.log"
+    DEV_STALE_T0="${DEV_STALE_T0:-$(date +%s)}"
+    export DEV_STALE_T0
     if ! stale_gate psklog build --release --features cluster --bin matrix-hs -j "$DEV_JOBS" >"$blog" 2>&1; then
         echo "PSKLOG verdict=FAIL (build or stale shared-target artifact, see $blog)"
         tail -n 3 "$blog"
@@ -463,6 +460,8 @@ cmd_targetcheck() {
 cmd_accept() {
     failed=""
     tree_start="$(tree_id)"
+    DEV_STALE_T0="$(date +%s)"
+    export DEV_STALE_T0
     cmd_sema || failed="sema"
     cmd_privgate || failed="${failed:+$failed, }privgate"
     cmd_barecargo || failed="${failed:+$failed, }bare-cargo"
