@@ -4,14 +4,15 @@
 # PURPOSE: Checks the BUILD-ONE rule: build scripts use one fixed target dir and
 #          no script creates hash- or date-named target dirs. Prints one line:
 #          BUILD-ONE verdict=PASS|FAIL default=<dir> legacy=N bad=N
-# VARIABLES: BO_ROOT     target root to count legacy dirs in (default: the cargo
-#                        target root); BO_SCRIPTS dir of scripts (default: this dir)
+# VARIABLES: BO_ROOT     target root to count legacy dirs in (default: dev.sh root); BO_SCRIPTS dir of scripts (default: this dir)
 # PUBLIC_API: script; exit 0 on PASS, 1 on FAIL
 # END_AI_HEADER
 set -u
 HERE="$(CDPATH= cd -- "$(dirname "$0")" && pwd)"
 SCRIPTS="${BO_SCRIPTS:-$HERE}"
-ROOT="${BO_ROOT:-/opt/cargo-target}"
+# Default root comes from dev.sh itself (its root assignments), not a literal.
+eval "$(grep -E "^(_slash|_root_dir|DEV_TARGET_ROOT)=" "$SCRIPTS/dev.sh")"
+ROOT="${BO_ROOT:-${DEV_TARGET_ROOT:-}}"
 bad=0
 why=""
 # 1. dev.sh must default CARGO_TARGET_DIR to a fixed <root>/hrc and export it.
