@@ -6,6 +6,7 @@
 #          node id, own loopback HTTP and Zenoh listener, no connect, scouting off. Asserts after
 #          start that the copy has no TCP link to the original and the original's sockets are unchanged.
 # DEPENDENCIES: sh, sudo, procstat, sockstat, sha256, cp, du, df, curl, awk, grep, daemon
+# (local pair mode: no data of the original is read or copied; both nodes start with an empty data dir)
 # PUBLIC_API: script (env: PAIR_STAND_PID*, PAIR_STAND_SHA_PREFIX*, PAIR_STAND_DATA*, PAIR_DIR*,
 #             PAIR_USER*, PAIR_HTTP_PORT, PAIR_ZENOH_PORT, PAIR_NODE_ID, PAIR_STAND_ZENOH_PORT*,
 #             PAIR_ENV_SRC, PAIR_MAX_DISK_PCT, PAIR_NICE, PAIR_LOCAL, PAIR_STAND_EXPECT, PAIR_CATCHUP_S)
@@ -23,22 +24,24 @@
 #   PAIR_HTTP_PORT / PAIR_ZENOH_PORT  fixed ports; default: first free from 28100 / 28200
 #   PAIR_MAX_DISK_PCT      refuse to copy above this root usage after the copy (default 85)
 #
-# Local pair mode (PAIR_LOCAL=1): no secrets of the original are used. Two nodes A and B come up from
-# two copies of the data dir, in <PAIR_DIR>/a and <PAIR_DIR>/b, both on 127.0.0.1 only: HTTP and Zenoh
+# Local pair mode (PAIR_LOCAL=1): no secrets and no data of the original are used (PAIR_STAND_DATA is not
+# needed and never read). Two CLEAN nodes A and B come up, each from an empty data dir, in <PAIR_DIR>/a and <PAIR_DIR>/b, both on 127.0.0.1 only: HTTP and Zenoh
 # ports from 28100-28399, B connects to A's obfs port, A has no connect, scouting off, own prefixes
 # (mrgd/localpair/...), own node id and server name (node-a/node-a.test, node-b/node-b.test), a freshly
 # generated test PSK (kept in a 0600 file, never printed), every other setting from the repo defaults.
-# The copied node signing key is deleted so each node makes its own. Asserts: listeners of both nodes
+# Each node generates its own signing key on first start. Asserts: listeners of both nodes
 # on 127.0.0.1 only, no connection to the original's Zenoh port, original's sockets unchanged (and
 # equal to PAIR_STAND_EXPECT, a space separated address:port list, when set).
 #   PAIR_CATCHUP_S  optional MATRIX_HS_CATCHUP_INTERVAL_SECS (repo default otherwise; a short period floods
-#                   the node log, the copied history is re-checked on every pass)
+#                   the node log)
 #   PAIR_LOCAL=1  PAIR_STAND_EXPECT  see above; prints a line  LOCALPAIR a_http=.. a_zenoh=.. b_http=.. b_zenoh=..
 # Exit: 0 up and asserted, 1 assertion failed (node stopped), 2 usage or refusal.
 set -u
 umask 077
 die() { echo "pair-up: $*" >&2; exit 2; }
-for _v in PAIR_STAND_PID PAIR_STAND_SHA_PREFIX PAIR_STAND_DATA PAIR_DIR PAIR_USER PAIR_STAND_ZENOH_PORT; do
+_req="PAIR_STAND_PID PAIR_STAND_SHA_PREFIX PAIR_STAND_DATA PAIR_DIR PAIR_USER PAIR_STAND_ZENOH_PORT"
+[ "${PAIR_LOCAL:-0}" != 1 ] || _req="PAIR_STAND_PID PAIR_STAND_SHA_PREFIX PAIR_DIR PAIR_USER PAIR_STAND_ZENOH_PORT"
+for _v in $_req; do
 	eval "_x=\${$_v:-}"; [ -n "$_x" ] || die "$_v is required"
 done
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -71,10 +74,10 @@ SHA=$(sudo sha256 -q "$BIN")
 case $SHA in "$PAIR_STAND_SHA_PREFIX"*) ;; *) die "binary hash does not match prefix" ;; esac
 
 # local_up:start
-#   purpose: local pair mode: two copy nodes, A (listen only) and B (connects to A), loopback only
+#   purpose: local pair mode: two clean nodes, A (listen only) and B (connects to A), loopback only
 #   input:   PAIR_* variables, BIN
 #   output:  progress lines, the LOCALPAIR line and the assertion lines; returns the exit code
-#   sideEffects: copies the data dir twice, writes test keys and env files (0600), starts two daemons
+#   sideEffects: creates two empty data dirs, writes test keys and env files (0600), starts two daemons
 # local_up:end
 local_up() {
 	for _n in a b; do
@@ -88,19 +91,13 @@ local_up() {
 	for _p in $HA $HB $ZA $ZB; do
 		[ "$_p" -ge 28100 ] && [ "$_p" -le 28399 ] || die "no free port in 28100-28399"
 	done
-	SZ_K=$(sudo du -sk "$PAIR_STAND_DATA" | awk '{print $1}')
-	FREE_K=$(df -k "$(dirname "$PAIR_DIR")" | awk 'NR==2{print $4}'); : "${FREE_K:=0}"
+	# clean nodes need almost no disk; refuse only when root is already at the limit
 	USED_K=$(df -k "$(dirname "$PAIR_DIR")" | awk 'NR==2{print $3}'); : "${USED_K:=0}"
-	# same figure as the Capacity column of df: used / (used + available), rounded up
-	AFTER_PCT=$(( ((USED_K + 2 * SZ_K) * 100 + USED_K + FREE_K - 1) / (USED_K + FREE_K) ))
-	echo "pair-up: local data_kb=$SZ_K x2 disk_after_pct=$AFTER_PCT limit=$MAXPCT"
-	[ "$AFTER_PCT" -le "$MAXPCT" ] || die "copies would exceed disk limit (data_kb=$SZ_K)"
-	sudo mkdir -p "$PAIR_DIR/a" "$PAIR_DIR/b" && sudo chown -R "$PAIR_USER" "$PAIR_DIR" && sudo chmod 700 "$PAIR_DIR" "$PAIR_DIR/a" "$PAIR_DIR/b"
-	# the original is read once; the second copy is made from the first
-	sudo cp -Rp "$PAIR_STAND_DATA" "$PAIR_DIR/a/data" || die "copy failed"
-	sudo cp -Rp "$PAIR_DIR/a/data" "$PAIR_DIR/b/data" || die "copy failed"
-	sudo rm -f "$PAIR_DIR/a/data/node_ed25519.key" "$PAIR_DIR/b/data/node_ed25519.key"
-	sudo chown -R "$PAIR_USER" "$PAIR_DIR"
+	FREE_K=$(df -k "$(dirname "$PAIR_DIR")" | awk 'NR==2{print $4}'); : "${FREE_K:=0}"
+	NOW_PCT=$(( (USED_K * 100 + USED_K + FREE_K - 1) / (USED_K + FREE_K) ))
+	echo "pair-up: local clean nodes disk_now_pct=$NOW_PCT limit=$MAXPCT"
+	[ "$NOW_PCT" -le "$MAXPCT" ] || die "disk usage already above limit"
+	sudo mkdir -p "$PAIR_DIR/a/data" "$PAIR_DIR/b/data" && sudo chown -R "$PAIR_USER" "$PAIR_DIR" && sudo chmod 700 "$PAIR_DIR" "$PAIR_DIR/a" "$PAIR_DIR/b" "$PAIR_DIR/a/data" "$PAIR_DIR/b/data"
 	# fresh test secrets: kept in shell variables and 0600 files only
 	PSK=$(head -c 32 /dev/urandom | base64 | tr -d '\n')
 	KPSK=$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n')

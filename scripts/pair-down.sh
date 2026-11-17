@@ -4,7 +4,7 @@
 # PURPOSE: Stop the copy node(s) started by pair-up.sh: kills only the pids recorded in its own pidfiles.
 #          Local pair mode (PAIR_LOCAL=1) stops node B first, then node A, and can purge both data copies.
 # DEPENDENCIES: sh, sudo, kill, ps
-# PUBLIC_API: script (env: PAIR_DIR*, PAIR_PURGE=1 to also delete the copied data, PAIR_LOCAL=1 for
+# PUBLIC_API: script (env: PAIR_DIR*, PAIR_PURGE=1 to also delete the node data, PAIR_LOCAL=1 for
 #             the two-node layout <PAIR_DIR>/a and <PAIR_DIR>/b)
 # END_AI_HEADER
 
@@ -37,7 +37,7 @@ if [ "${PAIR_LOCAL:-0}" = 1 ]; then
 	for _n in b a; do stop_one "$PAIR_DIR/$_n" || RC=$?; done
 	if [ "${PAIR_PURGE:-0}" = 1 ]; then
 		sudo rm -rf "$PAIR_DIR/a/data" "$PAIR_DIR/b/data" "$PAIR_DIR/a/node.env" "$PAIR_DIR/b/node.env" "$PAIR_DIR/a/log" "$PAIR_DIR/b/log" "$PAIR_DIR/test.psk"
-		echo "pair-down: purged data copies and test keys"
+		echo "pair-down: purged node data and test keys"
 	fi
 	exit "$RC"
 fi

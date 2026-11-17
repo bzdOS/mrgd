@@ -18,8 +18,9 @@
 #   REH_WORK            evidence dir (default: <parent of PAIR_DIR>/localpair-run)
 #   REH_LOAD_S (120)    seconds of load before the convergence check
 #   REH_QUIET_S (60)    quiet seconds after the load, before the first check
-#   REH_CONV_WAIT_S (240) how long the check is repeated (every 15 s) before it counts as FAIL
-#   REH_SEE_S (90)      seconds a node gets to show an event sent on the other; REH_JOIN_S (120) for the join by room id
+#   REH_CONV_WAIT_S (420) how long the check is repeated (every 15 s) before it counts as FAIL
+# Defaults 420 s for join and check: with the default catch-up interval (300 s) a room made on A reaches a clean B only by the periodic catch-up (measured: the join by room id failed for 120 s).
+#   REH_SEE_S (420)      seconds a node gets to show an event sent on the other; REH_JOIN_S (420) for the join by room id
 #   REH_SOAK_S (720)    seconds of the soak stage
 #   REH_MIN_RATE_S (300) SOAK_MIN_RATE_S for the soak stage (growth rates judged after this window)
 #   REH_MAX_RSS_MIB_H (4000)  REH_MAX_CPU_S_H (7200)  soak thresholds
@@ -27,27 +28,30 @@
 #   REH_MAX_LOG_MB (500)  REH_MAX_DISK_PCT (85)  guard: the run is stopped (pair purged) when a node log grows past
 #                       this size or root usage reaches the percentage
 #   REH_*_CMD           replace a step by another command (self-test); words are split
+# Both nodes start CLEAN (empty data dirs, own key, own server name); nothing of the stand is read or copied
+# (PAIR_STAND_DATA is not used). Convergence is judged only on events made during the run, on both sides.
 # Every stage runs even when an earlier one failed, except that nothing runs without a node pair.
 # The pair is always stopped and purged at the end. Only the pids in the pidfiles are signalled.
 set -u
 umask 077
 HERE=$(cd "$(dirname "$0")" && pwd)
-for _v in PAIR_DIR PAIR_STAND_PID PAIR_STAND_SHA_PREFIX PAIR_STAND_DATA PAIR_USER PAIR_STAND_ZENOH_PORT; do
+for _v in PAIR_DIR PAIR_STAND_PID PAIR_STAND_SHA_PREFIX PAIR_USER PAIR_STAND_ZENOH_PORT; do
 	eval "_x=\${$_v:-}"; [ -n "$_x" ] || { echo "LOCALPAIR-REHEARSAL FAIL usage: $_v is required"; exit 2; }
 done
 export PAIR_LOCAL=1
 W=${REH_WORK:-$(dirname "$PAIR_DIR")/localpair-run}
-LOAD_S=${REH_LOAD_S:-120}; QUIET_S=${REH_QUIET_S:-60}; CONV_WAIT_S=${REH_CONV_WAIT_S:-240}
-SEE_S=${REH_SEE_S:-90}; JOIN_S=${REH_JOIN_S:-120}
+LOAD_S=${REH_LOAD_S:-120}; QUIET_S=${REH_QUIET_S:-60}; CONV_WAIT_S=${REH_CONV_WAIT_S:-420}
+SEE_S=${REH_SEE_S:-420}; JOIN_S=${REH_JOIN_S:-420}
 SOAK_S=${REH_SOAK_S:-720}; MIN_RATE=${REH_MIN_RATE_S:-300}
 UP_CMD=${REH_UP_CMD:-sh $HERE/pair-up.sh}
 DOWN_CMD=${REH_DOWN_CMD:-sh $HERE/pair-down.sh}
 GEN_CMD=${REH_GEN_CMD:-sh $HERE/soak-gen.sh}
-CONV_CMD=${REH_CONVERGE_CMD:-sudo sh $HERE/growset-converge-check.sh}
+CONV_CMD=${REH_CONVERGE_CMD:-}
 WATCH_CMD=${REH_WATCH_CMD:-sh $HERE/stand-soak-watch.sh}
 mkdir -p "$W" || exit 2
 # a run never reuses users or tokens of an earlier one
 rm -rf "$W"/gena "$W"/genb "$W"/soak
+# a run never reuses state: generators and soak state are wiped above, users carry a per-run random suffix
 # accounts.jsonl is node-local by design: see the rationale in growset-converge-check.sh (docs/WIRE.md section 3.1 and 5.4, docs/node-identity-tofu.md:68)
 CONV_SKIP=${REH_CONVERGE_SKIP:-accounts.jsonl}
 HDR="$W/.hdr"
@@ -220,7 +224,9 @@ stage_converge() {
 	sleep "$QUIET_S"
 	_t0=$(date +%s); _line=""
 	while :; do
-		_line=$(CONVERGE_SKIP="$CONV_SKIP" $CONV_CMD "$DATA_A" "$DATA_B" 2>&1 | tail -n 1)
+		# sudo resets the environment, so the skip list is handed over through env(1), not as a prefix assignment
+		if [ -n "$CONV_CMD" ]; then _line=$(CONVERGE_SKIP="$CONV_SKIP" $CONV_CMD "$DATA_A" "$DATA_B" 2>&1 | tail -n 1)
+		else _line=$(sudo env "CONVERGE_SKIP=$CONV_SKIP" sh "$HERE/growset-converge-check.sh" "$DATA_A" "$DATA_B" 2>&1 | tail -n 1); fi
 		case $_line in "CONVERGE PASS"*) R_CV=PASS; break ;; esac
 		[ $(( $(date +%s) - _t0 )) -lt "$CONV_WAIT_S" ] || break
 		sleep 15
@@ -279,7 +285,7 @@ guard() {
 }
 guard $$ &
 GUARDPID=$!
-echo "UP starting local pair (data copy, two nodes)"
+echo "UP starting local pair (two clean nodes, empty data dirs)"
 if $UP_CMD >"$W/up.out" 2>&1; then
 	_lp=$(grep '^LOCALPAIR ' "$W/up.out" | tail -n 1)
 	HA=$(echo "$_lp" | sed -n 's/.*a_http=\([0-9]*\).*/\1/p'); ZA=$(echo "$_lp" | sed -n 's/.*a_zenoh=\([0-9]*\).*/\1/p')

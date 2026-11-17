@@ -4,7 +4,7 @@
 # PURPOSE: Decide whether two nodes' replicated state has converged by comparing their data dirs
 #          order-independently (every record file reduced to a hash of its sorted lines).
 # DEPENDENCIES: sh, find, sort, sha256 or sha256sum, awk, diff, mktemp
-# PUBLIC_API: script <data-dir-A> <data-dir-B> (env: CONVERGE_SKIP); prints one line CONVERGE PASS|FAIL <details>; rc 0/1 (2 usage)
+# PUBLIC_API: script <data-dir-A> <data-dir-B> (env: CONVERGE_SKIP); prints one line CONVERGE PASS|FAIL <details> (FAIL names the differing files); rc 0/1 (2 usage)
 # END_AI_HEADER
 
 # growset-converge-check.sh <dirA> <dirB>
@@ -46,5 +46,7 @@ ONLYB=$(diff "$T/a" "$T/b" | grep -c '^>')
 if [ "$DIFFN" -eq 0 ] && [ "$ONLYB" -eq 0 ]; then
 	echo "CONVERGE PASS files=$NA${CONVERGE_SKIP:+ skipped=$(echo "$CONVERGE_SKIP" | tr ' ' ',')}"; exit 0
 fi
-echo "CONVERGE FAIL files_a=$NA files_b=$NB differing_in_a=$DIFFN differing_in_b=$ONLYB"
+# names of the files whose digest differs (diff lines look like "< path digest")
+NAMES=$(diff "$T/a" "$T/b" | awk '/^[<>]/{print $2}' | sort -u | tr '\n' ',' | sed 's/,$//')
+echo "CONVERGE FAIL files_a=$NA files_b=$NB differing_in_a=$DIFFN differing_in_b=$ONLYB files=$NAMES"
 exit 1
