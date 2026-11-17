@@ -3,7 +3,7 @@
 // PURPOSE: Reproduction for the sweep allocation profile — measures the per-site bytes ONE
 //          synthetic sweep cycle costs inside merge_catchup_delta, with no network, no
 //          stand and no peer. Prints the §-style table the #100 report quotes.
-// PUBLIC_API: sweep_alloc_profile_prints_per_site_bytes
+// PUBLIC_API: sweep_alloc_profile_prints_per_site_bytes, sweep_alloc_measure_ignores_parallel_delta_parse
 // END_AI_HEADER
 
 use crate::sweep_alloc::{self, Site};
@@ -22,7 +22,7 @@ static ALLOC_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 ///   input:  none
 ///   output: () — prints `[sweep-alloc-profile] …` lines to stdout under --nocapture
 ///   sideEffects: allocates an in-memory AppState; no files, no network, no listeners
-/// sweep_alloc_profile_ends:end
+/// sweep_alloc_profile_prints_per_site_bytes:end
 #[test]
 fn sweep_alloc_profile_prints_per_site_bytes() {
     let _guard = ALLOC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -87,7 +87,7 @@ fn sweep_alloc_profile_prints_per_site_bytes() {
     }
 
     // One cycle = one merge per room, exactly what a sweep does.
-    sweep_alloc::reset();
+    let scope = sweep_alloc::Scope::begin();
     let mut stats = crate::requery_backoff::CatchupStats::default();
     for (room_id, pdus) in &deltas {
         let delta = crate::substrate::matrix_events::RoomLogDelta {
@@ -98,7 +98,7 @@ fn sweep_alloc_profile_prints_per_site_bytes() {
         sweep_alloc::count_room();
     }
 
-    let snap = sweep_alloc::snapshot();
+    let snap = scope.snapshot();
     let total: u64 = snap.iter().map(|(_, v)| *v).sum();
 
     println!("[sweep-alloc-profile] rooms={} events_per_room={} total={total}B", ROOMS, EVENTS_PER_ROOM);
@@ -168,18 +168,18 @@ fn sweep_alloc_profile_prints_per_site_bytes() {
             collected_depth: 0,
         });
 
-        sweep_alloc::reset();
+        let scope = sweep_alloc::Scope::begin();
         let parsed = delta_from_bytes(&blob).expect("own encoding must parse");
         let mut log = RoomLog::new();
         let (accepted, rejected) = log.apply_delta_verified(&parsed, &store);
         assert_eq!((accepted, rejected), (PDUS, 0), "signed PDUs must verify");
 
-        let snap = sweep_alloc::snapshot();
+        let snap = scope.snapshot();
         let get = |s: Site| snap.iter().find(|(k, _)| *k == s).map(|(_, v)| *v).unwrap_or(0);
         let parse_out = get(Site::DeltaFromBytes);
-        let parse_in = sweep_alloc::input_bytes(Site::DeltaFromBytes);
+        let parse_in = scope.input_bytes(Site::DeltaFromBytes);
         let verify_out = get(Site::ApplyDeltaVerified);
-        let verify_in = sweep_alloc::input_bytes(Site::ApplyDeltaVerified);
+        let verify_in = scope.input_bytes(Site::ApplyDeltaVerified);
         assert!(parse_out > 0 && parse_in > 0, "parse site must record both sides");
         assert!(verify_out > 0 && verify_in > 0, "verify site must record both sides");
         assert_eq!(parse_in, blob.len() as u64, "parse input gauge is the blob read");
@@ -378,9 +378,9 @@ fn sweep_alloc_candidate_refs_scale_with_rooms_not_events() {
                 }
             }
             let mut stats = crate::requery_backoff::CatchupStats::default();
-            sweep_alloc::reset();
+            let scope = sweep_alloc::Scope::begin();
             sweep_merge(&state, &room_id, &delta, &mut stats);
-            per_room_bytes = sweep_alloc::totals();
+            per_room_bytes = scope.snapshot().iter().map(|(_, v)| *v).sum();
         }
         (per_room_bytes, rooms as u64)
     }
@@ -496,16 +496,16 @@ fn a_skipped_pass_prints_only_its_own_zeroes() {
 ///            on the calling thread, read through the measurement API under test.
 ///   input:  blob, reps
 ///   output: (u64, u64)
-///   sideEffects: resets the measurement window
+///   sideEffects: none (thread-local scope)
 /// parse_measure:end
 fn parse_measure(blob: &[u8], reps: usize) -> (u64, u64) {
-    sweep_alloc::reset();
+    let scope = sweep_alloc::Scope::begin();
     for _ in 0..reps {
         let _ = crate::substrate::matrix_events::delta_from_bytes(blob).expect("parse");
     }
-    let snap = sweep_alloc::snapshot();
+    let snap = scope.snapshot();
     let out = snap.iter().find(|(k, _)| *k == Site::DeltaFromBytes).map(|(_, v)| *v).unwrap_or(0);
-    (out, sweep_alloc::input_bytes(Site::DeltaFromBytes))
+    (out, scope.input_bytes(Site::DeltaFromBytes))
 }
 
 /// sweep_alloc_measure_ignores_parallel_delta_parse:start

@@ -101,11 +101,11 @@ cmd_build() {
 }
 
 # cmd_test:start
-#   purpose: run cargo test with the cluster feature, then the --lib set, and
-#            total the "test result" lines of the full run
+#   purpose: run cargo test --no-fail-fast with the cluster feature, then the --lib set,
+#            and total the "test result" lines of the full run plus the --lib failures
 #   input:   CARGO_TARGET_DIR; optional DEV_TEST_FILTER (a cargo test name filter: when
 #            set, only `cargo test --features cluster <filter>` runs and --lib is skipped)
-#   output:  one line "tests: N passed / M failed"; exit 0 only if M is 0 and both
+#   output:  one line "tests: N passed / M failed (lib rc=R failed=F)"; exit 0 only if M is 0 and both
 #            cargo invocations exited 0
 #   sideEffects: builds test binaries under CARGO_TARGET_DIR, writes two logs
 # cmd_test:end
@@ -114,22 +114,33 @@ cmd_test() {
     log_lib="$DEV_LOG_DIR/test-lib.log"
     rc_all=0
     rc_lib=0
+    : >"$log_lib"
     if [ -n "${DEV_TEST_FILTER:-}" ]; then
-        cargo test --features cluster "$DEV_TEST_FILTER" >"$log_all" 2>&1 || rc_all=$?
+        cargo test --no-fail-fast --features cluster "$DEV_TEST_FILTER" >"$log_all" 2>&1 || rc_all=$?
     else
-        cargo test --features cluster >"$log_all" 2>&1 || rc_all=$?
-        cargo test --lib >"$log_lib" 2>&1 || rc_lib=$?
+        cargo test --no-fail-fast --features cluster >"$log_all" 2>&1 || rc_all=$?
+        cargo test --no-fail-fast --lib >"$log_lib" 2>&1 || rc_lib=$?
     fi
-    # The full run contains the lib tests; --lib is a second, narrower gate.
-    totals="$(awk '/^test result:/ {
+    # Sum of "test result" lines of one log: "passed failed".
+    _sum='/^test result:/ {
             for (i = 1; i <= NF; i++) {
                 if ($i == "passed;") p += $(i - 1)
                 if ($i == "failed;") f += $(i - 1)
             }
-        } END { printf("%d %d", p, f) }' "$log_all")"
+        } END { printf("%d %d", p, f) }'
+    totals="$(awk "$_sum" "$log_all")"
     n_passed="${totals% *}"
     n_failed="${totals#* }"
-    echo "tests: $n_passed passed / $n_failed failed"
+    # The --lib run is counted too: its failures add to the failed count, and a lib run
+    # that exited non-zero without any parsable failure (build error, crash) counts as 1,
+    # so the line can never say "0 failed" while the lib run failed.
+    ltotals="$(awk "$_sum" "$log_lib")"
+    l_failed="${ltotals#* }"
+    if [ "$rc_lib" -ne 0 ] && [ "$l_failed" -eq 0 ]; then
+        l_failed=1
+    fi
+    n_failed=$((n_failed + l_failed))
+    echo "tests: $n_passed passed / $n_failed failed (lib rc=$rc_lib failed=$l_failed)"
     if [ "$rc_all" -ne 0 ] || [ "$rc_lib" -ne 0 ] || [ "$n_failed" -ne 0 ]; then
         echo "tests: cargo exit full=$rc_all lib=$rc_lib (logs: $log_all $log_lib)" >&2
         return 1

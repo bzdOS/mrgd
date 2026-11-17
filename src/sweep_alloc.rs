@@ -17,7 +17,7 @@
 //          denominator on the same line or it is just a big number.
 //          This module only COUNTS; it changes no behaviour and allocates nothing itself.
 //          Counters are plain relaxed atomics, so the cost on the hot path is a few adds.
-// PUBLIC_API: Site, add, add_str_set, calibrate_input, input_bytes, snapshot, reset, totals, format_summary
+// PUBLIC_API: Site, Scope, add, add_str_set, calibrate_input, input_bytes, snapshot, reset, totals, format_summary
 // END_AI_HEADER
 
 use std::fmt::Write as _;
@@ -139,16 +139,104 @@ static APPLY_DELTA_VERIFIED_IN: AtomicU64 = AtomicU64::new(0);
 static ROOMS: AtomicU64 = AtomicU64::new(0);
 static REPLIES: AtomicU64 = AtomicU64::new(0);
 
+/// Per-thread capture used by `Scope`. `None` outside a scope, so production threads pay
+/// one thread-local check per `add` and nothing else.
+struct Local {
+    sites: [u64; 11],
+    inputs: [u64; 2],
+}
+
+thread_local! {
+    static LOCAL: std::cell::RefCell<Option<Local>> = const { std::cell::RefCell::new(None) };
+}
+
+fn site_index(site: Site) -> usize {
+    Site::ALL.iter().position(|s| *s == site).unwrap_or(0)
+}
+
+/// Scope:start
+///   purpose: Measurement window private to the creating thread. While alive, every
+///            `add` / `calibrate_input` made ON THIS THREAD is also recorded locally;
+///            allocations by other threads (parallel tests) never reach it. The global
+///            counters are updated exactly as before, so production output is unchanged.
+///   input:  none (see `Scope::begin`)
+///   output: guard; dropping it ends the capture
+///   sideEffects: installs / clears a thread-local capture
+/// Scope:end
+pub struct Scope {
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+impl Scope {
+    /// begin:start
+    ///   purpose: Start a thread-local capture, zeroed. Replaces any capture already open
+    ///            on this thread.
+    ///   input:  none
+    ///   output: Scope
+    ///   sideEffects: sets the thread-local capture
+    /// begin:end
+    pub fn begin() -> Scope {
+        LOCAL.with(|l| {
+            *l.borrow_mut() = Some(Local { sites: [0; 11], inputs: [0; 2] });
+        });
+        Scope { _not_send: std::marker::PhantomData }
+    }
+
+    /// scope_snapshot:start
+    ///   purpose: Per-site bytes captured on this thread since `begin`, in `Site::ALL` order.
+    ///   input:  self
+    ///   output: Vec<(Site, u64)>
+    ///   sideEffects: none
+    /// scope_snapshot:end
+    pub fn snapshot(&self) -> Vec<(Site, u64)> {
+        LOCAL.with(|l| {
+            let l = l.borrow();
+            Site::ALL
+                .iter()
+                .map(|s| (*s, l.as_ref().map_or(0, |x| x.sites[site_index(*s)])))
+                .collect()
+        })
+    }
+
+    /// scope_input_bytes:start
+    ///   purpose: Input gauge of a calibrated site captured on this thread; 0 for others.
+    ///   input:  self, site
+    ///   output: u64
+    ///   sideEffects: none
+    /// scope_input_bytes:end
+    pub fn input_bytes(&self, site: Site) -> u64 {
+        LOCAL.with(|l| {
+            let l = l.borrow();
+            match (l.as_ref(), site) {
+                (Some(x), Site::DeltaFromBytes) => x.inputs[0],
+                (Some(x), Site::ApplyDeltaVerified) => x.inputs[1],
+                _ => 0,
+            }
+        })
+    }
+}
+
+impl Drop for Scope {
+    fn drop(&mut self) {
+        let _ = LOCAL.try_with(|l| *l.borrow_mut() = None);
+    }
+}
+
 /// add:start
 ///   purpose: Record `bytes` allocated at `site`. Relaxed ordering: these counters are
 ///            statistics for a report, never synchronisation.
 ///   input:  site — allocation site; bytes — estimated heap bytes
 ///   output: ()
-///   sideEffects: increments one global counter
+///   sideEffects: increments one global counter (and this thread's `Scope`, if open)
 /// add:end
 #[inline]
 pub fn add(site: Site, bytes: u64) {
     site.counter().fetch_add(bytes, Ordering::Relaxed);
+    let _ = LOCAL.try_with(|l| {
+        if let Some(x) = l.borrow_mut().as_mut() {
+            x.sites[site_index(site)] += bytes;
+        }
+    });
 }
 
 /// add_str_set:start
@@ -183,6 +271,12 @@ pub fn calibrate_input(site: Site, bytes: u64) {
         Site::ApplyDeltaVerified => APPLY_DELTA_VERIFIED_IN.fetch_add(bytes, Ordering::Relaxed),
         _ => return,
     };
+    let idx = if site == Site::DeltaFromBytes { 0 } else { 1 };
+    let _ = LOCAL.try_with(|l| {
+        if let Some(x) = l.borrow_mut().as_mut() {
+            x.inputs[idx] += bytes;
+        }
+    });
 }
 
 /// input_bytes:start
