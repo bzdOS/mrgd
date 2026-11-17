@@ -5,19 +5,39 @@
 # Starts matrix-hs on a random (or specified) port, runs a few CS-API calls,
 # then tears down the server.
 #
+# The binary is taken from the build dir <KO_TARGET_ROOT>/hrc/debug/matrix-hs.
+# KO_TARGET_ROOT: env, else the same-named key of paths.conf (same file and
+# rules as dev.sh). No default: when it is set nowhere, exit 2.
+#
 # Dependencies: curl, jq (optional but improves output)
 
 set -euo pipefail
 
 PORT=${1:-18448}
-BIN="./target/debug/matrix-hs"
+
+# KO_TARGET_ROOT: env wins, else paths.conf (same parsing as dev.sh paths_need).
+if [[ -z "${KO_TARGET_ROOT:-}" ]]; then
+  PATHS_CONF="${XDG_CONFIG_HOME:-$HOME/.config}/mrgd/paths.conf"
+  if [[ ! -f "$PATHS_CONF" ]]; then
+    echo "e2e.sh: FAIL: KO_TARGET_ROOT is not in env and node paths config is missing: $PATHS_CONF (see scripts/paths.conf.example)" >&2
+    exit 2
+  fi
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    case "$line" in KO_TARGET_ROOT=*) KO_TARGET_ROOT="${line#*=}"; case "$KO_TARGET_ROOT" in \"*\") KO_TARGET_ROOT="${KO_TARGET_ROOT#\"}"; KO_TARGET_ROOT="${KO_TARGET_ROOT%\"}" ;; esac; break ;; esac
+  done <"$PATHS_CONF"
+  if [[ -z "${KO_TARGET_ROOT:-}" ]]; then
+    echo "e2e.sh: FAIL: key KO_TARGET_ROOT is not set in $PATHS_CONF" >&2
+    exit 2
+  fi
+fi
+BIN="${KO_TARGET_ROOT}/hrc/debug/matrix-hs"
 
 # All requests target loopback — never route them through an ambient HTTP proxy.
 # `--noproxy '*'` is more reliable than exporting no_proxy for every curl.
 CURL=(curl --noproxy '*' -sf)
 
 if [[ ! -x "$BIN" ]]; then
-  echo "Binary not found: $BIN — run 'cargo build' first" >&2
+  echo "Binary not found: $BIN — build it first with scripts/dev.sh build" >&2
   exit 1
 fi
 
