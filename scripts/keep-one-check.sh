@@ -55,7 +55,8 @@
 #                              and (for the allow file) only with a path inside that root
 #            KO_LIVE_BUILD     tests only: "1" = pretend a cargo/rustc is live, "0" = none (skips ps)
 # DEPENDENCIES: sh, git, du, find, awk, grep, xargs, crontab, sha256, procstat, service; sudo -n only to READ
-#               what the invoking user cannot, and to remove under --apply
+#               report-only dirs and the process/lock/cron tables; never for a path that can be DELETE and never
+#               to remove (a path the invoking user cannot remove is reported, verdict FAIL, rc != 0)
 # PUBLIC_API: script
 # END_AI_HEADER
 
@@ -192,16 +193,33 @@ svc_overlap() {
     return 1
 }
 
-# rd:start
-#   purpose: run a read-only command as the user; if that fails, retry once with sudo -n
+# rd_rep:start
+#   purpose: read-only command on a REPORT-ONLY path: as the user, then once with sudo -n; a sudo
+#            read leaves the flag file $ROWS.sudo so the row is marked "listed via sudo"
+#   input:   the command and args (callers pass only report-only dir paths, never a DELETE candidate)
+#   output:  the command output
+#   sideEffects: may create the flag file
+# rd_rep:end
+rd_rep() {
+    "$@" 2>/dev/null && return 0
+    sudo -n "$@" 2>/dev/null && { : >"$ROWS.sudo"; return 0; }
+    return 1
+}
+
+# rd_tab:start
+#   purpose: read a system table that holds no candidate path (crontab, service status, procstat of
+#            one pid): as the user, then once with sudo -n; the result only adds SKIP/KEEP protection
 #   input:   the command and args
 #   output:  the command output
-#   sideEffects: none (read-only commands only are passed)
-# rd:end
-rd() {
+#   sideEffects: none
+# rd_tab:end
+rd_tab() {
     "$@" 2>/dev/null && return 0
     sudo -n "$@" 2>/dev/null
 }
+
+SUDO_MARK="(listed via sudo)"
+LSUDO=0
 
 # is_denied:start
 #   purpose: hard deny list; true if the path must never be touched
@@ -293,7 +311,7 @@ ref_prepare() {
     if [ -n "${KO_CRONTAB_FILE:-}" ]; then
         cat "$KO_CRONTAB_FILE" >"$ROWS.ct" 2>/dev/null || : >"$ROWS.ct"
     else
-        rd crontab -l >"$ROWS.ct" || : >"$ROWS.ct"
+        rd_tab crontab -l >"$ROWS.ct" || : >"$ROWS.ct"
     fi
 }
 
@@ -314,13 +332,13 @@ ref_hit() {
 }
 
 # size_kb:start
-#   purpose: disk usage of a file or dir in KiB
-#   input:   $1 path
+#   purpose: disk usage of a file or dir in KiB; sudo only for a REPORT row
+#   input:   $1 path  $2 action
 #   output:  integer on stdout (0 if unreadable)
 #   sideEffects: none
 # size_kb:end
 size_kb() {
-    rd du -sk "$1" | awk '{print $1; f=1} END{if(!f) print 0}'
+    if [ "${2:-}" = REPORT ]; then rd_rep du -sk "$1"; else du -sk "$1" 2>/dev/null; fi | awk '{print $1; f=1} END{if(!f) print 0}'
 }
 
 # add_row:start
@@ -334,8 +352,11 @@ add_row() {
         printf '%s\t%s\t%s\t%s\n' "$1" 0 DENY "hard deny list (refused)" >>"$ROWS"
         return
     fi
-    k="$(size_kb "$1")"
-    printf '%s\t%s\t%s\t%s\n' "$1" "$k" "$2" "$3" >>"$ROWS"
+    rm -f "$ROWS.sudo"
+    k="$(size_kb "$1" "$2")"
+    r="$3"
+    if [ "$2" = REPORT ] && { [ "$LSUDO" = 1 ] || [ -e "$ROWS.sudo" ]; }; then r="$r $SUDO_MARK"; fi
+    printf '%s\t%s\t%s\t%s\n' "$1" "$k" "$2" "$r" >>"$ROWS"
 }
 
 # live_exe:start
@@ -348,11 +369,15 @@ live_exe() {
     LIVE_EXE=""
     LIVE_SHA="${KO_LIVE_SHA:-}"
     [ -n "$LIVE_SHA" ] && return 0
-    pid="$(rd service "$KO_SERVICE" status | sed -n 's/.*pid \([0-9][0-9]*\).*/\1/p' | head -n 1)"
+    pid="$(rd_tab service "$KO_SERVICE" status | sed -n 's/.*pid \([0-9][0-9]*\).*/\1/p' | head -n 1)"
     [ -n "$pid" ] || return 0
-    LIVE_EXE="$(rd procstat -b "$pid" | awk 'NR==2 {print $NF}')"
+    LIVE_EXE="$(rd_tab procstat -b "$pid" | awk 'NR==2 {print $NF}')"
     [ -n "$LIVE_EXE" ] || return 0
-    LIVE_SHA="$(rd sha256 -q "$LIVE_EXE")"
+    if [ -z "${KO_REPORT_DIRS+x}" ] || report_only "$LIVE_EXE"; then
+        LIVE_SHA="$(rd_rep sha256 -q "$LIVE_EXE")"
+    else
+        LIVE_SHA="$(sha256 -q "$LIVE_EXE" 2>/dev/null)"
+    fi
 }
 
 # scan_backups:start
@@ -372,16 +397,25 @@ scan_backups() {
         echo "keep-one-check: backup dir scanned: $d" >&2
         isrep=0
         for x in $repd; do [ "${x%/}" = "${d%/}" ] && isrep=1; done
-        rd find "$d" -maxdepth 1 -type f -name "$KO_BACKUP_GLOB" | sort >"$ROWS.list"
+        rm -f "$ROWS.sudo"
+        if [ "$isrep" = 1 ]; then
+            rd_rep find "$d" -maxdepth 1 -type f -name "$KO_BACKUP_GLOB" | sort >"$ROWS.list"
+        else
+            find "$d" -maxdepth 1 -type f -name "$KO_BACKUP_GLOB" 2>/dev/null | sort >"$ROWS.list"
+        fi
+        dsudo=0; [ -e "$ROWS.sudo" ] && dsudo=1
         while IFS= read -r f; do
             case "$f" in
                 *.keep) add_row "$f" SKIP "marked .keep by its owner"; continue ;;
             esac
             if [ "$isrep" = 1 ]; then
                 if [ -n "$LIVE_EXE" ] && [ "$f" = "$LIVE_EXE" ]; then
+                    LSUDO=$dsudo
                     add_row "$f" REPORT "deployed binary itself (report-only dir)"
                 else
-                    s="$(rd sha256 -q "$f")"
+                    rm -f "$ROWS.sudo"
+                    s="$(rd_rep sha256 -q "$f")"
+                    LSUDO=$dsudo; [ -e "$ROWS.sudo" ] && LSUDO=1
                     if [ -n "$LIVE_SHA" ] && [ "$s" = "$LIVE_SHA" ]; then
                         add_row "$f" REPORT "sha matches the deployed binary (report-only dir)"
                     else
@@ -394,7 +428,7 @@ scan_backups() {
                 add_row "$f" SKIP "live sha unknown, not touched"
                 continue
             fi
-            s="$(rd sha256 -q "$f")"
+            s="$(sha256 -q "$f" 2>/dev/null)"
             if [ "$s" = "$LIVE_SHA" ]; then
                 add_row "$f" KEEP "sha matches the deployed binary"
             elif [ "$PROC_OK" != 1 ]; then
@@ -407,6 +441,7 @@ scan_backups() {
                 add_row "$f" DELETE "backup, sha differs, not running, not referenced"
             fi
         done <"$ROWS.list"
+        LSUDO=0
         rm -f "$ROWS.list"
     done
 }
@@ -565,24 +600,30 @@ scan_cap() {
 }
 
 # do_apply:start
-#   purpose: remove the DELETE rows (only under --apply); re-checks the deny list first
+#   purpose: remove the DELETE rows (only under --apply) as the invoking user only; re-checks the
+#            deny list first; a path that stays is reported and turns the verdict FAIL (no retry)
 #   input:   the rows file
-#   output:  one line per removal on stdout
-#   sideEffects: DELETES files and dirs
+#   output:  one line per removal on stdout; "apply: FAILED <path>: <reason>" per path that stayed
+#   sideEffects: DELETES files and dirs; sets APPLY_FAILS
 # do_apply:end
 do_apply() {
+    APPLY_FAILS=0
     while IFS="	" read -r p k a r; do
         [ "$a" = DELETE ] || continue
         if is_denied "$p"; then echo "apply: refused $p"; continue; fi
+        why=""
         if [ -d "$p" ] && git -C "$p" rev-parse --git-dir >/dev/null 2>&1 \
            && [ -f "$p/.git" ]; then
-            git -C "$KO_MAIN_REPO" worktree remove "$p" && echo "apply: removed worktree $p"
-        elif [ -d "$p" ]; then
-            rm -rf "$p" 2>/dev/null || sudo -n rm -rf "$p"
-            echo "apply: removed $p"
+            why="$(git -C "$KO_MAIN_REPO" worktree remove "$p" 2>&1 | head -n 1)"
+            if [ -e "$p" ]; then
+                echo "apply: FAILED $p: ${why:-worktree remove failed}"; APPLY_FAILS=$((APPLY_FAILS + 1))
+            else echo "apply: removed worktree $p"; fi
         else
-            rm -f "$p" 2>/dev/null || sudo -n rm -f "$p"
-            echo "apply: removed $p"
+            if [ -d "$p" ] && [ ! -L "$p" ]; then why="$(rm -rf "$p" 2>&1 | head -n 1)"
+            else why="$(rm -f "$p" 2>&1 | head -n 1)"; fi
+            if [ -e "$p" ] || [ -L "$p" ]; then
+                echo "apply: FAILED $p: ${why:-not removed by the invoking user}"; APPLY_FAILS=$((APPLY_FAILS + 1))
+            else echo "apply: removed $p"; fi
         fi
     done <"$ROWS"
 }
@@ -681,9 +722,10 @@ fi
 if [ "$APPLY" = 1 ]; then
     freed_kb="$free_kb"
     do_apply
-    # the verdict is taken AFTER the removal, from a fresh scan
+    # the verdict is taken AFTER the removal, from a fresh scan; a path that stayed forces FAIL
     scan_all
     summarize
+    [ "$APPLY_FAILS" = 0 ] || verdict=FAIL
     final_line apply "$freed_kb"
 else
     final_line dry

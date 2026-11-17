@@ -13,6 +13,9 @@
 #          Part C tests the over-cap rule on its own mktemp dir (cap lowered by env, small files):
 #          over cap -> profile DELETE, under cap -> no row, live build or held lock -> SKIP,
 #          the sibling dir outside the shared target is never listed; kills only its own sleep.
+#          Part D: apply has no sudo (grep on its body); an unremovable path (chmod on its parent, mktemp
+#          dir, no root) stays, line "apply: FAILED", verdict FAIL, rc != 0; "listed via sudo" shows only
+#          on REPORT rows (stub sudo in PATH), and a DELETE-capable dir never reaches the stub.
 # DEPENDENCIES: sh, git, sleep, sha256, mkdir, rm, sibling keep-one-check.sh
 # PUBLIC_API: script; exit 0 on PASS
 # END_AI_HEADER
@@ -34,7 +37,7 @@ FAILS=""
 cleanup() {
     [ -n "$SP" ] && kill "$SP" 2>/dev/null
     case "$W" in "/var/tmp/mrgd-"*"/keepone-selftest-"[0-9]*) rm -rf "$W" ;; esac
-    case "$T" in */ko-selftest.*) rm -rf "$T" ;; esac
+    case "$T" in */ko-selftest.*) chmod -R u+rwx "$T" 2>/dev/null; rm -rf "$T" ;; esac
     [ -n "$LP" ] && kill "$LP" 2>/dev/null
     case "$C" in */ko-selftest.*) rm -rf "$C" ;; esac
 }
@@ -218,6 +221,54 @@ o="$(rc3 --apply)"
 [ -e "$C/troot/hrc/debug" ] && FAILS="$FAILS cap-apply-left"
 [ -d "$C/troot/debug/deps" ] || FAILS="$FAILS cap-sibling-removed"
 printf '%s\n' "$o" | tail -n 1 | grep -q 'verdict=PASS mode=apply' || FAILS="$FAILS cap-after-verdict"
+
+# ---- Part D: no elevation in apply; a path the own user cannot remove is FAIL ----
+# the apply function body has no sudo at all
+b="$(awk '/^do_apply\(\) \{/{f=1} f{print} f&&/^\}/{exit}' "$HERE/keep-one-check.sh")"
+[ -n "$b" ] || FAILS="$FAILS apply-body-missing"
+printf '%s\n' "$b" | grep -qi sudo && FAILS="$FAILS apply-has-sudo"
+# the mark text is built in one place only (definition + add_row), outside comments
+[ "$(grep -v '^[[:space:]]*#' "$HERE/keep-one-check.sh" | grep -c 'SUDO_MARK')" = 2 ] || FAILS="$FAILS mark-spread"
+if [ "$(id -u)" = 0 ]; then
+    echo "keep-one-selftest: root, chmod-based cases skipped" >&2
+else
+    # unremovable path: parent without write permission, in the mktemp dir; rights restored after
+    D="$T/d"
+    mkdir -p "$D/ro"; echo x >"$D/ro/victim"; chmod 555 "$D/ro"
+    o="$(ra --apply "$D/ro/victim")"; rc=$?
+    chmod 755 "$D/ro"
+    [ "$rc" -ne 0 ] || FAILS="$FAILS unremovable-rc"
+    [ -e "$D/ro/victim" ] || FAILS="$FAILS unremovable-gone"
+    printf '%s\n' "$o" | grep -qF "apply: FAILED $D/ro/victim" || FAILS="$FAILS unremovable-line"
+    printf '%s\n' "$o" | tail -n 1 | grep -q 'verdict=FAIL mode=apply' || FAILS="$FAILS unremovable-verdict"
+    # a plain removable path still works in the same mode
+    echo y >"$D/ok"
+    o="$(ra --apply "$D/ok")"; rc=$?
+    [ -e "$D/ok" ] && FAILS="$FAILS removable-left"
+    # "listed via sudo": a stub sudo (stand-in for elevation, same user) is put first in PATH. The
+    # report-only dir is unreadable until the stub runs; the state dir is unreadable too, but a
+    # DELETE-capable dir must never reach the stub.
+    mkdir -p "$T/shim" "$T/srep" "$T/sst"
+    echo a >"$T/srep/bin-a"; echo b >"$T/sst/bin-b"
+    printf '%s\n' '#!/bin/sh' '[ "$1" = -n ] && shift' 'echo "$*" >>"$SHIMLOG"' \
+        'case "$*" in *"$SHIMREP"*) chmod -R u+rwx "$SHIMREP" ;; esac' 'exec "$@"' >"$T/shim/sudo"
+    chmod 755 "$T/shim/sudo"; : >"$T/shim/log"
+    chmod 000 "$T/srep" "$T/sst"
+    o="$(PATH="$T/shim:$PATH" SHIMLOG="$T/shim/log" SHIMREP="$T/srep" \
+        KO_SELFTEST=1 KO_SELFTEST_ROOT="$T" KO_LIVE_BUILD=0 \
+        KO_TARGET_ROOT="$T/troot" KO_WT_ROOT="$T/wt" KO_WT_NAMES="" KO_MAIN_REPO="$T/main" \
+        KO_BACKUP_DIRS="$T/srep $T/sst" KO_REPORT_DIRS="$T/srep" KO_BACKUP_GLOB='bin*' \
+        KO_REF_ROOTS="$T/refs" KO_CRONTAB_FILE="$T/none" KO_LIVE_SHA=x KO_STATE_DIR="$T/sst" \
+        sh "$HERE/keep-one-check.sh" 2>/dev/null)"
+    chmod 755 "$T/srep" "$T/sst"
+    printf '%s\n' "$o" | grep -F "$T/srep/bin-a" | grep -q ' REPORT .*(listed via sudo)' || FAILS="$FAILS mark-missing-on-report"
+    printf '%s\n' "$o" | grep -F '(listed via sudo)' | grep -qv ' REPORT ' && FAILS="$FAILS mark-on-nonreport"
+    grep -qF "$T/sst" "$T/shim/log" && FAILS="$FAILS sudo-reached-delete-dir"
+    [ -s "$T/shim/log" ] || FAILS="$FAILS stub-never-used"
+    # without elevation (no stub) the mark never shows
+    o="$(ra)"
+    printf '%s\n' "$o" | grep -qF '(listed via sudo)' && FAILS="$FAILS mark-without-sudo"
+fi
 
 kill "$SP" 2>/dev/null; SP=""
 cleanup
