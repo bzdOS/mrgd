@@ -69,8 +69,6 @@ use mrgd::{router, AppState};
 use mrgd::substrate::barrier_growset::{GrowSetClaimStore, ReconcileDriver};
 #[cfg(feature = "cluster")]
 use mrgd::substrate::crdt::ZenohCrdtSink;
-#[cfg(feature = "cluster")]
-use mrgd::substrate::matrix_events::delta_to_bytes;
 use std::{net::SocketAddr, path::PathBuf};
 #[cfg(feature = "cluster")]
 use std::{sync::Arc, time::Duration};
@@ -713,10 +711,29 @@ async fn build_state() -> Result<std::sync::Arc<AppState>, Box<dyn std::error::E
                 }
             };
             let handler_media = qable_media.handler().clone();
-            let state_clone = state.clone();
+            // Weak: the task must not keep the state alive; upgrade for one query only.
+            let state_weak = Arc::downgrade(&state);
             let prefix_clone = prefix.clone();
             let qable_media_task = tokio::spawn(async move {
-                while let Ok(query) = handler_media.recv_async().await {
+                loop {
+                    let query = match tokio::time::timeout(
+                        Duration::from_millis(500),
+                        handler_media.recv_async(),
+                    )
+                    .await
+                    {
+                        Ok(Ok(q)) => q,
+                        Ok(Err(_)) => break,
+                        Err(_) => {
+                            if state_weak.strong_count() == 0 {
+                                break;
+                            }
+                            continue;
+                        }
+                    };
+                    let Some(state_clone) = state_weak.upgrade() else {
+                        break;
+                    };
                     let qkey = query.key_expr().as_str().to_string();
                     let Some(media_id) = ClusterState::media_from_key(&qkey, &prefix_clone) else {
                         continue;
@@ -733,6 +750,7 @@ async fn build_state() -> Result<std::sync::Arc<AppState>, Box<dyn std::error::E
                         &entry.bytes,
                     );
                     let reply_key = ClusterState::media_key(&prefix_clone, media_id);
+                    drop(state_clone);
                     let _ = query.reply(&reply_key, payload).await;
                 }
             });

@@ -683,8 +683,9 @@ pub fn try_claim_local(
 //           already passed to AppState::with_cluster)
 //   output: Result<(), String> — Err if this node has no cluster configured,
 //           or the queryable failed to declare
-//   sideEffects: declares one Zenoh queryable (leaked for process lifetime,
-//                matching main.rs's other queryables); spawns one background task
+//   sideEffects: declares one Zenoh queryable (owned by the spawned task, undeclared
+//                when it ends); spawns one background task that holds only a Weak of
+//                the state and ends once the state is dropped
 // serve_otk_claims:end
 #[cfg(feature = "cluster")]
 pub async fn serve_otk_claims(state: Arc<AppState>) -> Result<(), String> {
@@ -701,9 +702,33 @@ pub async fn serve_otk_claims(state: Arc<AppState>) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let handler = qable.handler().clone();
     let prefix = cluster.key_prefix().to_string();
-    let state_clone = state.clone();
+    // The task holds only a Weak: it must not keep the state alive. The strong Arc is
+    // upgraded for one query and let go before the next wait. The queryable moves into
+    // the task, so it is undeclared when the task ends.
+    let weak = Arc::downgrade(&state);
+    drop(state);
     tokio::spawn(async move {
-        while let Ok(query) = handler.recv_async().await {
+        let _qable = qable;
+        loop {
+            // Bounded wait: with no traffic the task still notices the state is gone.
+            let query = match tokio::time::timeout(
+                std::time::Duration::from_millis(500),
+                handler.recv_async(),
+            )
+            .await
+            {
+                Ok(Ok(q)) => q,
+                Ok(Err(_)) => break,
+                Err(_) => {
+                    if weak.strong_count() == 0 {
+                        break;
+                    }
+                    continue;
+                }
+            };
+            let Some(state_clone) = weak.upgrade() else {
+                break;
+            };
             let qkey = query.key_expr().as_str().to_string();
             let Some((user_id, device_id, algorithm)) =
                 crate::state::ClusterState::claim_from_key(&qkey, &prefix)
@@ -720,10 +745,10 @@ pub async fn serve_otk_claims(state: Arc<AppState>) -> Result<(), String> {
             };
             let payload = crate::state::ClusterState::encode_claim_reply(&key_id, &key_value);
             let reply_key = crate::state::ClusterState::claim_key(&prefix, &user_id, &device_id, &algorithm);
+            drop(state_clone);
             let _ = query.reply(&reply_key, payload).await;
         }
     });
-    Box::leak(Box::new(qable));
     Ok(())
 }
 

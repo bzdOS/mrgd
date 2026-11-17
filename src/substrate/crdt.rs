@@ -823,10 +823,27 @@ pub struct ZenohCrdtSink {
     inbox: Inbox,
     /// Key prefix prepended to every CRDT key when publishing.
     key_prefix: String,
+    /// The subscriber-draining task. Not Clone: the sink lives in an Arc, so this runs
+    /// once, when the last owner goes away. The task only writes the in-memory inbox, so
+    /// aborting it leaves nothing half-written.
+    task: tokio::task::JoinHandle<()>,
+}
+
+#[cfg(feature = "cluster")]
+impl Drop for ZenohCrdtSink {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 #[cfg(feature = "cluster")]
 impl ZenohCrdtSink {
+    /// Handle for observing the drain task from tests (is_finished), without owning it.
+    #[doc(hidden)]
+    pub fn task_abort_handle(&self) -> tokio::task::AbortHandle {
+        self.task.abort_handle()
+    }
+
     // ZenohCrdtSink::new:start
     //   purpose: Construct a ZenohCrdtSink from an already-open zenoh::Session.
     //            Spawns a background tokio task that subscribes to `<key_prefix>/**`
@@ -853,7 +870,7 @@ impl ZenohCrdtSink {
         let inbox_bg = inbox.clone();
 
         // Background task: drain subscriber and route into inbox by key suffix.
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             while let Ok(sample) = subscriber.recv_async().await {
                 // key_expr looks like "<prefix>/<crdt_key>"; extract the suffix after the prefix.
                 let full_key = sample.key_expr().as_str();
@@ -888,6 +905,7 @@ impl ZenohCrdtSink {
             session,
             inbox,
             key_prefix: key_prefix.to_string(),
+            task,
         })
     }
 

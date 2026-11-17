@@ -3131,4 +3131,68 @@ mod tests {
         );
         assert_eq!(live_after.load(Ordering::SeqCst), 0, "no live sample may reach A after its subscription");
     }
+
+    // cluster:room_sink_task_dies_with_state:start
+    //   purpose: After the last Arc<AppState> is gone, the drain task of every room sink
+    //            is finished, also when the owner of the state panics. Observed through
+    //            the tasks' abort handles, which do not own them.
+    // cluster:room_sink_task_dies_with_state:end
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn room_sink_task_dies_with_state_even_on_panic() {
+        let _zg = crate::test_util::ZENOH_TEST_LOCK.acquire().await.unwrap();
+        let [sa, _sb] = crate::test_util::open_mesh().await;
+        let prefix = crate::test_util::unique_prefix("mrgd/matrix/room/sink-life");
+        let a = AppState::with_cluster_started(started_cfg(sa, &prefix, "node-a")).await;
+        let cluster = a.cluster.as_ref().unwrap().clone();
+        let mut handles = Vec::new();
+        for room in ["!one:node-a", "!two:node-a"] {
+            let sink = cluster.sink_for(room).await.unwrap();
+            handles.push(sink.task_abort_handle());
+        }
+        drop(cluster);
+        assert!(handles.iter().all(|h| !h.is_finished()), "sink tasks run while the state lives");
+        let weak = std::sync::Arc::downgrade(&a);
+        let owner = tokio::spawn(async move {
+            let _a = a;
+            panic!("owner panics holding the state");
+        });
+        assert!(owner.await.unwrap_err().is_panic());
+        for _ in 0..100 {
+            if weak.upgrade().is_none() && handles.iter().all(|h| h.is_finished()) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(weak.upgrade().is_none(), "state freed after the panic");
+        assert!(handles.iter().all(|h| h.is_finished()), "room sink tasks must be gone");
+    }
+
+    // cluster:otk_task_dies_with_state:start
+    //   purpose: The serve_otk_claims task holds no strong Arc: after the state is dropped
+    //            (normally, and when its owner panics) the state is freed and the runtime
+    //            is back at its baseline task count.
+    // cluster:otk_task_dies_with_state:end
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn otk_task_dies_with_state_even_on_panic() {
+        let _zg = crate::test_util::ZENOH_TEST_LOCK.acquire().await.unwrap();
+        let [sa, sb] = crate::test_util::open_mesh().await;
+        let prefix = crate::test_util::unique_prefix("mrgd/matrix/room/otk-life");
+        let base = alive_tasks();
+        let a = AppState::with_cluster_started(started_cfg(sa, &prefix, "node-a")).await;
+        crate::routes::keys::serve_otk_claims(a.clone()).await.unwrap();
+        let weak = std::sync::Arc::downgrade(&a);
+        assert!(alive_tasks() > base, "the OTK task runs while the state lives");
+        drop(a);
+        assert!(wait_gone(&[weak], base).await, "normal drop: state freed, task gone");
+
+        let b = AppState::with_cluster_started(started_cfg(sb, &prefix, "node-b")).await;
+        crate::routes::keys::serve_otk_claims(b.clone()).await.unwrap();
+        let weak = std::sync::Arc::downgrade(&b);
+        let owner = tokio::spawn(async move {
+            let _b = b;
+            panic!("owner panics holding the state");
+        });
+        assert!(owner.await.unwrap_err().is_panic());
+        assert!(wait_gone(&[weak], base).await, "panic: state freed, task gone");
+    }
 }
