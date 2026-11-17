@@ -10,6 +10,9 @@
 #          service home hit, tree-local target outside the list, missing/loose/symlink/".."
 #          allow file); the apply verdict is taken after the removal. Kills only its own sleep pid and removes the scratch dir by its
 #          exact path at the end. Prints one line: KEEP-ONE-SELFTEST verdict=PASS|FAIL
+#          Part C tests the over-cap rule on its own mktemp dir (cap lowered by env, small files):
+#          over cap -> profile DELETE, under cap -> no row, live build or held lock -> SKIP,
+#          the sibling dir outside the shared target is never listed; kills only its own sleep.
 # DEPENDENCIES: sh, git, sleep, sha256, mkdir, rm, sibling keep-one-check.sh
 # PUBLIC_API: script; exit 0 on PASS
 # END_AI_HEADER
@@ -18,6 +21,8 @@ HERE="$(CDPATH= cd -- "$(dirname "$0")" && pwd)"
 W="/var/tmp/mrgd-""dev/keepone-selftest-$$"
 SP=""
 T=""
+C=""
+LP=""
 FAILS=""
 
 # cleanup:start
@@ -30,6 +35,8 @@ cleanup() {
     [ -n "$SP" ] && kill "$SP" 2>/dev/null
     case "$W" in "/var/tmp/mrgd-"*"/keepone-selftest-"[0-9]*) rm -rf "$W" ;; esac
     case "$T" in */ko-selftest.*) rm -rf "$T" ;; esac
+    [ -n "$LP" ] && kill "$LP" 2>/dev/null
+    case "$C" in */ko-selftest.*) rm -rf "$C" ;; esac
 }
 trap cleanup EXIT
 
@@ -163,8 +170,59 @@ for k in troot/mrgd main/target wt/w1/target; do [ -e "$T/$k" ] && FAILS="$FAILS
 printf '%s\n' "$o" | grep -F "$T/main/target" | grep -q ' DELETE ' || FAILS="$FAILS pos-table"
 # verdict after the removal: fresh scan has nothing left to delete
 printf '%s\n' "$o" | tail -n 1 | grep -q 'verdict=PASS mode=apply .*would_free_gb=0.0 deny=0 .*freed_gb=' || FAILS="$FAILS pos-after-line"
+
+# ---- Part C: over-cap rule, on its own mktemp dir; the cap is lowered by env here only ----
+C="$(mktemp -d -t ko-selftest)" || exit 1
+C="$(realpath "$C")"
+mkdir -p "$C/troot/hrc/debug/deps" "$C/troot/hrc/debug/incremental" "$C/troot/debug/deps" "$C/wt" "$C/bk" "$C/refs" "$C/state"
+: >"$C/none"
+dd if=/dev/zero of="$C/troot/hrc/debug/deps/big" bs=1024 count=2048 2>/dev/null
+dd if=/dev/zero of="$C/troot/debug/deps/other" bs=1024 count=2048 2>/dev/null
+echo i >"$C/troot/hrc/debug/incremental/f"
+LB3=0
+CAPV=0.001
+rc3() {
+    KEEP_ONE_CAP_GB="$CAPV" KO_LIVE_BUILD="$LB3" \
+    KO_TARGET_ROOT="$C/troot" KO_WT_ROOT="$C/wt" KO_WT_NAMES="" KO_CAND_TARGETS="" KO_MAIN_REPO="$C/main" \
+    KO_BACKUP_DIRS="$C/bk" KO_REPORT_DIRS="" KO_BACKUP_GLOB='bin*' \
+    KO_REF_ROOTS="$C/refs" KO_CRONTAB_FILE="$C/none" KO_LIVE_SHA=x KO_STATE_DIR="$C/state" \
+    sh "$HERE/keep-one-check.sh" "$@" 2>/dev/null
+}
+# over the cap: the profile is DELETE with the fixed reason; the sibling dir is not listed at all
+o="$(rc3)"
+printf '%s\n' "$o" | grep -F "$C/troot/hrc/debug" | grep -v incremental | grep -q ' DELETE .*over cap, rebuildable build profile' || FAILS="$FAILS cap-over-not-delete"
+printf '%s\n' "$o" | grep -qF "$C/troot/debug" && FAILS="$FAILS cap-sibling-listed"
+printf '%s\n' "$o" | grep -F "$C/troot/hrc/debug/incremental" | grep -q ' DELETE ' && FAILS="$FAILS cap-nested-double"
+[ -d "$C/troot/hrc/debug" ] || FAILS="$FAILS cap-dry-deleted"
+# under the cap: no profile row, nothing removed
+CAPV=1
+o="$(rc3)"
+printf '%s\n' "$o" | grep -F "$C/troot/hrc/debug" | grep -v incremental | grep -q 'over cap' && FAILS="$FAILS cap-under-row"
+# a live build (injected) or a held lock: SKIP, even over the cap
+CAPV=0.001
+LB3=1
+o="$(rc3)"
+printf '%s\n' "$o" | grep -F "$C/troot/hrc/debug" | grep -v incremental | grep -q ' SKIP .*over cap' || FAILS="$FAILS cap-live-not-skip"
+LB3=0
+: >"$C/state/accept.lock"
+( exec sleep 600 ) <"$C/state/accept.lock" &
+LP=$!
+sleep 1
+o="$(rc3)"
+printf '%s\n' "$o" | grep -F "$C/troot/hrc/debug" | grep -v incremental | grep -q ' SKIP .*lock is held' || FAILS="$FAILS cap-lock-not-skip"
+rc3 --apply >/dev/null
+[ -d "$C/troot/hrc/debug" ] || FAILS="$FAILS cap-skip-applied"
+kill "$LP" 2>/dev/null; wait "$LP" 2>/dev/null
+# free again: apply removes the profile, the sibling survives, the verdict after the removal is PASS
+o="$(rc3 --apply)"
+[ -e "$C/troot/hrc/debug" ] && FAILS="$FAILS cap-apply-left"
+[ -d "$C/troot/debug/deps" ] || FAILS="$FAILS cap-sibling-removed"
+printf '%s\n' "$o" | tail -n 1 | grep -q 'verdict=PASS mode=apply' || FAILS="$FAILS cap-after-verdict"
+
 kill "$SP" 2>/dev/null; SP=""
 cleanup
+case "$C" in */ko-selftest.*) rm -rf "$C" ;; esac
+[ -e "$C" ] && FAILS="$FAILS scratch-c-left"
 [ -e "$T" ] && FAILS="$FAILS scratch-b-left"
 [ -e "$W" ] && FAILS="$FAILS scratch-left"
 if [ -z "$FAILS" ]; then echo "KEEP-ONE-SELFTEST verdict=PASS (DENY, REPORT, referenced and live-cwd trees SKIP; --apply removed only dummy DELETE entries; --auto stops on every violated condition, applies only inside the allow file)"; exit 0; fi

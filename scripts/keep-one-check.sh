@@ -27,6 +27,12 @@
 #          shared only"); SKIP while cargo/rustc is live or a live process uses the directory.
 #          Prints a table (path, size, action KEEP|DELETE|SKIP|DENY, reason) then ONE line:
 #          KEEP-ONE verdict=PASS|FAIL mode=dry|apply kept_gb=N would_free_gb=N deny=N skip=N
+#          Over-cap rule: if the shared target stays above the cap after every other DELETE row
+#          inside it is counted as removed, the whole <keep>/debug profile is DELETE ("over cap,
+#          rebuildable build profile"); the cap is never raised and no file inside deps is guessed
+#          at. SKIP while cargo/rustc is live or the accept lock is held open; REPORT in a
+#          report-only dir or the service home. Other dirs (the sibling debug under the target
+#          root) are outside the rule. After a removal the fresh scan decides the verdict.
 #          FAIL if the kept size exceeds the cap. Exit 0 on PASS, 1 on FAIL.
 # VARIABLES: KEEP_ONE_CAP_GB   cap on kept size in GB (default 12)
 #            KO_TARGET_ROOT    root of the cargo target dirs (default from pieces)
@@ -42,6 +48,7 @@
 #                              (default: dev state dir, the user home dir, the mrgd-* dirs under the opt root)
 #            KO_REF_NAMES      names of those script/config dirs (default: four rehearsal names)
 #            KO_CRONTAB_FILE   crontab text to search instead of `crontab -l`
+#            KO_LOCK_FILE      build/accept lock file (default <state dir>/accept.lock); busy = held open
 #            KO_LIVE_SHA       override the live sha256 (tests only)
 #            KO_SELFTEST, KO_SELFTEST_ROOT, KO_TEST_ALLOW_FILE, KO_TEST_SVC_HOME: test hooks, honored
 #                              only when KO_SELFTEST=1 and the root is a ko-selftest.* dir made by mktemp,
@@ -489,6 +496,74 @@ scan_trees() {
     done
 }
 
+# lock_busy:start
+#   purpose: true when some process holds the build/accept lock file open (fstat, read-only)
+#   input:   KO_LOCK_FILE (default <state dir>/accept.lock)
+#   output:  "pid" on stdout when busy, empty when free or the file does not exist
+#   sideEffects: runs fstat read-only; never takes the lock itself
+# lock_busy:end
+lock_busy() {
+    lf="${KO_LOCK_FILE:-$KO_STATE_DIR/accept.lock}"
+    [ -e "$lf" ] || return 0
+    o="$(sudo -n fstat "$lf" 2>/dev/null)"; [ -n "$o" ] || o="$(fstat "$lf" 2>/dev/null)"
+    printf '%s\n' "$o" | awk 'NR>1 && $3 ~ /^[0-9]+$/ {print $3; exit}'
+}
+
+# report_only:start
+#   purpose: true when the path is inside (or above) a report-only dir or the service user's home
+#   input:   $1 path; KO_REPORT_DIRS, KO_SVC_USER
+#   output:  none; exit 0 when report-only
+#   sideEffects: none (string comparison only, nothing under those dirs is touched)
+# report_only:end
+report_only() {
+    rpd="${KO_REPORT_DIRS-}"
+    h="$(getent passwd "$KO_SVC_USER" 2>/dev/null | cut -d: -f6)"
+    [ -n "$h" ] && rpd="$rpd $h"
+    for x in $rpd; do
+        x="${x%/}"; [ -n "$x" ] || continue
+        case "${1%/}/" in "$x"/*) return 0 ;; esac
+        case "$x/" in "${1%/}"/*) return 0 ;; esac
+    done
+    return 1
+}
+
+# scan_cap:start
+#   purpose: over-cap rule. When the shared target is still above the cap after every other
+#            DELETE row inside it is counted as removed, the whole build profile <keep>/debug is
+#            DELETE ("over cap, rebuildable build profile"). Nothing else in the target is
+#            guessed at. SKIP while cargo/rustc is live or the build lock is held; REPORT in a
+#            report-only dir. Under the cap, or without a profile dir, no row is added.
+#   input:   $ROWS, CAP_GB, KO_KEEP_TARGET
+#   output:  none
+#   sideEffects: adds one row; drops the DELETE rows nested in the profile (they go with it)
+# scan_cap:end
+scan_cap() {
+    cdir="${KO_KEEP_TARGET%/}/debug"
+    [ -d "$cdir" ] || return 0
+    is_denied "$cdir" && return 0
+    over="$(awk -F'\t' -v k="${KO_KEEP_TARGET%/}" -v c="$CAP_GB" '
+        $1==k && $3=="KEEP" {tot=$2}
+        $3=="DELETE" && index($1, k "/")==1 {gone+=$2}
+        END {print ((tot-gone)/1048576 > c) ? 1 : 0}' "$ROWS")"
+    [ "$over" = 1 ] || return 0
+    bl="$(build_live)"
+    lb="$(lock_busy)"
+    if [ -n "$bl" ]; then
+        add_row "$cdir" SKIP "over cap, but a live build process ($bl) runs"
+    elif [ -n "$lb" ]; then
+        add_row "$cdir" SKIP "over cap, but the build lock is held (pid $lb)"
+    elif report_only "$cdir"; then
+        add_row "$cdir" REPORT "over cap, report-only dir (never deleted)"
+    elif [ "$PROC_OK" != 1 ]; then
+        add_row "$cdir" SKIP "over cap, process table unreadable"
+    elif [ -n "$(proc_in_tree "$cdir")" ]; then
+        add_row "$cdir" SKIP "over cap, live process cwd/exe inside ($(proc_in_tree "$cdir"))"
+    else
+        awk -F'\t' -v d="$cdir" '!($3=="DELETE" && index($1, d "/")==1)' "$ROWS" >"$ROWS.cap" && cat "$ROWS.cap" >"$ROWS"
+        add_row "$cdir" DELETE "over cap, rebuildable build profile"
+    fi
+}
+
 # do_apply:start
 #   purpose: remove the DELETE rows (only under --apply); re-checks the deny list first
 #   input:   the rows file
@@ -532,6 +607,7 @@ scan_all() {
             printf '%s\t0\tSKIP\t%s\n' "$x" "does not exist" >>"$ROWS"
         fi
     done
+    scan_cap
 }
 
 # summarize:start
