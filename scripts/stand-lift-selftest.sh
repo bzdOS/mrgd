@@ -400,6 +400,45 @@ else
 	echo "(i) SKIP: бинарь не кластерный, гейт 4b не применим"
 fi
 
+# Преполёт PSK: кластерный env без MATRIX_HS_KEYS_PSK — отказ до замены бинаря.
+# selftest_psk_preflight:start
+#   purpose: cluster env without the PSK name refuses before replace; with it or non-cluster, replace proceeds.
+# selftest_psk_preflight:end
+NB="$T/newbin"; BK="$T/bk"
+mkdir -p "$BK"
+cp "$H/bin/matrix-hs" "$NB"; printf 'x' >> "$NB"
+cp -p "$H/bin/matrix-hs" "$BK/matrix-hs.old00000"
+# CONTRACT: Run stand-lift with STAND_NEW_BIN; sets psk_rc; output in $T/out.
+lift_new() {
+	set +e
+	STAND_HOME="$H" STAND_NEW_BIN="$NB" STAND_BACKUP_DIR="$BK" STAND_WAIT=${STAND_WAIT:-60} sh "$HERE/stand-lift.sh" > "$T/out" 2>&1
+	psk_rc=$?
+	set -e
+}
+_snap() { sha256 -q "$H/bin/matrix-hs"; ls -l "$BK" | sed 1d | sha256; }
+write_env "MATRIX_HS_ZENOH_LISTEN=tcp/127.0.0.1:7999"
+_before=$(_snap)
+lift_new
+echo "(p1) rc=$psk_rc last: $(tail -n 1 "$T/out")"
+[ "$psk_rc" -ne 0 ] || { echo "  FAIL: p1 ожидался rc!=0" >&2; fail=1; }
+grep -q 'STAND-PREFLIGHT verdict=REFUSE' "$T/out" || { echo "  FAIL: p1 нет REFUSE" >&2; fail=1; }
+[ "$_before" = "$(_snap)" ] || { echo "  FAIL: p1 бинарь/бэкапы изменились" >&2; fail=1; }
+refused_before_start
+write_env "MATRIX_HS_ZENOH_LISTEN=tcp/127.0.0.1:7999
+MATRIX_HS_KEYS_PSK=selftest-placeholder"
+lift_new
+echo "(p2) rc=$psk_rc"
+! grep -q 'STAND-PREFLIGHT' "$T/out" || { echo "  FAIL: p2 преполёт отказал" >&2; fail=1; }
+[ "$(sha256 -q "$H/bin/matrix-hs")" = "$(sha256 -q "$NB")" ] || { echo "  FAIL: p2 бинарь не заменён" >&2; fail=1; }
+if [ -f "$PIDFILE" ]; then kill "$(cat "$PIDFILE")" 2>/dev/null || :; sleep 1; rm -f "$PIDFILE"; fi
+cp "$SRC" "$H/bin/matrix-hs"; printf 'y' >> "$NB"
+write_env ""
+lift_new
+echo "(p3) rc=$psk_rc"
+! grep -q 'STAND-PREFLIGHT' "$T/out" || { echo "  FAIL: p3 преполёт отказал" >&2; fail=1; }
+[ "$(sha256 -q "$H/bin/matrix-hs")" = "$(sha256 -q "$NB")" ] || { echo "  FAIL: p3 бинарь не заменён" >&2; fail=1; }
+if [ -f "$PIDFILE" ]; then kill "$(cat "$PIDFILE")" 2>/dev/null || :; sleep 1; rm -f "$PIDFILE"; fi
+
 [ -f "$PIDFILE" ] && { echo "  FAIL: pid-файл остался после отказов" >&2; fail=1; }
 if [ "$fail" -eq 0 ]; then echo "OK: все случаи как надо (порт $PORT)"; else echo "FAIL" >&2; fi
 exit "$fail"

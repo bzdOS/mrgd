@@ -146,6 +146,16 @@ if [ -f "$PIDFILE" ]; then
 fi
 
 if [ -n "${STAND_NEW_BIN:-}" ]; then
+	# Преполёт: кластерная служба обязана иметь в env имя переменной PSK, которую читает
+	# бинарь. Считаем только вхождения имени (значение не читается и не печатается);
+	# env не source'им. Отказ — до любых изменений бинаря, бэкапов и службы.
+	if grep -Eq '^[[:space:]]*(export[[:space:]]+)?MATRIX_HS_ZENOH_(LISTEN|CONNECT)=' "$ENV_FILE" 2>/dev/null; then
+		_npsk=$(grep -Ec '^[[:space:]]*(export[[:space:]]+)?MATRIX_HS_KEYS_PSK=' "$ENV_FILE" 2>/dev/null || :)
+		if [ "${_npsk:-0}" -eq 0 ]; then
+			echo "STAND-PREFLIGHT verdict=REFUSE reason=cluster mode without MATRIX_HS_KEYS_PSK in service env" >&2
+			exit 1
+		fi
+	fi
 	lift_replace "$BIN" "$STAND_NEW_BIN" "${STAND_BACKUP_DIR:-$(dirname "$BIN")}" "${STAND_BACKUP_KEEP:-2}" "${STAND_DRY:-0}" || exit 1
 	[ "${STAND_DRY:-0}" = 1 ] && exit 0
 fi
