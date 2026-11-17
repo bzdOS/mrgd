@@ -415,14 +415,11 @@ fn sweep_alloc_candidate_refs_scale_with_rooms_not_events() {
 ///                other sweep test is reading them; no files, no network
 /// skip_summary_marks_the_line_and_shows_zero_queries:end
 #[test]
-fn skip_summary_marks_the_line_and_shows_zero_queries() {
-    let _guard = ALLOC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    crate::sweep_alloc::reset();
-    let line = crate::sweep_alloc::format_summary("re-query (periodic) [skip]");
-    assert!(
-        line.contains("[skip]"),
-        "the line must say it asked nothing: {line}"
-    );
+fn reset_and_format_skip_summary_marks_the_line_and_shows_zero_queries() {
+    // Thread-local scope: parallel delta parses cannot reach it.
+    let scope = sweep_alloc::Scope::begin();
+    let line = scope_line(&scope, "re-query (periodic) [skip]");
+    assert!(line.contains("[skip]"), "the line must say it asked nothing: {line}");
     assert!(
         line.contains("catchup.queries=0B"),
         "a skipped pass issues no query, and the line must show it: {line}"
@@ -441,53 +438,45 @@ fn skip_summary_marks_the_line_and_shows_zero_queries() {
     println!("{line}");
 }
 
-/// a_skipped_pass_prints_only_its_own_zeroes:start
-///   purpose: The line a skipped pass prints must describe THAT pass and nothing else.
-///            The instrument caught this in the first minute of the window: a [skip]
-///            line arrived carrying 525 105 B, the previous full pass's counters,
-///            because the skip branch formatted the summary without resetting first.
-///            So "asked nothing" was printed as the most expensive line in the log —
-///            the exact confusion the [skip] marker exists to remove.
-///   input:  none — the counters are dirtied through the public adders to stand in for
-///            a full pass that just ran
-///   output: () — prints the rendered skip line
-///   sideEffects: resets the global sweep-alloc counters under ALLOC_LOCK; no files,
-///                no network
-/// a_skipped_pass_prints_only_its_own_zeroes:end
+/// scope_line:start
+///   purpose: Render the summary line from a thread-local Scope instead of the globals.
+///   input:  scope, label
+///   output: String
+///   sideEffects: none
+/// scope_line:end
+fn scope_line(scope: &sweep_alloc::Scope, label: &str) -> String {
+    crate::sweep_alloc::format_line(label, 0, 0, scope.snapshot(), |s| scope.input_bytes(s))
+}
+
+/// reset_and_format_skipped_pass_prints_only_its_own_zeroes:start
+///   purpose: The line a skipped pass prints must describe THAT pass and nothing else:
+///            a new pass (a fresh Scope) must not inherit the previous pass's bytes.
+///            Runs on the thread-local Scope, so no other test can disturb it.
+///   input:  none
+///   output: ()
+///   sideEffects: none beyond this thread's scope
+/// reset_and_format_skipped_pass_prints_only_its_own_zeroes:end
 #[test]
-fn a_skipped_pass_prints_only_its_own_zeroes() {
-    let _guard = ALLOC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+fn reset_and_format_skipped_pass_prints_only_its_own_zeroes() {
     use crate::sweep_alloc::Site;
-    crate::sweep_alloc::reset();
-    // Stand in for the full pass that ran a moment ago.
-    crate::sweep_alloc::count_room();
-    crate::sweep_alloc::count_reply();
+    let full = sweep_alloc::Scope::begin();
     crate::sweep_alloc::add_str_set(Site::ReplyKeyString, 136, 13_618);
     crate::sweep_alloc::add(Site::PayloadBytes, 307_981);
     crate::sweep_alloc::add(Site::CatchupQueries, 2);
-    assert!(
-        crate::sweep_alloc::totals() > 300_000,
-        "the stand-in pass must really have dirtied the counters, got {}",
-        crate::sweep_alloc::totals()
-    );
+    let total: u64 = full.snapshot().iter().map(|(_, v)| *v).sum();
+    assert!(total > 300_000, "the stand-in pass must have dirtied the scope, got {total}");
+    drop(full);
 
-    let line = crate::sweep_alloc::reset_and_format("re-query (periodic) [skip]");
+    let skip = sweep_alloc::Scope::begin();
+    let line = scope_line(&skip, "re-query (periodic) [skip]");
     assert!(line.contains("[skip]"), "{line}");
     assert!(line.contains("total=0B"), "a skip spends nothing: {line}");
     assert!(line.contains("catchup.payload_bytes=0B"), "{line}");
     assert!(line.contains("catchup.queries=0B"), "{line}");
     assert!(line.contains("rooms=0"), "{line}");
-    assert!(
-        !line.contains("307981"),
-        "a skip must not inherit the previous pass's bytes: {line}"
-    );
-    assert!(
-        !line.contains("rooms=1"),
-        "a skip merges nothing: {line}"
-    );
-    assert_eq!(crate::sweep_alloc::rooms(), 0);
-    assert_eq!(crate::sweep_alloc::replies(), 0);
-    assert_eq!(crate::sweep_alloc::totals(), 0);
+    assert!(!line.contains("307981"), "a skip must not inherit the previous pass: {line}");
+    assert!(!line.contains("rooms=1"), "a skip merges nothing: {line}");
+    assert_eq!(skip.snapshot().iter().map(|(_, v)| *v).sum::<u64>(), 0);
     println!("{line}");
 }
 

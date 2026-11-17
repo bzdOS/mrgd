@@ -397,9 +397,20 @@ pub fn reset_and_format(label: &str) -> String {
 }
 
 pub fn format_summary(label: &str) -> String {
-    let snap = snapshot();
+    format_line(label, rooms(), replies(), snapshot(), input_bytes)
+}
+
+/// Renders one summary line from explicit values; `format_summary` feeds it the global
+/// counters, a thread-local `Scope` can feed it its own capture.
+pub fn format_line(
+    label: &str,
+    rooms: u64,
+    replies: u64,
+    snap: Vec<(Site, u64)>,
+    input_bytes: impl Fn(Site) -> u64,
+) -> String {
     let total: u64 = snap.iter().map(|(_, v)| *v).sum();
-    let mut out = format!("[matrix-hs] sweep-alloc {label}: rooms={} replies={} total={}B", rooms(), replies(), total);
+    let mut out = format!("[matrix-hs] sweep-alloc {label}: rooms={} replies={} total={}B", rooms, replies, total);
     for (site, bytes) in snap {
         if Site::CALIBRATED.contains(&site) {
             let _ = write!(
