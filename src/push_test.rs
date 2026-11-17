@@ -185,30 +185,37 @@ mod tests {
     //            replies 200 {"rejected":[]} per the Push Gateway API contract.
     //   input:  none
     //   output: (base_url — "http://127.0.0.1:<port>/notify", Arc<Mutex<Vec<Value>>>
-    //           of recorded notification bodies)
+    //           of recorded notification bodies, Arc<Notify> signalled per recorded body)
     //   sideEffects: binds a TCP listener; spawns a background tokio task serving it
     //                for the lifetime of the test process (test-only, never used in
     //                production code)
     // start_mock_gateway:end
-    async fn start_mock_gateway() -> (String, Arc<Mutex<Vec<Value>>>) {
+    async fn start_mock_gateway() -> (String, Arc<Mutex<Vec<Value>>>, Arc<tokio::sync::Notify>) {
         use axum::{routing::post, Router};
 
         let received: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
         let received_for_handler = received.clone();
+        let arrived = Arc::new(tokio::sync::Notify::new());
+        let arrived_for_handler = arrived.clone();
 
         async fn notify_handler(
-            axum::extract::State(store): axum::extract::State<Arc<Mutex<Vec<Value>>>>,
+            axum::extract::State((store, arrived)): axum::extract::State<(
+                Arc<Mutex<Vec<Value>>>,
+                Arc<tokio::sync::Notify>,
+            )>,
             axum::Json(body): axum::Json<Value>,
         ) -> axum::Json<Value> {
             if let Ok(mut guard) = store.lock() {
                 guard.push(body);
             }
+            // notify_one stores a permit, so a waiter arriving later still wakes.
+            arrived.notify_one();
             axum::Json(json!({ "rejected": [] }))
         }
 
         let app = Router::new()
             .route("/notify", post(notify_handler))
-            .with_state(received_for_handler);
+            .with_state((received_for_handler, arrived_for_handler));
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -219,7 +226,11 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
-        (format!("http://127.0.0.1:{}/notify", addr.port()), received)
+        (
+            format!("http://127.0.0.1:{}/notify", addr.port()),
+            received,
+            arrived,
+        )
     }
 
     // dispatch_posts_to_mock_gateway:start
@@ -235,7 +246,7 @@ mod tests {
         let (alice_name, alice_val) = register_and_bearer(&server, "alice").await;
         let (bob_name, bob_val) = register_and_bearer(&server, "bob").await;
 
-        let (gateway_url, received) = start_mock_gateway().await;
+        let (gateway_url, received, arrived) = start_mock_gateway().await;
 
         // bob registers a pusher pointing at the mock gateway.
         server
@@ -286,9 +297,11 @@ mod tests {
             .expect("event_id")
             .to_string();
 
-        // Grace period for the spawned background POST (dispatch_push is
-        // non-blocking — see routes/push.rs).
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        // Wait for the spawned background POST (dispatch_push is non-blocking —
+        // see routes/push.rs) with a 5 s deadline instead of a fixed sleep.
+        tokio::time::timeout(std::time::Duration::from_secs(5), arrived.notified())
+            .await
+            .expect("mock gateway received no notifications within the grace period");
 
         let notifications = received.lock().expect("received lock").clone();
         assert!(
