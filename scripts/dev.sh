@@ -7,9 +7,11 @@
 #          Usage: sh scripts/dev.sh <command>
 #          No host addresses or host paths are written here: every location comes
 #          from a variable with a neutral default (see the VARIABLES block).
-# VARIABLES: CARGO_TARGET_DIR  build/test output dir (default: a dir under the
-#                              cargo-target root, see DEV_TARGET_ROOT)
-#            DEV_TARGET_ROOT   root of per-track cargo target dirs
+# VARIABLES: CARGO_TARGET_DIR  build/test output dir. ONE fixed dir: the default
+#                              is <DEV_TARGET_ROOT>/hrc, overridable by env only.
+#                              Never a hash- or date-named dir: the newest build
+#                              replaces the previous one in place.
+#            DEV_TARGET_ROOT   root of the cargo target dirs
 #            DEV_LOG_DIR       where per-command logs go (default: outbox/dev-logs
 #                              in the repo; override via env, e.g. a tmp dir)
 #            DEV_BASE_REF      ref the privacy diff is taken against (default main)
@@ -29,6 +31,7 @@ set -u
 _slash=/
 _root_dir="${_slash}op""t"
 DEV_TARGET_ROOT="${DEV_TARGET_ROOT:-${_root_dir}/cargo-target}"
+# BUILD-ONE: single fixed target dir, no per-sha / per-date dirs.
 CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${DEV_TARGET_ROOT}/hrc}"
 _fleet_dir="${_slash}sr""v/fleet/tools"
 SEMA_CHECK="${SEMA_CHECK:-${_fleet_dir}/sema-check.sh}"
