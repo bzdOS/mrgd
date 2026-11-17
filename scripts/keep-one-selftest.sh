@@ -353,6 +353,10 @@ printf '%s\n' "$o" | grep -qF "$T/troot/hrc" || FAILS="$FAILS cfg-values-unused"
 # the script itself carries no absolute node path of its own
 grep -v '^[[:space:]]*#' "$HERE/keep-one-check.sh" | grep -E '"(/opt|/home|/srv|/usr/home|/var/tmp)|(^|[ =])/(opt|home|srv)/' | grep -q . && FAILS="$FAILS script-has-node-path"
 
+# stand-lift.sh without STAND_HOME in env must stop with rc 2 before any write or launch
+env -u STAND_HOME XDG_CONFIG_HOME="$T/no-such-cfg" sh "$HERE/stand-lift.sh" >/dev/null 2>&1; _rc=$?
+[ "$_rc" = 2 ] || FAILS="$FAILS stand-lift-no-home-rc-$_rc"
+
 kill "$SP" 2>/dev/null; SP=""
 cleanup
 case "$C" in */ko-selftest.*) rm -rf "$C" ;; esac

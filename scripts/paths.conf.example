@@ -14,6 +14,3 @@ KO_REF_ROOTS=/path/to/dev-state-dir /path/to/home /path/to/repos-*
 KO_REF_NAMES=rehearsal-name1 rehearsal-name2
 KO_DENY_DIRS=/path/to/never-touch1 /path/to/never-touch2
 KO_DENY_NAMES=*never-touch-name1* *never-touch-name2*
-
-# stand-lift.sh (used only when STAND_HOME is not set in the environment)
-STAND_HOME=/path/to/stand-home
