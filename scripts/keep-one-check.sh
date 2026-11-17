@@ -7,6 +7,9 @@
 #          targets, merged-and-clean executor worktrees and binary backups whose sha differs.
 #          Default is DRY-RUN: nothing is deleted. Deletion only with --apply.
 #          A hard deny list is refused even when a path is passed explicitly.
+#          Rules: a worktree is DELETE only if merged, clean and no live process has its cwd or exe
+#          inside it; a state-dir binary only if sha differs, no live process runs it and no
+#          rehearsal script/config or crontab names it; the live exe dir is REPORT only.
 #          Usage: sh scripts/keep-one-check.sh [--apply] [extra-path ...]
 #          Prints a table (path, size, action KEEP|DELETE|SKIP|DENY, reason) then ONE line:
 #          KEEP-ONE verdict=PASS|FAIL mode=dry|apply kept_gb=N would_free_gb=N deny=N skip=N
@@ -20,8 +23,13 @@
 #            KO_BACKUP_DIRS    dirs scanned for binary backups (default: dir of the live exe + dev state dir)
 #            KO_BACKUP_GLOB    file name glob of binaries (default matrix-hs*)
 #            KO_SERVICE        rc service name (default mrgd_node)
+#            KO_REPORT_DIRS    report-only dirs: never DELETE there, rows are REPORT (default: dir of the live exe)
+#            KO_REF_ROOTS      narrow dirs searched by name for rehearsal scripts/configs
+#                              (default: dev state dir, the user home dir, the mrgd-* dirs under the opt root)
+#            KO_REF_NAMES      names of those script/config dirs (default: four rehearsal names)
+#            KO_CRONTAB_FILE   crontab text to search instead of `crontab -l`
 #            KO_LIVE_SHA       override the live sha256 (tests only)
-# DEPENDENCIES: sh, git, du, find, awk, stat, sha256, procstat, service; sudo -n only to READ
+# DEPENDENCIES: sh, git, du, find, awk, grep, xargs, crontab, sha256, procstat, service; sudo -n only to READ
 #               what the invoking user cannot, and to remove under --apply
 # PUBLIC_API: script
 # END_AI_HEADER
@@ -42,6 +50,8 @@ KO_MAIN_REPO="${KO_MAIN_REPO:-${_o}/mrgd-""dev}"
 KO_MAIN_BRANCH="${KO_MAIN_BRANCH:-main}"
 KO_STATE_DIR="${KO_STATE_DIR:-${_v}/mrgd-""dev}"
 KO_BACKUP_GLOB="${KO_BACKUP_GLOB:-matrix-hs*}"
+KO_REF_ROOTS="${KO_REF_ROOTS:-${KO_STATE_DIR} ${_h}/freebsd ${_o}/mrgd-*}"
+KO_REF_NAMES="${KO_REF_NAMES:-ri""g97 localpair m5-rehe""arsal hub""copy}"
 KO_SERVICE="${KO_SERVICE:-mrgd_node}"
 CAP_GB="${KEEP_ONE_CAP_GB:-12}"
 
@@ -57,7 +67,7 @@ $a" ;;
 done
 
 ROWS="$(mktemp)" || exit 2
-trap 'rm -f "$ROWS"' EXIT
+trap 'rm -f "$ROWS" "$ROWS".*' EXIT
 
 # rd:start
 #   purpose: run a read-only command as the user; if that fails, retry once with sudo -n
@@ -94,6 +104,90 @@ is_denied() {
     # the cargo-target root itself and its parents are never removable
     case "${KO_TARGET_ROOT}/" in "$p/"*) return 0 ;; esac
     return 1
+}
+
+# proc_load:start
+#   purpose: snapshot the process table (cwd of every pid via procstat -f, exe via procstat -b)
+#   input:   none
+#   output:  sets PROC_OK=1 when the table was readable; fills $ROWS.pf (pid comm cwd) and $ROWS.pb (pid comm exe)
+#   sideEffects: runs procstat read-only (sudo -n first, plain as fallback); signals nothing
+# proc_load:end
+proc_load() {
+    o="$(sudo -n procstat -f -a 2>/dev/null)"; [ -n "$o" ] || o="$(procstat -f -a 2>/dev/null)"
+    printf '%s\n' "$o" | awk '$3=="cwd" {print $1" "$2" "$NF}' >"$ROWS.pf"
+    o="$(sudo -n procstat -b -a 2>/dev/null)"; [ -n "$o" ] || o="$(procstat -b -a 2>/dev/null)"
+    printf '%s\n' "$o" | awk 'NR>1 {print $1" "$2" "$NF}' >"$ROWS.pb"
+    PROC_OK=0
+    [ -s "$ROWS.pb" ] && PROC_OK=1
+}
+
+# proc_in_tree:start
+#   purpose: first live process whose cwd or exe is the path or inside it
+#   input:   $1 path
+#   output:  "pid comm" on stdout, empty when none
+#   sideEffects: none
+# proc_in_tree:end
+proc_in_tree() {
+    cat "$ROWS.pf" "$ROWS.pb" | awk -v p="${1%/}" '$3==p || index($3, p "/")==1 {print $1" "$2; exit}'
+}
+
+# proc_runs:start
+#   purpose: first live process whose exe is exactly the file
+#   input:   $1 file path
+#   output:  "pid comm" on stdout, empty when none
+#   sideEffects: none
+# proc_runs:end
+proc_runs() {
+    awk -v p="$1" '$3==p {print $1" "$2; exit}' "$ROWS.pb"
+}
+
+# ref_prepare:start
+#   purpose: collect scripts/configs of the rehearsal setups (found by dir name inside the narrow
+#            roots only, depth 3) and the crontab text
+#   input:   KO_REF_ROOTS, KO_REF_NAMES, KO_CRONTAB_FILE
+#   output:  fills $ROWS.rf (file list) and $ROWS.ct (crontab)
+#   sideEffects: reads files; never reads logs (only script/config file names, under 1 MiB)
+# ref_prepare:end
+ref_prepare() {
+    : >"$ROWS.rf"
+    set --
+    for nm in $KO_REF_NAMES; do
+        [ $# -gt 0 ] && set -- "$@" -o
+        set -- "$@" -name "*$nm*"
+    done
+    for r in $KO_REF_ROOTS; do
+        [ -d "$r" ] || continue
+        find "$r" -maxdepth 3 \( "$@" \) 2>/dev/null | while IFS= read -r m; do
+            if [ -f "$m" ]; then
+                printf '%s\n' "$m"
+            elif [ -d "$m" ]; then
+                find "$m" -type f -size -1024k \( -name '*.sh' -o -name '*.conf' -o -name '*.cfg' \
+                    -o -name '*.toml' -o -name '*.yaml' -o -name '*.yml' -o -name '*.py' -o -name '*.json' \) 2>/dev/null
+            fi
+        done >>"$ROWS.rf"
+    done
+    sort -u "$ROWS.rf" -o "$ROWS.rf"
+    if [ -n "${KO_CRONTAB_FILE:-}" ]; then
+        cat "$KO_CRONTAB_FILE" >"$ROWS.ct" 2>/dev/null || : >"$ROWS.ct"
+    else
+        rd crontab -l >"$ROWS.ct" || : >"$ROWS.ct"
+    fi
+}
+
+# ref_hit:start
+#   purpose: name the first rehearsal script/config (or the crontab) that mentions a file
+#   input:   $1 file path (its basename is searched as a whole word)
+#   output:  the referencing file on stdout, empty when none
+#   sideEffects: reads the collected files
+# ref_hit:end
+ref_hit() {
+    esc="$(basename "$1" | sed 's/[^A-Za-z0-9_-]/./g')"
+    re="(^|[^A-Za-z0-9._-])${esc}(\$|[^A-Za-z0-9._-])"
+    if [ -s "$ROWS.rf" ]; then
+        h="$(tr '\n' '\0' <"$ROWS.rf" | xargs -0 grep -lE -e "$re" 2>/dev/null | head -n 1)"
+        [ -n "$h" ] && { printf '%s\n' "$h"; return 0; }
+    fi
+    if grep -qE -e "$re" "$ROWS.ct" 2>/dev/null; then echo "crontab"; fi
 }
 
 # size_kb:start
@@ -140,29 +234,39 @@ live_exe() {
 
 # scan_backups:start
 #   purpose: classify binary backups in the backup dirs against the live sha
-#   input:   LIVE_EXE, LIVE_SHA, KO_BACKUP_DIRS
+#   input:   LIVE_EXE, LIVE_SHA, KO_BACKUP_DIRS, KO_REPORT_DIRS
 #   output:  none
 #   sideEffects: adds rows; prints the scanned dirs to stderr
 # scan_backups:end
 scan_backups() {
+    repd="${KO_REPORT_DIRS-}"
+    if [ -z "${KO_REPORT_DIRS+x}" ] && [ -n "$LIVE_EXE" ]; then repd="$(dirname "$LIVE_EXE")"; fi
     dirs="${KO_BACKUP_DIRS:-}"
     if [ -z "$dirs" ]; then
-        [ -n "$LIVE_EXE" ] && dirs="$(dirname "$LIVE_EXE")"
-        dirs="$dirs $KO_STATE_DIR"
+        dirs="$repd $KO_STATE_DIR"
     fi
     for d in $dirs; do
         echo "keep-one-check: backup dir scanned: $d" >&2
-        rd find "$d" -maxdepth 1 -type f -name "$KO_BACKUP_GLOB" | sort | while IFS= read -r f; do
-            printf '%s\n' "$f"
-        done >"$ROWS.list"
+        isrep=0
+        for x in $repd; do [ "${x%/}" = "${d%/}" ] && isrep=1; done
+        rd find "$d" -maxdepth 1 -type f -name "$KO_BACKUP_GLOB" | sort >"$ROWS.list"
         while IFS= read -r f; do
-            if [ -n "$LIVE_EXE" ] && [ "$f" = "$LIVE_EXE" ]; then
-                add_row "$f" KEEP "deployed binary itself"
-                continue
-            fi
             case "$f" in
                 *.keep) add_row "$f" SKIP "marked .keep by its owner"; continue ;;
             esac
+            if [ "$isrep" = 1 ]; then
+                if [ -n "$LIVE_EXE" ] && [ "$f" = "$LIVE_EXE" ]; then
+                    add_row "$f" REPORT "deployed binary itself (report-only dir)"
+                else
+                    s="$(rd sha256 -q "$f")"
+                    if [ -n "$LIVE_SHA" ] && [ "$s" = "$LIVE_SHA" ]; then
+                        add_row "$f" REPORT "sha matches the deployed binary (report-only dir)"
+                    else
+                        add_row "$f" REPORT "other backup (report-only dir, never deleted)"
+                    fi
+                fi
+                continue
+            fi
             if [ -z "$LIVE_SHA" ]; then
                 add_row "$f" SKIP "live sha unknown, not touched"
                 continue
@@ -170,8 +274,14 @@ scan_backups() {
             s="$(rd sha256 -q "$f")"
             if [ "$s" = "$LIVE_SHA" ]; then
                 add_row "$f" KEEP "sha matches the deployed binary"
+            elif [ "$PROC_OK" != 1 ]; then
+                add_row "$f" SKIP "process table unreadable"
+            elif [ -n "$(proc_runs "$f")" ]; then
+                add_row "$f" SKIP "live process uses it as exe ($(proc_runs "$f"))"
+            elif [ -n "$(ref_hit "$f")" ]; then
+                add_row "$f" SKIP "referenced by $(ref_hit "$f")"
             else
-                add_row "$f" DELETE "backup, sha differs from the deployed binary"
+                add_row "$f" DELETE "backup, sha differs, not running, not referenced"
             fi
         done <"$ROWS.list"
         rm -f "$ROWS.list"
@@ -204,8 +314,12 @@ scan_trees() {
             add_row "$w" SKIP "branch not merged into $KO_MAIN_BRANCH"
         elif [ "$dirty" != 0 ]; then
             add_row "$w" SKIP "uncommitted changes ($dirty)"
+        elif [ "$PROC_OK" != 1 ]; then
+            add_row "$w" SKIP "process table unreadable"
+        elif [ -n "$(proc_in_tree "$w")" ]; then
+            add_row "$w" SKIP "live process cwd/exe inside tree ($(proc_in_tree "$w"))"
         else
-            add_row "$w" DELETE "branch merged, tree clean"
+            add_row "$w" DELETE "branch merged, tree clean, no live process inside"
         fi
     done
 }
@@ -234,6 +348,8 @@ do_apply() {
 }
 
 live_exe
+proc_load
+ref_prepare
 scan_trees
 scan_backups
 for x in $EXTRA; do
