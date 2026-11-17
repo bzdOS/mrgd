@@ -2822,4 +2822,206 @@ mod tests {
         assert_eq!(got, want, "N must converge on L's room through periodic passes");
     }
 
+
+    // cluster:late_subscriber_startup_pass:start
+    //   purpose: The late-subscriber hole, first half. A room event is written on node A
+    //            while node B's discovery subscription is not yet declared (test hook
+    //            delay), so no live sample can ever reach B for it. With the safety-net
+    //            timer off (interval 0) B converges only because its startup pass asked A.
+    //            The mechanism is asserted, not just the result: a test tap on B's session
+    //            saw the live put before B's subscription was ready and none after; A's
+    //            history queryable saw a wildcard query during B's join (A runs no pass of
+    //            its own, so the query is B's); B holds the event right after join returns.
+    // cluster:late_subscriber_startup_pass:end
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn late_subscriber_event_arrives_through_the_startup_pass() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+        let _zg = crate::test_util::ZENOH_TEST_LOCK.acquire().await.unwrap();
+        let [sa, sb] = crate::test_util::open_mesh().await;
+        let prefix = crate::test_util::unique_prefix("mrgd/matrix/room/late-sub-startup");
+
+        // A: serves its queryables only (no join, so it starts no pass of its own).
+        let a = AppState::with_cluster(started_cfg(sa.clone(), &prefix, "node-a"));
+        assert!(a.cluster_serve().await.is_none());
+        let hist_queries = Arc::new(AtomicUsize::new(0));
+        let hq = hist_queries.clone();
+        let _spy = sa
+            .declare_queryable(format!("{prefix}/*/history"))
+            .callback(move |_q| {
+                hq.fetch_add(1, Ordering::SeqCst);
+            })
+            .await
+            .unwrap();
+
+        // B: interval 0 (no clock), subscription delayed by the hook; trusts A's key.
+        let b = AppState::with_cluster(
+            started_cfg(sb.clone(), &prefix, "node-b").with_discovery_delay_ms(5000),
+        );
+        b.key_store.insert("node-a", a.signer.verifying_key_bytes());
+        assert!(b.cluster_serve().await.is_none());
+        let ready = b.cluster.as_ref().unwrap().discovery_ready();
+        assert!(!ready.is_ready(), "B's subscription must not be up yet");
+
+        // Live tap on B's session: samples that reach B's side before / after its subscription.
+        let (live_before, live_after) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (lb, la, rd) = (live_before.clone(), live_after.clone(), ready.clone());
+        let _tap = sb
+            .declare_subscriber(format!("{prefix}/**"))
+            .callback(move |_s| {
+                if rd.is_ready() { la.fetch_add(1, Ordering::SeqCst) } else { lb.fetch_add(1, Ordering::SeqCst) };
+            })
+            .await
+            .unwrap();
+
+        // The event, written on A.
+        let server_a = TestServer::new(router(a.clone()));
+        let (an, av) = register_and_bearer(&server_a, "alice").await;
+        let create = server_a
+            .post("/_matrix/client/v3/createRoom")
+            .add_header(an.clone(), av.clone())
+            .json(&json!({ "room_alias_name": "latesub", "preset": "public_chat", "visibility": "public" }))
+            .await;
+        create.assert_status_ok();
+        let room_id = create.json::<Value>()["room_id"].as_str().unwrap().to_string();
+        server_a
+            .put(&format!("/_matrix/client/v3/rooms/{room_id}/send/m.room.message/txn-latesub"))
+            .add_header(an, av)
+            .json(&json!({ "msgtype": "m.text", "body": "before B listens" }))
+            .await
+            .assert_status_ok();
+        let want = a.lock_rooms().get(&room_id).map(|r| r.len()).unwrap();
+        assert!(want >= 1);
+
+        // Control: the put really went out live while B had no subscription.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while live_before.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(live_before.load(Ordering::SeqCst) >= 1, "A's live put never reached B's session");
+        assert!(!ready.is_ready(), "the event must be written before B's subscription is up");
+        assert_eq!(b.lock_rooms().get(&room_id).map_or(0, |r| r.len()), 0, "B must not have it yet");
+        assert_eq!(hist_queries.load(Ordering::SeqCst), 0, "no catch-up query before B's join");
+
+        // B joins: its startup pass is the only way left.
+        tokio::time::timeout(Duration::from_secs(40), b.cluster_join())
+            .await
+            .expect("B's join must finish");
+        let got = b.lock_rooms().get(&room_id).map_or(0, |r| r.len());
+        assert_eq!(got, want, "B's startup pass must have fetched A's events");
+        assert!(
+            hist_queries.load(Ordering::SeqCst) >= 1,
+            "A's history queryable must have been asked by B's startup pass"
+        );
+        assert_eq!(
+            live_after.load(Ordering::SeqCst),
+            0,
+            "no live sample may reach B after its subscription is up: the event came from the pass"
+        );
+    }
+
+    // cluster:late_subscriber_front:start
+    //   purpose: The late-subscriber hole, mirror half. B holds an event A lacks and B's
+    //            session reaches A only after A's re-query loop took its peer baseline;
+    //            nothing was published to A live. A's poll is set so long it never fires
+    //            and its interval is 0, so the only trigger left is B's presence token
+    //            (the front). A pulls B's event: B's history queryable saw a wildcard query
+    //            (B runs no pass: A declares no token, B's poll is off), a tap on A's
+    //            session saw no live sample, and A's session peer set is still exactly B.
+    // cluster:late_subscriber_front:end
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn late_peer_event_arrives_through_the_token_front() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+        let _zg = crate::test_util::ZENOH_TEST_LOCK.acquire().await.unwrap();
+        let prefix = crate::test_util::unique_prefix("mrgd/matrix/room/late-sub-front");
+        let (addr_a, addr_b) = (
+            crate::test_util::free_loopback_addr(),
+            crate::test_util::free_loopback_addr(),
+        );
+        let mut cc = fast_catchup();
+        cc.poll = Duration::from_secs(3600); // the poll never reports a peer in this test
+
+        // A: up first, no peer, no clock. It dials B's address, which is not listening yet.
+        let sa = crate::test_util::open_at(&addr_a, &[addr_b.clone()]).await;
+        let a = AppState::with_cluster_started(
+            ClusterConfig::new(sa.clone(), prefix.clone(), "node-a".to_string())
+                .with_catchup(cc)
+                .with_skip_presence_token(true),
+        )
+        .await;
+        assert_eq!(sa.info().peers_zid().await.count(), 0, "A starts without any peer");
+        let live = Arc::new(AtomicUsize::new(0));
+        let lv = live.clone();
+        let _tap = sa
+            .declare_subscriber(format!("{prefix}/**"))
+            .callback(move |_s| {
+                lv.fetch_add(1, Ordering::SeqCst);
+            })
+            .await
+            .unwrap();
+
+        // B: alone at first, holds an event A never got.
+        let sb = crate::test_util::open_at(&addr_b, &[]).await;
+        let b = AppState::with_cluster(
+            ClusterConfig::new(sb.clone(), prefix.clone(), "node-b".to_string()).with_catchup(cc),
+        );
+        a.key_store.insert("node-b", b.signer.verifying_key_bytes());
+        let server_b = TestServer::new(router(b.clone()));
+        let (bn, bv) = register_and_bearer(&server_b, "bob").await;
+        let create = server_b
+            .post("/_matrix/client/v3/createRoom")
+            .add_header(bn.clone(), bv.clone())
+            .json(&json!({ "room_alias_name": "latefront", "preset": "public_chat", "visibility": "public" }))
+            .await;
+        create.assert_status_ok();
+        let room_id = create.json::<Value>()["room_id"].as_str().unwrap().to_string();
+        server_b
+            .put(&format!("/_matrix/client/v3/rooms/{room_id}/send/m.room.message/txn-latefront"))
+            .add_header(bn, bv)
+            .json(&json!({ "msgtype": "m.text", "body": "written while apart" }))
+            .await
+            .assert_status_ok();
+        let want = b.lock_rooms().get(&room_id).map(|r| r.len()).unwrap();
+        assert!(want >= 1);
+        assert_eq!(
+            a.lock_rooms().get(&room_id).map_or(0, |r| r.len()),
+            0,
+            "A must not have B's event"
+        );
+
+        // B's queryable count: declared after B's own startup pass, so every query is A's.
+        assert!(b.cluster_serve().await.is_none());
+        b.cluster_join().await;
+        let hist_queries = Arc::new(AtomicUsize::new(0));
+        let hq = hist_queries.clone();
+        let _spy = sb
+            .declare_queryable(format!("{prefix}/*/history"))
+            .callback(move |_q| {
+                hq.fetch_add(1, Ordering::SeqCst);
+            })
+            .await
+            .unwrap();
+
+        // The link comes up on its own (A re-dials); B's token follows as a front for A.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut got = 0;
+        while Instant::now() < deadline {
+            got = a.lock_rooms().get(&room_id).map_or(0, |r| r.len());
+            if got >= want {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(got, want, "A must pull B's event on B's token front");
+        assert!(
+            hist_queries.load(Ordering::SeqCst) >= 1,
+            "B's history queryable must have been asked by A's front pass"
+        );
+        assert_eq!(live.load(Ordering::SeqCst), 0, "no live sample may reach A: the event came from the pass");
+        let peers: Vec<String> = sa.info().peers_zid().await.map(|z| z.to_string()).collect();
+        assert_eq!(peers, vec![sb.zid().to_string()], "the peer set must be exactly B, no growth");
+    }
 }
