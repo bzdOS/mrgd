@@ -53,11 +53,11 @@ HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 
 # ── LIFTCAP: потолок бэкапов, только фиктивные файлы во временном каталоге ───
 # Без аргументов гоняет только эти случаи; stand-lift.sh не запускается — из него
-# вырезаются функции между метками liftcap:start/end.
+# вырезаются функции между метками liftcap:start/end из stand-replace.sh.
 if [ "$#" -eq 0 ]; then
 	T=$(mktemp -d "${TMPDIR:-/tmp}/liftcap.XXXXXX") || exit 2
 	trap 'rm -rf "$T"' EXIT INT TERM
-	sed -n '/^# liftcap:start$/,/^# liftcap:end$/p' "$HERE/stand-lift.sh" > "$T/lib.sh"
+	sed -n '/^# liftcap:start$/,/^# liftcap:end$/p' "$HERE/stand-replace.sh" > "$T/lib.sh"
 	. "$T/lib.sh"
 	lc_n=0; lc_bad=0
 	lc_ok() { lc_n=$((lc_n + 1)); if [ "$2" = ok ]; then :; else lc_bad=$((lc_bad + 1)); echo "  FAIL: $1" >&2; fi; }
@@ -437,6 +437,32 @@ lift_new
 echo "(p3) rc=$psk_rc"
 ! grep -q 'STAND-PREFLIGHT' "$T/out" || { echo "  FAIL: p3 преполёт отказал" >&2; fail=1; }
 [ "$(sha256 -q "$H/bin/matrix-hs")" = "$(sha256 -q "$NB")" ] || { echo "  FAIL: p3 бинарь не заменён" >&2; fail=1; }
+if [ -f "$PIDFILE" ]; then kill "$(cat "$PIDFILE")" 2>/dev/null || :; sleep 1; rm -f "$PIDFILE"; fi
+
+# p4-p7: _FILE считается, client mode и пустой endpoint — кластер, комментарий — нет
+write_env "MATRIX_HS_ZENOH_LISTEN=tcp/127.0.0.1:7999
+MATRIX_HS_KEYS_PSK_FILE=$T/nokey"
+_before=$(_snap)
+lift_new
+echo "(p4) rc=$psk_rc"
+! grep -q 'STAND-PREFLIGHT' "$T/out" || { echo "  FAIL: p4 _FILE не засчитан" >&2; fail=1; }
+[ "$(sha256 -q "$H/bin/matrix-hs")" = "$(sha256 -q "$NB")" ] || { echo "  FAIL: p4 бинарь не заменён" >&2; fail=1; }
+if [ -f "$PIDFILE" ]; then kill "$(cat "$PIDFILE")" 2>/dev/null || :; sleep 1; rm -f "$PIDFILE"; fi
+cp "$SRC" "$H/bin/matrix-hs"; printf 'z' >> "$NB"
+for _c in 'MATRIX_HS_ZENOH_MODE= client' 'export MATRIX_HS_ZENOH_MODE="Client"' 'MATRIX_HS_ZENOH_CONNECT='; do
+	write_env "$_c"
+	_before=$(_snap)
+	lift_new
+	echo "(p5 $_c) rc=$psk_rc"
+	[ "$psk_rc" -ne 0 ] || { echo "  FAIL: p5 ожидался rc!=0 для '$_c'" >&2; fail=1; }
+	grep -q 'STAND-PREFLIGHT verdict=REFUSE' "$T/out" || { echo "  FAIL: p5 нет REFUSE для '$_c'" >&2; fail=1; }
+	[ "$_before" = "$(_snap)" ] || { echo "  FAIL: p5 бинарь/бэкапы изменились" >&2; fail=1; }
+done
+write_env "# MATRIX_HS_ZENOH_LISTEN=tcp/127.0.0.1:7999
+MATRIX_HS_ZENOH_MODE=peer"
+lift_new
+echo "(p6) rc=$psk_rc"
+! grep -q 'STAND-PREFLIGHT' "$T/out" || { echo "  FAIL: p6 преполёт отказал на комментарий/peer" >&2; fail=1; }
 if [ -f "$PIDFILE" ]; then kill "$(cat "$PIDFILE")" 2>/dev/null || :; sleep 1; rm -f "$PIDFILE"; fi
 
 [ -f "$PIDFILE" ] && { echo "  FAIL: pid-файл остался после отказов" >&2; fail=1; }
