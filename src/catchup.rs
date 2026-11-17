@@ -670,7 +670,7 @@ impl Drop for QueryableGuard {
 // CatchupConfig:start
 //   purpose: Timing knobs of the startup wait and the re-query loop.
 //   fields: peer_wait / key_wait — startup deadlines (peer_wait 0 disables the wait);
-//           interval — period of the clock-driven wildcard pass (0 = clock off);
+//           interval — period of the clock-driven safety-net pass (default 300 s, 0 = off);
 //           settle — ceiling on waiting for a new peer's key; poll — loop tick;
 //           timeout — per-receive budget of a pass.
 // CatchupConfig:end
@@ -686,7 +686,7 @@ pub struct CatchupConfig {
 
 impl CatchupConfig {
     // Reads MATRIX_HS_CATCHUP_PEER_WAIT_MS (3000), MATRIX_HS_CATCHUP_KEY_WAIT_MS (12000),
-    // MATRIX_HS_CATCHUP_INTERVAL_SECS (0 = no clock wildcard), MATRIX_HS_CATCHUP_SETTLE_MS (6000).
+    // MATRIX_HS_CATCHUP_INTERVAL_SECS (300; 0 turns the clock safety-net pass off), MATRIX_HS_CATCHUP_SETTLE_MS (6000).
     // poll is 5 s and timeout 2 s.
     pub fn from_env() -> Self {
         let peer_wait_ms = std::env::var("MATRIX_HS_CATCHUP_PEER_WAIT_MS")
@@ -700,7 +700,7 @@ impl CatchupConfig {
         let backstop_secs = std::env::var("MATRIX_HS_CATCHUP_INTERVAL_SECS")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(0);
+            .unwrap_or(300);
         let settle_ms = std::env::var("MATRIX_HS_CATCHUP_SETTLE_MS")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
@@ -1067,7 +1067,9 @@ async fn settle_for_peer_key(state: &Arc<AppState>, server_name: &str, settle_ms
 //     by both is one front and the second is an echo.
 //   The limiter spaces passes (1 s debounce, 30 s per peer, 6 per minute, one deferred
 //   pass per peer) and owns the only timer, which exists only while a pass is pending.
-//   There is no clock-driven wildcard unless MATRIX_HS_CATCHUP_INTERVAL_SECS asks for one.
+//   A clock-driven safety-net pass runs every MATRIX_HS_CATCHUP_INTERVAL_SECS (default 300 s;
+//   0 turns it off). It goes through pass_lock with its own planner and backoff and does not
+//   spend the front limiter's quota.
 //   The same poll still plans passes for rooms whose fingerprint moved; with nothing
 //   moved it asks nothing. Repeating is safe because a pass is idempotent.
 // spawn_requery_loop:end
@@ -1195,7 +1197,7 @@ pub fn spawn_requery_loop(
             let mut dirty_tracker = crate::requery_backoff::DirtyTracker::default();
             // Baseline: the startup pass has just filled the state.
             let _ = dirty_tracker.update(room_fingerprints(&state_bg));
-            // Zero keeps the clock-driven wildcard off.
+            // Default 300 s: the safety-net pass is on; zero turns the clock trigger off.
             let mut planner =
                 crate::requery_backoff::PassPlanner::new(Duration::from_secs(backstop_secs));
             loop {
@@ -1428,6 +1430,13 @@ mod front_tests {
         tx4.send_replace(true);
         assert!(h.await.unwrap().is_some());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn interval_defaults_to_300_seconds() {
+        // No other test reads or sets this variable, so clearing it is race-free.
+        std::env::remove_var("MATRIX_HS_CATCHUP_INTERVAL_SECS");
+        assert_eq!(CatchupConfig::from_env().interval, Duration::from_secs(300));
     }
 
     #[test]
