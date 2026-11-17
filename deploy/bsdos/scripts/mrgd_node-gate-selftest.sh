@@ -43,6 +43,8 @@
 #   MATRIX_HS_LISTEN: 0.0.0.0 [::] * :: 0 *:p [::]:p empty, and the hosts of
 #     mrgd_node_forbidden_listen_hosts (space or ':' list) -> refused
 #   rotation wiring: daemon -H, newsyslog line signals the supervisor pid file
+#   PSK gate: cluster (endpoint, client mode, scouting) without PSK, empty/0644/symlink/
+#     foreign-owner file refused; inline vs file order; single node passes
 set -eu
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 RC=${1:-$HERE/../rc.d/mrgd_node}
@@ -118,6 +120,103 @@ printf 'MATRIX_HS_HUBD_READONLY=1\nMATRIX_HS_HUBD_READONLY=yes\n' > "$mrgd_node_
 [ "$(mrgd_node_envval MATRIX_HS_HUBD_READONLY)" = yes ] || { echo "  FAIL: envval last-wins" >&2; fail=1; }
 
 # END_ENVVAL_CASES
+
+# START_PSK_CASES
+# PSK gate: cluster mode (endpoint, client mode, scouting) needs an inline key or a 0600
+# regular file of the service user. Keys are random test values made here; never printed.
+# check_psk:start
+#   purpose: Write an env file, run mrgd_node_psk_gate and compare rc and (optionally) a warning substring.
+#   input:
+#     $1: case name
+#     $2: expected rc
+#     $3: env file body (printf format, no key values leak: only names are printed)
+#     $4: expected warn substring (optional)
+#   output: stdout case line; sets fail=1 on mismatch
+#   sideEffects: writes $T/penv and $T/err; sets mrgd_node_config; prints FAIL to stderr
+check_psk() {
+	mrgd_node_config="$T/penv"
+	printf '%s\n' "$3" > "$mrgd_node_config"
+	set +e
+	mrgd_node_psk_gate 2> "$T/err"
+	_rc=$?
+	set -e
+	echo "(psk $1) rc=$_rc $(tail -n 1 "$T/err")"
+	[ "$_rc" -eq "$2" ] || { echo "  FAIL: expected rc=$2" >&2; fail=1; }
+	if [ -n "${4:-}" ]; then
+		grep -qF -- "$4" "$T/err" || { echo "  FAIL: no '$4' in warning" >&2; fail=1; }
+	fi
+	if grep -qF -- "$PSKV" "$T/err" 2>/dev/null; then
+		echo "  FAIL: key value leaked into output" >&2; fail=1
+	fi
+}
+# check_psk:end
+PSKV=$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')
+PSKF=$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')
+PD="$T/psk"; mkdir -p "$PD"
+mrgd_node_user=$(id -un)
+if [ "$mrgd_node_user" = root ]; then _other=nobody; else _other=root; fi
+printf '%s\n' "$PSKF" > "$PD/good";   chmod 0600 "$PD/good"
+: > "$PD/empty";                      chmod 0600 "$PD/empty"
+printf ' \n\n' > "$PD/blank";         chmod 0600 "$PD/blank"
+printf '%s\n' "$PSKF" > "$PD/loose";  chmod 0644 "$PD/loose"
+ln -s "$PD/good" "$PD/link"
+CL='MATRIX_HS_ZENOH_LISTEN=obfs/203.0.113.7:7447'
+check_psk single-nopsk      0 'MATRIX_HS_LISTEN=127.0.0.1:8008'
+check_psk empty-listen-nopsk 1 'MATRIX_HS_ZENOH_LISTEN=' MATRIX_HS_KEYS_PSK
+check_psk empty-connect-nopsk 1 'export MATRIX_HS_ZENOH_CONNECT=""' MATRIX_HS_KEYS_PSK
+check_psk commented-ep-single 0 '# MATRIX_HS_ZENOH_LISTEN=x'
+check_psk cluster-nopsk     1 "$CL" MATRIX_HS_KEYS_PSK
+check_psk connect-nopsk     1 'MATRIX_HS_ZENOH_CONNECT=obfs/203.0.113.7:7447' MATRIX_HS_KEYS_PSK
+check_psk client-nopsk      1 'MATRIX_HS_ZENOH_MODE= Client ' MATRIX_HS_KEYS_PSK
+check_psk scouting-off-nopsk 1 'MATRIX_HS_ZENOH_SCOUTING=off' MATRIX_HS_KEYS_PSK
+check_psk scouting-on-nopsk 1 'MATRIX_HS_ZENOH_SCOUTING=on' MATRIX_HS_KEYS_PSK
+check_psk peer-mode-single  0 'MATRIX_HS_ZENOH_MODE=peer'
+check_psk inline-ok         0 "$CL
+MATRIX_HS_KEYS_PSK=$PSKV"
+check_psk inline-blank      1 "$CL
+MATRIX_HS_KEYS_PSK=\"   \"" MATRIX_HS_KEYS_PSK
+check_psk file-ok           0 "$CL
+MATRIX_HS_KEYS_PSK_FILE=$PD/good"
+check_psk file-empty        1 "$CL
+MATRIX_HS_KEYS_PSK_FILE=$PD/empty" MATRIX_HS_KEYS_PSK_FILE
+check_psk file-blank        1 "$CL
+MATRIX_HS_KEYS_PSK_FILE=$PD/blank" MATRIX_HS_KEYS_PSK_FILE
+check_psk file-0644         1 "$CL
+MATRIX_HS_KEYS_PSK_FILE=$PD/loose" MATRIX_HS_KEYS_PSK_FILE
+check_psk file-symlink      1 "$CL
+MATRIX_HS_KEYS_PSK_FILE=$PD/link" MATRIX_HS_KEYS_PSK_FILE
+check_psk file-missing      1 "$CL
+MATRIX_HS_KEYS_PSK_FILE=$PD/none" MATRIX_HS_KEYS_PSK_FILE
+check_psk file-dir          1 "$CL
+MATRIX_HS_KEYS_PSK_FILE=$PD" MATRIX_HS_KEYS_PSK_FILE
+# foreign owner without root: the file is ours, the gate is told another service user
+_me=$mrgd_node_user; mrgd_node_user=$_other
+check_psk file-foreign-owner 1 "$CL
+MATRIX_HS_KEYS_PSK_FILE=$PD/good" MATRIX_HS_KEYS_PSK_FILE
+mrgd_node_user=$_me
+# inline against file: inline wins (bad file ignored), blank inline falls to the file
+check_psk inline-over-badfile 0 "$CL
+MATRIX_HS_KEYS_PSK=$PSKV
+MATRIX_HS_KEYS_PSK_FILE=$PD/empty"
+check_psk blank-inline-goodfile 0 "$CL
+MATRIX_HS_KEYS_PSK=
+MATRIX_HS_KEYS_PSK_FILE=$PD/good"
+check_psk blank-inline-badfile 1 "$CL
+MATRIX_HS_KEYS_PSK=
+MATRIX_HS_KEYS_PSK_FILE=$PD/loose" MATRIX_HS_KEYS_PSK_FILE
+# process side: the same inline-first order, run as the rc start script does (no daemon)
+_pfn='if [ -z "$(printf %s "${MATRIX_HS_KEYS_PSK-}" | tr -d "[:space:]")" ] && [ -n "${MATRIX_HS_KEYS_PSK_FILE-}" ] && [ -f "$MATRIX_HS_KEYS_PSK_FILE" ] && [ ! -L "$MATRIX_HS_KEYS_PSK_FILE" ] && [ -r "$MATRIX_HS_KEYS_PSK_FILE" ]; then MATRIX_HS_KEYS_PSK=$(cat "$MATRIX_HS_KEYS_PSK_FILE"); export MATRIX_HS_KEYS_PSK; fi'
+printf 'MATRIX_HS_KEYS_PSK_FILE=%s\n' "$PD/good" > "$T/penv2"
+_got=$(sh -c 'set -a; . "$1"; set +a; '"$_pfn"'; printf %s "${MATRIX_HS_KEYS_PSK-}"' x "$T/penv2")
+[ "$_got" = "$PSKF" ] || { echo "  FAIL: process-side file export" >&2; fail=1; }
+printf 'MATRIX_HS_KEYS_PSK=%s\nMATRIX_HS_KEYS_PSK_FILE=%s\n' "$PSKV" "$PD/good" > "$T/penv2"
+_got=$(sh -c 'set -a; . "$1"; set +a; '"$_pfn"'; printf %s "${MATRIX_HS_KEYS_PSK-}"' x "$T/penv2")
+[ "$_got" = "$PSKV" ] || { echo "  FAIL: process-side inline precedence" >&2; fail=1; }
+echo "(psk process-side) inline-first and file export checked"
+# the snippet tested above must be the one in the rc script
+grep -q 'MATRIX_HS_KEYS_PSK=$(cat "$MATRIX_HS_KEYS_PSK_FILE"); export MATRIX_HS_KEYS_PSK' "$RC" \
+	|| { echo "  FAIL: rc start has no PSK export from file" >&2; fail=1; }
+# END_PSK_CASES
 
 # zcheck:start
 #   purpose: Run mrgd_node_zenoh_gate on one case, compare rc and (optionally) a warning substring.

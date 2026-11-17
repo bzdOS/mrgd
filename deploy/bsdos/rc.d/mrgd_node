@@ -105,7 +105,13 @@
 #   6. a wildcard (0.0.0.0, ::, [::], *) in ZENOH_LISTEN, any protocol (part
 #      of the allow-list in 2);
 #   7. a cluster binary with ZENOH_SCOUTING on/1/true/yes (multicast scouting
-#      listens on every interface).
+#      listens on every interface);
+#   8. cluster mode (ZENOH_LISTEN or _CONNECT, mode client, scouting on/off)
+#      without a usable PSK: non-empty MATRIX_HS_KEYS_PSK, or
+#      MATRIX_HS_KEYS_PSK_FILE naming a regular file (not a symlink) owned by
+#      mrgd_node_user, mode 0600, non-empty. The process exports the key from
+#      the file when the inline one is empty (inline wins). Values are never
+#      printed.
 #
 # ── Log file ─────────────────────────────────────────────────────────────────
 # daemon(8) -o only APPENDS to an existing file (it never recreates or
@@ -177,6 +183,7 @@ command="${mrgd_node_bin}"
 #   sideEffects: reads the env file; never sources it (root must not execute it)
 #   usedBy:
 #     mrgd_node_precheck
+#     mrgd_node_psk_gate
 #     external:deploy/bsdos/scripts/mrgd_node-gate-selftest.sh
 mrgd_node_envval()
 {
@@ -491,6 +498,67 @@ mrgd_node_zenoh_gate()
 }
 # mrgd_node_zenoh_gate:end
 
+# mrgd_node_psk_gate:start
+#   purpose: Refuse a cluster-mode node that has no usable keys PSK; the process side (mrgd_node_start) uses the same order: inline first, then file.
+#   context: Cluster mode = what src/cluster_env.rs wants_cluster asks for, read as data from the env file: MATRIX_HS_ZENOH_LISTEN or _CONNECT present as a line (an empty value counts, as in the binary), MATRIX_HS_ZENOH_MODE=client, MATRIX_HS_ZENOH_SCOUTING on/1/true/yes or off/0/false (trimmed, case-insensitive). No known difference from wants_cluster. Values are never printed, only variable names.
+#   input:
+#     mrgd_node_config: env file (global)
+#     mrgd_node_user: service account the PSK file must belong to (global)
+#   output: rc 0 when not a cluster or a PSK source is usable, rc 1 on refusal
+#   sideEffects: warn to stderr on refusal (variable names only); stat and read of the PSK file (content discarded)
+#   usedBy:
+#     mrgd_node_precheck
+#     external:deploy/bsdos/scripts/mrgd_node-gate-selftest.sh
+mrgd_node_psk_gate()
+{
+	_pm=$(mrgd_node_envval MATRIX_HS_ZENOH_MODE | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
+	_ps=$(mrgd_node_envval MATRIX_HS_ZENOH_SCOUTING | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
+	_pc=0
+	# an endpoint that is set, even to an empty string, asks for a cluster (as in the binary)
+	grep -Eq '^[[:space:]]*(export[[:space:]]+)?MATRIX_HS_ZENOH_(LISTEN|CONNECT)=' "${mrgd_node_config}" 2>/dev/null && _pc=1
+	[ "${_pm}" != client ] || _pc=1
+	case "${_ps}" in
+	on|1|true|yes|off|0|false) _pc=1 ;;
+	esac
+	[ "${_pc}" = 1 ] || return 0
+
+	# inline first (non-empty after trim), same as the process
+	if [ -n "$(mrgd_node_envval MATRIX_HS_KEYS_PSK | tr -d '[:space:]')" ]; then
+		return 0
+	fi
+	_pf=$(mrgd_node_envval MATRIX_HS_KEYS_PSK_FILE)
+	if [ -z "${_pf}" ]; then
+		warn "cluster mode needs MATRIX_HS_KEYS_PSK or MATRIX_HS_KEYS_PSK_FILE in env — refusing to start."
+		return 1
+	fi
+	if [ -L "${_pf}" ]; then
+		warn "MATRIX_HS_KEYS_PSK_FILE is a symlink — refusing."
+		return 1
+	fi
+	if [ ! -f "${_pf}" ]; then
+		warn "MATRIX_HS_KEYS_PSK_FILE is not a regular file — refusing."
+		return 1
+	fi
+	_pst=$(stat -f '%Su %Lp' -- "${_pf}" 2>/dev/null) || {
+		warn "cannot stat MATRIX_HS_KEYS_PSK_FILE — refusing."
+		return 1
+	}
+	if [ "${_pst% *}" != "${mrgd_node_user}" ]; then
+		warn "MATRIX_HS_KEYS_PSK_FILE is not owned by the service user — refusing."
+		return 1
+	fi
+	if [ "${_pst#* }" != 600 ]; then
+		warn "MATRIX_HS_KEYS_PSK_FILE mode is not 0600 — refusing."
+		return 1
+	fi
+	if ! grep -q '[^[:space:]]' -- "${_pf}" 2>/dev/null; then
+		warn "MATRIX_HS_KEYS_PSK_FILE is empty or unreadable — refusing."
+		return 1
+	fi
+	return 0
+}
+# mrgd_node_psk_gate:end
+
 # mrgd_node_precheck:start
 #   purpose: Pre-start refusals (rc.subr start_precmd): run every gate on the env file and the binary before anything is started.
 #   context: The env is read as data through mrgd_node_envval. Refusal list: see the
@@ -499,7 +567,7 @@ mrgd_node_zenoh_gate()
 #     mrgd_node_bin: node binary (global)
 #     mrgd_node_config: env file (global)
 #   output: rc 0 when start may proceed, rc 1 on the first refusal
-#   sideEffects: warn to stderr on refusal; runs strings(1) on the binary; sets globals _listen _zl _zc _zm _zmode _cluster _zsc
+#   sideEffects: warn to stderr on refusal; runs strings(1) on the binary; sets globals _listen _zl _zc _zm _zmode _cluster _zsc (and _pm _ps _pc _pf _pst via the PSK gate)
 #   usedBy:
 #     start_precmd (rc.subr)
 mrgd_node_precheck()
@@ -561,6 +629,7 @@ mrgd_node_precheck()
 			return 1
 		fi ;;
 	esac
+	mrgd_node_psk_gate || return 1
 	return 0
 }
 # mrgd_node_precheck:end
@@ -649,6 +718,9 @@ mrgd_node_start()
 	/usr/sbin/daemon -r -R 5 \
 		-H -P "${sup_pidfile}" -p "${pidfile}" -u "${mrgd_node_user}" -o "${mrgd_node_log}" \
 		/bin/sh -c 'set -a; . "$1"; set +a
+			if [ -z "$(printf %s "${MATRIX_HS_KEYS_PSK-}" | tr -d "[:space:]")" ] && [ -n "${MATRIX_HS_KEYS_PSK_FILE-}" ] && [ -f "$MATRIX_HS_KEYS_PSK_FILE" ] && [ ! -L "$MATRIX_HS_KEYS_PSK_FILE" ] && [ -r "$MATRIX_HS_KEYS_PSK_FILE" ]; then
+				MATRIX_HS_KEYS_PSK=$(cat "$MATRIX_HS_KEYS_PSK_FILE"); export MATRIX_HS_KEYS_PSK
+			fi
 			MATRIX_HS_MEMPROBE_LOG=${MATRIX_HS_MEMPROBE_LOG-$3}
 			MALLOC_CONF="${MALLOC_CONF-retain:false,background_thread:true,dirty_decay_ms:1000}"
 			export MATRIX_HS_MEMPROBE_LOG MALLOC_CONF
@@ -657,25 +729,64 @@ mrgd_node_start()
 }
 # mrgd_node_start:end
 
+# mrgd_node_waitgone:start
+#   purpose: Wait until none of the given pids is alive, polling kill -0, up to a ceiling.
+#   input:
+#     $1: ceiling in seconds
+#     $2: space-separated pids (only the ones from the pid files)
+#   output: rc 0 when all are gone, rc 1 when some still live at the ceiling
+#   sideEffects: sleep 1 between polls
+#   usedBy:
+#     mrgd_node_stop
+mrgd_node_waitgone()
+{
+	_wn=0
+	while [ "${_wn}" -lt "$1" ]; do
+		_wl=0
+		for _wp in $2; do
+			if kill -0 "${_wp}" 2>/dev/null; then _wl=1; fi
+		done
+		[ "${_wl}" = 1 ] || return 0
+		sleep 1
+		_wn=$((_wn + 1))
+	done
+	for _wp in $2; do
+		if kill -0 "${_wp}" 2>/dev/null; then return 1; fi
+	done
+	return 0
+}
+# mrgd_node_waitgone:end
+
 # mrgd_node_stop:start
-#   purpose: Stop the node: kill the supervisor and the child, then remove both pid files.
+#   purpose: Stop the node: TERM the supervisor and the child, wait up to 10 s for both to exit, KILL what is left and wait again, then remove both pid files.
 #   context: STOP PITFALL: with daemon -r, killing only the child makes the supervisor
-#     respawn it. Both pid files are killed.
+#     respawn it. Both pid files are killed. Only pids read from the pid files are signalled.
 #   input:
 #     sup_pidfile, pidfile: pid files (globals)
-#   output: rc of the final sleep (0)
-#   sideEffects: kill of the pids in both pid files; rm of both pid files; sleep 1
+#   output: rc 0 when both are gone, rc 1 when one survived KILL
+#   sideEffects: kill of the pids in both pid files; rm of both pid files; sleeps while waiting
 #   usedBy:
 #     stop_cmd (rc.subr)
 mrgd_node_stop()
 {
+	_sp=""
 	for f in ${sup_pidfile} ${pidfile}; do
 		if [ -f $f ]; then
-			kill $(cat $f) 2>/dev/null
-			rm -f $f
+			_p=$(cat $f)
+			case "${_p}" in
+			''|*[!0-9]*|0|1) ;;
+			*) _sp="${_sp} ${_p}"; kill "${_p}" 2>/dev/null ;;
+			esac
 		fi
 	done
-	sleep 1
+	if ! mrgd_node_waitgone 10 "${_sp}"; then
+		for _p in ${_sp}; do
+			kill -KILL "${_p}" 2>/dev/null
+		done
+		mrgd_node_waitgone 5 "${_sp}" || warn "node pid still alive after KILL"
+	fi
+	rm -f ${sup_pidfile} ${pidfile}
+	mrgd_node_waitgone 0 "${_sp}"
 }
 # mrgd_node_stop:end
 
