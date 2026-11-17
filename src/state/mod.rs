@@ -327,12 +327,60 @@ pub struct ClusterConfig {
     pub session: zenoh::Session,
     pub key_prefix: String,
     pub server_name: String,
+    /// Persistence / node-key directory. None = in-memory node. Set by the caller; the
+    /// library never reads the environment for it.
+    pub data_dir: Option<PathBuf>,
+    /// Timing of the startup wait and the re-query loop (used by `cluster_join`).
+    pub catchup: crate::catchup::CatchupConfig,
+    /// Test hook: ms to wait before the discovery subscriber is declared (0 = none).
+    pub discovery_delay_ms: u64,
+    /// Test flag: `cluster_join` does not declare the presence token (an older-build peer).
+    pub skip_presence_token: bool,
+    /// True when the node has an explicitly configured connect peer (lengthens the
+    /// no-peer deadline of the startup wait).
+    pub explicit_connect: bool,
 }
 
 #[cfg(feature = "cluster")]
 impl ClusterConfig {
     pub fn new(session: zenoh::Session, key_prefix: String, server_name: String) -> Self {
-        Self { session, key_prefix, server_name }
+        Self {
+            session,
+            key_prefix,
+            server_name,
+            data_dir: None,
+            catchup: crate::catchup::CatchupConfig {
+                peer_wait: std::time::Duration::from_millis(3000),
+                key_wait: std::time::Duration::from_millis(12000),
+                interval: std::time::Duration::from_secs(300),
+                settle: std::time::Duration::from_millis(6000),
+                poll: std::time::Duration::from_secs(5),
+                timeout: std::time::Duration::from_secs(2),
+            },
+            discovery_delay_ms: 0,
+            skip_presence_token: false,
+            explicit_connect: false,
+        }
+    }
+    pub fn with_data_dir(mut self, dir: Option<PathBuf>) -> Self {
+        self.data_dir = dir;
+        self
+    }
+    pub fn with_catchup(mut self, cfg: crate::catchup::CatchupConfig) -> Self {
+        self.catchup = cfg;
+        self
+    }
+    pub fn with_discovery_delay_ms(mut self, ms: u64) -> Self {
+        self.discovery_delay_ms = ms;
+        self
+    }
+    pub fn with_skip_presence_token(mut self, skip: bool) -> Self {
+        self.skip_presence_token = skip;
+        self
+    }
+    pub fn with_explicit_connect(mut self, explicit: bool) -> Self {
+        self.explicit_connect = explicit;
+        self
     }
 }
 
@@ -359,6 +407,47 @@ pub struct ClusterState {
     sinks: Mutex<HashMap<String, Arc<ZenohCrdtSink>>>,
     /// Set once by `start_discovery`; true after the wildcard subscriber is declared.
     discovery: std::sync::OnceLock<crate::catchup::DiscoveryReady>,
+    /// The discovery task; aborted on drop.
+    discovery_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    server_name: String,
+    data_dir: Option<PathBuf>,
+    catchup: crate::catchup::CatchupConfig,
+    discovery_delay_ms: u64,
+    skip_presence_token: bool,
+    explicit_connect: bool,
+    /// Handles of the two startup phases. Holding them here (not leaking them) is what lets
+    /// dropping the state stop everything. Async mutex: a phase holds it across its awaits,
+    /// which also serialises concurrent calls of one phase.
+    phases: tokio::sync::Mutex<Phases>,
+}
+
+/// What the startup phases leave running. Dropping it stops all of it.
+#[cfg(feature = "cluster")]
+#[derive(Default)]
+struct Phases {
+    /// Phase 1 ran: its guard (None only when nothing was declared) and its first error.
+    serve: Option<(Option<crate::catchup::QueryableGuard>, Option<String>)>,
+    /// Phase 2 ran: the presence token and the re-query loop.
+    join: Option<(Option<zenoh::liveliness::LivelinessToken>, crate::catchup::RequeryLoop)>,
+}
+
+#[cfg(feature = "cluster")]
+impl Drop for ClusterState {
+    // Never blocks and never needs a runtime: abort() only flags the tasks, and the
+    // queryable guard / liveliness token undeclare synchronously. get_mut needs no lock.
+    fn drop(&mut self) {
+        if let Ok(slot) = self.discovery_task.get_mut() {
+            if let Some(h) = slot.take() {
+                h.abort();
+            }
+        }
+        let phases = self.phases.get_mut();
+        if let Some((token, requery)) = phases.join.take() {
+            requery.abort();
+            drop(token);
+        }
+        drop(phases.serve.take());
+    }
 }
 
 #[cfg(feature = "cluster")]
@@ -375,6 +464,14 @@ impl ClusterState {
             key_prefix: cfg.key_prefix,
             sinks: Mutex::new(HashMap::new()),
             discovery: std::sync::OnceLock::new(),
+            discovery_task: Mutex::new(None),
+            server_name: cfg.server_name,
+            data_dir: cfg.data_dir,
+            catchup: cfg.catchup,
+            discovery_delay_ms: cfg.discovery_delay_ms,
+            skip_presence_token: cfg.skip_presence_token,
+            explicit_connect: cfg.explicit_connect,
+            phases: tokio::sync::Mutex::new(Phases::default()),
         }
     }
 
@@ -435,11 +532,17 @@ impl ClusterState {
         if self.discovery.set(ready.clone()).is_err() {
             return self.discovery_ready();
         }
-        let self_arc = self.clone();
+        // Weak: the task must not keep the cluster layer (and through it the state) alive.
+        let weak = Arc::downgrade(self);
+        let session = self.session.clone();
+        let delay_ms = self.discovery_delay_ms;
         let prefix = self.key_prefix.clone();
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
+            if delay_ms > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+            }
             let sub_key = format!("{prefix}/**");
-            let declared = self_arc.session.declare_subscriber(&sub_key).await;
+            let declared = session.declare_subscriber(&sub_key).await;
             let Some(subscriber) = crate::catchup::DiscoveryReady::settle(&tx, declared) else {
                 return;
             };
@@ -460,7 +563,8 @@ impl ClusterState {
                     let bytes = sample.payload().to_bytes().to_vec();
                     // Lazily create the per-room sink, then hand it the sample we just
                     // took delivery of — its own subscriber was declared too late to see it.
-                    match self_arc.sink_for(&room_id).await {
+                    let Some(this) = weak.upgrade() else { return };
+                    match this.sink_for(&room_id).await {
                         Ok(sink) => sink.inject(crdt_key, bytes),
                         Err(e) => eprintln!("[matrix-hs] discovery sink_for({room_id}): {e}"),
                     }
@@ -468,6 +572,9 @@ impl ClusterState {
             }
             // Subscriber closed (session dropped) — task exits cleanly.
         });
+        if let Ok(mut slot) = self.discovery_task.lock() {
+            *slot = Some(handle);
+        }
         ready
     }
 
@@ -1746,13 +1853,15 @@ impl AppState {
     //   input:  cfg — ClusterConfig (cluster feature only)
     //   output: Arc<AppState>
     //   sideEffects: none (session already open by caller); may create/read
-    //                <data_dir>/node_ed25519.key if MATRIX_HS_DATA_DIR is set
+    //                <data_dir>/node_ed25519.key if cfg.data_dir is set. Starts the
+    //                discovery subscription task only; the catch-up phases are
+    //                cluster_serve / cluster_join (or with_cluster_started in tests).
     // AppState::with_cluster:end
     #[cfg(feature = "cluster")]
     pub fn with_cluster(cfg: ClusterConfig) -> Arc<Self> {
         let server_name = cfg.server_name.clone();
         let public_base_url = std::env::var("MATRIX_HS_PUBLIC_BASEURL").ok();
-        let data_dir = std::env::var("MATRIX_HS_DATA_DIR").ok().map(PathBuf::from);
+        let data_dir = cfg.data_dir.clone();
         let token_secret = crate::auth::TokenSecret::global().bytes().to_vec();
         let registration_shared_secret = std::env::var("MATRIX_HS_REGISTRATION_SHARED_SECRET").ok();
         let (signer, key_store) = build_signer(&server_name, data_dir.as_deref());
@@ -1801,6 +1910,95 @@ impl AppState {
             roomlog_max_events: roomlog_max_events_from_env(),
             redactions_max_entries: redactions_max_entries_from_env(),
         })
+    }
+
+    // AppState::cluster_serve:start
+    //   purpose: Phase 1 of the catch-up startup: declare the history and state queryables
+    //            (crate::catchup::serve_queryables) and keep their guard in ClusterState.
+    //            Idempotent: a second call declares nothing and returns the first result.
+    //   output: the first declare error, if any (the caller prefixes and logs it); a
+    //           queryable declared before the error stays alive. Some(..) as well when
+    //           this state is not in cluster mode.
+    // AppState::cluster_serve:end
+    #[cfg(feature = "cluster")]
+    pub async fn cluster_serve(self: &Arc<Self>) -> Option<String> {
+        let cluster = match self.cluster.as_ref() {
+            Some(c) => c.clone(),
+            None => return Some("cluster mode is not configured".to_string()),
+        };
+        let mut phases = cluster.phases.lock().await;
+        if let Some((_, err)) = phases.serve.as_ref() {
+            return err.clone();
+        }
+        let session = cluster.session();
+        let (guard, err) =
+            crate::catchup::serve_queryables(self, &session, &cluster.key_prefix).await;
+        phases.serve = Some((Some(guard), err.clone()));
+        err
+    }
+
+    // AppState::cluster_join:start
+    //   purpose: Phase 2: wait for the discovery subscription, declare the presence token
+    //            (unless the test flag says not to, or phase 1 did not come up clean), run
+    //            the startup pass, then spawn the re-query loop. Returns after the startup
+    //            pass. The handles live in ClusterState. Idempotent: a second call does
+    //            nothing (no second pass, token or loop).
+    // AppState::cluster_join:end
+    #[cfg(feature = "cluster")]
+    pub async fn cluster_join(self: &Arc<Self>) {
+        let Some(cluster) = self.cluster.as_ref().cloned() else { return };
+        let mut phases = cluster.phases.lock().await;
+        if phases.join.is_some() {
+            return;
+        }
+        let cfg = cluster.catchup;
+        let session = cluster.session();
+        let prefix = cluster.key_prefix.clone();
+        let ready = cluster.discovery_ready();
+        let queryables_up = matches!(phases.serve, Some((_, None)));
+        let token = if cluster.skip_presence_token {
+            // Subscription readiness is still awaited (bounded), only the token is skipped.
+            let _ = tokio::time::timeout(cfg.key_wait, ready.wait()).await;
+            None
+        } else {
+            crate::catchup::announce_presence(&session, &prefix, &ready, queryables_up, cfg.key_wait)
+                .await
+        };
+        let _ = crate::catchup::startup_pass(
+            self,
+            &session,
+            &prefix,
+            cluster.data_dir.as_deref(),
+            &cluster.server_name,
+            &cfg,
+            cluster.explicit_connect,
+        )
+        .await;
+        let requery = crate::catchup::spawn_requery_loop(
+            self.clone(),
+            session,
+            prefix,
+            cluster.data_dir.clone(),
+            cluster.server_name.clone(),
+            cfg,
+        );
+        phases.join = Some((token, requery));
+    }
+
+    // AppState::with_cluster_started:start
+    //   purpose: with_cluster + cluster_serve + cluster_join, for tests that want a node
+    //            that has fully started. A phase-1 error is logged and phase 2 is skipped,
+    //            as the binary does.
+    // AppState::with_cluster_started:end
+    #[cfg(feature = "cluster")]
+    pub async fn with_cluster_started(cfg: ClusterConfig) -> Arc<Self> {
+        let state = Self::with_cluster(cfg);
+        if let Some(e) = state.cluster_serve().await {
+            eprintln!("[matrix-hs] startup: {e}");
+            return state;
+        }
+        state.cluster_join().await;
+        state
     }
 
     // AppState::with_barrier_store:start

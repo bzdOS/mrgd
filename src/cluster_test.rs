@@ -978,21 +978,23 @@ mod tests {
         let [sess_a, sess_b, sess_c] = crate::test_util::open_mesh().await;
 
         // ── Three AppState instances with distinct server_names ──────────────────
-        let state_a = AppState::with_cluster(ClusterConfig::new(
-            sess_a,
-            prefix.to_string(),
-            "node-a".to_string(),
-        ));
-        let state_b = AppState::with_cluster(ClusterConfig::new(
-            sess_b,
-            prefix.to_string(),
-            "node-b".to_string(),
-        ));
-        let state_c = AppState::with_cluster(ClusterConfig::new(
-            sess_c,
-            prefix.to_string(),
-            "node-c".to_string(),
-        ));
+        // Fully started (serve + join). EDGE_PROOF_DELAY_MS delays each node's discovery
+        // subscription; cluster_join waits for it, so the test needs no sleep of its own.
+        let delay_ms = std::env::var("EDGE_PROOF_DELAY_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0);
+        let (state_a, state_b, state_c) = tokio::join!(
+            AppState::with_cluster_started(
+                started_cfg(sess_a, &prefix, "node-a").with_discovery_delay_ms(delay_ms)
+            ),
+            AppState::with_cluster_started(
+                started_cfg(sess_b, &prefix, "node-b").with_discovery_delay_ms(delay_ms)
+            ),
+            AppState::with_cluster_started(
+                started_cfg(sess_c, &prefix, "node-c").with_discovery_delay_ms(delay_ms)
+            ),
+        );
 
         // ── TOFU: each node trusts the other two ──────────────────────────────────
         let key_a = state_a.signer.verifying_key_bytes();
@@ -2523,6 +2525,301 @@ mod tests {
             joined["room_id"], room_id,
             "the answer must name the room that was asked for: {joined}"
         );
+    }
+
+    // ── Startup phases (cluster_serve / cluster_join / with_cluster_started) ─────────
+
+    /// Catch-up timings for tests: no peer wait, short deadlines, no clock safety net.
+    fn fast_catchup() -> crate::catchup::CatchupConfig {
+        crate::catchup::CatchupConfig {
+            peer_wait: std::time::Duration::ZERO,
+            key_wait: std::time::Duration::from_secs(10),
+            interval: std::time::Duration::ZERO,
+            settle: std::time::Duration::ZERO,
+            poll: std::time::Duration::from_secs(1),
+            timeout: std::time::Duration::from_secs(2),
+        }
+    }
+
+    fn started_cfg(sess: zenoh::Session, prefix: &str, name: &str) -> ClusterConfig {
+        ClusterConfig::new(sess, prefix.to_string(), name.to_string()).with_catchup(fast_catchup())
+    }
+
+    fn alive_tasks() -> usize {
+        tokio::runtime::Handle::current().metrics().num_alive_tasks()
+    }
+
+    /// Wait (bounded) until every Weak is dead and the runtime is back at `baseline` tasks.
+    async fn wait_gone(weaks: &[std::sync::Weak<AppState>], baseline: usize) -> bool {
+        for _ in 0..100 {
+            if weaks.iter().all(|w| w.upgrade().is_none()) && alive_tasks() <= baseline {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        false
+    }
+
+    // cluster:drop_leaves_no_tasks:start
+    //   purpose: Dropping the last Arc<AppState> of started nodes stops every task the
+    //            catch-up phases and discovery spawned, and frees the state. Includes a
+    //            control: a task that holds a strong Arc keeps the state alive past the
+    //            drop, so a strong Arc in a background task would make this test fail.
+    // cluster:drop_leaves_no_tasks:end
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn drop_leaves_no_tasks_and_detects_a_strong_arc() {
+        let _zg = crate::test_util::ZENOH_TEST_LOCK.acquire().await.unwrap();
+        let [sa, sb] = crate::test_util::open_mesh().await;
+        let prefix = crate::test_util::unique_prefix("mrgd/matrix/room/drop-tasks");
+        let base = alive_tasks();
+        let a = AppState::with_cluster_started(started_cfg(sa, &prefix, "node-a")).await;
+        let b = AppState::with_cluster_started(started_cfg(sb, &prefix, "node-b")).await;
+        assert!(alive_tasks() >= base + 8, "the phases must really be running tasks");
+        let (wa, wb) = (std::sync::Arc::downgrade(&a), std::sync::Arc::downgrade(&b));
+
+        // Control: a strong Arc held by a task must be visible to the detector.
+        let strong = a.clone();
+        let holder = tokio::spawn(async move {
+            let _keep = strong;
+            std::future::pending::<()>().await
+        });
+        drop(a);
+        drop(b);
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(wa.upgrade().is_some(), "control: a task holding a strong Arc keeps the state");
+        holder.abort();
+        let _ = holder.await;
+
+        assert!(
+            wait_gone(&[wa, wb], base).await,
+            "tasks or state left after drop (alive {} > baseline {base})",
+            alive_tasks()
+        );
+    }
+
+    // A panic in the test body drops the state while unwinding; nothing may be left.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn drop_during_panic_leaves_no_tasks() {
+        let _zg = crate::test_util::ZENOH_TEST_LOCK.acquire().await.unwrap();
+        let [sa] = crate::test_util::open_mesh().await;
+        let prefix = crate::test_util::unique_prefix("mrgd/matrix/room/drop-panic");
+        let base = alive_tasks();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let body = tokio::spawn(async move {
+            let a = AppState::with_cluster_started(started_cfg(sa, &prefix, "node-a")).await;
+            let _ = tx.send(std::sync::Arc::downgrade(&a));
+            panic!("test body panics with the state alive");
+        });
+        let weak = rx.await.expect("state was built");
+        let joined = body.await;
+        assert!(joined.is_err_and(|e| e.is_panic()), "the body must have panicked");
+        assert!(wait_gone(&[weak], base).await, "tasks or state left after a panic");
+    }
+
+    // Drop is neither blocking nor a panic outside any tokio runtime context.
+    #[test]
+    fn drop_outside_runtime_does_not_block_or_panic() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let _zg = rt.block_on(crate::test_util::ZENOH_TEST_LOCK.acquire()).unwrap();
+        let prefix = crate::test_util::unique_prefix("mrgd/matrix/room/drop-outside");
+        let state = rt.block_on(async {
+            let [sa] = crate::test_util::open_mesh().await;
+            AppState::with_cluster_started(started_cfg(sa, &prefix, "node-a")).await
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        let h = std::thread::spawn(move || {
+            drop(state); // plain thread: no runtime entered
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(10))
+            .expect("drop outside a runtime must not block");
+        h.join().expect("drop outside a runtime must not panic");
+        drop(rt);
+    }
+
+    // Calling a phase again does nothing: no new tasks, no second token.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn repeated_phases_do_not_start_twice() {
+        use std::time::Duration;
+        let _zg = crate::test_util::ZENOH_TEST_LOCK.acquire().await.unwrap();
+        let [sa, sb] = crate::test_util::open_mesh().await;
+        let prefix = crate::test_util::unique_prefix("mrgd/matrix/room/repeat-phase");
+        let a = AppState::with_cluster_started(started_cfg(sa, &prefix, "node-a")).await;
+        let n0 = alive_tasks();
+        assert!(a.cluster_serve().await.is_none(), "second serve returns the first result");
+        tokio::time::timeout(Duration::from_secs(2), a.cluster_join())
+            .await
+            .expect("second join returns at once (no second startup pass)");
+        assert_eq!(alive_tasks(), n0, "a repeated phase must not spawn tasks");
+
+        let seen = sb
+            .liveliness()
+            .declare_subscriber(format!("{prefix}/_peer/*"))
+            .history(true)
+            .await
+            .unwrap();
+        let mut tokens = 0;
+        while let Ok(Ok(_)) = tokio::time::timeout(Duration::from_secs(2), seen.recv_async()).await {
+            tokens += 1;
+        }
+        assert_eq!(tokens, 1, "exactly one presence token for the node");
+    }
+
+    // cluster:token_order:start
+    //   purpose: The presence token appears only after the discovery subscription is up
+    //            and the queryables answer, in the order the binary uses: serve, OTK claim
+    //            queryable, join. The subscription is delayed by the test hook.
+    // cluster:token_order:end
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn presence_token_comes_after_subscription_and_queryables() {
+        use std::time::Duration;
+        let _zg = crate::test_util::ZENOH_TEST_LOCK.acquire().await.unwrap();
+        let [sa, sb] = crate::test_util::open_mesh().await;
+        let prefix = crate::test_util::unique_prefix("mrgd/matrix/room/token-order");
+        let sub = sb
+            .liveliness()
+            .declare_subscriber(format!("{prefix}/_peer/*"))
+            .history(true)
+            .await
+            .unwrap();
+        let a = AppState::with_cluster(
+            started_cfg(sa, &prefix, "node-a").with_discovery_delay_ms(1500),
+        );
+        let t0 = std::time::Instant::now();
+        assert!(a.cluster_serve().await.is_none());
+        crate::routes::keys::serve_otk_claims(a.clone()).await.unwrap();
+        a.ensure_room_state("!tok:node-a");
+        let a2 = a.clone();
+        let join = tokio::spawn(async move { a2.cluster_join().await });
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1000), sub.recv_async()).await.is_err(),
+            "no token while the discovery subscription is still being declared"
+        );
+        let sample = tokio::time::timeout(Duration::from_secs(10), sub.recv_async())
+            .await
+            .expect("token must appear")
+            .unwrap();
+        assert!(matches!(sample.kind(), zenoh::sample::SampleKind::Put));
+        assert!(t0.elapsed() >= Duration::from_millis(1400), "token before the subscription");
+        let cluster = a.cluster.as_ref().unwrap();
+        assert!(cluster.discovery_ready().is_ready(), "token before the subscription was ready");
+        let key = format!("{prefix}/{}/state", crate::substrate::keyexpr::encode_segment("!tok:node-a"));
+        let replies = sb.get(&key).timeout(Duration::from_secs(3)).await.unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(4), replies.recv_async()).await;
+        assert!(matches!(first, Ok(Ok(_))), "the state queryable must answer when the token shows");
+        join.await.unwrap();
+    }
+
+    // cluster:limiter_late_peer:start
+    //   purpose: A late peer reported by both sources (token and poll) for 300 simulated
+    //            seconds costs one pass, and the limiter's sets are the same at the end
+    //            as right after that pass (no growth), with no timer needed.
+    // cluster:limiter_late_peer:end
+    #[test]
+    fn late_peer_does_not_grow_the_limiter_set_in_300_simulated_seconds() {
+        use crate::requery_backoff::FrontLimiter;
+        use std::time::Duration;
+        let mut l = FrontLimiter::new();
+        l.mark_seen("zid-old");
+        let mut passes = 0;
+        let mut snap: Option<String> = None;
+        for step in 0..3000u64 {
+            let now = Duration::from_millis(step * 100);
+            if step == 50 {
+                assert!(l.front("zid-late", now), "first sighting is a front");
+            } else if step > 50 && step % 50 == 0 {
+                assert!(!l.front("zid-late", now), "a repeat report is an echo");
+            }
+            if let Some(p) = l.due(now) {
+                passes += 1;
+                assert_eq!(p, vec!["zid-late".to_string()]);
+            }
+            if passes == 1 && snap.is_none() {
+                snap = Some(format!("{l:?}"));
+            }
+        }
+        assert_eq!(passes, 1);
+        assert_eq!(snap.as_deref(), Some(format!("{l:?}").as_str()), "sets grew");
+        assert!(l.next_wake(Duration::from_secs(300)).is_none(), "idle: no timer");
+    }
+
+    // cluster:mixed_pair:start
+    //   purpose: Mixed pair. Node L plays an older build: it declares no presence token.
+    //            Node N is new and subscribes late. L holds a room N never saw live; N has
+    //            no key of L at its startup pass, so it cannot take the events then. Once
+    //            the key is there N converges through its own periodic passes (poll and
+    //            safety-net interval), not through any token of L.
+    // cluster:mixed_pair:end
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn mixed_pair_tokenless_node_converges_through_poll_and_safety_net() {
+        use std::time::Duration;
+        let _zg = crate::test_util::ZENOH_TEST_LOCK.acquire().await.unwrap();
+        let [sl, sn] = crate::test_util::open_mesh().await;
+        let prefix = crate::test_util::unique_prefix("mrgd/matrix/room/mixed-pair");
+
+        let l = AppState::with_cluster_started(
+            started_cfg(sl, &prefix, "node-l").with_skip_presence_token(true),
+        )
+        .await;
+        let server_l = TestServer::new(router(l.clone()));
+        let (an, av) = register_and_bearer(&server_l, "alice").await;
+        let create = server_l
+            .post("/_matrix/client/v3/createRoom")
+            .add_header(an.clone(), av.clone())
+            .json(&json!({ "room_alias_name": "mixed", "preset": "public_chat", "visibility": "public" }))
+            .await;
+        create.assert_status_ok();
+        let room_id = create.json::<Value>()["room_id"].as_str().unwrap().to_string();
+        server_l
+            .put(&format!("/_matrix/client/v3/rooms/{room_id}/send/m.room.message/txn-mixed"))
+            .add_header(an.clone(), av.clone())
+            .json(&json!({ "msgtype": "m.text", "body": "from the older node" }))
+            .await
+            .assert_status_ok();
+        let want = l.lock_rooms().get(&room_id).map(|r| r.len()).unwrap();
+        assert!(want >= 1);
+
+        // N: new, late subscription, fast periodic passes. No key of L yet.
+        let mut cc = fast_catchup();
+        cc.interval = Duration::from_secs(1);
+        cc.poll = Duration::from_millis(200);
+        let n = AppState::with_cluster_started(
+            ClusterConfig::new(sn.clone(), prefix.clone(), "node-n".to_string())
+                .with_catchup(cc)
+                .with_discovery_delay_ms(1500),
+        )
+        .await;
+        let have = n.lock_rooms().get(&room_id).map(|r| r.len()).unwrap_or(0);
+        assert!(have < want, "N must not have L's events before it trusts L's key");
+
+        // The older node is visible only through the poll: it declared no token.
+        let seen = sn
+            .liveliness()
+            .declare_subscriber(format!("{prefix}/_peer/*"))
+            .history(true)
+            .await
+            .unwrap();
+        let mut tokens = Vec::new();
+        while let Ok(Ok(s)) = tokio::time::timeout(Duration::from_secs(2), seen.recv_async()).await {
+            tokens.push(s.key_expr().as_str().to_string());
+        }
+        assert_eq!(tokens.len(), 1, "only the new node declares a token: {tokens:?}");
+
+        n.key_store.insert("node-l", l.signer.verifying_key_bytes());
+        let mut got = 0;
+        for _ in 0..300 {
+            got = n.lock_rooms().get(&room_id).map(|r| r.len()).unwrap_or(0);
+            if got >= want {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(got, want, "N must converge on L's room through periodic passes");
     }
 
 }

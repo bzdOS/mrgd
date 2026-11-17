@@ -533,11 +533,15 @@ async fn build_state() -> Result<std::sync::Arc<AppState>, Box<dyn std::error::E
         // scope key is derived from the PSK. Single-node mode without one keeps the base sink.
         let keys_sink = mrgd::cluster_psk_required::keys_sink_for(keys_sink_base, keys_psk.as_deref());
 
-        let state = AppState::with_cluster(ClusterConfig::new(
-            session,
-            prefix.clone(),
-            server_name.clone(),
-        ));
+        // The catch-up timings and the connect flag are read here, once; the library
+        // never reads the environment for them.
+        let explicit_connect = connect.as_deref().is_some_and(|c| !c.trim().is_empty());
+        let state = AppState::with_cluster(
+            ClusterConfig::new(session, prefix.clone(), server_name.clone())
+                .with_data_dir(data_dir.clone())
+                .with_catchup(mrgd::catchup::CatchupConfig::from_env())
+                .with_explicit_connect(explicit_connect),
+        );
         let state = AppState::with_barrier_store(state, barrier_store);
         let state = match startup_gate.as_ref() {
             Some(g) => AppState::with_startup_gate(state, g.clone()),
@@ -684,16 +688,11 @@ async fn build_state() -> Result<std::sync::Arc<AppState>, Box<dyn std::error::E
             },
         };
 
-        // Catch-up queryables (history + state) over the shared session.
-        let (queryable_guard, declare_err) =
-            mrgd::catchup::serve_queryables(&state, &qsession, &prefix).await;
-        // Hold the queryables + tasks for process lifetime by leaking them.
-        Box::leak(Box::new(queryable_guard));
-        if let Some(e) = declare_err {
+        // Catch-up queryables (history + state), phase 1; the handles live in ClusterState.
+        if let Some(e) = state.cluster_serve().await {
             eprintln!("[matrix-hs] startup: {e}");
             return Ok(state);
         }
-
 
         // Media queryable: "<prefix>/media/*" → the blob, if this node holds it.
         // Media is never gossiped (blobs would swamp the channel that carries room
@@ -752,73 +751,13 @@ async fn build_state() -> Result<std::sync::Arc<AppState>, Box<dyn std::error::E
             return Ok(state);
         }
 
-        // Presence token: declared only now that the discovery subscription and every
-        // queryable are up, so a peer that reacts to it finds something to ask. On a
-        // timeout or failure no token is declared and this node works as before (peers
-        // of any build still notice it through the peers_zid fallback poll).
-        let cfg = mrgd::catchup::CatchupConfig::from_env();
-        if let Some(cluster) = state.cluster.as_ref() {
-            let ready = cluster.discovery_ready();
-            if let Some(token) =
-                mrgd::catchup::announce_presence(&qsession, &prefix, &ready, true, cfg.key_wait)
-                    .await
-            {
-                Box::leak(Box::new(token));
-            }
-        }
-
-        // Keep the queryable session open for the process lifetime.
-        Box::leak(Box::new(qsession));
-
-        // ── Startup catch-up: one wildcard GET per channel ────────────────────
-        // Ask peers for EVERY room they have, instead of asking only about rooms
-        // already known locally. That is what makes a node with no local state —
-        // fresh, or one that missed a room entirely while offline — converge on
-        // startup rather than waiting for live traffic that may never come.
-        // The room_id is read off each REPLY key, so an unknown room identifies
-        // itself. Timeout 2 s per receive; no reply → proceed.
-        // Same shared session as the queryables above, and for the same reason: a
-        // sibling opened from the env re-binds MATRIX_HS_ZENOH_LISTEN and dies with
-        // "Address already in use" on any node that listens. Asking over the cluster's
-        // own session cannot collide, and the queryables' allowed_origin(Remote) keeps
-        // this node from answering its own query.
-        let catchup_session = match state.cluster.as_ref() {
-            Some(c) => c.session(),
-            None => match open_cluster_session().await {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("[matrix-hs] startup: catch-up session: {e}; skipping catch-up");
-                    return Ok(state);
-                }
-            },
-        };
-
-        let explicit_connect = connect.as_deref().is_some_and(|c| !c.trim().is_empty());
-        let _ = mrgd::catchup::startup_pass(
-            &state,
-            &catchup_session,
-            &prefix,
-            data_dir.as_deref(),
-            &server_name,
-            &cfg,
-            explicit_connect,
-        )
-        .await;
+        // Phase 2: discovery subscription ready -> presence token (so after the media and
+        // OTK queryables above) -> startup catch-up pass -> re-query loop. Returns after
+        // the startup pass; the catch-up gate opens right after.
+        state.cluster_join().await;
         if let Some(g) = startup_gate.as_ref() {
             g.note_catchup_done();
         }
-
-        // Mid-life re-query: see mrgd::catchup::spawn_requery_loop. Runs for the
-        // process lifetime.
-        Box::leak(Box::new(mrgd::catchup::spawn_requery_loop(
-            state.clone(),
-            catchup_session.clone(),
-            prefix.clone(),
-            data_dir.clone(),
-            server_name.clone(),
-            cfg,
-        )));
-
 
         Ok(state)
     }

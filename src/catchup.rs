@@ -551,10 +551,12 @@ pub async fn serve_queryables(
             }
         };
         let handler = qable.handler().clone();
-        let state_clone = state.clone();
+        let state_weak = Arc::downgrade(state);
         let prefix_clone = prefix.clone();
         let qable_task = tokio::spawn(async move {
             while let Ok(query) = handler.recv_async().await {
+                // Strong reference only for this one query; a dead state ends the task.
+                let Some(state_clone) = state_weak.upgrade() else { return };
                 let known: Vec<String> = state_clone.lock_rooms().keys().cloned().collect();
                 let wanted = ClusterState::rooms_for_query(
                     query.key_expr().as_str(),
@@ -602,10 +604,12 @@ pub async fn serve_queryables(
             }
         };
         let handler_state = qable_state.handler().clone();
-        let state_clone = state.clone();
+        let state_weak = Arc::downgrade(state);
         let prefix_clone = prefix.clone();
         let qable_state_task = tokio::spawn(async move {
             while let Ok(query) = handler_state.recv_async().await {
+                // Strong reference only for this one query; a dead state ends the task.
+                let Some(state_clone) = state_weak.upgrade() else { return };
                 let known: Vec<String> = match state_clone.room_state.lock() {
                     Ok(rs) => rs.keys().cloned().collect(),
                     Err(e) => {
@@ -1081,6 +1085,10 @@ pub fn spawn_requery_loop(
     server_name: String,
     cfg: CatchupConfig,
 ) -> RequeryLoop {
+    // The tasks below hold only a Weak reference: a strong one would keep the state (and
+    // with it the handle that owns these tasks) alive forever. Each pass upgrades for its
+    // own duration; a dead Weak ends the task quietly.
+    let state = Arc::downgrade(&state);
     let backstop_secs = cfg.interval.as_secs();
     let settle_ms = cfg.settle.as_millis() as u64;
     let poll = cfg.poll;
@@ -1117,6 +1125,9 @@ pub fn spawn_requery_loop(
                 );
                 async move {
                     let _g = pass_lock.lock().await;
+                    let Some(state) = state.upgrade() else {
+                        return crate::requery_backoff::CatchupStats::default();
+                    };
                     settle_for_peer_key(&state, &server_name, settle_ms).await;
                     let mut stats = crate::requery_backoff::CatchupStats::default();
                     let converged = catchup_pass(
@@ -1196,12 +1207,19 @@ pub fn spawn_requery_loop(
             let mut stats = crate::requery_backoff::CatchupStats::default();
             let mut dirty_tracker = crate::requery_backoff::DirtyTracker::default();
             // Baseline: the startup pass has just filled the state.
-            let _ = dirty_tracker.update(room_fingerprints(&state_bg));
+            match state_bg.upgrade() {
+                Some(st) => {
+                    let _ = dirty_tracker.update(room_fingerprints(&st));
+                }
+                None => return,
+            }
             // Default 300 s: the safety-net pass is on; zero turns the clock trigger off.
             let mut planner =
                 crate::requery_backoff::PassPlanner::new(Duration::from_secs(backstop_secs));
             loop {
                 tokio::time::sleep(poll).await;
+                let Some(state_strong) = state_bg.upgrade() else { return };
+                let state_bg = &state_strong;
                 let now: std::collections::HashSet<String> = session_bg
                     .info()
                     .peers_zid()
