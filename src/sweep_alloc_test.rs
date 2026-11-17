@@ -490,3 +490,78 @@ fn a_skipped_pass_prints_only_its_own_zeroes() {
     assert_eq!(crate::sweep_alloc::totals(), 0);
     println!("{line}");
 }
+
+/// parse_measure:start
+///   purpose: Bytes the DeltaFromBytes site records (out, in) for `reps` parses of `blob`
+///            on the calling thread, read through the measurement API under test.
+///   input:  blob, reps
+///   output: (u64, u64)
+///   sideEffects: resets the measurement window
+/// parse_measure:end
+fn parse_measure(blob: &[u8], reps: usize) -> (u64, u64) {
+    sweep_alloc::reset();
+    for _ in 0..reps {
+        let _ = crate::substrate::matrix_events::delta_from_bytes(blob).expect("parse");
+    }
+    let snap = sweep_alloc::snapshot();
+    let out = snap.iter().find(|(k, _)| *k == Site::DeltaFromBytes).map(|(_, v)| *v).unwrap_or(0);
+    (out, sweep_alloc::input_bytes(Site::DeltaFromBytes))
+}
+
+/// sweep_alloc_measure_ignores_parallel_delta_parse:start
+///   purpose: Regression: a measurement must not include delta_from_bytes calls made by
+///            other threads (other lib tests) while it runs. A background thread parses
+///            in a loop during the measurement; the measured bytes must equal the
+///            quiet baseline.
+///   input:  none
+///   output: ()
+///   sideEffects: spawns and joins one thread
+/// sweep_alloc_measure_ignores_parallel_delta_parse:end
+#[test]
+fn sweep_alloc_measure_ignores_parallel_delta_parse() {
+    use crate::substrate::matrix_events::{delta_to_bytes, Pdu, RoomLogDelta};
+    use crate::substrate::node_auth::NodeSigner;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    let _guard = ALLOC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let signer = NodeSigner::from_seed([72u8; 32], "node-iso".to_string());
+    let pdus: Vec<Pdu> = (0..8u64)
+        .map(|i| {
+            Pdu::signed(
+                "!iso:localhost".to_string(),
+                format!("@iso:{}", signer.node_id),
+                "m.room.message".to_string(),
+                b"{\"body\":\"x\"}".to_vec(),
+                Vec::new(),
+                i,
+                1_700_000_000_000 + i,
+                &signer,
+            )
+        })
+        .collect();
+    let blob = Arc::new(delta_to_bytes(&RoomLogDelta { pdus, collected_depth: 0 }));
+
+    let baseline = parse_measure(&blob, 200);
+    assert!(baseline.0 > 0 && baseline.1 == 200 * blob.len() as u64);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let spins = Arc::new(AtomicU64::new(0));
+    let bg = {
+        let (blob, stop, spins) = (blob.clone(), stop.clone(), spins.clone());
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                let _ = crate::substrate::matrix_events::delta_from_bytes(&blob);
+                spins.fetch_add(1, Ordering::Relaxed);
+            }
+        })
+    };
+    while spins.load(Ordering::Relaxed) == 0 {
+        std::thread::yield_now();
+    }
+    let noisy = parse_measure(&blob, 200);
+    stop.store(true, Ordering::Relaxed);
+    bg.join().unwrap();
+    assert!(spins.load(Ordering::Relaxed) > 0);
+    assert_eq!(noisy, baseline, "measurement picked up another thread's delta_from_bytes");
+}
