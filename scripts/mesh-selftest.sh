@@ -54,5 +54,22 @@ OUT=$(env -u MESH_BIN sh "$HERE/mesh-up.sh" 2>/dev/null)
 OUT=$(MESH_BIN="$T/idle" MESH_N=2 MESH_ROOT="$T/r4" MESH_WAIT_S=3 sh "$HERE/mesh-up.sh" 2>/dev/null)
 [ "$(printf '%s\n' "$OUT" | grep -cE "$FMT")" -eq 1 ] && ok "verdict format (timeout: $OUT)" || bad "verdict format ($OUT)"
 
+# 5 taken port is skipped: own 127.0.0.1 listener on 28400, node a must pick another port
+if command -v nc >/dev/null 2>&1; then
+	nc -l 127.0.0.1 28400 </dev/null >/dev/null 2>&1 & LP=$!
+	sleep 1
+	if sockstat -4l | awk -v p="$LP" '$3==p' | grep -q ":28400"; then
+		OUT=$(MESH_BIN="$T/idle" MESH_N=2 MESH_ROOT="$T/r5" MESH_WAIT_S=2 MESH_KEEP=1 sh "$HERE/mesh-up.sh" 2>/dev/null)
+		HA=$(sed -n "s/.*MATRIX_HS_LISTEN='127.0.0.1:\([0-9]*\)'.*/\1/p" "$T/r5/a/node.env")
+		[ -n "$HA" ] && [ "$HA" != 28400 ] && ok "taken port 28400 skipped (a uses $HA)" || bad "taken port not skipped (a=$HA)"
+		MESH_ROOT="$T/r5" sh "$HERE/mesh-down.sh" >/dev/null 2>&1
+	else
+		bad "test listener did not bind 28400"
+	fi
+	kill "$LP" 2>/dev/null
+else
+	bad "nc missing"
+fi
+
 [ $FAILS -eq 0 ] && { echo "SELFTEST PASS"; exit 0; }
 echo "SELFTEST FAIL $FAILS"; exit 1

@@ -68,6 +68,7 @@ free_port() {
 	done
 }
 
+# PORTS_FILE: ports picked and, via free_port, checked free with sockstat at pick time
 TAKEN=""
 for _l in $LABELS; do
 	_h=$(free_port 28400 "$TAKEN"); [ -n "$_h" ] || verdict FAIL "no-free-port"; TAKEN="$TAKEN $_h"
@@ -115,13 +116,13 @@ if grep -hE "0\.0\.0\.0|\[::\]" "$ROOT"/*/node.env >/dev/null 2>&1; then verdict
 
 # log_cap:start
 #   purpose: abort the run when any node log exceeds MESH_MAX_LOG_MB
-#   output:  none; calls verdict FAIL log-cap
+#   output:  none; calls verdict FAIL log-cap (own loop variable: callers iterate on _l)
 # log_cap:end
 log_cap() {
 	_max=$((MAXMB * 1048576))
-	for _l in $LABELS; do
-		[ -f "$ROOT/$_l/log" ] || continue
-		_sz=$(stat -f %z "$ROOT/$_l/log" 2>/dev/null || stat -c %s "$ROOT/$_l/log" 2>/dev/null || echo 0)
+	for _cl in $LABELS; do
+		[ -f "$ROOT/$_cl/log" ] || continue
+		_sz=$(stat -f %z "$ROOT/$_cl/log" 2>/dev/null || stat -c %s "$ROOT/$_cl/log" 2>/dev/null || echo 0)
 		[ "$_sz" -le "$_max" ] || verdict FAIL "log-cap"
 	done
 }
