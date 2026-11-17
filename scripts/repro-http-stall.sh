@@ -87,6 +87,7 @@ mkdir -p "$REPRO_WORK" || die "cannot create REPRO_WORK"
 build_candidate() {
 	if [ -n "${REPRO_SRC_DIR:-}" ]; then
 		[ -n "${REPRO_TARGET_DIR:-}" ] || die "REPRO_TARGET_DIR is required with REPRO_SRC_DIR"
+		# bare-cargo-ok: builds into the caller-supplied REPRO_TARGET_DIR, never the shared target
 		(cd "$REPRO_SRC_DIR" && CARGO_TARGET_DIR=$REPRO_TARGET_DIR \
 			cargo build --release --offline -j 6 --features cluster --bin matrix-hs) \
 			>"$REPRO_WORK/build.log" 2>&1 || die "build failed, see build.log in REPRO_WORK"

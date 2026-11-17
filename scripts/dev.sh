@@ -3,7 +3,9 @@
 # MODULE: scripts/dev.sh
 # PURPOSE: Single entry point for the track's commands. Every command prints its
 #          detail to a log file and ends with exactly ONE summary line on stdout.
-#          Commands: build | test | sema | privgate | accept | converge.
+#          Commands: build | test | sema | privgate | psklog | accept | converge | barecargo.
+#          Every command that calls cargo takes the shared build lock itself (see
+#          DEV_LOCK_FILE) so two trees never build into the shared target at once.
 #          Usage: sh scripts/dev.sh <command>
 #          No host addresses or host paths are written here: every location comes
 #          from a variable with a neutral default (see the VARIABLES block).
@@ -17,11 +19,15 @@
 #            DEV_BASE_REF      ref the privacy diff is taken against (default main)
 #            DEV_JOBS          cargo -j value for build (default 6)
 #            DEV_PRIVGATE_ALLOW  regex of known pre-existing checker findings
+#            DEV_LOCK_FILE     the build/accept lock file (lockf -k). Default is in the
+#                              shared dev state dir. Re-entrant: DEVSH_LOCK_HELD=1 is
+#                              set inside, a nested call does not block. A caller that
+#                              already holds that lock by other means sets it too.
 #            SEMA_CHECK        shared anchor-pair checker run by the sema command
 #                              (default: the fleet tools dir, see _fleet_dir)
-# DEPENDENCIES: cargo, git, python3, awk, grep, sockstat or nc (converge only);
+# DEPENDENCIES: cargo, git, lockf, fstat, python3, awk, grep, sockstat or nc (converge only);
 #               the shared checker script named by SEMA_CHECK (sema only)
-# PUBLIC_API: cmd_build, cmd_test, cmd_sema, cmd_privgate, cmd_psklog, cmd_accept, cmd_converge
+# PUBLIC_API: cmd_build, cmd_test, cmd_sema, cmd_privgate, cmd_psklog, cmd_accept, cmd_converge, cmd_barecargo
 # END_AI_HEADER
 
 set -u
@@ -48,6 +54,34 @@ cd "$REPO" || exit 2
 # survive ephemeral tmp cleanup across turns; DEV_LOG_DIR env still overrides.
 DEV_LOG_DIR="${DEV_LOG_DIR:-$REPO/outbox/dev-logs}"
 mkdir -p "$DEV_LOG_DIR"
+
+# LOCK block: every cargo-calling command re-executes itself once under lockf -k.
+# Before blocking it names the holder (pid file written under the lock, plus fstat).
+_state_dir="${_slash}var/tmp/mrgd""-dev"
+DEV_LOCK_FILE="${DEV_LOCK_FILE:-${_state_dir}/accept.lock}"
+case "${1:-}" in
+    build|test|psklog|accept|converge) _needs_lock=1 ;;
+    *) _needs_lock=0 ;;
+esac
+if [ "$_needs_lock" = 1 ] && [ "${DEVSH_LOCK_HELD:-}" != 1 ]; then
+    mkdir -p "$(dirname "$DEV_LOCK_FILE")"
+    _holder="$DEV_LOCK_FILE.holder"
+    if [ -s "$_holder" ]; then
+        _hpid="$(awk '{print $1}' "$_holder")"
+        if kill -0 "$_hpid" 2>/dev/null; then
+            echo "dev.sh: waiting for build lock $DEV_LOCK_FILE; holder: $(cat "$_holder")" >&2
+        fi
+    fi
+    _fs="$(fstat "$DEV_LOCK_FILE" 2>/dev/null | tail -n +2)"
+    [ -n "$_fs" ] && printf 'dev.sh: lock file open by:\n%s\n' "$_fs" >&2
+    DEVSH_LOCK_HELD=1 DEVSH_LOCK_WRAPPED=1 exec lockf -k "$DEV_LOCK_FILE" sh "$REPO/scripts/dev.sh" "$@"
+fi
+if [ -n "${DEVSH_LOCK_WRAPPED:-}" ]; then
+    unset DEVSH_LOCK_WRAPPED
+    _holder="$DEV_LOCK_FILE.holder"
+    printf '%s sh scripts/dev.sh %s (%s)\n' "$$" "$*" "$REPO" >"$_holder"
+    trap 'rm -f "$_holder"' EXIT
+fi
 
 # cmd_build:start
 #   purpose: release build of the whole crate with the cluster feature
@@ -199,25 +233,65 @@ cmd_psklog() {
     [ "$verdict" = PASS ]
 }
 
-# cmd_accept:start
-#   purpose: the acceptance command: sema, privgate, tests, then the psklog gate; all four
-#            always run so one report names everything that failed
+# tree_id:start
+#   purpose: identify the tree under test: HEAD sha plus +dirty when tracked files differ
+#   input:   none (cwd is the repo)
+#   output:  "<sha>" or "<sha>+dirty" on stdout
+#   sideEffects: reads git
+# tree_id:end
+tree_id() {
+    _h="$(git rev-parse HEAD 2>/dev/null || echo unknown)"
+    if [ -n "$(git status --porcelain --untracked-files=no 2>/dev/null)" ]; then
+        echo "${_h}+dirty"
+    else
+        echo "$_h"
+    fi
+}
+
+# cmd_barecargo:start
+#   purpose: gate: no direct cargo build|test|check|run call in repo scripts outside
+#            dev.sh (see scripts/bare-cargo-check.sh for the marker rule)
 #   input:   none
-#   output:  one line "ACCEPT-CHECK OK" or "ACCEPT-CHECK FAIL (what failed)";
-#            exit 0/1. Sub-command lines are printed above it.
-#   sideEffects: whatever the three sub-commands do
+#   output:  the "BARE-CARGO verdict=..." line; exit status of the checker
+#   sideEffects: reads files
+# cmd_barecargo:end
+cmd_barecargo() {
+    sh "$REPO/scripts/bare-cargo-check.sh" "$REPO"
+}
+
+# cmd_accept:start
+#   purpose: the acceptance command (runs under the build lock): sema, privgate, bare-cargo
+#            gate, test binaries rebuilt right before they run, tests, psklog gate; all
+#            always run so one report names everything that failed. Records the tree
+#            (HEAD + dirty flag) at start and end and fails if it changed.
+#   input:   none
+#   output:  one line "ACCEPT-CHECK OK tree=<sha>[+dirty]" or
+#            "ACCEPT-CHECK FAIL (what failed) tree=..."; exit 0/1.
+#   sideEffects: whatever the sub-commands do
 # cmd_accept:end
 cmd_accept() {
     failed=""
+    tree_start="$(tree_id)"
     cmd_sema || failed="sema"
     cmd_privgate || failed="${failed:+$failed, }privgate"
+    cmd_barecargo || failed="${failed:+$failed, }bare-cargo"
+    # Rebuild the test binaries now, under the lock, immediately before running them.
+    rb="$DEV_LOG_DIR/test-rebuild.log"
+    if ! { cargo test --features cluster --no-run && cargo test --lib --no-run; } >"$rb" 2>&1; then
+        echo "tests: rebuild FAIL (see $rb)"
+        failed="${failed:+$failed, }test-rebuild"
+    fi
     cmd_test || failed="${failed:+$failed, }test"
     cmd_psklog || failed="${failed:+$failed, }psklog"
+    tree_end="$(tree_id)"
+    if [ "$tree_end" != "$tree_start" ]; then
+        failed="${failed:+$failed, }tree changed during run: $tree_start -> $tree_end"
+    fi
     if [ -n "$failed" ]; then
-        echo "ACCEPT-CHECK FAIL ($failed)"
+        echo "ACCEPT-CHECK FAIL ($failed) tree=$tree_start"
         return 1
     fi
-    echo "ACCEPT-CHECK OK"
+    echo "ACCEPT-CHECK OK tree=$tree_start"
 }
 
 # free_port_base:start
@@ -286,5 +360,6 @@ case "${1:-}" in
     psklog) cmd_psklog ;;
     accept) cmd_accept ;;
     converge) cmd_converge ;;
-    *) echo "usage: sh scripts/dev.sh build|test|sema|privgate|psklog|accept|converge" >&2; exit 2 ;;
+    barecargo) cmd_barecargo ;;
+    *) echo "usage: sh scripts/dev.sh build|test|sema|privgate|psklog|accept|converge|barecargo" >&2; exit 2 ;;
 esac
