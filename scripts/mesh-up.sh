@@ -1,0 +1,255 @@
+#!/bin/sh
+# START_AI_HEADER
+# MODULE: scripts/mesh-up.sh
+# PURPOSE: Bring up 2 or 3 clean nodes on 127.0.0.1 (fresh data dirs, own keys, own server names and
+#          ports, per-run test obfs PSK), check they link, and run a room/join/message round trip.
+#          Prints one verdict line: MESH PASS|FAIL <reason>. On PASS the nodes keep running
+#          (stop with mesh-down.sh); on FAIL everything is stopped and removed unless MESH_KEEP=1.
+# DEPENDENCIES: sh, curl, jq, sockstat, stat, nice, nohup, od, base64, sibling script mesh-down.sh
+# PUBLIC_API: script (env: MESH_BIN*, MESH_N=2|3, MESH_ROOT, MESH_HOST, MESH_MAX_LOG_MB=50,
+#             MESH_WAIT_S=150, MESH_STEP_S=90, MESH_CATCHUP_S=10, MESH_KEEP); stderr line mesh-root=<dir>
+# END_AI_HEADER
+# Nothing is built here. Node a listens; b (and c) connect to a. Scouting off, loopback only.
+# Ports come from 28400-28599 (first free). The PSK lives in 0600 env files only and is never printed.
+set -u
+umask 077
+HERE=$(cd "$(dirname "$0")" && pwd)
+N=${MESH_N:-3}
+HOST=${MESH_HOST:-127.0.0.1}
+MAXMB=${MESH_MAX_LOG_MB:-50}
+WAIT_S=${MESH_WAIT_S:-150}
+STEP_S=${MESH_STEP_S:-90}
+CATCHUP_S=${MESH_CATCHUP_S:-10}   # clean nodes learn rooms through the periodic catch-up (repo default 300 s)
+ROOT=""
+log() { echo "mesh-up: $*" >&2; }
+
+# verdict:start
+#   purpose: print the single verdict line, stop and clean up on FAIL, exit
+#   input:   $1 PASS|FAIL, $2 reason
+#   output:  "MESH <$1> <$2>" on stdout; exit 0 on PASS, 1 on FAIL
+#   sideEffects: runs mesh-down on FAIL unless MESH_KEEP=1
+# verdict:end
+verdict() {
+	if [ "$1" = FAIL ] && [ -n "$ROOT" ] && [ "${MESH_KEEP:-0}" != 1 ]; then
+		MESH_ROOT=$ROOT sh "$HERE/mesh-down.sh" >/dev/null 2>&1
+	fi
+	echo "MESH $1 $2"
+	[ "$1" = PASS ] && exit 0
+	exit 1
+}
+
+case $N in 2|3) ;; *) verdict FAIL "bad-MESH_N" ;; esac
+[ "$HOST" = 127.0.0.1 ] || verdict FAIL "forbidden-listen-host"
+case $MAXMB in ''|*[!0-9]*) verdict FAIL "bad-MESH_MAX_LOG_MB" ;; esac
+[ -n "${MESH_BIN:-}" ] && [ -x "$MESH_BIN" ] || verdict FAIL "MESH_BIN-not-set-or-not-executable"
+for _t in curl jq sockstat; do command -v "$_t" >/dev/null 2>&1 || verdict FAIL "missing-tool-$_t"; done
+
+if [ -n "${MESH_ROOT:-}" ]; then
+	ROOT=$MESH_ROOT; [ ! -e "$ROOT" ] || { ROOT=""; verdict FAIL "root-exists"; }
+	mkdir -p "$ROOT" || verdict FAIL "root-mkdir"
+else
+	ROOT=$(mktemp -d "${TMPDIR:-/tmp}/mesh.XXXXXX") || verdict FAIL "root-mkdir"
+fi
+chmod 700 "$ROOT"; : > "$ROOT/.mesh-marker"
+log "mesh-root=$ROOT"
+case $N in 2) LABELS="a b" ;; 3) LABELS="a b c" ;; esac
+
+# free_port:start
+#   purpose: first port at or above $1 (below 28600) with no listener and not already taken in this run
+#   input:   $1 start port, $2 space separated ports to avoid
+#   output:  port on stdout, empty when none
+# free_port:end
+free_port() {
+	_p=$1
+	while [ "$_p" -lt 28600 ]; do
+		case " $2 " in *" $_p "*) _p=$((_p + 1)); continue ;; esac
+		sockstat -4l | awk '{print $6}' | grep -q ":$_p\$" || { echo "$_p"; return 0; }
+		_p=$((_p + 1))
+	done
+}
+
+# PORTS_FILE: ports picked and, via free_port, checked free with sockstat at pick time
+TAKEN=""
+for _l in $LABELS; do
+	_h=$(free_port 28400 "$TAKEN"); [ -n "$_h" ] || verdict FAIL "no-free-port"; TAKEN="$TAKEN $_h"
+	_z=$(free_port 28400 "$TAKEN"); [ -n "$_z" ] || verdict FAIL "no-free-port"; TAKEN="$TAKEN $_z"
+	eval "H_$_l=$_h; Z_$_l=$_z"
+done
+
+PSK=$(head -c 32 /dev/urandom | base64 | tr -d '\n')
+KPSK=$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n')  # shared by all nodes of the run
+printf '%s\n' "$PSK" > "$ROOT/test.psk"; chmod 600 "$ROOT/test.psk"
+
+# mk_env:start
+#   purpose: write one node's env file (0600)
+#   input:   $1 label, $2 http port, $3 zenoh port, $4 connect address (host:port) or empty
+#   sideEffects: creates $ROOT/$1/data and $ROOT/$1/node.env
+# mk_env:end
+mk_env() {
+	mkdir -p "$ROOT/$1/data"; chmod 700 "$ROOT/$1" "$ROOT/$1/data"
+	_s=$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n')
+	{
+		echo "export MATRIX_HS_DATA_DIR='$ROOT/$1/data'"
+		echo "export MATRIX_HS_LISTEN='$HOST:$2'"
+		echo "export MATRIX_HS_SERVER_NAME='node-$1.test'"
+		echo "export MATRIX_HS_NODE_ID='node-$1'"
+		echo "export MATRIX_HS_ZENOH_LISTEN='obfs/$HOST:$3#obfs_psk_base64=$PSK'"
+		[ -z "$4" ] || echo "export MATRIX_HS_ZENOH_CONNECT='obfs/$4#obfs_psk_base64=$PSK'"
+		echo "export MATRIX_HS_ZENOH_SCOUTING='off'"
+		echo "export MATRIX_HS_ZENOH_PREFIX='mrgd/mesh/room'"
+		echo "export MATRIX_HS_KEYS_PREFIX='mrgd/mesh/keys'"
+		echo "export MATRIX_HS_BARRIER_KEY='mrgd/mesh/barrier'"
+		echo "export MATRIX_HS_KEYS_PSK='$KPSK'"
+		echo "export MATRIX_HS_TOKEN_SECRET='$_s'"
+		echo "export MATRIX_HS_CATCHUP_INTERVAL_SECS='$CATCHUP_S'"
+	} > "$ROOT/$1/node.env"
+	chmod 600 "$ROOT/$1/node.env"
+}
+for _l in $LABELS; do
+	eval "_h=\$H_$_l; _z=\$Z_$_l"
+	if [ "$_l" = a ]; then _c=""; else _c="$HOST:$Z_a"; fi
+	mk_env "$_l" "$_h" "$_z" "$_c"
+done
+PSK=""; KPSK=""
+# no wildcard or non-loopback listen address may appear in any env file
+if grep -hE "0\.0\.0\.0|\[::\]" "$ROOT"/*/node.env >/dev/null 2>&1; then verdict FAIL "forbidden-listen-host"; fi
+
+# log_cap:start
+#   purpose: abort the run when any node log exceeds MESH_MAX_LOG_MB
+#   output:  none; calls verdict FAIL log-cap (own loop variable: callers iterate on _l)
+# log_cap:end
+log_cap() {
+	_max=$((MAXMB * 1048576))
+	for _cl in $LABELS; do
+		[ -f "$ROOT/$_cl/log" ] || continue
+		_sz=$(stat -f %z "$ROOT/$_cl/log" 2>/dev/null || stat -c %s "$ROOT/$_cl/log" 2>/dev/null || echo 0)
+		[ "$_sz" -le "$_max" ] || verdict FAIL "log-cap"
+	done
+}
+
+for _l in $LABELS; do
+	(
+		cd "$ROOT/$_l" && . ./node.env && exec nohup nice -n 15 "$MESH_BIN" >"$ROOT/$_l/log" 2>&1 </dev/null
+	) &
+	echo $! > "$ROOT/$_l/pid"
+done
+
+# wait for every HTTP endpoint
+for _l in $LABELS; do
+	eval "_h=\$H_$_l"; _i=0
+	until curl --noproxy '*' -sf -m 3 "http://$HOST:$_h/_matrix/client/versions" >/dev/null 2>&1; do
+		log_cap
+		kill -0 "$(cat "$ROOT/$_l/pid")" 2>/dev/null || verdict FAIL "node-$_l-exited"
+		_i=$((_i + 1)); [ $_i -le "$WAIT_S" ] || verdict FAIL "node-$_l-http-timeout"
+		sleep 1
+	done
+done
+log "all nodes answer"
+
+# listeners: loopback only; own keys distinct
+for _l in $LABELS; do
+	_pid=$(cat "$ROOT/$_l/pid")
+	_bad=$(sockstat -4l | awk -v p="$_pid" '$3==p && $6 !~ /^127\.0\.0\.1:/{print $6}')
+	_bad6=$(sockstat -6l | awk -v p="$_pid" '$3==p{print $6}')
+	{ [ -z "$_bad" ] && [ -z "$_bad6" ]; } || verdict FAIL "node-$_l-listens-off-loopback"
+done
+KEYS=$(for _l in $LABELS; do cat "$ROOT/$_l"/data/*.key 2>/dev/null | od -An -tx1 | tr -d ' \n'; echo; done | grep -v '^$' | sort | uniq -d)
+[ -z "$KEYS" ] || verdict FAIL "shared-node-key"
+
+# peer count: b and c each hold a connection to a's Zenoh port
+for _l in $LABELS; do
+	[ "$_l" != a ] || continue
+	_pid=$(cat "$ROOT/$_l/pid"); _i=0
+	until sockstat -4c | awk -v p="$_pid" '$3==p' | grep -q ":$Z_a"; do
+		log_cap
+		_i=$((_i + 1)); [ $_i -le 60 ] || verdict FAIL "node-$_l-no-peer-link"; sleep 1
+	done
+done
+_pa=$(cat "$ROOT/a/pid")
+PEERS=$(sockstat -4c | awk -v p="$_pa" '$3!=p' | grep -c ":$Z_a")
+[ "$PEERS" -ge $((N - 1)) ] || verdict FAIL "peer-count-$PEERS"
+log "peers on a: $PEERS"
+
+# call:start
+#   purpose: one HTTP call to a node; sets CODE and BODY; token goes through a 0600 header file
+#   input:   $1 method, $2 base url, $3 path, $4 token or empty, $5 json body or empty
+# call:end
+HDR="$ROOT/.hdr"
+call() {
+	c_m=$1; c_u=$2; c_p=$3; c_t=${4:-}; c_d=${5:-}
+	set -- --noproxy '*' -s --max-time 45 -X "$c_m"
+	if [ -n "$c_t" ]; then printf 'Authorization: Bearer %s\n' "$c_t" > "$HDR"; set -- "$@" -H "@$HDR"; fi
+	if [ -n "$c_d" ]; then set -- "$@" -H 'Content-Type: application/json' -d "$c_d"; fi
+	c_raw=$(curl "$@" -w '\n%{http_code}' "$c_u$c_p" 2>/dev/null); c_rc=$?
+	if [ "$c_rc" -ne 0 ]; then CODE="curl:$c_rc"; BODY=""; return 1; fi
+	CODE=${c_raw##*
+}
+	BODY=${c_raw%
+*}
+	[ "$CODE" = 200 ]
+}
+# register:start
+#   purpose: register a user (two-step dummy auth), retrying on 503 up to STEP_S seconds
+#   input:   $1 base url, $2 user name; output: token on stdout, empty on failure
+# register:end
+register() {
+	_pw=$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n'); _w=0; _tk=""; _k=0
+	while [ -z "$_tk" ] && [ "$_w" -le "$STEP_S" ]; do
+		log_cap
+		_k=$((_k + 1)); _un="$2$_k"
+		call POST "$1" /_matrix/client/v3/register "" "{\"username\":\"$_un\",\"password\":\"$_pw\"}"
+		_s=$(printf '%s' "$BODY" | jq -r '.session // empty' 2>/dev/null)
+		if [ -n "$_s" ]; then
+			call POST "$1" /_matrix/client/v3/register "" \
+				"{\"username\":\"$_un\",\"password\":\"$_pw\",\"auth\":{\"type\":\"m.login.dummy\",\"session\":\"$_s\"}}"
+		fi
+		_tk=$(printf '%s' "$BODY" | jq -r '.access_token // empty' 2>/dev/null)
+		[ -n "$_tk" ] || { sleep 3; _w=$((_w + 3)); }
+	done
+	printf '%s' "$_tk"
+}
+send_msg() {
+	call PUT "$1" "/_matrix/client/v3/rooms/$3/send/m.room.message/mesh-$(date +%s)-$$-$(od -An -N3 -tx1 /dev/urandom | tr -d ' \n')" "$2" \
+		"{\"msgtype\":\"m.text\",\"body\":\"$4\"}"
+}
+sees_msg() {
+	_si=0
+	while [ "$_si" -lt "$5" ]; do
+		log_cap
+		if call GET "$1" "/_matrix/client/v3/rooms/$3/messages?dir=b&limit=100" "$2" &&
+			printf '%s' "$BODY" | jq -e --arg b "$4" '[.chunk[]? | select(.content.body == $b)] | length > 0' >/dev/null 2>&1; then
+			return 0
+		fi
+		_si=$((_si + 3)); sleep 3
+	done
+	return 1
+}
+
+TAG=$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')
+for _l in $LABELS; do
+	eval "U_$_l=http://$HOST:\$H_$_l"
+	eval "_u=\$U_$_l"
+	_t=$(register "$_u" "mesh_${_l}_$TAG"); [ -n "$_t" ] || verdict FAIL "register-$_l"
+	eval "T_$_l=\$_t"
+done
+call POST "$U_a" /_matrix/client/v3/createRoom "$T_a" "{\"name\":\"mesh-$TAG\",\"preset\":\"public_chat\"}" || verdict FAIL "create-room"
+RID=$(printf '%s' "$BODY" | jq -r '.room_id // empty'); [ -n "$RID" ] || verdict FAIL "create-room-no-id"
+for _l in $LABELS; do
+	[ "$_l" != a ] || continue
+	eval "_u=\$U_$_l; _t=\$T_$_l"; _i=0
+	until call POST "$_u" "/_matrix/client/v3/join/$RID" "$_t" '{}'; do
+		log_cap
+		_i=$((_i + 5)); [ "$_i" -lt "$STEP_S" ] || verdict FAIL "join-$_l"; sleep 5
+	done
+done
+log "joined by room id"
+for _l in $LABELS; do
+	[ "$_l" != a ] || continue
+	eval "_u=\$U_$_l; _t=\$T_$_l"
+	send_msg "$U_a" "$T_a" "$RID" "a-to-$_l-$TAG" || verdict FAIL "send-a-to-$_l"
+	sees_msg "$_u" "$_t" "$RID" "a-to-$_l-$TAG" "$STEP_S" || verdict FAIL "a-to-$_l-not-seen"
+	send_msg "$_u" "$_t" "$RID" "$_l-to-a-$TAG" || verdict FAIL "send-$_l-to-a"
+	sees_msg "$U_a" "$T_a" "$RID" "$_l-to-a-$TAG" "$STEP_S" || verdict FAIL "$_l-to-a-not-seen"
+done
+rm -f "$HDR"
+verdict PASS "nodes=$N peers=$PEERS join=ok msgs=ok"
