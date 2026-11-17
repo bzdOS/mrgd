@@ -3,7 +3,8 @@
 # MODULE: scripts/dev.sh
 # PURPOSE: Single entry point for the track's commands. Every command prints its
 #          detail to a log file and ends with exactly ONE summary line on stdout.
-#          Commands: build | test | sema | privgate | psklog | accept | converge | barecargo | keepone | check | release-size.
+#          Commands: build | test | sema | privgate | psklog | accept | converge | barecargo | keepone | postmerge | check | release-size.
+#          postmerge = the step run after every accepted merge: keep-one in --auto mode.
 #          Every command that calls cargo takes the shared build lock itself (see
 #          DEV_LOCK_FILE) so two trees never build into the shared target at once.
 #          Usage: sh scripts/dev.sh <command>
@@ -28,7 +29,7 @@
 #                              (default: the fleet tools dir, see _fleet_dir)
 # DEPENDENCIES: cargo, git, lockf, fstat, python3, awk, grep, sockstat or nc (converge only);
 #               the shared checker script named by SEMA_CHECK (sema only)
-# PUBLIC_API: cmd_build, cmd_test, cmd_sema, cmd_privgate, cmd_psklog, cmd_accept, cmd_converge, cmd_barecargo, cmd_keepone, cmd_check, cmd_release_size, cmd_targetcheck
+# PUBLIC_API: cmd_build, cmd_test, cmd_sema, cmd_privgate, cmd_psklog, cmd_accept, cmd_converge, cmd_barecargo, cmd_keepone, cmd_postmerge, cmd_check, cmd_release_size, cmd_targetcheck
 # END_AI_HEADER
 
 set -u
@@ -64,7 +65,7 @@ mkdir -p "$DEV_LOG_DIR"
 _state_dir="${_slash}var/tmp/mrgd""-dev"
 DEV_LOCK_FILE="${DEV_LOCK_FILE:-${_state_dir}/accept.lock}"
 case "${1:-}" in
-    build|test|psklog|accept|converge|check|release-size) _needs_lock=1 ;;
+    build|test|psklog|accept|converge|check|release-size|postmerge) _needs_lock=1 ;;
     *) _needs_lock=0 ;;
 esac
 if [ "$_needs_lock" = 1 ] && [ "${DEVSH_LOCK_HELD:-}" != 1 ]; then
@@ -305,6 +306,19 @@ cmd_keepone() {
     sh "$REPO/scripts/keep-one-check.sh" 2>/dev/null
 }
 
+# cmd_postmerge:start
+#   purpose: step after every accepted merge: keep-one-check.sh --auto (runs under the build lock).
+#            Removes the keep-one DELETE rows only when every condition holds (owner's allow file
+#            valid, deny=0, all rows inside the allow file, no live cargo/rustc); otherwise it
+#            deletes nothing and prints the dry-run. The allow file lives outside the repo.
+#   input:   none
+#   output:  the table, a "keep-one-auto: ..." line and the "KEEP-ONE verdict=..." line
+#   sideEffects: may delete (see above); never touches anything outside the allow file
+# cmd_postmerge:end
+cmd_postmerge() {
+    sh "$REPO/scripts/keep-one-check.sh" --auto 2>/dev/null
+}
+
 # cmd_targetcheck:start
 #   purpose: gate: every tree builds into the one shared target; a tree-local target dir, a
 #            CARGO_TARGET_DIR that points elsewhere, or CARGO_INCREMENTAL other than 0 fails
@@ -487,9 +501,10 @@ case "${1:-}" in
     converge) cmd_converge ;;
     barecargo) cmd_barecargo ;;
     keepone) cmd_keepone ;;
+    postmerge) cmd_postmerge ;;
     targetcheck) cmd_targetcheck ;;
     check) shift; cmd_check "$@" ;;
     release-size) cmd_release_size ;;
     tests-line) shift; summarize_tests "$@" ;;
-    *) echo "usage: sh scripts/dev.sh build|test|sema|privgate|psklog|accept|converge|barecargo|keepone|check|release-size|targetcheck|tests-line" >&2; exit 2 ;;
+    *) echo "usage: sh scripts/dev.sh build|test|sema|privgate|psklog|accept|converge|barecargo|keepone|postmerge|check|release-size|targetcheck|tests-line" >&2; exit 2 ;;
 esac

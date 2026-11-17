@@ -5,7 +5,10 @@
 #          denied path names get DENY and survive --apply; a binary named by a dummy config is
 #          SKIP; a dummy worktree with a live cwd (a sleep started here) is SKIP, as are a dirty
 #          and an unmerged one; report-only dir files are REPORT and survive; --apply removes only
-#          the dummy DELETE entries. Kills only its own sleep pid and removes the scratch dir by its
+#          the dummy DELETE entries. Part B (mktemp -d) tests --auto: positive case, and one
+#          negative case per condition (path outside the allow file, deny>0, live build,
+#          service home hit, tree-local target outside the list, missing/loose/symlink/".."
+#          allow file); the apply verdict is taken after the removal. Kills only its own sleep pid and removes the scratch dir by its
 #          exact path at the end. Prints one line: KEEP-ONE-SELFTEST verdict=PASS|FAIL
 # DEPENDENCIES: sh, git, sleep, sha256, mkdir, rm, sibling keep-one-check.sh
 # PUBLIC_API: script; exit 0 on PASS
@@ -14,6 +17,7 @@ set -u
 HERE="$(CDPATH= cd -- "$(dirname "$0")" && pwd)"
 W="/var/tmp/mrgd-""dev/keepone-selftest-$$"
 SP=""
+T=""
 FAILS=""
 
 # cleanup:start
@@ -25,6 +29,7 @@ FAILS=""
 cleanup() {
     [ -n "$SP" ] && kill "$SP" 2>/dev/null
     case "$W" in "/var/tmp/mrgd-"*"/keepone-selftest-"[0-9]*) rm -rf "$W" ;; esac
+    case "$T" in */ko-selftest.*) rm -rf "$T" ;; esac
 }
 trap cleanup EXIT
 
@@ -93,8 +98,74 @@ done
 for k in troot/hrc troot/hrc/debug/deps troot/debug m5-rehe""arsal-x rep/bin rep/bin-old state/bin-same state/bin-ref wt/wt1 wt/wt3 wt/wt4; do
     [ -e "$W/$k" ] || FAILS="$FAILS removed-$k"
 done
+
+# ---- Part B: --auto, on its own mktemp dir; hooks are honored only inside it ----
+T="$(mktemp -d -t ko-selftest)" || exit 1
+T="$(realpath "$T")"
+mkdir -p "$T/bk" "$T/refs" "$T/wt" "$T/main"
+: >"$T/none"
+AL="$T/allow"
+# fx: recreate the three removable dummies (old target, trunk-local target, worktree-local target)
+fx() {
+    mkdir -p "$T/troot/hrc" "$T/troot/mrgd" "$T/main/target" "$T/wt/w1/target"
+    echo x >"$T/troot/mrgd/f"; echo x >"$T/main/target/f"; echo x >"$T/wt/w1/target/f"
+}
+# al: write the allow file with the given prefixes, mode 600
+al() { rm -f "$AL"; : >"$AL"; for p in "$@"; do printf '%s\n' "$p" >>"$AL"; done; chmod 600 "$AL"; }
+LB2=0
+SVC=""
+ALF="$AL"
+ra() {
+    KO_SELFTEST=1 KO_SELFTEST_ROOT="$T" KO_TEST_ALLOW_FILE="$ALF" KO_TEST_SVC_HOME="$SVC" KO_LIVE_BUILD="$LB2" \
+    KO_TARGET_ROOT="$T/troot" KO_WT_ROOT="$T/wt" KO_WT_NAMES="" KO_MAIN_REPO="$T/main" \
+    KO_BACKUP_DIRS="$T/bk" KO_REPORT_DIRS="" KO_BACKUP_GLOB='bin*' \
+    KO_REF_ROOTS="$T/refs" KO_CRONTAB_FILE="$T/none" KO_LIVE_SHA=x KO_STATE_DIR="$T/bk" \
+    sh "$HERE/keep-one-check.sh" "$@" 2>/dev/null
+}
+# left: all three dummies still present
+left() { [ -d "$T/outside" ] || [ "$n" != outside ] || return 1; [ -d "$T/troot/mrgd" ] && [ -d "$T/main/target" ] && [ -d "$T/wt/w1/target" ]; }
+# neg: a stop case. $1 name, $2 expected text, rest args to ra; nothing may be deleted
+neg() {
+    n="$1"; want="$2"; shift 2
+    fx
+    o="$(ra "$@")"; rc=$?
+    printf '%s\n' "$o" | grep -qF "$want" || FAILS="$FAILS $n-msg"
+    [ "$rc" -ne 0 ] || [ "$n" = live ] || FAILS="$FAILS $n-rc"
+    left || FAILS="$FAILS $n-deleted"
+    printf '%s\n' "$o" | grep -q 'mode=dry' || FAILS="$FAILS $n-notdry"
+    printf '%s\n' "$o" | grep -F "$T/main/target" | grep -q ' DELETE .*tree-local target, policy: shared only' || [ "$n" = live ] || FAILS="$FAILS $n-nodryrow"
+}
+# dry-run without --auto: the tree-local rows are DELETE and nothing is removed
+fx; al "$T"
+o="$(ra)"
+printf '%s\n' "$o" | grep -F "$T/main/target" | grep -q ' DELETE .*tree-local target, policy: shared only' || FAILS="$FAILS dry-trunk-target"
+printf '%s\n' "$o" | grep -F "$T/wt/w1/target" | grep -q ' DELETE ' || FAILS="$FAILS dry-wt-target"
+left || FAILS="$FAILS dry-deleted"
+# negatives
+mkdir -p "$T/outside"; al "$T/troot" "$T/wt" "$T/main";           neg outside "стоп, вне белого списка" --auto "$T/outside"
+al "$T/troot" "$T/wt";                     neg treelocal "стоп, вне белого списка: $T/main/target" --auto
+mkdir -p "$T/troot/debug"; al "$T/troot" "$T/wt" "$T/main"; neg deny "стоп, deny=" --auto "$T/troot/debug"
+al "$T/troot" "$T/wt" "$T/main"; LB2=1;    neg live "пропуск, живая сборка" --auto; LB2=0
+al "$T/troot" "$T/wt" "$T/main"; SVC="$T/wt"; neg svc "стоп, затронут каталог сервиса" --auto; SVC=""
+ALF="$T/missing";                          neg nofile "стоп, нет белого списка" --auto
+ALF="$AL"; al "$T/troot" "$T/wt" "$T/main"; chmod 666 "$AL"; neg loose "стоп, нет белого списка" --auto
+al "$T/troot" "$T/wt" "$T/main"; ln -sf "$AL" "$T/link"; ALF="$T/link"; neg symlink "стоп, нет белого списка" --auto; ALF="$AL"
+al "$T/troot/../main" "$T/wt" "$T/troot";  neg dotdot "стоп, нет белого списка" --auto
+al;                                        neg empty "стоп, нет белого списка" --auto
+# the hook must not reach outside the test root
+ALF="/etc/passwd";                         neg hookout "стоп, нет белого списка" --auto; ALF="$AL"
+# positive: everything inside the list, nothing denied, no live build
+fx; al "$T/troot" "$T/wt" "$T/main"
+o="$(ra --auto)"; rc=$?
+[ "$rc" -eq 0 ] || FAILS="$FAILS pos-rc"
+for k in troot/mrgd main/target wt/w1/target; do [ -e "$T/$k" ] && FAILS="$FAILS pos-$k-left"; done
+[ -d "$T/troot/hrc" ] || FAILS="$FAILS pos-removed-keep"
+printf '%s\n' "$o" | grep -F "$T/main/target" | grep -q ' DELETE ' || FAILS="$FAILS pos-table"
+# verdict after the removal: fresh scan has nothing left to delete
+printf '%s\n' "$o" | tail -n 1 | grep -q 'verdict=PASS mode=apply .*would_free_gb=0.0 deny=0 .*freed_gb=' || FAILS="$FAILS pos-after-line"
 kill "$SP" 2>/dev/null; SP=""
 cleanup
+[ -e "$T" ] && FAILS="$FAILS scratch-b-left"
 [ -e "$W" ] && FAILS="$FAILS scratch-left"
-if [ -z "$FAILS" ]; then echo "KEEP-ONE-SELFTEST verdict=PASS (DENY, REPORT, referenced and live-cwd trees SKIP; --apply removed only dummy DELETE entries)"; exit 0; fi
+if [ -z "$FAILS" ]; then echo "KEEP-ONE-SELFTEST verdict=PASS (DENY, REPORT, referenced and live-cwd trees SKIP; --apply removed only dummy DELETE entries; --auto stops on every violated condition, applies only inside the allow file)"; exit 0; fi
 echo "KEEP-ONE-SELFTEST verdict=FAIL ($FAILS)"; exit 1

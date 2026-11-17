@@ -10,7 +10,21 @@
 #          Rules: a worktree is DELETE only if merged, clean and no live process has its cwd or exe
 #          inside it; a state-dir binary only if sha differs, no live process runs it and no
 #          rehearsal script/config or crontab names it; the live exe dir is REPORT only.
-#          Usage: sh scripts/keep-one-check.sh [--apply] [extra-path ...]
+#          Usage: sh scripts/keep-one-check.sh [--apply | --auto] [extra-path ...]
+#          --auto is the unattended mode (dev.sh postmerge). It deletes only when ALL hold:
+#          the owner's allow file exists and is valid (see below), deny=0, every DELETE row lies
+#          inside an allow-file prefix, none is inside (or above) the service user's home dir, and
+#          no live cargo/rustc runs. Otherwise nothing is deleted and the dry-run is printed:
+#          a stop prints "keep-one-auto: стоп, <reason>" (exit 1), a live build prints
+#          "keep-one-auto: пропуск, живая сборка" (exit 0). In apply mode the verdict is computed
+#          from a fresh scan AFTER the removal, so the cleanup never turns its own verdict red.
+#          Allow file: ${XDG_CONFIG_HOME:-$HOME/.config}/mrgd/keep-one.allow, one absolute
+#          path prefix per line (blank lines and # comments ignored). Its location is not
+#          overridable. It must be a regular file (not a symlink) owned by the current user or
+#          root, without group/other write; lines must be absolute, without "..", not "/".
+#          Comparison is by realpath with a directory boundary; a prefix itself is never removed.
+#          Tree-local ./target (trunk and worktrees) is DELETE ("tree-local target, policy:
+#          shared only"); SKIP while cargo/rustc is live or a live process uses the directory.
 #          Prints a table (path, size, action KEEP|DELETE|SKIP|DENY, reason) then ONE line:
 #          KEEP-ONE verdict=PASS|FAIL mode=dry|apply kept_gb=N would_free_gb=N deny=N skip=N
 #          FAIL if the kept size exceeds the cap. Exit 0 on PASS, 1 on FAIL.
@@ -29,6 +43,9 @@
 #            KO_REF_NAMES      names of those script/config dirs (default: four rehearsal names)
 #            KO_CRONTAB_FILE   crontab text to search instead of `crontab -l`
 #            KO_LIVE_SHA       override the live sha256 (tests only)
+#            KO_SELFTEST, KO_SELFTEST_ROOT, KO_TEST_ALLOW_FILE, KO_TEST_SVC_HOME: test hooks, honored
+#                              only when KO_SELFTEST=1 and the root is a ko-selftest.* dir made by mktemp,
+#                              and (for the allow file) only with a path inside that root
 #            KO_LIVE_BUILD     tests only: "1" = pretend a cargo/rustc is live, "0" = none (skips ps)
 # DEPENDENCIES: sh, git, du, find, awk, grep, xargs, crontab, sha256, procstat, service; sudo -n only to READ
 #               what the invoking user cannot, and to remove under --apply
@@ -57,18 +74,116 @@ KO_SERVICE="${KO_SERVICE:-mrgd_node}"
 CAP_GB="${KEEP_ONE_CAP_GB:-12}"
 
 APPLY=0
+AUTO=0
 EXTRA=""
 for a in "$@"; do
     case "$a" in
         --apply) APPLY=1 ;;
+        --auto) AUTO=1 ;;
         -*) echo "keep-one-check: unknown flag $a" >&2; exit 2 ;;
         *) EXTRA="$EXTRA
 $a" ;;
     esac
 done
 
+if [ "$AUTO" = 1 ] && [ "$APPLY" = 1 ]; then echo "keep-one-check: --auto and --apply are exclusive" >&2; exit 2; fi
+KO_SVC_USER="mrgd"
+
 ROWS="$(mktemp)" || exit 2
 trap 'rm -f "$ROWS" "$ROWS".*' EXIT
+
+# st_check:start
+#   purpose: decide whether the test hooks may be honored (selftest mode with a mktemp root only)
+#   input:   KO_SELFTEST, KO_SELFTEST_ROOT
+#   output:  sets ST_OK=1/0 and ST_ROOT (realpath of the root)
+#   sideEffects: none
+# st_check:end
+ST_OK=0
+ST_ROOT=""
+st_check() {
+    [ "${KO_SELFTEST:-}" = 1 ] && [ -n "${KO_SELFTEST_ROOT:-}" ] || return 0
+    tb="$(realpath "$(dirname "$(mktemp -u)")" 2>/dev/null)" || return 0
+    sr="$(realpath "$KO_SELFTEST_ROOT" 2>/dev/null)" || return 0
+    case "$sr/" in "$tb"/ko-selftest.*) ST_OK=1; ST_ROOT="$sr" ;; esac
+}
+st_check
+if [ "$AUTO" = 1 ] && [ "$ST_OK" != 1 ]; then
+    unset KO_LIVE_BUILD KO_LIVE_SHA
+fi
+
+# allow_load:start
+#   purpose: read and validate the owner's allow file (outside the repo)
+#   input:   XDG_CONFIG_HOME or HOME; test hook KO_TEST_ALLOW_FILE (selftest mode only)
+#   output:  fills ALLOW (one realpath prefix per line); returns 1 and sets ALLOW_ERR when unusable
+#   sideEffects: reads the file
+# allow_load:end
+ALLOW=""
+ALLOW_ERR=""
+allow_load() {
+    f="${XDG_CONFIG_HOME:-$HOME/.config}/mrgd/keep-one.allow"
+    if [ "$ST_OK" = 1 ] && [ -n "${KO_TEST_ALLOW_FILE:-}" ]; then
+        d="$(realpath "$(dirname "$KO_TEST_ALLOW_FILE")" 2>/dev/null)"
+        case "$d/" in "$ST_ROOT"/*) f="$KO_TEST_ALLOW_FILE" ;; *) ALLOW_ERR="allow file hook outside the test root"; return 1 ;; esac
+    fi
+    if [ -L "$f" ]; then ALLOW_ERR="allow file is a symlink"; return 1; fi
+    if [ ! -f "$f" ]; then ALLOW_ERR="allow file missing"; return 1; fi
+    own="$(stat -f %u "$f" 2>/dev/null)"
+    if [ "$own" != "$(id -u)" ] && [ "$own" != 0 ]; then ALLOW_ERR="allow file owner not trusted"; return 1; fi
+    pm="$(stat -f %Sp "$f" 2>/dev/null)"
+    if [ "$(printf %s "$pm" | cut -c6)" != - ] || [ "$(printf %s "$pm" | cut -c9)" != - ]; then
+        ALLOW_ERR="allow file writable by group/others"; return 1
+    fi
+    bad=""
+    while IFS= read -r l; do
+        case "$l" in
+            ""|"#"*) continue ;;
+            /) bad=1; continue ;;
+            */..|*/../*) bad=1; continue ;;
+            /*) ;;
+            *) bad=1; continue ;;
+        esac
+        r="$(realpath "$l" 2>/dev/null)" || continue
+        ALLOW="$ALLOW$r
+"
+    done <"$f"
+    if [ -n "$bad" ]; then ALLOW=""; ALLOW_ERR="allow file has an invalid line"; return 1; fi
+    if [ -z "$ALLOW" ]; then ALLOW_ERR="allow file empty"; return 1; fi
+}
+
+# in_allow:start
+#   purpose: true if the path (by realpath) lies strictly inside an allow prefix
+#   input:   $1 path; ALLOW
+#   output:  none; exit 0 when inside
+#   sideEffects: none
+# in_allow:end
+in_allow() {
+    rp="$(realpath "$1" 2>/dev/null)" || return 1
+    printf '%s' "$ALLOW" | {
+        while IFS= read -r a; do
+            [ -n "$a" ] || continue
+            [ "$rp" = "$a" ] && continue
+            case "$rp/" in "$a"/*) exit 0 ;; esac
+        done
+        exit 1
+    }
+}
+
+# svc_overlap:start
+#   purpose: true if the path is inside, or is a parent of, the service user's home dir
+#   input:   $1 path; KO_SVC_USER; test hook KO_TEST_SVC_HOME (selftest mode only)
+#   output:  none; exit 0 on overlap
+#   sideEffects: none
+# svc_overlap:end
+svc_overlap() {
+    if [ "$ST_OK" = 1 ] && [ -n "${KO_TEST_SVC_HOME:-}" ]; then h="$KO_TEST_SVC_HOME"
+    else h="$(getent passwd "$KO_SVC_USER" 2>/dev/null | cut -d: -f6)"; fi
+    [ -n "$h" ] || return 1
+    h="$(realpath "$h" 2>/dev/null || echo "$h")"
+    rp="$(realpath "$1" 2>/dev/null || echo "$1")"
+    case "$rp/" in "$h"/*) return 0 ;; esac
+    case "$h/" in "$rp"/*) return 0 ;; esac
+    return 1
+}
 
 # rd:start
 #   purpose: run a read-only command as the user; if that fails, retry once with sudo -n
@@ -303,6 +418,31 @@ build_live() {
     ps -axo pid,comm 2>/dev/null | awk -v me="$$" '$1!=me && ($2=="cargo" || $2=="rustc") {print $1" "$2; exit}'
 }
 
+# scan_local_targets:start
+#   purpose: tree-local ./target in the trunk and in every worktree: DELETE by policy, SKIP while
+#            a build is live or a live process (procstat cwd/exe, fstat) uses the directory
+#   input:   $1 live build "pid comm" or empty
+#   output:  none
+#   sideEffects: adds rows; runs fstat read-only
+# scan_local_targets:end
+scan_local_targets() {
+    for w in "$KO_MAIN_REPO" "$KO_WT_ROOT"/*; do
+        t="${w%/}/target"
+        [ -d "$t" ] || continue
+        if [ -n "$1" ]; then
+            add_row "$t" SKIP "live build process ($1) may be using the target"
+        elif [ "$PROC_OK" != 1 ]; then
+            add_row "$t" SKIP "process table unreadable"
+        elif [ -n "$(proc_in_tree "$t")" ]; then
+            add_row "$t" SKIP "live process cwd/exe inside ($(proc_in_tree "$t"))"
+        elif [ -n "$(fstat "$t" 2>/dev/null | awk 'NR>1 {print $2; exit}')" ]; then
+            add_row "$t" SKIP "live process has the directory open (fstat)"
+        else
+            add_row "$t" DELETE "tree-local target, policy: shared only"
+        fi
+    done
+}
+
 # scan_trees:start
 #   purpose: classify the build targets and the executor worktrees
 #   input:   KO_* variables
@@ -325,6 +465,7 @@ scan_trees() {
         [ -d "$t" ] || continue
         add_row "$t" DELETE "old build target"
     done
+    scan_local_targets "$bl"
     merged="$(git -C "$KO_MAIN_REPO" branch --merged "$KO_MAIN_BRANCH" --format='%(refname:short)' 2>/dev/null)"
     for n in $KO_WT_NAMES; do
         w="$KO_WT_ROOT/$n"
@@ -371,20 +512,79 @@ do_apply() {
     done <"$ROWS"
 }
 
+# scan_all:start
+#   purpose: (re)build the rows file from scratch using a fresh process table
+#   input:   KO_* variables, EXTRA
+#   output:  none
+#   sideEffects: rewrites $ROWS
+# scan_all:end
+scan_all() {
+    : >"$ROWS"
+    proc_load
+    scan_trees
+    scan_backups
+    for x in $EXTRA; do
+        if [ "${x%/}" = "${KO_KEEP_TARGET%/}" ]; then
+            add_row "$x" KEEP "the one shared build target"
+        elif [ -e "$x" ]; then
+            add_row "$x" DELETE "passed explicitly"
+        else
+            printf '%s\t0\tSKIP\t%s\n' "$x" "does not exist" >>"$ROWS"
+        fi
+    done
+}
+
+# summarize:start
+#   purpose: compute the totals and the verdict from the current rows
+#   input:   $ROWS, CAP_GB
+#   output:  sets kept_kb free_kb n_deny n_skip verdict
+#   sideEffects: none
+# summarize:end
+summarize() {
+    kept_kb="$(awk -F'\t' '$3=="KEEP"{s+=$2} END{print s+0}' "$ROWS")"
+    free_kb="$(awk -F'\t' '$3=="DELETE"{s+=$2} END{print s+0}' "$ROWS")"
+    n_deny="$(awk -F'\t' '$3=="DENY"{n++} END{print n+0}' "$ROWS")"
+    n_skip="$(awk -F'\t' '$3=="SKIP"{n++} END{print n+0}' "$ROWS")"
+    verdict="$(awk -v k="$kept_kb" -v c="$CAP_GB" 'BEGIN{print (k/1048576 > c) ? "FAIL" : "PASS"}')"
+}
+
+# final_line:start
+#   purpose: print the one KEEP-ONE line for the current totals
+#   input:   $1 mode; $2 optional freed_kb (apply mode)
+#   output:  the line
+#   sideEffects: none
+# final_line:end
+final_line() {
+    kept_gb="$(awk -v k="$kept_kb" 'BEGIN{printf("%.1f", k/1048576)}')"
+    free_gb="$(awk -v k="$free_kb" 'BEGIN{printf("%.1f", k/1048576)}')"
+    extra=""
+    if [ -n "${2:-}" ]; then extra=" freed_gb=$(awk -v k="$2" 'BEGIN{printf("%.1f", k/1048576)}')"; fi
+    echo "KEEP-ONE verdict=$verdict mode=$1 kept_gb=$kept_gb would_free_gb=$free_gb deny=$n_deny skip=$n_skip$extra"
+}
+
+# auto_gate:start
+#   purpose: decide whether the unattended apply may run; checks every condition on the rows
+#   input:   $ROWS, the allow file
+#   output:  sets GATE_MSG; returns 0 = apply, 1 = stop, 2 = skip (live build)
+#   sideEffects: none
+# auto_gate:end
+auto_gate() {
+    GATE_MSG=""
+    if ! allow_load; then GATE_MSG="стоп, нет белого списка ($ALLOW_ERR)"; return 1; fi
+    if [ "$n_deny" != 0 ]; then GATE_MSG="стоп, deny=$n_deny"; return 1; fi
+    while IFS="	" read -r p k a r; do
+        [ "$a" = DELETE ] || continue
+        if svc_overlap "$p"; then GATE_MSG="стоп, затронут каталог сервиса: $p"; return 1; fi
+        if ! in_allow "$p"; then GATE_MSG="стоп, вне белого списка: $p"; return 1; fi
+    done <"$ROWS"
+    bl="$(build_live)"
+    if [ -n "$bl" ]; then GATE_MSG="пропуск, живая сборка ($bl)"; return 2; fi
+    return 0
+}
+
 live_exe
-proc_load
 ref_prepare
-scan_trees
-scan_backups
-for x in $EXTRA; do
-    if [ "${x%/}" = "${KO_KEEP_TARGET%/}" ]; then
-        add_row "$x" KEEP "the one shared build target"
-    elif [ -e "$x" ]; then
-        add_row "$x" DELETE "passed explicitly"
-    else
-        printf '%s\t0\tSKIP\t%s\n' "$x" "does not exist" >>"$ROWS"
-    fi
-done
+scan_all
 
 printf '%-58s %9s %-6s %s\n' PATH SIZE ACTION REASON
 while IFS="	" read -r p k a r; do
@@ -392,17 +592,24 @@ while IFS="	" read -r p k a r; do
     printf '%-58s %9s %-6s %s\n' "$p" "$h" "$a" "$r"
 done <"$ROWS"
 
-kept_kb="$(awk -F'\t' '$3=="KEEP"{s+=$2} END{print s+0}' "$ROWS")"
-free_kb="$(awk -F'\t' '$3=="DELETE"{s+=$2} END{print s+0}' "$ROWS")"
-n_deny="$(awk -F'\t' '$3=="DENY"{n++} END{print n+0}' "$ROWS")"
-n_skip="$(awk -F'\t' '$3=="SKIP"{n++} END{print n+0}' "$ROWS")"
-verdict="$(awk -v k="$kept_kb" -v c="$CAP_GB" 'BEGIN{print (k/1048576 > c) ? "FAIL" : "PASS"}')"
-mode=dry
-if [ "$APPLY" = 1 ]; then
-    mode=apply
-    do_apply
+summarize
+if [ "$AUTO" = 1 ]; then
+    auto_gate
+    g=$?
+    echo "keep-one-auto: ${GATE_MSG:-условия выполнены, удаление}"
+    case "$g" in
+        0) APPLY=1 ;;
+        *) final_line dry; [ "$g" = 2 ] && [ "$verdict" = PASS ]; exit $? ;;
+    esac
 fi
-kept_gb="$(awk -v k="$kept_kb" 'BEGIN{printf("%.1f", k/1048576)}')"
-free_gb="$(awk -v k="$free_kb" 'BEGIN{printf("%.1f", k/1048576)}')"
-echo "KEEP-ONE verdict=$verdict mode=$mode kept_gb=$kept_gb would_free_gb=$free_gb deny=$n_deny skip=$n_skip"
+if [ "$APPLY" = 1 ]; then
+    freed_kb="$free_kb"
+    do_apply
+    # the verdict is taken AFTER the removal, from a fresh scan
+    scan_all
+    summarize
+    final_line apply "$freed_kb"
+else
+    final_line dry
+fi
 [ "$verdict" = PASS ]
