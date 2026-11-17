@@ -4,13 +4,15 @@
 # PURPOSE: Decide whether two nodes' replicated state has converged by comparing their data dirs
 #          order-independently (every record file reduced to a hash of its sorted lines).
 # DEPENDENCIES: sh, find, sort, sha256 or sha256sum, awk, diff, mktemp
-# PUBLIC_API: script <data-dir-A> <data-dir-B>; prints one line CONVERGE PASS|FAIL <details>; rc 0/1 (2 usage)
+# PUBLIC_API: script <data-dir-A> <data-dir-B> (env: CONVERGE_SKIP); prints one line CONVERGE PASS|FAIL <details>; rc 0/1 (2 usage)
 # END_AI_HEADER
 
 # growset-converge-check.sh <dirA> <dirB>
 # State files compared: everything under the dirs except key material (*.key), to_device.jsonl and
 # the media dir (blobs are fetched lazily). Records are JSON lines; replication order differs between
-# nodes, so lines are sorted before hashing. PASS means same file set and same per-file digests.
+# nodes, so lines are sorted before hashing. CONVERGE_SKIP is an optional space separated list of file
+# names (base names, any directory) that are left out as node-local; the PASS line then names them.
+# Nodes keep their own registered accounts (accounts.jsonl) and do not replicate them. PASS means same file set and same per-file digests.
 set -u
 if [ $# -ne 2 ] || [ ! -d "$1" ] || [ ! -d "$2" ]; then
 	echo "CONVERGE FAIL usage: need two readable data dirs"; exit 2
@@ -27,6 +29,7 @@ H=sha256; command -v sha256 >/dev/null 2>&1 || H="sha256sum"
 # digest_dir:end
 digest_dir() {
 	( cd "$1" && find . -type f ! -name '*.key' ! -name to_device.jsonl ! -path './media/*' | sort ) |
+	if [ -n "${CONVERGE_SKIP:-}" ]; then grep -vE "/($(echo "$CONVERGE_SKIP" | sed 's/[. ]/\\&/g; s/\\ /|/g'))\$"; else cat; fi |
 	while read -r f; do
 		d=$(sort "$1/$f" | $H | awk '{print $1}')
 		echo "$f $d"
@@ -38,7 +41,7 @@ NA=$(wc -l <"$T/a" | tr -d ' '); NB=$(wc -l <"$T/b" | tr -d ' ')
 DIFFN=$(diff "$T/a" "$T/b" | grep -c '^<')
 ONLYB=$(diff "$T/a" "$T/b" | grep -c '^>')
 if [ "$DIFFN" -eq 0 ] && [ "$ONLYB" -eq 0 ]; then
-	echo "CONVERGE PASS files=$NA"; exit 0
+	echo "CONVERGE PASS files=$NA${CONVERGE_SKIP:+ skipped=$(echo "$CONVERGE_SKIP" | tr ' ' ',')}"; exit 0
 fi
 echo "CONVERGE FAIL files_a=$NA files_b=$NB differing_in_a=$DIFFN differing_in_b=$ONLYB"
 exit 1

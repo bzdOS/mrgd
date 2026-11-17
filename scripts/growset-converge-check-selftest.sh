@@ -21,5 +21,15 @@ sh "$HERE/growset-converge-check.sh" "$T/a" "$T/b" >"$T/o3"; r3=$?
 [ $r2 -eq 1 ] && grep -q '^CONVERGE FAIL' "$T/o2" || ok=0
 [ $r3 -eq 1 ] || ok=0
 [ "$(cat "$T/o1" "$T/o2" "$T/o3" | wc -l | tr -d ' ')" = 3 ] || ok=0
+# a node-local file is ignored only when named in CONVERGE_SKIP
+printf '{"u":1}\n' >"$T/a/accounts.jsonl"; printf '{"u":2}\n' >"$T/b/accounts.jsonl"
+printf '{"e":3}\n' >>"$T/b/rooms/r1"; printf '{"e":3}\n' >>"$T/a/rooms/r1"; printf 'x\n' >"$T/b/rooms/r2"
+sh "$HERE/growset-converge-check.sh" "$T/a" "$T/b" >"$T/o4"; r4=$?
+CONVERGE_SKIP="accounts.jsonl" sh "$HERE/growset-converge-check.sh" "$T/a" "$T/b" >"$T/o5"; r5=$?
+printf '{"e":9}\n' >>"$T/b/rooms/r2"
+CONVERGE_SKIP="accounts.jsonl" sh "$HERE/growset-converge-check.sh" "$T/a" "$T/b" >"$T/o6"; r6=$?
+[ $r4 -eq 1 ] || ok=0
+[ $r5 -eq 0 ] && grep -q '^CONVERGE PASS files=.* skipped=accounts.jsonl$' "$T/o5" || ok=0
+[ $r6 -eq 1 ] || ok=0
 if [ $ok -eq 1 ]; then echo "SELFTEST OK"; exit 0; fi
 echo "SELFTEST FAIL"; exit 1

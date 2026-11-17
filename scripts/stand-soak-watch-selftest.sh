@@ -65,6 +65,30 @@ env $RT sh "$HERE/stand-soak-watch.sh" --recompute "$W/short" | grep -q '^SOAK v
 [ "$(cat "$W/short/fired")" = rss ] && [ -s "$W/short/recompute-verdict" ] || OK=0
 env $RT sh "$HERE/stand-soak-watch.sh" --recompute "$W/short" >/dev/null 2>&1 && OK=0
 env $RT sh "$HERE/stand-soak-watch.sh" --recompute "$W/long" | grep -q '^SOAK verdict=FAIL ' || OK=0
+# two-node mode: the peer is watched on its own; killing only the peer shows up in its own csv
+sleep 300 &
+FAKE2=$!
+echo "$FAKE2" > "$W/pid2"
+( sleep 4; kill "$FAKE2" ) &
+sleep 300 &
+FAKE=$!
+echo "$FAKE" > "$W/pid"
+SOAK_PID_FILE="$W/pid" SOAK_URL="http://127.0.0.1:1" SOAK_JOURNAL="$W/journal" SOAK_WORK="$W/work2" \
+SOAK_PEER_PID_FILE="$W/pid2" SOAK_PEER_URL="http://127.0.0.1:2" SOAK_PEER_LISTEN_EXPECT="127.0.0.1:9" \
+SOAK_DURATION_S=9 SOAK_PROBE_S=1 SOAK_SAMPLE_S=2 SOAK_TIMEOUT_S=1 SOAK_MIN_RATE_S=100000 \
+SOAK_LISTEN_EXPECT="127.0.0.1:9" SOAK_MAX_RSS_MIB_H=100000 SOAK_MAX_CPU_S_H=100000 SOAK_MAX_CONSEC=3 \
+SOAK_QUEUE=testq SOAK_FROM=selftest SOAK_SEND_CMD="$W/send.sh" SOAK_REPEAT_S=3600 \
+	sh "$HERE/stand-soak-watch.sh" > "$W/out2.txt" 2>&1
+RC2=$?
+[ "$RC2" = 1 ] || OK=0
+tail -n 1 "$W/out2.txt" | grep -q '^SOAK verdict=FAIL nodes=2 a=FAIL b=FAIL$' || OK=0
+grep -q '^SOAK peer verdict=FAIL ' "$W/out2.txt" || OK=0
+grep -q ',sample,.*,0$' "$W/work2/peer/soak.csv" || OK=0
+grep -q ',sample,.*,1$' "$W/work2/soak.csv" || OK=0
+kill "$FAKE" 2>/dev/null
+SOAK_PEER_PID_FILE="$W/pid2" SOAK_PID_FILE="$W/pid" SOAK_URL="http://127.0.0.1:1" SOAK_JOURNAL="$W/journal" SOAK_WORK="$W/work3" \
+SOAK_DURATION_S=1 SOAK_MAX_RSS_MIB_H=1 SOAK_MAX_CPU_S_H=1 SOAK_MAX_CONSEC=3 SOAK_QUEUE=q SOAK_LISTEN_EXPECT=x \
+	sh "$HERE/stand-soak-watch.sh" >/dev/null 2>&1 && OK=0
 if [ "$OK" = 1 ]; then echo "SELFTEST stand-soak-watch result=ok"; exit 0; fi
 echo "SELFTEST stand-soak-watch result=fail rc=$RC"; tail -3 "$W/out.txt" >&2; cat "$W/sent.txt" >&2 2>/dev/null
 exit 1

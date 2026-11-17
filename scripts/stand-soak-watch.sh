@@ -13,7 +13,7 @@
 # PUBLIC_API: script [--status | --recompute <dir>] (env: SOAK_PID_FILE, SOAK_URL, SOAK_JOURNAL, SOAK_WORK, SOAK_HOURS,
 #             SOAK_DURATION_S, SOAK_LISTEN_EXPECT, SOAK_MAX_RSS_MIB_H, SOAK_MAX_CPU_S_H, SOAK_MAX_CONSEC,
 #             SOAK_QUEUE, SOAK_FROM, SOAK_SEND_CMD, SOAK_REPEAT_S, SOAK_SUDO, SOAK_PROBE_S, SOAK_SAMPLE_S,
-#             SOAK_TIMEOUT_S, SOAK_MIN_RATE_S)
+#             SOAK_TIMEOUT_S, SOAK_MIN_RATE_S, SOAK_PEER_PID_FILE, SOAK_PEER_URL, SOAK_PEER_LISTEN_EXPECT, SOAK_PEER_JOURNAL)
 # END_AI_HEADER
 
 # stand-soak-watch.sh — soak observation of one process.
@@ -37,6 +37,12 @@
 #   SOAK_PROBE_S (5)  SOAK_SAMPLE_S (60)  SOAK_TIMEOUT_S (5)
 #   SOAK_MIN_RATE_S        growth rates (rss, cpu) are judged only once the sampled window is at least this
 #                          many seconds (default 1800); point-in-time checks are always immediate
+#   SOAK_PEER_PID_FILE     two-node mode: a second process is watched at the same time (own pid file,
+#   SOAK_PEER_URL          own HTTP base URL, own expected listener set, all three required together);
+#   SOAK_PEER_LISTEN_EXPECT it gets its own soak.csv under <SOAK_WORK>/peer, every other setting is shared.
+#                          SOAK_PEER_JOURNAL (optional) is the peer's journal file (default: SOAK_JOURNAL).
+#                          Output then ends with  SOAK peer verdict=..  and a last line
+#                          SOAK verdict=PASS|FAIL nodes=2 a=PASS|FAIL b=PASS|FAIL ; rc 0 only if both pass
 #   --recompute <dir>      verdict from <dir>/soak.csv alone (the fired latch is ignored, thresholds from env);
 #                          written to <dir>/recompute-verdict, which must not exist yet; rc as for a run
 # A failed probe is any curl error (timeout, refused) or a non-200 answer.
@@ -269,6 +275,33 @@ if [ "$MODE" = recompute ]; then
 	echo "$_line"
 	case "$_line" in "SOAK verdict=PASS "*) exit 0;; esac
 	exit 1
+fi
+# two_node:start
+#   purpose: two-node mode: watch the peer in a background copy of this script, the first process here
+#   input:   SOAK_PEER_* and all shared SOAK_* variables
+#   output:  verdict lines of both nodes and the combined last line; returns 0 only if both pass
+#   sideEffects: starts and waits for one background shell; files under SOAK_WORK/peer
+# two_node:end
+two_node() {
+	[ -n "${SOAK_PEER_URL:-}" ] && [ -n "${SOAK_PEER_LISTEN_EXPECT:-}" ] || die "two-node mode needs SOAK_PEER_URL and SOAK_PEER_LISTEN_EXPECT"
+	mkdir -p "$SOAK_WORK/peer" || die "cannot create SOAK_WORK/peer"
+	SOAK_PEER_PID_FILE="" SOAK_PID_FILE="$SOAK_PEER_PID_FILE" SOAK_JOURNAL="${SOAK_PEER_JOURNAL:-$SOAK_JOURNAL}" SOAK_URL="$SOAK_PEER_URL" \
+	SOAK_LISTEN_EXPECT="$SOAK_PEER_LISTEN_EXPECT" SOAK_WORK="$SOAK_WORK/peer" \
+		sh "$0" > "$SOAK_WORK/peer/out.txt" 2>&1 &
+	_pp=$!
+	run_soak; _r1=$?
+	wait "$_pp"; _r2=$?
+	echo "SOAK peer $(tail -n 1 "$SOAK_WORK/peer/out.txt" | sed 's/^SOAK //')"
+	_a=PASS; [ "$_r1" = 0 ] || _a=FAIL
+	_b=PASS; [ "$_r2" = 0 ] || _b=FAIL
+	_v=PASS; [ "$_a$_b" = PASSPASS ] || _v=FAIL
+	echo "SOAK verdict=$_v nodes=2 a=$_a b=$_b"
+	[ "$_v" = PASS ]
+}
+
+if [ -n "${SOAK_PEER_PID_FILE:-}" ]; then
+	two_node
+	exit $?
 fi
 run_soak
 exit $?
