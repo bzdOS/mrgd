@@ -29,6 +29,7 @@
 #            KO_REF_NAMES      names of those script/config dirs (default: four rehearsal names)
 #            KO_CRONTAB_FILE   crontab text to search instead of `crontab -l`
 #            KO_LIVE_SHA       override the live sha256 (tests only)
+#            KO_LIVE_BUILD     tests only: "1" = pretend a cargo/rustc is live, "0" = none (skips ps)
 # DEPENDENCIES: sh, git, du, find, awk, grep, xargs, crontab, sha256, procstat, service; sudo -n only to READ
 #               what the invoking user cannot, and to remove under --apply
 # PUBLIC_API: script
@@ -288,6 +289,20 @@ scan_backups() {
     done
 }
 
+# build_live:start
+#   purpose: first live cargo or rustc process (read-only ps), or the KO_LIVE_BUILD override
+#   input:   KO_LIVE_BUILD (tests only)
+#   output:  "pid comm" on stdout, empty when none
+#   sideEffects: runs ps read-only
+# build_live:end
+build_live() {
+    case "${KO_LIVE_BUILD:-}" in
+        1) echo "0 injected"; return 0 ;;
+        0) return 0 ;;
+    esac
+    ps -axo pid,comm 2>/dev/null | awk -v me="$$" '$1!=me && ($2=="cargo" || $2=="rustc") {print $1" "$2; exit}'
+}
+
 # scan_trees:start
 #   purpose: classify the build targets and the executor worktrees
 #   input:   KO_* variables
@@ -296,6 +311,15 @@ scan_backups() {
 # scan_trees:end
 scan_trees() {
     add_row "$KO_KEEP_TARGET" KEEP "the one shared build target"
+    bl="$(build_live)"
+    for t in "$KO_KEEP_TARGET"/*/incremental; do
+        [ -d "$t" ] || continue
+        if [ -n "$bl" ]; then
+            add_row "$t" SKIP "live build process ($bl) may be writing to the target"
+        else
+            add_row "$t" DELETE "incremental cache, disabled by policy"
+        fi
+    done
     for n in $KO_CAND_TARGETS; do
         t="$KO_TARGET_ROOT/$n"
         [ -d "$t" ] || continue

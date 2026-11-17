@@ -310,7 +310,7 @@ mod rename_test;
 mod room_keys_test;
 #[cfg(test)]
 mod rooms_test;
-#[cfg(test)]
+#[cfg(all(test, feature = "scripting"))]
 mod scripting_test;
 #[cfg(test)]
 mod sliding_sync_test;

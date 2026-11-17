@@ -43,18 +43,32 @@ $G init -q -b main "$W/main" && $G -C "$W/main" commit -q --allow-empty -m x || 
 for n in wt1 wt2 wt3 wt4; do $G -C "$W/main" worktree add -q -b "br-$n" "$W/wt/$n" || exit 1; done
 echo d >"$W/wt/wt3/dirty"
 $G -C "$W/wt/wt4" commit -q --allow-empty -m unmerged
+mkdir -p "$W/troot/hrc/debug/incremental" "$W/troot/hrc/release/incremental" "$W/troot/hrc/debug/deps"
+echo i >"$W/troot/hrc/debug/incremental/f"
+echo i >"$W/troot/hrc/release/incremental/f"
 ( cd "$W/wt/wt1" && exec sleep 600 ) &
 SP=$!
 sleep 1
 
+LB=0
 run() {
+    KO_LIVE_BUILD="$LB" \
     KO_TARGET_ROOT="$W/troot" KO_WT_ROOT="$W/wt" KO_WT_NAMES="wt1 wt2 wt3 wt4" KO_MAIN_REPO="$W/main" \
     KO_BACKUP_DIRS="$W/rep $W/state" KO_REPORT_DIRS="$W/rep" KO_BACKUP_GLOB='bin*' \
     KO_REF_ROOTS="$W/refs" KO_CRONTAB_FILE="$W/none" KO_LIVE_SHA="$SHA" KO_STATE_DIR="$W/state" \
     sh "$HERE/keep-one-check.sh" "$@" "$W/troot/debug" "$W/m5-rehe""arsal-x" 2>/dev/null
 }
 act() { printf '%s\n' "$1" | grep -F "$2" | grep -q " $3 " || FAILS="$FAILS $2-not-$3"; }
+# live-build case (injected, no real process involved): incremental must be SKIP
+LB=1
+l="$(run)"
+act "$l" hrc/debug/incremental SKIP
+act "$l" hrc/release/incremental SKIP
+# no live build: incremental is DELETE
+LB=0
 d="$(run)"
+act "$d" hrc/debug/incremental DELETE
+act "$d" hrc/release/incremental DELETE
 act "$d" troot/debug DENY
 act "$d" arsal-x DENY
 act "$d" state/bin-ref SKIP
@@ -67,11 +81,16 @@ act "$d" state/bin-other DELETE
 act "$d" state/bin-same KEEP
 printf '%s\n' "$d" | grep -q 'mode=dry.*deny=2' || FAILS="$FAILS dry-line"
 [ -d "$W/troot/mrgd" ] || FAILS="$FAILS dry-run-deleted"
+LB=1
 run --apply >/dev/null
-for k in troot/mrgd troot/authz state/bin-other wt/wt2; do
+[ -d "$W/troot/hrc/debug/incremental" ] || FAILS="$FAILS live-apply-removed-incremental"
+LB=0
+run --apply >/dev/null
+run --apply >/dev/null
+for k in troot/hrc/debug/incremental troot/hrc/release/incremental troot/mrgd troot/authz state/bin-other wt/wt2; do
     [ -e "$W/$k" ] && FAILS="$FAILS $k-left"
 done
-for k in troot/hrc troot/debug m5-rehe""arsal-x rep/bin rep/bin-old state/bin-same state/bin-ref wt/wt1 wt/wt3 wt/wt4; do
+for k in troot/hrc troot/hrc/debug/deps troot/debug m5-rehe""arsal-x rep/bin rep/bin-old state/bin-same state/bin-ref wt/wt1 wt/wt3 wt/wt4; do
     [ -e "$W/$k" ] || FAILS="$FAILS removed-$k"
 done
 kill "$SP" 2>/dev/null; SP=""

@@ -15,10 +15,13 @@
 //          Design note: Scripting holds an RwLock<Option<Arc<Lua>>> so it can
 //          be Default (empty, hooks return spec defaults) and populated after
 //          AppState construction in main.rs::build_state. mlua::Lua is Send+Sync.
-// DEPENDENCIES: mlua (lua54)
+// DEPENDENCIES: mlua (lua54), only with the `scripting` feature; without it
+//          Scripting is an inert stub with the same API (hooks return defaults)
 // END_AI_HEADER
 
+#[cfg(feature = "scripting")]
 use mlua::{Function, Lua};
+#[cfg(feature = "scripting")]
 use std::sync::{Arc, RwLock};
 
 /// Server-side Lua scripting engine. Lives inside AppState.
@@ -26,10 +29,12 @@ use std::sync::{Arc, RwLock};
 /// Empty by default (no hooks → standard Matrix behaviour). `load_dir` populates
 /// it from `*.lua` files; the held `Lua` is swapped atomically so scripts can be
 /// hot-reloaded without rebuilding the server.
+#[cfg(feature = "scripting")]
 pub struct Scripting {
     lua: RwLock<Option<Arc<Lua>>>,
 }
 
+#[cfg(feature = "scripting")]
 impl Default for Scripting {
     fn default() -> Self {
         Self {
@@ -38,6 +43,7 @@ impl Default for Scripting {
     }
 }
 
+#[cfg(feature = "scripting")]
 impl Scripting {
     /// Load every `*.lua` file from `dir`, executing each so they register their
     /// `on_*` globals into the shared Lua state. Replaces any previously loaded
@@ -79,5 +85,22 @@ impl Scripting {
             f.call::<bool>((user_id, room_id)).unwrap_or(false)
         })
         .unwrap_or(false)
+    }
+}
+
+/// Inert stand-in used when the `scripting` feature is off: no Lua, hooks
+/// return the spec defaults.
+#[cfg(not(feature = "scripting"))]
+#[derive(Default)]
+pub struct Scripting;
+
+#[cfg(not(feature = "scripting"))]
+impl Scripting {
+    /// No-op without the `scripting` feature.
+    pub fn load_dir(&self, _dir: &str) {}
+
+    /// Always false (standard Matrix membership) without the `scripting` feature.
+    pub fn on_room_visible(&self, _user_id: &str, _room_id: &str) -> bool {
+        false
     }
 }

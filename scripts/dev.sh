@@ -3,7 +3,7 @@
 # MODULE: scripts/dev.sh
 # PURPOSE: Single entry point for the track's commands. Every command prints its
 #          detail to a log file and ends with exactly ONE summary line on stdout.
-#          Commands: build | test | sema | privgate | psklog | accept | converge | barecargo | keepone.
+#          Commands: build | test | sema | privgate | psklog | accept | converge | barecargo | keepone | check | release-size.
 #          Every command that calls cargo takes the shared build lock itself (see
 #          DEV_LOCK_FILE) so two trees never build into the shared target at once.
 #          Usage: sh scripts/dev.sh <command>
@@ -28,7 +28,7 @@
 #                              (default: the fleet tools dir, see _fleet_dir)
 # DEPENDENCIES: cargo, git, lockf, fstat, python3, awk, grep, sockstat or nc (converge only);
 #               the shared checker script named by SEMA_CHECK (sema only)
-# PUBLIC_API: cmd_build, cmd_test, cmd_sema, cmd_privgate, cmd_psklog, cmd_accept, cmd_converge, cmd_barecargo, cmd_keepone
+# PUBLIC_API: cmd_build, cmd_test, cmd_sema, cmd_privgate, cmd_psklog, cmd_accept, cmd_converge, cmd_barecargo, cmd_keepone, cmd_check, cmd_release_size, cmd_targetcheck
 # END_AI_HEADER
 
 set -u
@@ -40,9 +40,12 @@ _root_dir="${_slash}op""t"
 DEV_TARGET_ROOT="${DEV_TARGET_ROOT:-${_root_dir}/cargo-target}"
 # BUILD-ONE: single fixed target dir, no per-sha / per-date dirs.
 CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${DEV_TARGET_ROOT}/hrc}"
+SHARED_TARGET_DIR="${DEV_TARGET_ROOT}/hrc"
 _fleet_dir="${_slash}sr""v/fleet/tools"
 SEMA_CHECK="${SEMA_CHECK:-${_fleet_dir}/sema-check.sh}"
 export CARGO_TARGET_DIR
+# Incremental caches are disabled by policy: they only grow the shared target.
+export CARGO_INCREMENTAL=0
 # No downloads, ever: the vendored/locked tree must build from what is present.
 CARGO_NET_OFFLINE="${CARGO_NET_OFFLINE:-true}"
 export CARGO_NET_OFFLINE
@@ -61,7 +64,7 @@ mkdir -p "$DEV_LOG_DIR"
 _state_dir="${_slash}var/tmp/mrgd""-dev"
 DEV_LOCK_FILE="${DEV_LOCK_FILE:-${_state_dir}/accept.lock}"
 case "${1:-}" in
-    build|test|psklog|accept|converge) _needs_lock=1 ;;
+    build|test|psklog|accept|converge|check|release-size) _needs_lock=1 ;;
     *) _needs_lock=0 ;;
 esac
 if [ "$_needs_lock" = 1 ] && [ "${DEVSH_LOCK_HELD:-}" != 1 ]; then
@@ -302,6 +305,29 @@ cmd_keepone() {
     sh "$REPO/scripts/keep-one-check.sh" 2>/dev/null
 }
 
+# cmd_targetcheck:start
+#   purpose: gate: every tree builds into the one shared target; a tree-local target dir, a
+#            CARGO_TARGET_DIR that points elsewhere, or CARGO_INCREMENTAL other than 0 fails
+#   input:   CARGO_TARGET_DIR, SHARED_TARGET_DIR, the repo root
+#   output:  one line "targetcheck: OK" or "targetcheck: FAIL (reason)"; exit 0/1
+#   sideEffects: none
+# cmd_targetcheck:end
+cmd_targetcheck() {
+    if [ "${CARGO_TARGET_DIR%/}" != "${SHARED_TARGET_DIR%/}" ]; then
+        echo "targetcheck: FAIL (CARGO_TARGET_DIR=$CARGO_TARGET_DIR is not the shared target $SHARED_TARGET_DIR)"
+        return 1
+    fi
+    if [ "${CARGO_INCREMENTAL:-}" != 0 ]; then
+        echo "targetcheck: FAIL (CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-unset}, policy requires 0)"
+        return 1
+    fi
+    if [ -e "$REPO/target" ]; then
+        echo "targetcheck: FAIL (tree-local $REPO/target exists: trees must build into the shared target only)"
+        return 1
+    fi
+    echo "targetcheck: OK"
+}
+
 # cmd_accept:start
 #   purpose: the acceptance command (runs under the build lock): sema, privgate, bare-cargo
 #            gate, test binaries rebuilt right before they run, tests, psklog gate; all
@@ -318,6 +344,7 @@ cmd_accept() {
     cmd_sema || failed="sema"
     cmd_privgate || failed="${failed:+$failed, }privgate"
     cmd_barecargo || failed="${failed:+$failed, }bare-cargo"
+    cmd_targetcheck || failed="${failed:+$failed, }targetcheck"
     # Rebuild the test binaries now, under the lock, immediately before running them.
     rb="$DEV_LOG_DIR/test-rebuild.log"
     if ! { cargo test --features cluster --no-run && cargo test --lib --no-run; } >"$rb" 2>&1; then
@@ -392,6 +419,58 @@ cmd_converge() {
     return "$rc"
 }
 
+# cmd_check:start
+#   purpose: cargo check of one feature set: default (all targets, default features)
+#            or minimal (library only, no default features)
+#   input:   $1: default (the default when omitted) or minimal; CARGO_TARGET_DIR
+#   output:  one line "check <mode>: OK" or "check <mode>: FAIL (log path)"; exit 0/1,
+#            2 for an unknown mode
+#   sideEffects: writes check products under CARGO_TARGET_DIR, a log file
+# cmd_check:end
+cmd_check() {
+    mode="${1:-default}"
+    log="$DEV_LOG_DIR/check-$mode.log"
+    case "$mode" in
+        default) cargo check --all-targets -j "$DEV_JOBS" >"$log" 2>&1 ;;
+        minimal) cargo check --no-default-features --lib -j "$DEV_JOBS" >"$log" 2>&1 ;;
+        *) echo "check: unknown mode $mode (default|minimal)" >&2; return 2 ;;
+    esac
+    # shellcheck disable=SC2181
+    if [ $? -eq 0 ]; then
+        echo "check $mode: OK"
+    else
+        echo "check $mode: FAIL (see $log)"
+        return 1
+    fi
+}
+
+# cmd_release_size:start
+#   purpose: release build with default features, then size of a stripped COPY of the
+#            matrix-hs binary (the built file is left untouched)
+#   input:   CARGO_TARGET_DIR, DEV_JOBS
+#   output:  one line "release-size: <bytes> bytes (stripped, default features)" or
+#            "release-size: FAIL (...)"; exit 0/1
+#   sideEffects: writes release products under CARGO_TARGET_DIR, a log, a temp dir
+#                that is removed again
+# cmd_release_size:end
+cmd_release_size() {
+    log="$DEV_LOG_DIR/release-size.log"
+    if ! cargo build --release --bin matrix-hs -j "$DEV_JOBS" >"$log" 2>&1; then
+        echo "release-size: FAIL (build, see $log)"
+        return 1
+    fi
+    tmp="$(mktemp -d "${TMPDIR:-/tmp}/relsize.XXXXXX")" || { echo "release-size: FAIL (mktemp)"; return 1; }
+    cp "$CARGO_TARGET_DIR/release/matrix-hs" "$tmp/matrix-hs" && strip "$tmp/matrix-hs"
+    rc=$?
+    bytes="$(wc -c <"$tmp/matrix-hs" | tr -d  )"
+    rm -rf "$tmp"
+    if [ "$rc" -ne 0 ]; then
+        echo "release-size: FAIL (copy or strip)"
+        return 1
+    fi
+    echo "release-size: $bytes bytes (stripped, default features)"
+}
+
 # main:start
 #   purpose: dispatch the first argument to its cmd_ function
 #   input:   $1: build | test | sema | privgate | accept | converge
@@ -408,6 +487,9 @@ case "${1:-}" in
     converge) cmd_converge ;;
     barecargo) cmd_barecargo ;;
     keepone) cmd_keepone ;;
+    targetcheck) cmd_targetcheck ;;
+    check) shift; cmd_check "$@" ;;
+    release-size) cmd_release_size ;;
     tests-line) shift; summarize_tests "$@" ;;
-    *) echo "usage: sh scripts/dev.sh build|test|sema|privgate|psklog|accept|converge|barecargo|keepone|tests-line" >&2; exit 2 ;;
+    *) echo "usage: sh scripts/dev.sh build|test|sema|privgate|psklog|accept|converge|barecargo|keepone|check|release-size|targetcheck|tests-line" >&2; exit 2 ;;
 esac
