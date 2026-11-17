@@ -20,9 +20,25 @@
 # DEPENDENCIES: cargo, git, sha256, lockf
 # END_AI_HEADER
 set -u
-_slash=/
 SRC_REPO="$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)"
-RACE_ROOT="${RACE_ROOT:-${_slash}var/tmp/mrgd""-dev/locktest}"
+# RACE_ROOT: env, else $KO_STATE_DIR/locktest; KO_STATE_DIR: env, else paths.conf. No defaults.
+if [ -z "${RACE_ROOT:-}" ]; then
+    if [ -z "${KO_STATE_DIR+x}" ]; then
+        _pc="${XDG_CONFIG_HOME:-$HOME/.config}/mrgd/paths.conf"
+        if [ ! -f "$_pc" ]; then
+            echo "race: FAIL: RACE_ROOT/KO_STATE_DIR unset and node paths config missing: $_pc" >&2
+            exit 2
+        fi
+        while IFS= read -r _l || [ -n "$_l" ]; do
+            case "$_l" in KO_STATE_DIR=*) _v="${_l#*=}"; case "$_v" in \"*\") _v="${_v#\"}"; _v="${_v%\"}" ;; esac; KO_STATE_DIR="$_v"; break ;; esac
+        done <"$_pc"
+        if [ -z "${KO_STATE_DIR+x}" ]; then
+            echo "race: FAIL: key KO_STATE_DIR is not set in $_pc" >&2
+            exit 2
+        fi
+    fi
+    RACE_ROOT="$KO_STATE_DIR/locktest"
+fi
 RACE_TARGET="${RACE_TARGET:-${RACE_ROOT}-target}"
 RACE_GAP="${RACE_GAP:-8}"
 [ -e "$RACE_ROOT" ] || [ -e "$RACE_TARGET" ] && { echo "race: scratch path exists, refusing: $RACE_ROOT $RACE_TARGET" >&2; exit 2; }

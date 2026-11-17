@@ -341,9 +341,8 @@ echo "(newsyslog pf-filler) $_pl"
 set -f; set -- $_pl; set +f
 { [ "$#" -eq 7 ] && [ "$3" = 664 ] && [ "$4" = 2 ] && [ "$5" = 4096 ] && [ "$7" = J ]; } \
 	|| { echo "  FAIL: pf-filler line is not 7 fields with mode 664, count 2, size 4096, flag J" >&2; fail=1; }
-_nsb="/var/tmp/mrgd-""dev"
-PFD="$_nsb/nslog-selftest-$$"
-mkdir -p "$PFD" && {
+PFD="$(mktemp -d)" && [ -d "$PFD" ] || { echo "  FAIL: mktemp -d for the newsyslog scratch dir" >&2; fail=1; PFD=; }
+[ -n "$PFD" ] && {
 	: >"$PFD/scratch.log"
 	grep -v "^[[:space:]]*#" "$PFN" | sed "s#^[^ ]*#$PFD/scratch.log#" >"$PFD/pf.conf"
 	if newsyslog -n -f "$PFD/pf.conf" >"$PFD/out" 2>&1; then echo "(newsyslog -n) rc=0: $(tr "\n" " " <"$PFD/out")"
