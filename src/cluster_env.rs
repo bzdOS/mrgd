@@ -49,6 +49,39 @@ pub struct ClusterEnv {
     pub client_mode: bool,
 }
 
+// redact_locator:start
+//   purpose: Mask the value of every secret-looking parameter in a locator string, so a
+//            locator can be written to a log without leaking its key material. Handles a
+//            comma-separated list and the `#k=v;k=v` metadata part; a parameter is secret
+//            when its name contains psk, key, secret, pass or token.
+//   input:  locator or comma-separated locator list
+//   output: the same text with each secret value replaced by `<redacted>`
+//   sideEffects: none
+// redact_locator:end
+pub fn redact_locator(s: &str) -> String {
+    const SECRET_WORDS: [&str; 5] = ["psk", "key", "secret", "pass", "token"];
+    let is_secret = |name: &str| {
+        let n = name.to_ascii_lowercase();
+        SECRET_WORDS.iter().any(|w| n.contains(w))
+    };
+    s.split(',')
+        .map(|loc| match loc.split_once('#') {
+            None => loc.to_string(),
+            Some((addr, meta)) => {
+                let meta: Vec<String> = meta
+                    .split(';')
+                    .map(|kv| match kv.split_once('=') {
+                        Some((k, _)) if is_secret(k.trim()) => format!("{k}=<redacted>"),
+                        _ => kv.to_string(),
+                    })
+                    .collect();
+                format!("{addr}#{}", meta.join(";"))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 impl ClusterEnv {
     // ClusterEnv::from_lookup:start
     //   purpose: Read the four cluster env variables (plus scouting interface) through a lookup
@@ -123,8 +156,8 @@ impl ClusterEnv {
         if self.wants_cluster() {
             format!(
                 "cluster mode: connect={:?} listen={:?} mode={} scouting={} prefix={}",
-                self.connect,
-                self.listen,
+                self.connect.as_deref().map(redact_locator),
+                self.listen.as_deref().map(redact_locator),
                 if self.client_mode { "client" } else { "peer" },
                 if self.scouting_on { "on" } else { "off" },
                 prefix
@@ -576,5 +609,23 @@ mod tests {
         // CONNECT to 0.0.0.0 is not a listener; only plaintext-tcp rules apply to it.
         let e = env_of(&[("MATRIX_HS_ZENOH_CONNECT", "obfs/0.0.0.0:7447")]);
         assert!(e.validate_transport_security().is_ok());
+    }
+
+    // describe_never_carries_a_locator_secret:start
+    //   purpose: The marker line must not contain the PSK, the token or any secret
+    //            locator parameter value, while the non-secret parts stay visible.
+    // describe_never_carries_a_locator_secret:end
+    #[test]
+    fn describe_never_carries_a_locator_secret() {
+        let e = env_of(&[
+            ("MATRIX_HS_ZENOH_LISTEN", "obfs/127.0.0.1:7447#obfs_psk_base64=SECRETPSKVALUE0123;iface=lo"),
+            ("MATRIX_HS_ZENOH_CONNECT", "obfs/127.0.0.1:7448#auth_token=TOKVAL9,tcp/127.0.0.1:7449"),
+        ]);
+        let line = e.describe("p");
+        for secret in ["SECRETPSKVALUE0123", "TOKVAL9"] {
+            assert!(!line.contains(secret), "secret leaked into the log line: {line}");
+        }
+        assert!(line.contains("obfs_psk_base64=<redacted>"), "{line}");
+        assert!(line.contains("iface=lo") && line.contains("tcp/127.0.0.1:7449"), "{line}");
     }
 }

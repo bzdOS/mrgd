@@ -21,7 +21,7 @@
 #                              (default: the fleet tools dir, see _fleet_dir)
 # DEPENDENCIES: cargo, git, python3, awk, grep, sockstat or nc (converge only);
 #               the shared checker script named by SEMA_CHECK (sema only)
-# PUBLIC_API: cmd_build, cmd_test, cmd_sema, cmd_privgate, cmd_accept, cmd_converge
+# PUBLIC_API: cmd_build, cmd_test, cmd_sema, cmd_privgate, cmd_psklog, cmd_accept, cmd_converge
 # END_AI_HEADER
 
 set -u
@@ -154,8 +154,53 @@ cmd_privgate() {
     echo "privgate: OK"
 }
 
+# cmd_psklog:start
+#   purpose: accept gate: start a node on loopback with a generated test PSK in its
+#            listen locator, then search its log for the PSK value; fail if found
+#   input:   CARGO_TARGET_DIR, DEV_JOBS, DEV_LOG_DIR
+#   output:  one line "PSKLOG verdict=PASS" or "PSKLOG verdict=FAIL (reason)"; exit 0/1.
+#            The PSK value is never printed and never written outside a mode-600 temp file
+#   sideEffects: builds the node binary, listens on 127.0.0.1 only, runs one process
+#                (stopped by pid), removes its own temp dir
+# cmd_psklog:end
+cmd_psklog() {
+    log="$DEV_LOG_DIR/psklog-node.log"
+    blog="$DEV_LOG_DIR/psklog-build.log"
+    if ! cargo build --release --features cluster --bin matrix-hs -j "$DEV_JOBS" >"$blog" 2>&1; then
+        echo "PSKLOG verdict=FAIL (build, see $blog)"
+        return 1
+    fi
+    base="$(free_port_base)" || { echo "PSKLOG verdict=FAIL (no free port)"; return 1; }
+    tmp="$(mktemp -d "${TMPDIR:-/tmp}/psklog.XXXXXX")" || { echo "PSKLOG verdict=FAIL (mktemp)"; return 1; }
+    umask 077
+    psk="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' | head -c 32 | python3 -c 'import sys,base64;print(base64.b64encode(sys.stdin.read().encode()).decode())')"
+    printf '%s\n' "$psk" >"$tmp/needle"
+    : >"$log"
+    MATRIX_HS_LISTEN="127.0.0.1:$((base + 1))" \
+    MATRIX_HS_ZENOH_LISTEN="obfs/127.0.0.1:${base}#obfs_psk_base64=${psk}" \
+    MATRIX_HS_ZENOH_SCOUTING=off \
+        "$CARGO_TARGET_DIR/release/matrix-hs" >"$log" 2>&1 &
+    pid=$!
+    sleep 4
+    kill "$pid" 2>/dev/null
+    wait "$pid" 2>/dev/null
+    verdict=PASS
+    reason=""
+    if ! grep -q 'cluster mode:' "$log"; then
+        verdict=FAIL
+        reason=" (node did not reach its cluster line, see $log)"
+    elif grep -qF -f "$tmp/needle" "$log"; then
+        verdict=FAIL
+        reason=" (the PSK value is present in the node log $log)"
+    fi
+    rm -f "$tmp/needle"
+    rmdir "$tmp" 2>/dev/null
+    echo "PSKLOG verdict=${verdict}${reason}"
+    [ "$verdict" = PASS ]
+}
+
 # cmd_accept:start
-#   purpose: the acceptance command: sema, then privgate, then tests; all three
+#   purpose: the acceptance command: sema, privgate, tests, then the psklog gate; all four
 #            always run so one report names everything that failed
 #   input:   none
 #   output:  one line "ACCEPT-CHECK OK" or "ACCEPT-CHECK FAIL (what failed)";
@@ -167,6 +212,7 @@ cmd_accept() {
     cmd_sema || failed="sema"
     cmd_privgate || failed="${failed:+$failed, }privgate"
     cmd_test || failed="${failed:+$failed, }test"
+    cmd_psklog || failed="${failed:+$failed, }psklog"
     if [ -n "$failed" ]; then
         echo "ACCEPT-CHECK FAIL ($failed)"
         return 1
@@ -237,7 +283,8 @@ case "${1:-}" in
     test) cmd_test ;;
     sema) cmd_sema ;;
     privgate) cmd_privgate ;;
+    psklog) cmd_psklog ;;
     accept) cmd_accept ;;
     converge) cmd_converge ;;
-    *) echo "usage: sh scripts/dev.sh build|test|sema|privgate|accept|converge" >&2; exit 2 ;;
+    *) echo "usage: sh scripts/dev.sh build|test|sema|privgate|psklog|accept|converge" >&2; exit 2 ;;
 esac
