@@ -685,15 +685,14 @@ async fn build_state() -> Result<std::sync::Arc<AppState>, Box<dyn std::error::E
         };
 
         // Catch-up queryables (history + state) over the shared session.
-        let queryable_guard = match mrgd::catchup::serve_queryables(&state, &qsession, &prefix).await {
-            Ok(g) => g,
-            Err(e) => {
-                eprintln!("[matrix-hs] startup: {e}");
-                return Ok(state);
-            }
-        };
+        let (queryable_guard, declare_err) =
+            mrgd::catchup::serve_queryables(&state, &qsession, &prefix).await;
         // Hold the queryables + tasks for process lifetime by leaking them.
         Box::leak(Box::new(queryable_guard));
+        if let Some(e) = declare_err {
+            eprintln!("[matrix-hs] startup: {e}");
+            return Ok(state);
+        }
 
 
         // Media queryable: "<prefix>/media/*" → the blob, if this node holds it.

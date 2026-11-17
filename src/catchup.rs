@@ -523,13 +523,14 @@ pub fn merge_state_catchup(
 //            whatever this node knows AT QUERY TIME. Declared allowed_origin(Remote)
 //            so a shared session never answers this node's own catch-up queries.
 //   output: QueryableGuard holding both queryables and their serving tasks; dropping
-//           it undeclares them and aborts the tasks. Err carries the failing step.
+//           it undeclares them and aborts the tasks. The Option is the first declare
+//           error; the guard then holds whatever was declared before it.
 // serve_queryables:end
 pub async fn serve_queryables(
     state: &Arc<AppState>,
     session: &zenoh::Session,
     prefix: &str,
-) -> Result<QueryableGuard, String> {
+) -> (QueryableGuard, Option<String>) {
     let qsession = session;
     let prefix = prefix.to_string();
     let mut guard = QueryableGuard { held: Vec::new(), tasks: Vec::new() };
@@ -545,7 +546,7 @@ pub async fn serve_queryables(
         {
             Ok(q) => q,
             Err(e) => {
-                return Err(format!("declare_queryable({hist_wild}): {e}"));
+                return (guard, Some(format!("declare_queryable({hist_wild}): {e}")));
             }
         };
         let handler = qable.handler().clone();
@@ -596,7 +597,7 @@ pub async fn serve_queryables(
         {
             Ok(q) => q,
             Err(e) => {
-                return Err(format!("declare_queryable({state_wild}): {e}"));
+                return (guard, Some(format!("declare_queryable({state_wild}): {e}")));
             }
         };
         let handler_state = qable_state.handler().clone();
@@ -644,7 +645,7 @@ pub async fn serve_queryables(
         guard.tasks.push(qable_state_task);
     }
 
-    Ok(guard)
+    (guard, None)
 }
 
 // QueryableGuard:start
