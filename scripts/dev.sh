@@ -17,6 +17,7 @@
 #            DEV_LOG_DIR       where per-command logs go (default: outbox/dev-logs
 #                              in the repo; override via env, e.g. a tmp dir)
 #            DEV_BASE_REF      ref the privacy diff is taken against (default main)
+#            DEV_TEST_FILTER   optional cargo test filter for the test command (unset = full run)
 #            DEV_JOBS          cargo -j value for build (default 6)
 #            DEV_PRIVGATE_ALLOW  regex of known pre-existing checker findings
 #            DEV_LOCK_FILE     the build/accept lock file (lockf -k). Default is in the
@@ -102,7 +103,8 @@ cmd_build() {
 # cmd_test:start
 #   purpose: run cargo test with the cluster feature, then the --lib set, and
 #            total the "test result" lines of the full run
-#   input:   CARGO_TARGET_DIR
+#   input:   CARGO_TARGET_DIR; optional DEV_TEST_FILTER (a cargo test name filter: when
+#            set, only `cargo test --features cluster <filter>` runs and --lib is skipped)
 #   output:  one line "tests: N passed / M failed"; exit 0 only if M is 0 and both
 #            cargo invocations exited 0
 #   sideEffects: builds test binaries under CARGO_TARGET_DIR, writes two logs
@@ -112,8 +114,12 @@ cmd_test() {
     log_lib="$DEV_LOG_DIR/test-lib.log"
     rc_all=0
     rc_lib=0
-    cargo test --features cluster >"$log_all" 2>&1 || rc_all=$?
-    cargo test --lib >"$log_lib" 2>&1 || rc_lib=$?
+    if [ -n "${DEV_TEST_FILTER:-}" ]; then
+        cargo test --features cluster "$DEV_TEST_FILTER" >"$log_all" 2>&1 || rc_all=$?
+    else
+        cargo test --features cluster >"$log_all" 2>&1 || rc_all=$?
+        cargo test --lib >"$log_lib" 2>&1 || rc_lib=$?
+    fi
     # The full run contains the lib tests; --lib is a second, narrower gate.
     totals="$(awk '/^test result:/ {
             for (i = 1; i <= NF; i++) {
