@@ -383,7 +383,8 @@ pub const FRONT_CAP_SPAN: std::time::Duration = std::time::Duration::from_secs(6
 //   purpose: Pure admission control for catch-up passes triggered by a peer appearing.
 //            No clock of its own: every call carries `now` (time since an arbitrary
 //            origin), so a test drives it over simulated hours.
-//            Rules: a put for a peer already seen is an echo and changes nothing; a
+//            Rules: a put for a peer already seen is an echo and changes nothing (the
+//            first presence token of a zid is the exception: see token_front); a
 //            delete clears "seen" and starts nothing; a new front waits FRONT_DEBOUNCE
 //            (later fronts inside that wait share the pass); a peer is attributed at
 //            most one pass per window (base 30 s, times the backoff multiple); at most
@@ -395,6 +396,9 @@ pub const FRONT_CAP_SPAN: std::time::Duration = std::time::Duration::from_secs(6
 #[derive(Debug, Clone)]
 pub struct FrontLimiter {
     seen: std::collections::HashSet<String>,
+    /// Peers whose presence token was already taken as a front (separate from `seen`:
+    /// being on the transport, or in the poll's set, does not use up the first token).
+    token_seen: std::collections::HashSet<String>,
     /// peer -> earliest time its debounce allows a pass.
     pending: std::collections::BTreeMap<String, std::time::Duration>,
     debounce_end: Option<std::time::Duration>,
@@ -413,6 +417,7 @@ impl FrontLimiter {
     pub fn new() -> Self {
         FrontLimiter {
             seen: Default::default(),
+            token_seen: Default::default(),
             pending: Default::default(),
             debounce_end: None,
             last_full: Default::default(),
@@ -455,9 +460,36 @@ impl FrontLimiter {
         true
     }
 
-    /// A peer went away: forget that it was seen. Starts no pass, drops no pending one.
+    /// A presence token of `peer` arrived. The first token of a zid is always a front,
+    /// even when the peer is already in `seen` (baseline or poll sighting): the token
+    /// says its queryables answer now. It joins the same pending/window/cap rules, so
+    /// inside the window it is kept as the one pending entry and runs once when the
+    /// window frees. A repeated token of the same zid is an echo.
+    pub fn token_front(&mut self, peer: &str, now: std::time::Duration) -> bool {
+        if !self.token_seen.insert(peer.to_string()) {
+            return false;
+        }
+        self.seen.insert(peer.to_string());
+        if self.pending.contains_key(peer) {
+            return true;
+        }
+        let ready = match self.debounce_end {
+            Some(d) if d > now => d,
+            _ => {
+                let d = now + FRONT_DEBOUNCE;
+                self.debounce_end = Some(d);
+                d
+            }
+        };
+        self.pending.insert(peer.to_string(), ready);
+        true
+    }
+
+    /// A peer went away: forget that it was seen (by poll and by token). Starts no pass,
+    /// drops no pending one.
     pub fn gone(&mut self, peer: &str) {
         self.seen.remove(peer);
+        self.token_seen.remove(peer);
     }
 
     fn peer_ready_at(&self, peer: &str, ready: std::time::Duration) -> std::time::Duration {
@@ -549,6 +581,43 @@ mod tests {
             t += ms(100);
         }
         passes
+    }
+
+    #[test]
+    fn first_token_is_a_front_even_after_mark_seen_repeat_is_an_echo() {
+        let mut l = FrontLimiter::new();
+        l.mark_seen("a");
+        assert!(!l.front("a", s(0)), "poll sighting of a baseline peer is an echo");
+        assert!(l.token_front("a", s(1)), "its first token is a front");
+        assert!(!l.token_front("a", s(2)), "a repeated token is an echo");
+        assert_eq!(l.due(s(2)), Some(vec!["a".to_string()]));
+        l.gone("a");
+        assert!(l.token_front("a", s(100)), "after a delete the next token is a front again");
+    }
+
+    #[test]
+    fn token_inside_the_window_runs_once_when_the_window_frees() {
+        let mut l = FrontLimiter::new();
+        let mut passes = Vec::new();
+        let mut t = std::time::Duration::ZERO;
+        while t <= s(120) {
+            if t == s(0) {
+                assert!(l.front("a", t), "poll front at t0");
+            }
+            if t == s(2) {
+                assert!(l.token_front("a", t), "token inside the 30 s window");
+            }
+            if t == s(5) {
+                assert!(!l.token_front("a", t), "repeated token");
+            }
+            if l.due(t).is_some() {
+                passes.push(t);
+            }
+            t += ms(100);
+        }
+        assert_eq!(passes, vec![s(1), s(31)], "exactly one extra pass, not before the window frees");
+        assert!(passes[1] <= s(30) + FRONT_DEBOUNCE + ms(100));
+        assert!(l.next_wake(s(120)).is_none(), "nothing pending afterwards");
     }
 
     #[test]

@@ -3024,4 +3024,111 @@ mod tests {
         let peers: Vec<String> = sa.info().peers_zid().await.map(|z| z.to_string()).collect();
         assert_eq!(peers, vec![sb.zid().to_string()], "the peer set must be exactly B, no growth");
     }
+
+    // cluster:cold_start_token_after_poll_sighting:start
+    //   purpose: Cold start of a pair linked at transport level from the beginning. A's
+    //            discovery subscription is delayed by the hook and B writes an event
+    //            meanwhile (no live sample can be taken by A's subscription). B declares
+    //            no queryable until A's startup pass is over, so that pass misses it.
+    //            A's re-query loop then starts with B already in the session peer set and
+    //            without any token of B; A's poll is too long to ever fire and the
+    //            interval is 0. B then joins and declares its token. Contract: the first
+    //            token of a zid is a front even for a zid A already saw on the transport,
+    //            so A passes and takes the event. Asserted: A's tap saw the put only before
+    //            its subscription was ready and none after, A lacked the event after its
+    //            startup pass, B's history queryable was asked more than B's own startup
+    //            query (one history query), and A holds the event.
+    // cluster:cold_start_token_after_poll_sighting:end
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn token_of_a_peer_seen_on_the_transport_still_fronts_a_pass() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+        let _zg = crate::test_util::ZENOH_TEST_LOCK.acquire().await.unwrap();
+        let [sa, sb] = crate::test_util::open_mesh().await;
+        let prefix = crate::test_util::unique_prefix("mrgd/matrix/room/cold-token-front");
+        let mut cc = fast_catchup();
+        cc.poll = Duration::from_secs(3600);
+
+        let a = AppState::with_cluster(
+            ClusterConfig::new(sa.clone(), prefix.clone(), "node-a".to_string())
+                .with_catchup(cc)
+                .with_discovery_delay_ms(5000),
+        );
+        let b = AppState::with_cluster(started_cfg(sb.clone(), &prefix, "node-b"));
+        a.key_store.insert("node-b", b.signer.verifying_key_bytes());
+        assert!(a.cluster_serve().await.is_none());
+        let ready = a.cluster.as_ref().unwrap().discovery_ready();
+        assert!(!ready.is_ready());
+        let (live_before, live_after) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (lb, la, rd) = (live_before.clone(), live_after.clone(), ready.clone());
+        let _tap = sa
+            .declare_subscriber(format!("{prefix}/**"))
+            .callback(move |_s| {
+                if rd.is_ready() { la.fetch_add(1, Ordering::SeqCst) } else { lb.fetch_add(1, Ordering::SeqCst) };
+            })
+            .await
+            .unwrap();
+        let a2 = a.clone();
+        let a_join = tokio::spawn(async move { a2.cluster_join().await });
+
+        // B writes while A's subscription is not up and B has no queryable.
+        let server_b = TestServer::new(router(b.clone()));
+        let (bn, bv) = register_and_bearer(&server_b, "bob").await;
+        let create = server_b
+            .post("/_matrix/client/v3/createRoom")
+            .add_header(bn.clone(), bv.clone())
+            .json(&json!({ "room_alias_name": "coldtok", "preset": "public_chat", "visibility": "public" }))
+            .await;
+        create.assert_status_ok();
+        let room_id = create.json::<Value>()["room_id"].as_str().unwrap().to_string();
+        server_b
+            .put(&format!("/_matrix/client/v3/rooms/{room_id}/send/m.room.message/txn-coldtok"))
+            .add_header(bn, bv)
+            .json(&json!({ "msgtype": "m.text", "body": "before A listens" }))
+            .await
+            .assert_status_ok();
+        let want = b.lock_rooms().get(&room_id).map(|r| r.len()).unwrap();
+        assert!(want >= 1);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while live_before.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(live_before.load(Ordering::SeqCst) >= 1, "B's live put never reached A's session");
+        assert!(!ready.is_ready(), "the event must be written before A's subscription is up");
+        assert!(sa.info().peers_zid().await.count() >= 1, "B must be on A's transport already");
+
+        // A's startup pass runs now and finds nothing: B serves no queryable yet.
+        tokio::time::timeout(Duration::from_secs(40), a_join).await.expect("A's join").unwrap();
+        assert_eq!(a.lock_rooms().get(&room_id).map_or(0, |r| r.len()), 0, "A's startup pass must miss it");
+
+        // B comes up: queryables, then token.
+        let hist = Arc::new(AtomicUsize::new(0));
+        let h = hist.clone();
+        let _spy = sb
+            .declare_queryable(format!("{prefix}/*/history"))
+            .callback(move |_q| {
+                h.fetch_add(1, Ordering::SeqCst);
+            })
+            .await
+            .unwrap();
+        assert!(b.cluster_serve().await.is_none());
+        tokio::time::timeout(Duration::from_secs(40), b.cluster_join()).await.expect("B's join");
+
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut got = 0;
+        while Instant::now() < deadline {
+            got = a.lock_rooms().get(&room_id).map_or(0, |r| r.len());
+            if got >= want {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(got, want, "A must pull B's event on B's first token");
+        assert!(
+            hist.load(Ordering::SeqCst) >= 2,
+            "B's queryable must be asked by B's own startup pass and by A's front pass"
+        );
+        assert_eq!(live_after.load(Ordering::SeqCst), 0, "no live sample may reach A after its subscription");
+    }
 }

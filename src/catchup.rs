@@ -976,6 +976,8 @@ pub async fn announce_presence(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FrontEvent {
     Put(String),
+    /// First/any presence token of a zid; the limiter decides first vs repeat.
+    Token(String),
     Delete(String),
 }
 
@@ -1003,6 +1005,7 @@ pub async fn drive_fronts<F, Fut>(
             ev = rx.recv() => match ev {
                 None => return,
                 Some(FrontEvent::Put(p)) => { limiter.front(&p, start.elapsed()); }
+                Some(FrontEvent::Token(p)) => { limiter.token_front(&p, start.elapsed()); }
                 Some(FrontEvent::Delete(p)) => limiter.gone(&p),
             },
             _ = async {
@@ -1181,7 +1184,7 @@ pub fn spawn_requery_loop(
                     continue;
                 }
                 let ev = match sample.kind() {
-                    zenoh::sample::SampleKind::Put => FrontEvent::Put(zid.to_string()),
+                    zenoh::sample::SampleKind::Put => FrontEvent::Token(zid.to_string()),
                     zenoh::sample::SampleKind::Delete => FrontEvent::Delete(zid.to_string()),
                 };
                 if tx.send(ev).is_err() {
