@@ -29,7 +29,7 @@
 #                              (default: the fleet tools dir, see _fleet_dir)
 # DEPENDENCIES: cargo, git, lockf, fstat, python3, awk, grep, sockstat or nc (converge only);
 #               the shared checker script named by SEMA_CHECK (sema only)
-# PUBLIC_API: cmd_build, cmd_test, cmd_sema, cmd_privgate, cmd_psklog, cmd_accept, cmd_converge, cmd_barecargo, cmd_keepone, cmd_postmerge, cmd_check, cmd_release_size, cmd_targetcheck
+# PUBLIC_API: cmd_build, cmd_test, cmd_sema, cmd_privgate, cmd_psklog, cmd_accept, cmd_converge, cmd_barecargo, cmd_keepone, cmd_postmerge, cmd_check, cmd_release_size, cmd_targetcheck, stale_verify, stale_gate
 # END_AI_HEADER
 
 set -u
@@ -88,6 +88,97 @@ if [ -n "${DEVSH_LOCK_WRAPPED:-}" ]; then
     trap 'rm -f "$_holder"' EXIT
 fi
 
+# stale_verify:start
+#   purpose: stale shared-target artifact gate. The shared target dir is used by every
+#            worktree; cargo's unit hash ignores the tree path and judges freshness by
+#            source mtime, so a tree with older sources can link an artifact another tree
+#            built. This check reads the cargo JSON of the run just made and compares the
+#            mtime of each artifact OF THAT RUN (compiler-artifact messages whose source
+#            lies in this tree: the `executable` of test and bin targets, and the .rlib
+#            files) with two moments: the newest tracked source (src, tests, build.rs,
+#            Cargo.toml, Cargo.lock) and the HEAD commit time.
+#   input:   $1 tree dir, $2 file with `cargo ... --message-format=json` stdout
+#   output:  "STALE-GATE OK artifacts=N" or one "FAIL stale shared-target artifact ..."
+#            line per stale file with its path and both times; exit 0/1
+#   sideEffects: reads git and file mtimes
+# stale_verify:end
+stale_verify() {
+    python3 -I -c '
+import sys, os, json, time, subprocess
+repo = os.path.realpath(sys.argv[1]); jf = sys.argv[2]
+def git(*a):
+    return subprocess.run(["git", "-C", repo] + list(a), capture_output=True, text=True).stdout
+def iso(t):
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(t))
+newest, newest_f = 0, "-"
+for f in git("ls-files", "-z", "--", "src", "tests", "build.rs", "Cargo.toml", "Cargo.lock").split("\0"):
+    if f and os.path.exists(os.path.join(repo, f)):
+        m = os.stat(os.path.join(repo, f)).st_mtime
+        if m > newest:
+            newest, newest_f = m, f
+try:
+    head_t = float(git("log", "-1", "--format=%ct").strip())
+except ValueError:
+    head_t = 0.0
+arts = set()
+for line in open(jf, errors="replace"):
+    try:
+        m = json.loads(line)
+    except ValueError:
+        continue
+    if m.get("reason") != "compiler-artifact":
+        continue
+    src = os.path.realpath(m.get("target", {}).get("src_path", ""))
+    if not src.startswith(repo + os.sep):
+        continue
+    if m.get("executable"):
+        arts.add(m["executable"])
+    for fn in m.get("filenames", []):
+        if fn.endswith(".rlib"):
+            arts.add(fn)
+bad = 0
+for a in sorted(arts):
+    try:
+        mt = os.stat(a).st_mtime
+    except OSError:
+        print("FAIL stale shared-target artifact missing path=" + a)
+        bad += 1
+        continue
+    if int(mt) < int(newest) or int(mt) < int(head_t):
+        print("FAIL stale shared-target artifact path=%s mtime=%s newest_source=%s (%s) head_time=%s" % (a, iso(mt), iso(newest), newest_f, iso(head_t)))
+        bad += 1
+if not arts:
+    print("FAIL stale shared-target artifact check found no artifact of this tree in " + jf)
+    bad += 1
+if bad:
+    sys.exit(1)
+print("STALE-GATE OK artifacts=%d newest_source=%s head_time=%s" % (len(arts), iso(newest), iso(head_t)))
+' "$1" "$2"
+}
+
+# stale_gate:start
+#   purpose: run a cargo command with JSON messages, then stale_verify its artifacts.
+#            DEV_STALE_TOUCH=1 touches the tracked sources first (forces a rebuild of the
+#            tree's own crates); the verdict is still given by the check, not by the touch.
+#   input:   $1 label, rest = cargo arguments (without --message-format)
+#   output:  the stale_verify lines, or "stale-gate: cargo FAIL (...)"; exit 0/1
+#   sideEffects: runs cargo, writes stale-<label>.json and .err in DEV_LOG_DIR
+# stale_gate:end
+stale_gate() {
+    _label="$1"
+    shift
+    if [ "${DEV_STALE_TOUCH:-}" = 1 ]; then
+        git ls-files -z -- src tests build.rs Cargo.toml Cargo.lock | xargs -0 touch
+    fi
+    _jf="$DEV_LOG_DIR/stale-$_label.json"
+    _el="$DEV_LOG_DIR/stale-$_label.err"
+    if ! cargo "$@" --message-format=json >"$_jf" 2>"$_el"; then
+        echo "stale-gate: cargo FAIL ($_label, see $_el and $_jf)"
+        return 1
+    fi
+    stale_verify "$REPO" "$_jf"
+}
+
 # cmd_build:start
 #   purpose: release build of the whole crate with the cluster feature
 #   input:   CARGO_TARGET_DIR, DEV_JOBS
@@ -119,6 +210,12 @@ cmd_test() {
     rc_all=0
     rc_lib=0
     : >"$log_lib"
+    if [ -z "${DEV_STALE_DONE:-}" ]; then
+        stale_gate test-bin test --features cluster --no-run || return 1
+        if [ -z "${DEV_TEST_FILTER:-}" ]; then
+            stale_gate test-lib test --lib --no-run || return 1
+        fi
+    fi
     if [ -n "${DEV_TEST_FILTER:-}" ]; then
         cargo test --no-fail-fast --features cluster "$DEV_TEST_FILTER" >"$log_all" 2>&1 || rc_all=$?
     else
@@ -237,8 +334,9 @@ cmd_privgate() {
 cmd_psklog() {
     log="$DEV_LOG_DIR/psklog-node.log"
     blog="$DEV_LOG_DIR/psklog-build.log"
-    if ! cargo build --release --features cluster --bin matrix-hs -j "$DEV_JOBS" >"$blog" 2>&1; then
-        echo "PSKLOG verdict=FAIL (build, see $blog)"
+    if ! stale_gate psklog build --release --features cluster --bin matrix-hs -j "$DEV_JOBS" >"$blog" 2>&1; then
+        echo "PSKLOG verdict=FAIL (build or stale shared-target artifact, see $blog)"
+        tail -n 3 "$blog"
         return 1
     fi
     base="$(free_port_base)" || { echo "PSKLOG verdict=FAIL (no free port)"; return 1; }
@@ -283,6 +381,14 @@ tree_id() {
     else
         echo "$_h"
     fi
+}
+
+# tree_sha:start
+#   purpose: git tree object of HEAD (what the commit contains, independent of history)
+#   output:  "<tree sha>" on stdout
+# tree_sha:end
+tree_sha() {
+    git rev-parse 'HEAD^{tree}' 2>/dev/null || echo unknown
 }
 
 # cmd_barecargo:start
@@ -348,8 +454,10 @@ cmd_targetcheck() {
 #            always run so one report names everything that failed. Records the tree
 #            (HEAD + dirty flag) at start and end and fails if it changed.
 #   input:   none
-#   output:  one line "ACCEPT-CHECK OK tree=<sha>[+dirty]" or
-#            "ACCEPT-CHECK FAIL (what failed) tree=..."; exit 0/1.
+#   output:  one line "ACCEPT-CHECK OK commit=<sha>[+dirty] tree=<git tree sha>" or
+#            "ACCEPT-CHECK FAIL (what failed) commit=... tree=..."; exit 0/1.
+#            Compat: before, tree= held the commit sha (+dirty); that value is now commit=.
+#            A parser of the old format reads commit= (same value, same +dirty suffix).
 #   sideEffects: whatever the sub-commands do
 # cmd_accept:end
 cmd_accept() {
@@ -359,13 +467,13 @@ cmd_accept() {
     cmd_privgate || failed="${failed:+$failed, }privgate"
     cmd_barecargo || failed="${failed:+$failed, }bare-cargo"
     cmd_targetcheck || failed="${failed:+$failed, }targetcheck"
-    # Rebuild the test binaries now, under the lock, immediately before running them.
-    rb="$DEV_LOG_DIR/test-rebuild.log"
-    if ! { cargo test --features cluster --no-run && cargo test --lib --no-run; } >"$rb" 2>&1; then
-        echo "tests: rebuild FAIL (see $rb)"
-        failed="${failed:+$failed, }test-rebuild"
+    # Rebuild the test binaries now, under the lock, immediately before running them, and
+    # verify that every artifact of this run is newer than the tree's sources and HEAD.
+    if stale_gate test-bin test --features cluster --no-run && stale_gate test-lib test --lib --no-run; then
+        DEV_STALE_DONE=1 cmd_test || failed="${failed:+$failed, }test"
+    else
+        failed="${failed:+$failed, }stale-artifact"
     fi
-    cmd_test || failed="${failed:+$failed, }test"
     cmd_psklog || failed="${failed:+$failed, }psklog"
     # Disk verdict line (dry-run only); fails accept only when the cap is exceeded.
     ko_out="$(cmd_keepone)" || failed="${failed:+$failed, }keep-one"
@@ -375,10 +483,10 @@ cmd_accept() {
         failed="${failed:+$failed, }tree changed during run: $tree_start -> $tree_end"
     fi
     if [ -n "$failed" ]; then
-        echo "ACCEPT-CHECK FAIL ($failed) tree=$tree_start"
+        echo "ACCEPT-CHECK FAIL ($failed) commit=$tree_start tree=$(tree_sha)"
         return 1
     fi
-    echo "ACCEPT-CHECK OK tree=$tree_start"
+    echo "ACCEPT-CHECK OK commit=$tree_start tree=$(tree_sha)"
 }
 
 # free_port_base:start
@@ -505,6 +613,7 @@ case "${1:-}" in
     targetcheck) cmd_targetcheck ;;
     check) shift; cmd_check "$@" ;;
     release-size) cmd_release_size ;;
+    stale-verify) shift; stale_verify "$@" ;;
     tests-line) shift; summarize_tests "$@" ;;
-    *) echo "usage: sh scripts/dev.sh build|test|sema|privgate|psklog|accept|converge|barecargo|keepone|postmerge|check|release-size|targetcheck|tests-line" >&2; exit 2 ;;
+    *) echo "usage: sh scripts/dev.sh build|test|sema|privgate|psklog|accept|converge|barecargo|keepone|postmerge|check|release-size|targetcheck|tests-line|stale-verify" >&2; exit 2 ;;
 esac
