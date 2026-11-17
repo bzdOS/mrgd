@@ -3,8 +3,8 @@
 // PURPOSE: Decision whether a node may start given cluster mode and the key-announcement PSK.
 //          Cluster mode without a PSK is refused; single-node mode is unaffected. Pure: reads
 //          nothing from the process, prints nothing, never echoes the PSK value.
-// DEPENDENCIES: std only
-// PUBLIC_API: keys_psk_or_refuse
+// DEPENDENCIES: std, substrate::crdt, substrate::encrypted_crdt
+// PUBLIC_API: keys_psk_or_refuse, keys_sink_for
 // END_AI_HEADER
 
 /// Returns the trimmed PSK to use, `Ok(None)` for single-node mode without one, or an error
@@ -20,8 +20,43 @@ pub fn keys_psk_or_refuse(cluster: bool, psk: Option<&str>) -> Result<Option<Str
     }
 }
 
+/// Sink for key announcements: encrypting when a PSK is given, the base sink otherwise.
+pub fn keys_sink_for(
+    base: std::sync::Arc<dyn crate::substrate::crdt::CrdtSink>,
+    psk: Option<&str>,
+) -> std::sync::Arc<dyn crate::substrate::crdt::CrdtSink + Send + Sync> {
+    match psk {
+        Some(p) => std::sync::Arc::new(crate::substrate::encrypted_crdt::EncryptedCrdtSink::new(
+            base,
+            crate::substrate::encrypted_crdt::derive_scope_key(p),
+        )),
+        None => base,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::keys_sink_for;
+    use crate::substrate::crdt::{CrdtSink, MemCrdtSink};
+    use std::sync::Arc;
+
+    #[test]
+    fn sink_with_psk_encrypts_and_without_passes_through() {
+        let plain = b"announcement-plaintext".to_vec();
+        let (a, b) = MemCrdtSink::pair();
+        let (a, b): (Arc<dyn CrdtSink>, Arc<dyn CrdtSink>) = (Arc::new(a), Arc::new(b));
+        let enc = keys_sink_for(a.clone(), Some("unit-test-psk"));
+        enc.publish("k", plain.clone()).unwrap();
+        let wire = b.drain("k").unwrap();
+        assert_eq!(wire.len(), 1);
+        assert_ne!(wire[0], plain);
+        assert!(wire[0].len() > plain.len());
+        let (c, d) = MemCrdtSink::pair();
+        let (c, d): (Arc<dyn CrdtSink>, Arc<dyn CrdtSink>) = (Arc::new(c), Arc::new(d));
+        keys_sink_for(c, None).publish("k", plain.clone()).unwrap();
+        assert_eq!(d.drain("k").unwrap(), vec![plain]);
+    }
+
     use super::keys_psk_or_refuse;
 
     #[test]

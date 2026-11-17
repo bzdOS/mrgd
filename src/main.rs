@@ -523,20 +523,15 @@ async fn build_state() -> Result<std::sync::Arc<AppState>, Box<dyn std::error::E
         // below (session.clone() is cheap — Arc<SessionInner> refcount bump).
         let keys_prefix = std::env::var("MATRIX_HS_KEYS_PREFIX")
             .unwrap_or_else(|_| "mrgd/matrix/keys".to_string());
-        let keys_psk = keys_psk.expect("cluster mode always yields a PSK");
         let keys_sink_base = Arc::new(
             ZenohCrdtSink::new(session.clone(), &keys_prefix)
                 .await
                 .map_err(|e| format!("key-announcement sink: {e}"))?,
         );
 
-        // Key announcements are always encrypted: the scope key is derived from the
-        // PSK, so a node outside this deployment cannot read what the key sink carries.
-        let keys_sink: Arc<dyn mrgd::substrate::crdt::CrdtSink + Send + Sync> =
-            Arc::new(mrgd::substrate::encrypted_crdt::EncryptedCrdtSink::new(
-                keys_sink_base,
-                mrgd::substrate::encrypted_crdt::derive_scope_key(&keys_psk),
-            ));
+        // With a PSK (always so in cluster mode) key announcements are encrypted: the
+        // scope key is derived from the PSK. Single-node mode without one keeps the base sink.
+        let keys_sink = mrgd::cluster_psk_required::keys_sink_for(keys_sink_base, keys_psk.as_deref());
 
         let state = AppState::with_cluster(ClusterConfig {
             session,
