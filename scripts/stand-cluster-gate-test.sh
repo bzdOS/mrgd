@@ -53,8 +53,10 @@ fi
 [ -f "$BAD" ] || { echo "test: нет бинаря без фичи: $BAD" >&2; exit 2; }
 [ -f "$GOOD" ] || { echo "test: нет эталона: $GOOD" >&2; exit 2; }
 
-TMP=$(mktemp -d "${TMPDIR:-/tmp}/stand-cluster-gate.XXXXXX")
+TMP=$(umask 077; mktemp -d "${TMPDIR:-/tmp}/stand-cluster-gate.XXXXXX")
 trap 'rm -rf "$TMP"' EXIT INT TERM
+# Fresh test PSK per run, kept in a mode-600 file inside TMP (removed by the trap); never printed.
+(umask 077; head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' >"$TMP/psk")
 rc=0
 
 home_for() {
@@ -71,6 +73,7 @@ home_for() {
 		MATRIX_HS_ZENOH_SCOUTING=off
 		MALLOC_CONF=
 	ENV
+	printf 'MATRIX_HS_KEYS_PSK=%s\n' "$(cat "$TMP/psk")" >> "$_h/mrgd.env"
 	echo "$_h"
 }
 

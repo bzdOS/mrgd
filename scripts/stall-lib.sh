@@ -109,7 +109,9 @@ port_free() {
 #            the data dir to a copy and drop the hubd bridge; everything else of the env stays as it is
 #   input:   $1 data dir, PORT, the sourced env
 #   output:  exported MATRIX_HS_DATA_DIR, MATRIX_HS_LISTEN, MATRIX_HS_ZENOH_LISTEN, and MATRIX_HS_ZENOH_CONNECT only
-#            when the env file sets it (never invented)
+#            when the env file sets it (never invented); MATRIX_HS_KEYS_PSK is a fresh random test value
+#            when the sourced env has none (cluster mode refuses to start without one). The value goes
+#            through a mode-600 temp file that is removed at once; it is never printed or logged.
 #   sideEffects: changes the environment of the calling subshell only
 # loopback_env:end
 loopback_env() {
@@ -117,6 +119,12 @@ loopback_env() {
 	_ls=${_zl%%/*}; case "$_zl" in */*) ;; *) _ls=tcp ;; esac
 	_cc=${MATRIX_HS_ZENOH_CONNECT:-}; _cs=${_cc%%/*}; [ -n "$_cs" ] || _cs=$_ls
 	unset MATRIX_HS_HUBD_QUEUES_DIR MATRIX_HS_HUBD_HUB_DIR
+	if [ -z "${MATRIX_HS_KEYS_PSK:-}" ]; then
+		_pf=$(umask 077; mktemp "${TMPDIR:-/tmp}/rehearse-psk.XXXXXX") || return 1
+		(umask 077; head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' >"$_pf")
+		MATRIX_HS_KEYS_PSK=$(cat "$_pf"); rm -f "$_pf"
+		export MATRIX_HS_KEYS_PSK
+	fi
 	export MATRIX_HS_DATA_DIR="$1" MATRIX_HS_LISTEN="127.0.0.1:$PORT"
 	export MATRIX_HS_ZENOH_LISTEN="$_ls/127.0.0.1:$((PORT+1000))"
 	# the peer address is injected only when the env file has one; without it none is set (and an inherited one is dropped)
