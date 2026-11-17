@@ -121,6 +121,22 @@ cmd_test() {
         cargo test --no-fail-fast --features cluster >"$log_all" 2>&1 || rc_all=$?
         cargo test --no-fail-fast --lib >"$log_lib" 2>&1 || rc_lib=$?
     fi
+    summarize_tests "$log_all" "$log_lib" "$rc_all" "$rc_lib"
+}
+
+# summarize_tests:start
+#   purpose: turn the two cargo logs plus their exit codes into the "tests:" line and a
+#            verdict; split out of cmd_test so a canned log can be fed to it
+#   input:   $1 full-run log, $2 --lib log, $3 full-run rc, $4 --lib rc
+#   output:  one line "tests: N passed / M failed (lib rc=R failed=F)"; return 1 unless
+#            M is 0 and both rcs are 0
+#   sideEffects: none
+# summarize_tests:end
+summarize_tests() {
+    log_all="$1"
+    log_lib="$2"
+    rc_all="$3"
+    rc_lib="$4"
     # Sum of "test result" lines of one log: "passed failed".
     _sum='/^test result:/ {
             for (i = 1; i <= NF; i++) {
@@ -392,5 +408,6 @@ case "${1:-}" in
     converge) cmd_converge ;;
     barecargo) cmd_barecargo ;;
     keepone) cmd_keepone ;;
-    *) echo "usage: sh scripts/dev.sh build|test|sema|privgate|psklog|accept|converge|barecargo|keepone" >&2; exit 2 ;;
+    tests-line) shift; summarize_tests "$@" ;;
+    *) echo "usage: sh scripts/dev.sh build|test|sema|privgate|psklog|accept|converge|barecargo|keepone|tests-line" >&2; exit 2 ;;
 esac
