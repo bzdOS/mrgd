@@ -3,7 +3,7 @@
 # MODULE: scripts/dev.sh
 # PURPOSE: Single entry point for the track's commands. Every command prints its
 #          detail to a log file and ends with exactly ONE summary line on stdout.
-#          Commands: build | test | sema | privgate | psklog | accept | converge | barecargo.
+#          Commands: build | test | sema | privgate | psklog | accept | converge | barecargo | keepone.
 #          Every command that calls cargo takes the shared build lock itself (see
 #          DEV_LOCK_FILE) so two trees never build into the shared target at once.
 #          Usage: sh scripts/dev.sh <command>
@@ -27,7 +27,7 @@
 #                              (default: the fleet tools dir, see _fleet_dir)
 # DEPENDENCIES: cargo, git, lockf, fstat, python3, awk, grep, sockstat or nc (converge only);
 #               the shared checker script named by SEMA_CHECK (sema only)
-# PUBLIC_API: cmd_build, cmd_test, cmd_sema, cmd_privgate, cmd_psklog, cmd_accept, cmd_converge, cmd_barecargo
+# PUBLIC_API: cmd_build, cmd_test, cmd_sema, cmd_privgate, cmd_psklog, cmd_accept, cmd_converge, cmd_barecargo, cmd_keepone
 # END_AI_HEADER
 
 set -u
@@ -259,6 +259,16 @@ cmd_barecargo() {
     sh "$REPO/scripts/bare-cargo-check.sh" "$REPO"
 }
 
+# cmd_keepone:start
+#   purpose: keep-one disk check in DRY-RUN mode (scripts/keep-one-check.sh); never deletes
+#   input:   KEEP_ONE_CAP_GB (default 12)
+#   output:  the table and the "KEEP-ONE verdict=..." line; exit 1 only if the cap is exceeded
+#   sideEffects: reads the disk; deletion needs --apply on the script itself, never done here
+# cmd_keepone:end
+cmd_keepone() {
+    sh "$REPO/scripts/keep-one-check.sh" 2>/dev/null
+}
+
 # cmd_accept:start
 #   purpose: the acceptance command (runs under the build lock): sema, privgate, bare-cargo
 #            gate, test binaries rebuilt right before they run, tests, psklog gate; all
@@ -283,6 +293,9 @@ cmd_accept() {
     fi
     cmd_test || failed="${failed:+$failed, }test"
     cmd_psklog || failed="${failed:+$failed, }psklog"
+    # Disk verdict line (dry-run only); fails accept only when the cap is exceeded.
+    ko_out="$(cmd_keepone)" || failed="${failed:+$failed, }keep-one"
+    printf '%s\n' "$ko_out" | tail -n 1
     tree_end="$(tree_id)"
     if [ "$tree_end" != "$tree_start" ]; then
         failed="${failed:+$failed, }tree changed during run: $tree_start -> $tree_end"
@@ -361,5 +374,6 @@ case "${1:-}" in
     accept) cmd_accept ;;
     converge) cmd_converge ;;
     barecargo) cmd_barecargo ;;
-    *) echo "usage: sh scripts/dev.sh build|test|sema|privgate|psklog|accept|converge|barecargo" >&2; exit 2 ;;
+    keepone) cmd_keepone ;;
+    *) echo "usage: sh scripts/dev.sh build|test|sema|privgate|psklog|accept|converge|barecargo|keepone" >&2; exit 2 ;;
 esac
