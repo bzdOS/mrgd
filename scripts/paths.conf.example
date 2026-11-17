@@ -1,7 +1,7 @@
 # Example of the node paths config. Copy it to ${XDG_CONFIG_HOME:-$HOME/.config}/mrgd/paths.conf
 # (mode 600) and replace every placeholder. Lines are KEY=VALUE, no shell syntax, nothing is
 # sourced or evaluated. The scripts FAIL when the file or a required key is missing: there are
-# no built-in path defaults. Lists are space separated; KO_REF_ROOTS may hold globs.
+# no built-in path defaults. Lists are space separated. Keys name only our build and tree dirs plus deny lists.
 
 # keep-one-check.sh
 KO_TARGET_ROOT=/path/to/cargo-target-root
@@ -10,7 +10,13 @@ KO_WT_NAMES=name1 name2
 KO_CAND_TARGETS=old-target1 old-target2
 KO_MAIN_REPO=/path/to/main-repo
 KO_STATE_DIR=/path/to/dev-state-dir
-KO_REF_ROOTS=/path/to/dev-state-dir /path/to/home /path/to/repos-*
+# Exactly two roots: the worktrees root (KO_WT_ROOT) and the state dir (KO_STATE_DIR).
+KO_REF_ROOTS=/path/to/executor-worktrees /path/to/dev-state-dir
+# Optional: live references outside those two roots, one explicit path each (no globs).
+KO_REF_EXTRA=/path/to/live-script1 /path/to/live-config-dir2
 KO_REF_NAMES=rehearsal-name1 rehearsal-name2
 KO_DENY_DIRS=/path/to/never-touch1 /path/to/never-touch2
 KO_DENY_NAMES=*never-touch-name1* *never-touch-name2*
+
+# dev.sh sema command: the shared anchor-pair checker script
+SEMA_CHECK=/path/to/sema-check.sh

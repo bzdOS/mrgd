@@ -9,24 +9,24 @@
 #          DEV_LOCK_FILE) so two trees never build into the shared target at once.
 #          Usage: sh scripts/dev.sh <command>
 #          No host addresses or host paths are written here: every location comes
-#          from a variable with a neutral default (see the VARIABLES block).
+#          from a KO_* key of paths.conf or from env (see the VARIABLES block).
 # VARIABLES: CARGO_TARGET_DIR  build/test output dir. ONE fixed dir: the default
 #                              is <DEV_TARGET_ROOT>/hrc, overridable by env only.
 #                              Never a hash- or date-named dir: the newest build
 #                              replaces the previous one in place.
-#            DEV_TARGET_ROOT   root of the cargo target dirs
+#            DEV_TARGET_ROOT   root of the cargo target dirs (default: KO_TARGET_ROOT of paths.conf)
 #            DEV_LOG_DIR       where per-command logs go (default: outbox/dev-logs
 #                              in the repo; override via env, e.g. a tmp dir)
 #            DEV_BASE_REF      ref the privacy diff is taken against (default main)
 #            DEV_TEST_FILTER   optional cargo test filter for the test command (unset = full run)
 #            DEV_JOBS          cargo -j value for build (default 6)
 #            DEV_PRIVGATE_ALLOW  regex of known pre-existing checker findings
-#            DEV_LOCK_FILE     the build/accept lock file (lockf -k). Default is in the
-#                              shared dev state dir. Re-entrant: DEVSH_LOCK_HELD=1 is
+#            DEV_LOCK_FILE     the build/accept lock file (lockf -k). Default is
+#                              KO_STATE_DIR/accept.lock of paths.conf. Re-entrant: DEVSH_LOCK_HELD=1 is
 #                              set inside, a nested call does not block. A caller that
 #                              already holds that lock by other means sets it too.
 #            SEMA_CHECK        shared anchor-pair checker run by the sema command
-#                              (default: the fleet tools dir, see _fleet_dir)
+#                              (env, else the SEMA_CHECK key of paths.conf; no default, missing = FAIL rc 2)
 # DEPENDENCIES: cargo, git, lockf, fstat, python3, awk, grep, sockstat or nc (converge only);
 #               the shared checker script named by SEMA_CHECK (sema only)
 # PUBLIC_API: cmd_build, cmd_test, cmd_sema, cmd_privgate, cmd_psklog, cmd_accept, cmd_converge, cmd_barecargo, cmd_keepone, cmd_postmerge, cmd_check, cmd_release_size, cmd_targetcheck, stale_verify, stale_gate
@@ -34,16 +34,38 @@
 
 set -u
 
-# VARIABLES block: the root dir is assembled from pieces so that this file does not
-# itself carry a literal host path that the privacy gate searches for.
-_slash=/
-_root_dir="${_slash}op""t"
-DEV_TARGET_ROOT="${DEV_TARGET_ROOT:-${_root_dir}/cargo-target}"
+# VARIABLES block: node paths come from the same source as keep-one-check.sh: the keys
+# KO_TARGET_ROOT and KO_STATE_DIR of paths.conf (a same-named env variable wins). No built-in
+# path defaults: a missing file or key is FAIL (exit 2) when the value is needed.
+PATHS_CONF="${XDG_CONFIG_HOME:-$HOME/.config}/mrgd/paths.conf"
+# paths_need:start
+#   purpose: make sure one KO_* key is set (env, else paths.conf), or FAIL
+#   input:   $1 key name; PATHS_CONF
+#   output:  sets that variable; exits 2 with a message when it cannot
+#   sideEffects: reads the config file
+# paths_need:end
+paths_need() {
+    pn_k="$1"
+    eval "pn_set=\${$pn_k+x}"
+    [ -n "$pn_set" ] && return 0
+    if [ ! -f "$PATHS_CONF" ]; then
+        echo "dev.sh: FAIL: node paths config missing: $PATHS_CONF (see scripts/paths.conf.example)" >&2
+        exit 2
+    fi
+    while IFS= read -r pn_line || [ -n "$pn_line" ]; do
+        case "$pn_line" in "$pn_k="*) pn_v="${pn_line#*=}"; case "$pn_v" in \"*\") pn_v="${pn_v#\"}"; pn_v="${pn_v%\"}" ;; esac; eval "$pn_k=\$pn_v"; break ;; esac
+    done <"$PATHS_CONF"
+    eval "pn_set=\${$pn_k+x}"
+    if [ -z "$pn_set" ]; then
+        echo "dev.sh: FAIL: key $pn_k is not set in $PATHS_CONF" >&2
+        exit 2
+    fi
+}
+if [ -z "${DEV_TARGET_ROOT:-}" ]; then paths_need KO_TARGET_ROOT; DEV_TARGET_ROOT="$KO_TARGET_ROOT"; fi
 # BUILD-ONE: single fixed target dir, no per-sha / per-date dirs.
 CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${DEV_TARGET_ROOT}/hrc}"
 SHARED_TARGET_DIR="${DEV_TARGET_ROOT}/hrc"
-_fleet_dir="${_slash}sr""v/fleet/tools"
-SEMA_CHECK="${SEMA_CHECK:-${_fleet_dir}/sema-check.sh}"
+# SEMA_CHECK: env, else the SEMA_CHECK key of paths.conf, read in cmd_sema (no default).
 export CARGO_TARGET_DIR
 # Incremental caches are disabled by policy: they only grow the shared target.
 export CARGO_INCREMENTAL=0
@@ -62,8 +84,7 @@ mkdir -p "$DEV_LOG_DIR"
 
 # LOCK block: every cargo-calling command re-executes itself once under lockf -k.
 # Before blocking it names the holder (pid file written under the lock, plus fstat).
-_state_dir="${_slash}var/tmp/mrgd""-dev"
-DEV_LOCK_FILE="${DEV_LOCK_FILE:-${_state_dir}/accept.lock}"
+if [ -z "${DEV_LOCK_FILE:-}" ]; then paths_need KO_STATE_DIR; DEV_LOCK_FILE="$KO_STATE_DIR/accept.lock"; fi
 case "${1:-}" in
     build|test|psklog|accept|converge|check|release-size|postmerge) _needs_lock=1 ;;
     *) _needs_lock=0 ;;
@@ -267,6 +288,7 @@ summarize_tests() {
 #   sideEffects: none
 # cmd_sema:end
 cmd_sema() {
+    paths_need SEMA_CHECK
     out="$(sh "$SEMA_CHECK" "$REPO" 2>&1)"
     rc=$?
     printf '%s\n' "$out" | tail -n 1

@@ -58,6 +58,8 @@
 #            KO_REPORT_DIRS    report-only dirs: never DELETE there, rows are REPORT (default: dir of the live exe)
 #            KO_REF_ROOTS      narrow dirs (globs allowed) searched by name for rehearsal scripts/configs
 #            KO_REF_NAMES      names of those script/config dirs
+#            KO_REF_EXTRA      optional: explicit files or dirs (no globs) outside KO_REF_ROOTS that are live
+#                              references; a file is read as is, a dir contributes its script/config files
 #            KO_CRONTAB_FILE   crontab text to search instead of the real tables
 #            KO_LOCK_FILE      build/accept lock file (default <state dir>/accept.lock); busy = held open
 #            KO_LIVE_SHA       override the live sha256 (tests only)
@@ -96,7 +98,7 @@ paths_load() {
         pl_k="${pl_line%%=*}"
         pl_v="${pl_line#*=}"
         case "$pl_v" in \"*\") pl_v="${pl_v#\"}"; pl_v="${pl_v%\"}" ;; esac
-        case " $PATHS_KEYS " in *" $pl_k "*) ;; *) continue ;; esac
+        case " $PATHS_KEYS KO_REF_EXTRA " in *" $pl_k "*) ;; *) continue ;; esac
         eval "pl_set=\${$pl_k+x}"
         [ -n "$pl_set" ] && continue
         eval "$pl_k=\$pl_v"
@@ -114,6 +116,7 @@ paths_load() {
     done
 }
 paths_load
+KO_REF_EXTRA="${KO_REF_EXTRA:-}"
 KO_KEEP_TARGET="${KO_KEEP_TARGET:-${KO_TARGET_ROOT}/hrc}"
 KO_MAIN_BRANCH="${KO_MAIN_BRANCH:-main}"
 KO_BACKUP_GLOB="${KO_BACKUP_GLOB:-matrix-hs*}"
@@ -414,6 +417,14 @@ ref_prepare() {
                     -o -name '*.toml' -o -name '*.yaml' -o -name '*.yml' -o -name '*.py' -o -name '*.json' \) 2>/dev/null
             fi
         done >>"$ROWS.rf"
+    done
+    for r in $KO_REF_EXTRA; do
+        if [ -f "$r" ]; then
+            printf '%s\n' "$r" >>"$ROWS.rf"
+        elif [ -d "$r" ]; then
+            find "$r" -maxdepth 3 -type f -size -1024k \( -name '*.sh' -o -name '*.conf' -o -name '*.cfg' \
+                -o -name '*.toml' -o -name '*.yaml' -o -name '*.yml' -o -name '*.py' -o -name '*.json' \) 2>/dev/null >>"$ROWS.rf"
+        fi
     done
     sort -u "$ROWS.rf" -o "$ROWS.rf"
     if [ -n "${KO_CRONTAB_FILE:-}" ]; then
