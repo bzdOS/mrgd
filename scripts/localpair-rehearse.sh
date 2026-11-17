@@ -48,6 +48,7 @@ WATCH_CMD=${REH_WATCH_CMD:-sh $HERE/stand-soak-watch.sh}
 mkdir -p "$W" || exit 2
 # a run never reuses users or tokens of an earlier one
 rm -rf "$W"/gena "$W"/genb "$W"/soak
+# accounts.jsonl is node-local by design: see the rationale in growset-converge-check.sh (docs/WIRE.md section 3.1 and 5.4, docs/node-identity-tofu.md:68)
 CONV_SKIP=${REH_CONVERGE_SKIP:-accounts.jsonl}
 HDR="$W/.hdr"
 GENPIDS=""

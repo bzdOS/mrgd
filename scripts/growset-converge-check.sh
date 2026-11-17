@@ -12,6 +12,9 @@
 # the media dir (blobs are fetched lazily). Records are JSON lines; replication order differs between
 # nodes, so lines are sorted before hashing. CONVERGE_SKIP is an optional space separated list of file
 # names (base names, any directory) that are left out as node-local; the PASS line then names them.
+# Why accounts.jsonl may be skipped: docs/WIRE.md section 3.1 (line 75-83) lists every replicated key, and none carries account records;
+# section 5.4 (line 212-219, domain(sender) == signer_node) homes each user on one node; docs/node-identity-tofu.md:68 calls accounts.jsonl
+# local client state; src/persist.rs:1172 (persist_user) only appends locally. Only the username claim replicates (docs/WIRE.md:503).
 # Nodes keep their own registered accounts (accounts.jsonl) and do not replicate them. PASS means same file set and same per-file digests.
 set -u
 if [ $# -ne 2 ] || [ ! -d "$1" ] || [ ! -d "$2" ]; then
