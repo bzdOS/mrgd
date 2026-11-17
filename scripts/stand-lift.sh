@@ -80,6 +80,7 @@ if [ -n "${STAND_NEW_BIN:-}" ]; then
 	_cl=0
 	grep -Eq "${_pre}MATRIX_HS_ZENOH_(LISTEN|CONNECT)=" "$ENV_FILE" 2>/dev/null && _cl=1
 	grep -Eq "${_pre}MATRIX_HS_ZENOH_MODE=[[:space:]\"']*[Cc][Ll][Ii][Ee][Nn][Tt]" "$ENV_FILE" 2>/dev/null && _cl=1
+	grep -Eiq "${_pre}MATRIX_HS_ZENOH_SCOUTING=[[:space:]\"']*(on|1|true|yes|off|0|false)([[:space:]\"'#]|$)" "$ENV_FILE" 2>/dev/null && _cl=1
 	if [ "$_cl" -eq 1 ]; then
 		_npsk=$(grep -Ec "${_pre}MATRIX_HS_KEYS_PSK(_FILE)?=" "$ENV_FILE" 2>/dev/null || :)
 		if [ "${_npsk:-0}" -eq 0 ]; then

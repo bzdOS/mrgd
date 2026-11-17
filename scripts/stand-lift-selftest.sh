@@ -161,7 +161,7 @@ write_env() {
 		MATRIX_HS_TOKEN_SECRET=$SECRET
 		MATRIX_HS_DATA_DIR=$H/data
 		MALLOC_CONF=
-		MATRIX_HS_ZENOH_SCOUTING=off
+		${SCOUTLINE-MATRIX_HS_ZENOH_SCOUTING=off}
 		$1
 	ENV
 	[ "$NOPSK" = 1 ] || printf 'MATRIX_HS_KEYS_PSK=%s\n' "$PSKV" >> "$H/mrgd.env"
@@ -465,12 +465,27 @@ for _c in 'MATRIX_HS_ZENOH_MODE= client' 'export MATRIX_HS_ZENOH_MODE="Client"' 
 	grep -q 'STAND-PREFLIGHT verdict=REFUSE' "$T/out" || { echo "  FAIL: p5 нет REFUSE для '$_c'" >&2; fail=1; }
 	[ "$_before" = "$(_snap)" ] || { echo "  FAIL: p5 бинарь/бэкапы изменились" >&2; fail=1; }
 done
+SCOUTLINE=
 write_env "# MATRIX_HS_ZENOH_LISTEN=tcp/127.0.0.1:7999
 MATRIX_HS_ZENOH_MODE=peer"
 lift_new
 echo "(p6) rc=$psk_rc"
 ! grep -q 'STAND-PREFLIGHT' "$T/out" || { echo "  FAIL: p6 преполёт отказал на комментарий/peer" >&2; fail=1; }
 if [ -f "$PIDFILE" ]; then kill "$(cat "$PIDFILE")" 2>/dev/null || :; sleep 1; rm -f "$PIDFILE"; fi
+
+# p7: scouting on/off — тоже кластер (как wants_cluster): без PSK отказ до замены
+cp "$SRC" "$H/bin/matrix-hs"; printf 'w' >> "$NB"
+for _c in 'MATRIX_HS_ZENOH_SCOUTING=off' 'export MATRIX_HS_ZENOH_SCOUTING=" On "' 'MATRIX_HS_ZENOH_SCOUTING=0'; do
+	write_env "$_c"
+	_before=$(_snap)
+	lift_new
+	echo "(p7 $_c) rc=$psk_rc"
+	[ "$psk_rc" -ne 0 ] || { echo "  FAIL: p7 ожидался rc!=0 для '$_c'" >&2; fail=1; }
+	grep -q 'STAND-PREFLIGHT verdict=REFUSE' "$T/out" || { echo "  FAIL: p7 нет REFUSE для '$_c'" >&2; fail=1; }
+	[ "$_before" = "$(_snap)" ] || { echo "  FAIL: p7 бинарь/бэкапы изменились" >&2; fail=1; }
+done
+unset SCOUTLINE
+NOPSK=0
 
 [ -f "$PIDFILE" ] && { echo "  FAIL: pid-файл остался после отказов" >&2; fail=1; }
 if [ "$fail" -eq 0 ]; then echo "OK: все случаи как надо (порт $PORT)"; else echo "FAIL" >&2; fi
