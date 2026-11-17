@@ -150,7 +150,10 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 SECRET=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')
+PSKV=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')
+NOPSK=0
 # CONTRACT: Write the selftest env file with a random secret and loopback listen; $1 adds extra lines.
+#   A random test PSK line is added unless NOPSK=1 (the cluster binary refuses cluster mode without one).
 write_env() {
 	cat > "$H/mrgd.env" <<-ENV
 		MATRIX_HS_LISTEN=127.0.0.1:$PORT
@@ -161,6 +164,7 @@ write_env() {
 		MATRIX_HS_ZENOH_SCOUTING=off
 		$1
 	ENV
+	[ "$NOPSK" = 1 ] || printf 'MATRIX_HS_KEYS_PSK=%s\n' "$PSKV" >> "$H/mrgd.env"
 }
 
 fail=0
@@ -416,6 +420,7 @@ lift_new() {
 	set -e
 }
 _snap() { sha256 -q "$H/bin/matrix-hs"; ls -l "$BK" | sed 1d | sha256; }
+NOPSK=1
 write_env "MATRIX_HS_ZENOH_LISTEN=tcp/127.0.0.1:7999"
 _before=$(_snap)
 lift_new
@@ -432,6 +437,7 @@ echo "(p2) rc=$psk_rc"
 [ "$(sha256 -q "$H/bin/matrix-hs")" = "$(sha256 -q "$NB")" ] || { echo "  FAIL: p2 бинарь не заменён" >&2; fail=1; }
 if [ -f "$PIDFILE" ]; then kill "$(cat "$PIDFILE")" 2>/dev/null || :; sleep 1; rm -f "$PIDFILE"; fi
 cp "$SRC" "$H/bin/matrix-hs"; printf 'y' >> "$NB"
+NOPSK=0
 write_env ""
 lift_new
 echo "(p3) rc=$psk_rc"
@@ -439,7 +445,8 @@ echo "(p3) rc=$psk_rc"
 [ "$(sha256 -q "$H/bin/matrix-hs")" = "$(sha256 -q "$NB")" ] || { echo "  FAIL: p3 бинарь не заменён" >&2; fail=1; }
 if [ -f "$PIDFILE" ]; then kill "$(cat "$PIDFILE")" 2>/dev/null || :; sleep 1; rm -f "$PIDFILE"; fi
 
-# p4-p7: _FILE считается, client mode и пустой endpoint — кластер, комментарий — нет
+# p4-p6: _FILE считается, client mode и пустой endpoint — кластер, комментарий — нет
+NOPSK=1
 write_env "MATRIX_HS_ZENOH_LISTEN=tcp/127.0.0.1:7999
 MATRIX_HS_KEYS_PSK_FILE=$T/nokey"
 _before=$(_snap)
