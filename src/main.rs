@@ -374,6 +374,12 @@ async fn build_state() -> Result<std::sync::Arc<AppState>, Box<dyn std::error::E
         let client_mode = env.client_mode;
         env.validate_transport_security()
             .map_err(|e| format!("refusing to start: {e}"))?;
+        // Cluster mode has no clear-text key sink: a missing or empty PSK is refused
+        // before any session is opened.
+        let keys_psk = mrgd::cluster_psk_required::keys_psk_or_refuse(
+            env.wants_cluster(),
+            std::env::var("MATRIX_HS_KEYS_PSK").ok().as_deref(),
+        )?;
         let session = if env.wants_cluster() {
             let mut cfg = zenoh::Config::default();
             if client_mode {
@@ -517,26 +523,20 @@ async fn build_state() -> Result<std::sync::Arc<AppState>, Box<dyn std::error::E
         // below (session.clone() is cheap — Arc<SessionInner> refcount bump).
         let keys_prefix = std::env::var("MATRIX_HS_KEYS_PREFIX")
             .unwrap_or_else(|_| "mrgd/matrix/keys".to_string());
+        let keys_psk = keys_psk.expect("cluster mode always yields a PSK");
         let keys_sink_base = Arc::new(
             ZenohCrdtSink::new(session.clone(), &keys_prefix)
                 .await
                 .map_err(|e| format!("key-announcement sink: {e}"))?,
         );
 
-        // Encrypt the key announcements when a PSK is configured: the scope key is
-        // derived from it, so a node outside this deployment cannot read what the
-        // key sink carries.  Unset (the default) keeps the sink in the clear, which
-        // is the pre-existing behaviour.
+        // Key announcements are always encrypted: the scope key is derived from the
+        // PSK, so a node outside this deployment cannot read what the key sink carries.
         let keys_sink: Arc<dyn mrgd::substrate::crdt::CrdtSink + Send + Sync> =
-            match std::env::var("MATRIX_HS_KEYS_PSK") {
-                Ok(psk) if !psk.trim().is_empty() => Arc::new(
-                    mrgd::substrate::encrypted_crdt::EncryptedCrdtSink::new(
-                        keys_sink_base,
-                        mrgd::substrate::encrypted_crdt::derive_scope_key(psk.trim()),
-                    ),
-                ),
-                _ => keys_sink_base,
-            };
+            Arc::new(mrgd::substrate::encrypted_crdt::EncryptedCrdtSink::new(
+                keys_sink_base,
+                mrgd::substrate::encrypted_crdt::derive_scope_key(&keys_psk),
+            ));
 
         let state = AppState::with_cluster(ClusterConfig {
             session,

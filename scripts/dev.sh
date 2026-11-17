@@ -249,7 +249,7 @@ cmd_psklog() {
     : >"$log"
     MATRIX_HS_LISTEN="127.0.0.1:$((base + 1))" \
     MATRIX_HS_ZENOH_LISTEN="obfs/127.0.0.1:${base}#obfs_psk_base64=${psk}" \
-    MATRIX_HS_ZENOH_SCOUTING=off \
+    MATRIX_HS_KEYS_PSK="$psk" MATRIX_HS_ZENOH_SCOUTING=off \
         "$CARGO_TARGET_DIR/release/matrix-hs" >"$log" 2>&1 &
     pid=$!
     sleep 4

@@ -19,6 +19,7 @@
 // END_AI_HEADER
 
 pub mod auth;
+pub mod cluster_psk_required;
 pub mod error;
 pub mod hubd_bridge;
 pub mod hub_replic;
