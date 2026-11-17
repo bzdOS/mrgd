@@ -4,8 +4,8 @@
 # on a clean log. Feeds canned cargo logs to `dev.sh tests-line`; no cargo, no repo tests.
 # Output: TESTSLINE-SELFTEST verdict=PASS|FAIL neg=FAIL|PASS pos=PASS|FAIL
 REPO="$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)"
-D="/var/tmp/mrgd-dev/tlself-$$"
-mkdir -p "$D" || exit 2
+D=$(mktemp -d "${TMPDIR:-/tmp}/tlself.XXXXXX") || exit 2
+trap 'rm -rf "$D"' EXIT
 export DEV_LOG_DIR="$D/logs"
 
 cat >"$D/all-ok.log" <<'L'
