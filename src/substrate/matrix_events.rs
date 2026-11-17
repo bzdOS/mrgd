@@ -527,6 +527,7 @@ impl RoomLog {
         // PDU bytes it inspects — the input gauge for the site. Counted, not changed.
         let mut alloc: u64 = 0;
         let mut walked: u64 = 0;
+        let mut tally = RejectTally::default();
         self.collect_below(delta.collected_depth);
         for pdu in &delta.pdus {
             walked += pdu_heap_bytes(pdu);
@@ -537,18 +538,12 @@ impl RoomLog {
                 continue;
             }
             if !pdu.is_signed() {
-                eprintln!(
-                    "[matrix_events] REJECT PDU {}: unsigned (empty sig or signer_node)",
-                    pdu.event_id
-                );
+                tally.note("unsigned (empty sig or signer_node)", &pdu.signer_node, &pdu.event_id);
                 rejected += 1;
                 continue;
             }
             if !pdu.verify_sig(key_store) {
-                eprintln!(
-                    "[matrix_events] REJECT PDU {}: bad/unknown sig from node {:?}",
-                    pdu.event_id, pdu.signer_node
-                );
+                tally.note("bad/unknown sig", &pdu.signer_node, &pdu.event_id);
                 rejected += 1;
                 continue;
             }
@@ -610,10 +605,10 @@ impl RoomLog {
             );
             alloc += B64_SHA256_LEN + expected_id.len() as u64;
             if pdu.event_id != expected_id {
-                eprintln!(
-                    "[matrix_events] REJECT PDU {}: event_id is not the content address \
-                     of its own canonical bytes (expected {expected_id}, signer {:?})",
-                    pdu.event_id, pdu.signer_node
+                tally.note(
+                    "event_id is not the content address of its own canonical bytes",
+                    &pdu.signer_node,
+                    &pdu.event_id,
                 );
                 rejected += 1;
                 continue;
@@ -633,6 +628,7 @@ impl RoomLog {
             }
             accepted += 1;
         }
+        tally.flush();
         crate::sweep_alloc::add(crate::sweep_alloc::Site::ApplyDeltaVerified, alloc);
         crate::sweep_alloc::calibrate_input(
             crate::sweep_alloc::Site::ApplyDeltaVerified,
@@ -1126,6 +1122,52 @@ fn read_bytes16(buf: &[u8], off: &mut usize) -> Option<Vec<u8>> {
 // ═══════════════════════════════════════════════════════════════════════════════
 // Tests
 // ═══════════════════════════════════════════════════════════════════════════════
+
+// RejectTally:start
+//   purpose: Aggregate PDU rejections of one apply_delta_verified call into one line per
+//            (reason, signer): count and first event id. A peer whose history we cannot
+//            verify is re-sent on every catch-up pass; one line per PDU filled the disk.
+//   input:  note(reason, signer, event_id) per rejected PDU; flush() at the end
+//   output: none (lines go to stderr, or to the test capture hook)
+//   sideEffects: writes at most one line per distinct (reason, signer) per flush
+// RejectTally:end
+#[derive(Default)]
+struct RejectTally {
+    by_key: std::collections::BTreeMap<(&'static str, String), (usize, String)>,
+}
+
+impl RejectTally {
+    fn note(&mut self, reason: &'static str, signer: &str, event_id: &str) {
+        let e = self
+            .by_key
+            .entry((reason, signer.to_string()))
+            .or_insert_with(|| (0, event_id.to_string()));
+        e.0 += 1;
+    }
+
+    fn flush(&mut self) {
+        for ((reason, signer), (count, first)) in std::mem::take(&mut self.by_key) {
+            reject_line(&format!(
+                "[matrix_events] REJECT {count} PDU(s): {reason}, signer {signer:?}, first event {first}"
+            ));
+        }
+    }
+}
+
+#[cfg(not(test))]
+fn reject_line(line: &str) {
+    eprintln!("{line}");
+}
+
+#[cfg(test)]
+thread_local! {
+    static REJECT_LINES: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
+}
+
+#[cfg(test)]
+fn reject_line(line: &str) {
+    REJECT_LINES.with(|l| l.borrow_mut().push(line.to_string()));
+}
 
 #[cfg(test)]
 mod tests {
@@ -1654,6 +1696,48 @@ mod tests {
             log.is_empty(),
             "log must stay empty when bad-sig PDU arrives"
         );
+    }
+
+    // roomlog:rejections_log_is_bounded:start
+    //   purpose: 10k rejected PDUs over several passes must log O(passes x signers) lines,
+    //            each naming signer, count and first event id.
+    //   input:  200 PDUs from an unknown signer, 50 passes
+    //   output: one line per pass, not one per PDU
+    //   sideEffects: none
+    // roomlog:rejections_log_is_bounded:end
+    #[test]
+    fn rejections_log_is_bounded() {
+        use crate::substrate::node_auth::NodeSigner;
+
+        let signer = NodeSigner::from_seed([30u8; 32], "node-x".to_string());
+        let store = NodeKeyStore::new();
+        let pdus: Vec<Pdu> = (0..200u64)
+            .map(|i| {
+                Pdu::signed(
+                    "!r:s".to_string(),
+                    "@u:node-x".to_string(),
+                    "m.t".to_string(),
+                    format!("body {i}").into_bytes(),
+                    vec![],
+                    i,
+                    i,
+                    &signer,
+                )
+            })
+            .collect();
+        let first_id = pdus[0].event_id.clone();
+        let delta = RoomLogDelta { pdus, collected_depth: 0 };
+        REJECT_LINES.with(|l| l.borrow_mut().clear());
+        let mut rejected = 0;
+        for _ in 0..50 {
+            let mut log = RoomLog::new();
+            rejected += log.apply_delta_verified(&delta, &store).1;
+        }
+        assert_eq!(rejected, 10_000);
+        let lines = REJECT_LINES.with(|l| l.borrow().clone());
+        assert!(lines.len() <= 50, "got {} lines for 10k rejections", lines.len());
+        assert!(lines[0].contains("node-x") && lines[0].contains("200"));
+        assert!(lines[0].contains(&first_id));
     }
 
     // roomlog:apply_delta_verified_rejects_unknown_node:start
