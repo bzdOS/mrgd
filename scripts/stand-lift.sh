@@ -5,7 +5,7 @@
 #          (listen, zenoh endpoints, hubd bridge paths, port, cluster feature) and only then starts
 #          the binary.
 # DEPENDENCIES: sh, sockstat, realpath, the matrix-hs binary
-# PUBLIC_API: script (env: STAND_HOME, STAND_WAIT, STAND_FORBIDDEN_LISTEN_HOSTS)
+# PUBLIC_API: script (env: STAND_HOME or the STAND_HOME key of the mrgd paths.conf, STAND_WAIT, STAND_FORBIDDEN_LISTEN_HOSTS)
 # END_AI_HEADER
 
 # ПОДЪЁМ СТЕНДА matrix-hs — воспроизводимая запись и идемпотентный запуск.
@@ -17,7 +17,7 @@
 # перезапуски гостя повторяются, поэтому подъём должен быть одной командой и
 # не должен ломать уже поднятый стенд.
 #
-# Ничего host-local здесь не зашито: путь к дому стенда приходит в STAND_HOME,
+# Ничего host-local здесь не зашито: путь к дому стенда приходит в STAND_HOME (env или paths.conf),
 # иначе check_no_private справедливо отказывает (путь под /home в публикуемом
 # файле — это карта развёртывания). Порт тоже НЕ зашит — он выводится из
 # MATRIX_HS_LISTEN, иначе проверка «слушает ли то, что мы подняли» врала бы на
@@ -39,7 +39,14 @@
 # головы. Здесь — только стенд, чтобы его можно было проверить и снять.
 set -eu
 
-: "${STAND_HOME:?STAND_HOME не задан — укажи дом стенда (каталог с mrgd.env)}"
+# STAND_HOME: из окружения, иначе из ${XDG_CONFIG_HOME:-$HOME/.config}/mrgd/paths.conf (строка
+# STAND_HOME=..., файл не исполняется). Нет ни того ни другого — явный отказ, значений по умолчанию нет.
+if [ -z "${STAND_HOME:-}" ]; then
+	_pc="${XDG_CONFIG_HOME:-$HOME/.config}/mrgd/paths.conf"
+	[ -f "$_pc" ] || { echo "stand-lift: FAIL: STAND_HOME не задан и нет конфига узла $_pc (образец: scripts/paths.conf.example)." >&2; exit 2; }
+	STAND_HOME=$(sed -n 's/^STAND_HOME=//p' "$_pc" | head -n 1)
+	[ -n "$STAND_HOME" ] || { echo "stand-lift: FAIL: в $_pc нет ключа STAND_HOME." >&2; exit 2; }
+fi
 case "$STAND_HOME" in
 	/*) : ;;
 	*)  echo "stand-lift: STAND_HOME='$STAND_HOME' — нужен абсолютный путь." >&2; exit 2 ;;

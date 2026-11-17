@@ -21,7 +21,7 @@
 # END_AI_HEADER
 set -u
 HERE="$(CDPATH= cd -- "$(dirname "$0")" && pwd)"
-W="/var/tmp/mrgd-""dev/keepone-selftest-$$"
+W="$(mktemp -d -t keepone-selftest)" || exit 1
 SP=""
 T=""
 C=""
@@ -36,7 +36,7 @@ FAILS=""
 # cleanup:end
 cleanup() {
     [ -n "$SP" ] && kill "$SP" 2>/dev/null
-    case "$W" in "/var/tmp/mrgd-"*"/keepone-selftest-"[0-9]*) rm -rf "$W" ;; esac
+    case "$W" in */keepone-selftest.*) rm -rf "$W" ;; esac
     case "$T" in */ko-selftest.*) chmod -R u+rwx "$T" 2>/dev/null; rm -rf "$T" ;; esac
     [ -n "$LP" ] && kill "$LP" 2>/dev/null
     case "$C" in */ko-selftest.*) rm -rf "$C" ;; esac
@@ -44,7 +44,7 @@ cleanup() {
 trap cleanup EXIT
 
 mkdir -p "$W/troot/hrc" "$W/troot/mrgd" "$W/troot/authz" "$W/troot/debug" "$W/rep" "$W/state" \
-    "$W/refs/localpair-x" "$W/wt" "$W/m5-rehe""arsal-x" || exit 1
+    "$W/refs/localpair-x" "$W/wt" "$W/denied-x" || exit 1
 echo live >"$W/rep/bin"
 echo old >"$W/rep/bin-old"
 echo live >"$W/state/bin-same"
@@ -70,8 +70,9 @@ run() {
     KO_LIVE_BUILD="$LB" \
     KO_TARGET_ROOT="$W/troot" KO_WT_ROOT="$W/wt" KO_WT_NAMES="wt1 wt2 wt3 wt4" KO_MAIN_REPO="$W/main" \
     KO_BACKUP_DIRS="$W/rep $W/state" KO_REPORT_DIRS="$W/rep" KO_BACKUP_GLOB='bin*' \
-    KO_REF_ROOTS="$W/refs" KO_CRONTAB_FILE="$W/none" KO_LIVE_SHA="$SHA" KO_STATE_DIR="$W/state" \
-    sh "$HERE/keep-one-check.sh" "$@" "$W/troot/debug" "$W/m5-rehe""arsal-x" 2>/dev/null
+    KO_REF_ROOTS="$W/refs" KO_REF_NAMES="localpair" KO_DENY_NAMES="*denied-x*" KO_DENY_DIRS="" \
+    KO_CAND_TARGETS="mrgd authz" KO_CRONTAB_FILE="$W/none" KO_LIVE_SHA="$SHA" KO_STATE_DIR="$W/state" \
+    sh "$HERE/keep-one-check.sh" "$@" "$W/troot/debug" "$W/denied-x" 2>/dev/null
 }
 act() { printf '%s\n' "$1" | grep -F "$2" | grep -q " $3 " || FAILS="$FAILS $2-not-$3"; }
 # live-build case (injected, no real process involved): incremental must be SKIP
@@ -85,7 +86,7 @@ d="$(run)"
 act "$d" hrc/debug/incremental DELETE
 act "$d" hrc/release/incremental DELETE
 act "$d" troot/debug DENY
-act "$d" arsal-x DENY
+act "$d" denied-x DENY
 act "$d" state/bin-ref SKIP
 act "$d" wt/wt1 SKIP
 act "$d" wt/wt3 SKIP
@@ -105,7 +106,7 @@ run --apply >/dev/null
 for k in troot/hrc/debug/incremental troot/hrc/release/incremental troot/mrgd troot/authz state/bin-other wt/wt2; do
     [ -e "$W/$k" ] && FAILS="$FAILS $k-left"
 done
-for k in troot/hrc troot/hrc/debug/deps troot/debug m5-rehe""arsal-x rep/bin rep/bin-old state/bin-same state/bin-ref wt/wt1 wt/wt3 wt/wt4; do
+for k in troot/hrc troot/hrc/debug/deps troot/debug denied-x rep/bin rep/bin-old state/bin-same state/bin-ref wt/wt1 wt/wt3 wt/wt4; do
     [ -e "$W/$k" ] || FAILS="$FAILS removed-$k"
 done
 
@@ -269,6 +270,88 @@ else
     o="$(ra)"
     printf '%s\n' "$o" | grep -qF '(listed via sudo)' && FAILS="$FAILS mark-without-sudo"
 fi
+
+# ---- Part E: elevated reads (header + mark), unreadable tables = busy, no environment reads, paths config ----
+S2="$T/s2"; mkdir -p "$S2" "$T/bk"
+printf '%s\n' '#!/bin/sh' '[ "$1" = -n ] && shift' '[ -e "$S2/sudo-ok" ] || exit 1' 'echo "$*" >>"$S2/sudo.log"' 'ELEV=1 exec "$@"' >"$S2/sudo"
+printf '%s\n' '#!/bin/sh' 'echo "$*" >>"$S2/ps.log"' '[ -e "$S2/ps-plain" ] || [ "${ELEV:-}" = 1 ] || exit 1' \
+    'case "$*" in "-f -a") printf "PID COMM FD T V FLAGS REF OFFSET PRO NAME\n1 init cwd v d r- - - - /\n" ;;' \
+    '"-b -a") printf "PID COMM PATH\n1 init /sbin/init\n" ;; *) exit 1 ;; esac' >"$S2/procstat"
+printf '%s\n' '#!/bin/sh' '[ -e "$S2/fstat-ok" ] || exit 1' 'printf "USER CMD PID FD MOUNT INUM MODE SZ R/W\n"' >"$S2/fstat"
+printf '%s\n' '#!/bin/sh' 'case "$(cat "$S2/ct-mode")" in' 'fail) echo "crontab: boom" >&2; exit 1 ;;' \
+    'none) echo "crontab: no crontab for x" >&2; exit 1 ;;' '*) echo "# nothing" ;; esac' >"$S2/crontab"
+printf '%s\n' '#!/bin/sh' 'exit 1' >"$S2/service"
+chmod 755 "$S2/sudo" "$S2/procstat" "$S2/fstat" "$S2/crontab" "$S2/service"
+echo e >"$T/bk/bin-e"
+re() {
+    fx
+    PATH="$S2:$PATH" S2="$S2" KO_SELFTEST=1 KO_SELFTEST_ROOT="$T" KO_LIVE_BUILD=0 \
+    KO_TARGET_ROOT="$T/troot" KO_WT_ROOT="$T/wt" KO_WT_NAMES="" KO_MAIN_REPO="$T/main" \
+    KO_BACKUP_DIRS="$T/bk" KO_REPORT_DIRS="" KO_BACKUP_GLOB='bin-e' KO_CAND_TARGETS="" \
+    KO_REF_ROOTS="$T/refs" KO_REF_NAMES="localpair" KO_DENY_NAMES="*denied-x*" KO_DENY_DIRS="" \
+    KO_LIVE_SHA="${RE_SHA-x}" KO_STATE_DIR="$T/bk" \
+    sh "$HERE/keep-one-check.sh" 2>/dev/null
+}
+: >"$S2/ps-plain"; : >"$S2/fstat-ok"; echo ok >"$S2/ct-mode"; rm -f "$S2/sudo-ok" "$S2/ps.log" "$S2/sudo.log"
+# E1: everything readable without sudo: free path is DELETE, header says none, no mark
+o="$(re)"
+printf '%s\n' "$o" | grep -F "$T/bk/bin-e" | grep -q ' DELETE ' || FAILS="$FAILS e1-not-delete"
+printf '%s\n' "$o" | grep -q '^keep-one: commands run with sudo -n (read-only): none$' || FAILS="$FAILS e1-header"
+printf '%s\n' "$o" | grep -qF '(via sudo)' && FAILS="$FAILS e1-mark"
+# E2: procstat is complete only through sudo: row marked, header names the commands once
+rm -f "$S2/ps-plain"; : >"$S2/sudo-ok"
+o="$(re)"
+printf '%s\n' "$o" | grep -F "$T/bk/bin-e" | grep -q ' DELETE .*(via sudo)$' || FAILS="$FAILS e2-mark-missing"
+[ "$(printf '%s\n' "$o" | grep -c '^keep-one: commands run with sudo -n')" = 1 ] || FAILS="$FAILS e2-header-count"
+printf '%s\n' "$o" | grep '^keep-one: commands run with sudo -n' | grep -q 'procstat -f -a.*procstat -b -a\|procstat -b -a.*procstat -f -a' || FAILS="$FAILS e2-header-cmds"
+printf '%s\n' "$o" | grep '^keep-one: commands run with sudo -n' | grep -qF 'crontab -l -u root' || FAILS="$FAILS e2-header-cron"
+# (2) unreadable with and without sudo = busy: SKIP, never DELETE
+rm -f "$S2/sudo-ok" "$S2/ps-plain"
+o="$(re)"
+printf '%s\n' "$o" | grep -F "$T/bk/bin-e" | grep -q ' SKIP .*process table unreadable' || FAILS="$FAILS e3-proc-not-skip"
+printf '%s\n' "$o" | grep -F "$T/main/target" | grep -q ' SKIP ' || FAILS="$FAILS e3-target-not-skip"
+printf '%s\n' "$o" | grep -F ' DELETE ' | grep -qE "bin-e|/target" && FAILS="$FAILS e3-delete-despite"
+: >"$S2/ps-plain"; rm -f "$S2/fstat-ok"
+o="$(re)"
+printf '%s\n' "$o" | grep -F "$T/main/target" | grep -q ' SKIP .*fstat unreadable' || FAILS="$FAILS e4-fstat-not-skip"
+: >"$S2/fstat-ok"; echo fail >"$S2/ct-mode"
+o="$(re)"
+printf '%s\n' "$o" | grep -F "$T/bk/bin-e" | grep -q ' SKIP .*crontab unreadable' || FAILS="$FAILS e5-cron-not-skip"
+echo none >"$S2/ct-mode"
+o="$(re)"
+printf '%s\n' "$o" | grep -F "$T/bk/bin-e" | grep -q ' DELETE ' || FAILS="$FAILS e6-nocrontab-not-delete"
+echo ok >"$S2/ct-mode"
+RE_SHA=""
+o="$(re)"
+printf '%s\n' "$o" | grep -F "$T/bk/bin-e" | grep -q ' SKIP .*live sha unknown' || FAILS="$FAILS e7-service-not-skip"
+RE_SHA=x
+# (3) procstat only with -f / -b: every call the stubs saw, and every use in the script
+[ -s "$S2/ps.log" ] || FAILS="$FAILS e8-no-procstat-calls"
+grep -vE '^-[fb] ' "$S2/ps.log" | grep -q . && FAILS="$FAILS e8-procstat-other-flag"
+KS="$(grep -v '^[[:space:]]*#' "$HERE/keep-one-check.sh")"
+printf '%s\n' "$KS" | grep -E '(^|[^A-Za-z_-])procstat( |$)' | grep -qvE "procstat -[fb]" && FAILS="$FAILS e9-procstat-no-fb"
+printf '%s\n' "$KS" | grep -E 'procstat[^|;]* -[a-zA-Z]*e' && FAILS="$FAILS e9-procstat-e"
+printf '%s\n' "$KS" | grep -qiE 'environ|/proc/|ps +-[a-zA-Z]*[eE]|ps +e|procstat[^|;]* -e' && FAILS="$FAILS e9-env-read"
+printf '%s\n' "$KS" | grep -E 'crontab' | grep -vE 'crontab -l( -u root)?( |$|")|crontab: no crontab|crontab unreadable|CRONTAB_FILE|"crontab"|cron_load|crontab text|crontab -l' | grep -q . && FAILS="$FAILS e9-crontab-other"
+printf '%s\n' "$KS" | grep -F 'ROWS.ct' | grep -vE '>>?"\$ROWS\.ct"|grep -qE' | grep -q . && FAILS="$FAILS e9-crontab-printed"
+# paths config: missing file and missing key are an explicit FAIL, a full file works on its own
+XD="$T/xdg"; mkdir -p "$XD/mrgd"
+o="$(XDG_CONFIG_HOME="$T/nocfg" sh "$HERE/keep-one-check.sh" 2>&1)"; rc=$?
+[ "$rc" = 2 ] && printf '%s\n' "$o" | grep -q 'FAIL: node paths config missing' || FAILS="$FAILS cfg-missing"
+printf '%s\n' "$o" | grep -q 'KEEP-ONE verdict' && FAILS="$FAILS cfg-missing-ran"
+printf '%s\n' 'KO_TARGET_ROOT=/x' >"$XD/mrgd/paths.conf"
+o="$(env -u KO_WT_ROOT -u KO_WT_NAMES -u KO_CAND_TARGETS -u KO_MAIN_REPO -u KO_STATE_DIR -u KO_REF_ROOTS -u KO_REF_NAMES -u KO_DENY_DIRS -u KO_DENY_NAMES XDG_CONFIG_HOME="$XD" sh "$HERE/keep-one-check.sh" 2>&1)"; rc=$?
+[ "$rc" = 2 ] && printf '%s\n' "$o" | grep -q 'FAIL: key .* is not set' || FAILS="$FAILS cfg-key-missing"
+{ echo "# placeholders"; echo "KO_TARGET_ROOT=$T/troot"; echo "KO_WT_ROOT=$T/wt"; echo "KO_WT_NAMES="; echo "KO_CAND_TARGETS="
+  echo "KO_MAIN_REPO=$T/main"; echo "KO_STATE_DIR=$T/bk"; echo "KO_REF_ROOTS=$T/refs"; echo "KO_REF_NAMES=localpair"
+  echo "KO_DENY_DIRS="; echo "KO_DENY_NAMES=*denied-x*"; } >"$XD/mrgd/paths.conf"
+fx
+o="$(env -u KO_WT_ROOT -u KO_WT_NAMES -u KO_CAND_TARGETS -u KO_MAIN_REPO -u KO_STATE_DIR -u KO_REF_ROOTS -u KO_REF_NAMES -u KO_DENY_DIRS -u KO_DENY_NAMES -u KO_TARGET_ROOT \
+    PATH="$S2:$PATH" S2="$S2" KO_LIVE_BUILD=0 KO_LIVE_SHA=x KO_BACKUP_DIRS="$T/bk" KO_REPORT_DIRS="" KO_BACKUP_GLOB=bin-e KO_CRONTAB_FILE="$T/none" \
+    XDG_CONFIG_HOME="$XD" sh "$HERE/keep-one-check.sh" 2>/dev/null)"
+printf '%s\n' "$o" | grep -qF "$T/troot/hrc" || FAILS="$FAILS cfg-values-unused"
+# the script itself carries no absolute node path of its own
+grep -v '^[[:space:]]*#' "$HERE/keep-one-check.sh" | grep -E '"(/opt|/home|/srv|/usr/home|/var/tmp)|(^|[ =])/(opt|home|srv)/' | grep -q . && FAILS="$FAILS script-has-node-path"
 
 kill "$SP" 2>/dev/null; SP=""
 cleanup

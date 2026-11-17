@@ -34,20 +34,31 @@
 #          report-only dir or the service home. Other dirs (the sibling debug under the target
 #          root) are outside the rule. After a removal the fresh scan decides the verdict.
 #          FAIL if the kept size exceeds the cap. Exit 0 on PASS, 1 on FAIL.
-# VARIABLES: KEEP_ONE_CAP_GB   cap on kept size in GB (default 12)
-#            KO_TARGET_ROOT    root of the cargo target dirs (default from pieces)
+#          Elevated reads (sudo -n, read-only, never in apply): (1) a row decided from a table that was read
+#          through sudo ends with "(via sudo)" like the report-dir listings ("listed via sudo"), and the
+#          header line "keep-one: commands run with sudo -n" names those commands once; (2) when a table
+#          (process table, fstat of a target or of the lock, service status, crontab) cannot be read with
+#          sudo nor without, the path counts as BUSY: SKIP, never free; (3) procstat is run only with -f / -b
+#          (never -e, no process environment is read anywhere); crontab -l is the own and root's table only
+#          and its text is only grepped, never printed.
+# VARIABLES: Node paths come ONLY from ${XDG_CONFIG_HOME:-$HOME/.config}/mrgd/paths.conf (KEY=VALUE lines,
+#            never sourced; a same-named env variable wins, used by the tests). No file or a missing key:
+#            "FAIL" on stderr, exit 2, no built-in defaults. Example: scripts/paths.conf.example.
+#            Required keys: KO_TARGET_ROOT KO_WT_ROOT KO_WT_NAMES KO_CAND_TARGETS KO_MAIN_REPO KO_STATE_DIR
+#            KO_REF_ROOTS KO_REF_NAMES KO_DENY_DIRS KO_DENY_NAMES.
+#            KEEP_ONE_CAP_GB   cap on kept size in GB (default 12)
+#            KO_TARGET_ROOT    root of the cargo target dirs
 #            KO_KEEP_TARGET    the one target to keep (default <root>/hrc)
-#            KO_CAND_TARGETS   names under the root that are removal candidates (default "mrgd authz")
-#            KO_WT_ROOT        dir of executor worktrees; KO_WT_NAMES names to consider ("authz hangfix e0 rc")
+#            KO_CAND_TARGETS   names under the root that are removal candidates
+#            KO_WT_ROOT        dir of executor worktrees; KO_WT_NAMES names to consider
 #            KO_MAIN_REPO      main repo used for the merged check; KO_MAIN_BRANCH (default main)
-#            KO_BACKUP_DIRS    dirs scanned for binary backups (default: dir of the live exe + dev state dir)
+#            KO_DENY_DIRS      dirs that are never touched (space separated); KO_DENY_NAMES name globs likewise
 #            KO_BACKUP_GLOB    file name glob of binaries (default matrix-hs*)
 #            KO_SERVICE        rc service name (default mrgd_node)
 #            KO_REPORT_DIRS    report-only dirs: never DELETE there, rows are REPORT (default: dir of the live exe)
-#            KO_REF_ROOTS      narrow dirs searched by name for rehearsal scripts/configs
-#                              (default: dev state dir, the user home dir, the mrgd-* dirs under the opt root)
-#            KO_REF_NAMES      names of those script/config dirs (default: four rehearsal names)
-#            KO_CRONTAB_FILE   crontab text to search instead of `crontab -l`
+#            KO_REF_ROOTS      narrow dirs (globs allowed) searched by name for rehearsal scripts/configs
+#            KO_REF_NAMES      names of those script/config dirs
+#            KO_CRONTAB_FILE   crontab text to search instead of the real tables
 #            KO_LOCK_FILE      build/accept lock file (default <state dir>/accept.lock); busy = held open
 #            KO_LIVE_SHA       override the live sha256 (tests only)
 #            KO_SELFTEST, KO_SELFTEST_ROOT, KO_TEST_ALLOW_FILE, KO_TEST_SVC_HOME: test hooks, honored
@@ -62,22 +73,50 @@
 
 set -u
 
-# Locations are assembled from pieces so this file carries no literal host path.
-_s=/
-_o="${_s}op""t"
-_h="${_s}ho""me"
-_v="${_s}var/tmp"
-KO_TARGET_ROOT="${KO_TARGET_ROOT:-${_o}/cargo-target}"
+# Node locations come from the owner's config, never from this file (nothing here carries a host
+# path). Config: ${XDG_CONFIG_HOME:-$HOME/.config}/mrgd/paths.conf, KEY=VALUE lines (blank lines and
+# # comments ignored), parsed line by line and NEVER sourced. An environment variable of the same name
+# wins (tests). No config file, or a required key without value anywhere: FAIL (exit 2), no defaults.
+# The example with placeholders is scripts/paths.conf.example.
+PATHS_CONF="${XDG_CONFIG_HOME:-$HOME/.config}/mrgd/paths.conf"
+PATHS_KEYS="KO_TARGET_ROOT KO_WT_ROOT KO_WT_NAMES KO_CAND_TARGETS KO_MAIN_REPO KO_STATE_DIR KO_REF_ROOTS KO_REF_NAMES KO_DENY_DIRS KO_DENY_NAMES"
+# paths_load:start
+#   purpose: read the required node path variables from the config (env wins), or FAIL
+#   input:   PATHS_CONF, PATHS_KEYS, the environment
+#   output:  sets and exports nothing but the KO_* variables; exits 2 with a message on any gap
+#   sideEffects: reads the config file
+# paths_load:end
+paths_load() {
+    if [ ! -f "$PATHS_CONF" ]; then
+        echo "keep-one-check: FAIL: node paths config missing: $PATHS_CONF (copy scripts/paths.conf.example there and fill it in)" >&2
+        exit 2
+    fi
+    while IFS= read -r pl_line || [ -n "$pl_line" ]; do
+        case "$pl_line" in ""|"#"*) continue ;; esac
+        pl_k="${pl_line%%=*}"
+        pl_v="${pl_line#*=}"
+        case "$pl_v" in \"*\") pl_v="${pl_v#\"}"; pl_v="${pl_v%\"}" ;; esac
+        case " $PATHS_KEYS " in *" $pl_k "*) ;; *) continue ;; esac
+        eval "pl_set=\${$pl_k+x}"
+        [ -n "$pl_set" ] && continue
+        eval "$pl_k=\$pl_v"
+    done <"$PATHS_CONF"
+    for pl_k in $PATHS_KEYS; do
+        eval "pl_set=\${$pl_k+x}"
+        if [ -z "$pl_set" ]; then
+            echo "keep-one-check: FAIL: key $pl_k is not set in $PATHS_CONF" >&2
+            exit 2
+        fi
+    done
+    for pl_k in KO_TARGET_ROOT KO_WT_ROOT KO_MAIN_REPO KO_STATE_DIR; do
+        eval "pl_v=\$$pl_k"
+        case "$pl_v" in /*) ;; *) echo "keep-one-check: FAIL: $pl_k must be an absolute path" >&2; exit 2 ;; esac
+    done
+}
+paths_load
 KO_KEEP_TARGET="${KO_KEEP_TARGET:-${KO_TARGET_ROOT}/hrc}"
-KO_CAND_TARGETS="${KO_CAND_TARGETS-mrgd authz}"
-KO_WT_ROOT="${KO_WT_ROOT:-${_h}/freebsd/mrgd-wt}"
-KO_WT_NAMES="${KO_WT_NAMES-authz hangfix e0 rc}"
-KO_MAIN_REPO="${KO_MAIN_REPO:-${_o}/mrgd-""dev}"
 KO_MAIN_BRANCH="${KO_MAIN_BRANCH:-main}"
-KO_STATE_DIR="${KO_STATE_DIR:-${_v}/mrgd-""dev}"
 KO_BACKUP_GLOB="${KO_BACKUP_GLOB:-matrix-hs*}"
-KO_REF_ROOTS="${KO_REF_ROOTS:-${KO_STATE_DIR} ${_h}/freebsd ${_o}/mrgd-*}"
-KO_REF_NAMES="${KO_REF_NAMES:-ri""g97 localpair m5-rehe""arsal hub""copy}"
 KO_SERVICE="${KO_SERVICE:-mrgd_node}"
 CAP_GB="${KEEP_ONE_CAP_GB:-12}"
 
@@ -202,20 +241,65 @@ svc_overlap() {
 # rd_rep:end
 rd_rep() {
     "$@" 2>/dev/null && return 0
-    sudo -n "$@" 2>/dev/null && { : >"$ROWS.sudo"; return 0; }
+    sudo -n "$@" 2>/dev/null && { : >"$ROWS.sudo"; vs_note rep "$1"; return 0; }
     return 1
 }
 
 # rd_tab:start
-#   purpose: read a system table that holds no candidate path (crontab, service status, procstat of
-#            one pid): as the user, then once with sudo -n; the result only adds SKIP/KEEP protection
-#   input:   the command and args
+#   purpose: read a system table that holds no candidate path (service status, procstat of one pid,
+#            fstat of one path): as the user, then once with sudo -n. A read that went through sudo
+#            records its label in $ROWS.elev and leaves the flag $ROWS.vs.<tag>; rows decided from
+#            that table get the mark. When neither way works: returns 1 (callers treat it as busy).
+#   input:   $1 tag, $2 label (printed in the report header, no paths), then the command and args
 #   output:  the command output
-#   sideEffects: none
+#   sideEffects: may create the flag and elevation-list files; never prints the environment
 # rd_tab:end
 rd_tab() {
+    rt_tag="$1"; rt_label="$2"; shift 2
     "$@" 2>/dev/null && return 0
-    sudo -n "$@" 2>/dev/null
+    if sudo -n "$@" 2>/dev/null; then vs_note "$rt_tag" "$rt_label"; return 0; fi
+    return 1
+}
+
+# rd_elev:start
+#   purpose: same as rd_tab but sudo -n first (a table that is only complete for root: all processes,
+#            the owner of a lock file); falls back to the plain read. Empty output counts as failure.
+#   input:   $1 tag, $2 label, then the command and args
+#   output:  the command output
+#   sideEffects: as rd_tab
+# rd_elev:end
+rd_elev() {
+    re_tag="$1"; re_label="$2"; shift 2
+    re_o="$(sudo -n "$@" 2>/dev/null)"
+    if [ -n "$re_o" ]; then vs_note "$re_tag" "$re_label"; printf '%s\n' "$re_o"; return 0; fi
+    re_o="$("$@" 2>/dev/null)"
+    [ -n "$re_o" ] || return 1
+    printf '%s\n' "$re_o"
+}
+
+# vs_note:start
+#   purpose: remember that a table was read through sudo (flag per tag, label once in the list)
+#   input:   $1 tag, $2 label
+#   output:  none
+#   sideEffects: writes $ROWS.vs.<tag> and appends to $ROWS.elev
+# vs_note:end
+vs_note() {
+    : >"$ROWS.vs.$1"
+    grep -qxF "$2" "$ROWS.elev" 2>/dev/null || printf '%s\n' "$2" >>"$ROWS.elev"
+}
+
+# vs_mark:start
+#   purpose: the text " (via sudo)" when any of the given tables was read through sudo
+#   input:   tags
+#   output:  the mark or nothing
+#   sideEffects: none
+# vs_mark:end
+VS_MARK="(via sudo)"
+vs_mark() {
+    for vm_t in "$@"; do
+        [ -e "$ROWS.vs.$vm_t" ] && { printf ' %s' "$VS_MARK"; return 0; }
+    done
+    return 0
 }
 
 SUDO_MARK="(listed via sudo)"
@@ -229,17 +313,18 @@ LSUDO=0
 # is_denied:end
 is_denied() {
     p="${1%/}"
-    case "$p" in
-        *m5-rehe""arsal*|*mrgd-hub""copy*|*ri""g97*) return 0 ;;
-    esac
+    set -f
+    for pat in $KO_DENY_NAMES; do
+        case "$p" in $pat) set +f; return 0 ;; esac
+    done
+    set +f
     case "$p" in
         "${KO_TARGET_ROOT}/debug"|"${KO_TARGET_ROOT}/debug/"*|"${KO_TARGET_ROOT}/release"|"${KO_TARGET_ROOT}/release/"*) return 0 ;;
         "${KO_TARGET_ROOT}/aarch64-unknown-freebsd"|"${KO_TARGET_ROOT}/aarch64-unknown-freebsd/"*) return 0 ;;
         "${KO_TARGET_ROOT}/tmp"|"${KO_TARGET_ROOT}/tmp/"*) return 0 ;;
     esac
-    for d in "${_o}/bzd""os-dev" "${_o}/matrix-hs-""bus" "${_o}/dar""ling" "${_v}/m5-""hang" \
-             "${_o}/cargo-target/debug" "${_o}/cargo-target/release" \
-             "${_o}/cargo-target/aarch64-unknown-freebsd" "${_o}/cargo-target/tmp"; do
+    for d in $KO_DENY_DIRS; do
+        d="${d%/}"; [ -n "$d" ] || continue
         case "$p" in "$d"|"$d/"*) return 0 ;; esac
     done
     # the cargo-target root itself and its parents are never removable
@@ -251,15 +336,17 @@ is_denied() {
 #   purpose: snapshot the process table (cwd of every pid via procstat -f, exe via procstat -b)
 #   input:   none
 #   output:  sets PROC_OK=1 when the table was readable; fills $ROWS.pf (pid comm cwd) and $ROWS.pb (pid comm exe)
-#   sideEffects: runs procstat read-only (sudo -n first, plain as fallback); signals nothing
+#   sideEffects: runs procstat -f / -b read-only (sudo -n first, plain as fallback); never -e, never
+#                reads process environments; signals nothing
 # proc_load:end
 proc_load() {
-    o="$(sudo -n procstat -f -a 2>/dev/null)"; [ -n "$o" ] || o="$(procstat -f -a 2>/dev/null)"
-    printf '%s\n' "$o" | awk '$3=="cwd" {print $1" "$2" "$NF}' >"$ROWS.pf"
-    o="$(sudo -n procstat -b -a 2>/dev/null)"; [ -n "$o" ] || o="$(procstat -b -a 2>/dev/null)"
-    printf '%s\n' "$o" | awk 'NR>1 {print $1" "$2" "$NF}' >"$ROWS.pb"
+    : >"$ROWS.pf"; : >"$ROWS.pb"
     PROC_OK=0
-    [ -s "$ROWS.pb" ] && PROC_OK=1
+    o="$(rd_elev proc 'procstat -f -a' procstat -f -a)" || o=""
+    printf '%s\n' "$o" | awk '$3=="cwd" {print $1" "$2" "$NF}' >"$ROWS.pf"
+    o="$(rd_elev proc 'procstat -b -a' procstat -b -a)" || o=""
+    printf '%s\n' "$o" | awk 'NR>1 {print $1" "$2" "$NF}' >"$ROWS.pb"
+    [ -s "$ROWS.pf" ] && [ -s "$ROWS.pb" ] && PROC_OK=1
 }
 
 # proc_in_tree:start
@@ -280,6 +367,27 @@ proc_in_tree() {
 # proc_runs:end
 proc_runs() {
     awk -v p="$1" '$3==p {print $1" "$2; exit}' "$ROWS.pb"
+}
+
+# cron_load:start
+#   purpose: read the crontab text into $ROWS.ct: the invoking user's own and root's only. "no crontab
+#            for ..." is an empty table, not an error. CT_OK=0 when neither could be read (no way to
+#            say "not referenced" then). The content is only grepped, never printed.
+#   input:   none
+#   output:  fills $ROWS.ct, sets CT_OK
+#   sideEffects: runs crontab -l (own) and sudo -n crontab -l -u root
+# cron_load:end
+CT_OK=1
+cron_load() {
+    : >"$ROWS.ct"; CT_OK=0
+    co="$(crontab -l 2>"$ROWS.cerr")"; cr=$?
+    if [ "$cr" = 0 ]; then CT_OK=1; printf '%s\n' "$co" >>"$ROWS.ct"
+    elif grep -q '^crontab: no crontab for' "$ROWS.cerr" 2>/dev/null; then CT_OK=1; fi
+    co="$(sudo -n crontab -l -u root 2>"$ROWS.cerr")"; cr=$?
+    if [ "$cr" = 0 ]; then CT_OK=1; printf '%s\n' "$co" >>"$ROWS.ct"; vs_note cron 'crontab -l -u root'
+    elif grep -q '^crontab: no crontab for' "$ROWS.cerr" 2>/dev/null; then CT_OK=1; vs_note cron 'crontab -l -u root'; fi
+    rm -f "$ROWS.cerr"
+    return 0
 }
 
 # ref_prepare:start
@@ -311,7 +419,7 @@ ref_prepare() {
     if [ -n "${KO_CRONTAB_FILE:-}" ]; then
         cat "$KO_CRONTAB_FILE" >"$ROWS.ct" 2>/dev/null || : >"$ROWS.ct"
     else
-        rd_tab crontab -l >"$ROWS.ct" || : >"$ROWS.ct"
+        cron_load
     fi
 }
 
@@ -343,7 +451,8 @@ size_kb() {
 
 # add_row:start
 #   purpose: append one table row
-#   input:   $1 path  $2 action  $3 reason
+#   input:   $1 path  $2 action  $3 reason  $4 optional space-separated table tags the decision used;
+#            when one of those tables was read through sudo the reason gets the mark "(via sudo)"
 #   output:  none
 #   sideEffects: writes to the rows file; denied paths are forced to DENY with size 0
 # add_row:end
@@ -355,6 +464,8 @@ add_row() {
     rm -f "$ROWS.sudo"
     k="$(size_kb "$1" "$2")"
     r="$3"
+    # shellcheck disable=SC2086
+    [ -n "${4:-}" ] && r="$r$(vs_mark $4)"
     if [ "$2" = REPORT ] && { [ "$LSUDO" = 1 ] || [ -e "$ROWS.sudo" ]; }; then r="$r $SUDO_MARK"; fi
     printf '%s\t%s\t%s\t%s\n' "$1" "$k" "$2" "$r" >>"$ROWS"
 }
@@ -369,9 +480,9 @@ live_exe() {
     LIVE_EXE=""
     LIVE_SHA="${KO_LIVE_SHA:-}"
     [ -n "$LIVE_SHA" ] && return 0
-    pid="$(rd_tab service "$KO_SERVICE" status | sed -n 's/.*pid \([0-9][0-9]*\).*/\1/p' | head -n 1)"
+    pid="$(rd_tab svc 'service status' service "$KO_SERVICE" status | sed -n 's/.*pid \([0-9][0-9]*\).*/\1/p' | head -n 1)"
     [ -n "$pid" ] || return 0
-    LIVE_EXE="$(rd_tab procstat -b "$pid" | awk 'NR==2 {print $NF}')"
+    LIVE_EXE="$(rd_tab svc 'procstat -b <pid>' procstat -b "$pid" | awk 'NR==2 {print $NF}')"
     [ -n "$LIVE_EXE" ] || return 0
     if [ -z "${KO_REPORT_DIRS+x}" ] || report_only "$LIVE_EXE"; then
         LIVE_SHA="$(rd_rep sha256 -q "$LIVE_EXE")"
@@ -424,21 +535,24 @@ scan_backups() {
                 fi
                 continue
             fi
+            bt="svc proc cron"
             if [ -z "$LIVE_SHA" ]; then
-                add_row "$f" SKIP "live sha unknown, not touched"
+                add_row "$f" SKIP "live sha unknown, not touched" "$bt"
                 continue
             fi
             s="$(sha256 -q "$f" 2>/dev/null)"
             if [ "$s" = "$LIVE_SHA" ]; then
-                add_row "$f" KEEP "sha matches the deployed binary"
+                add_row "$f" KEEP "sha matches the deployed binary" "$bt"
             elif [ "$PROC_OK" != 1 ]; then
-                add_row "$f" SKIP "process table unreadable"
+                add_row "$f" SKIP "process table unreadable" "$bt"
             elif [ -n "$(proc_runs "$f")" ]; then
-                add_row "$f" SKIP "live process uses it as exe ($(proc_runs "$f"))"
+                add_row "$f" SKIP "live process uses it as exe ($(proc_runs "$f"))" "$bt"
+            elif [ "$CT_OK" != 1 ]; then
+                add_row "$f" SKIP "crontab unreadable" "$bt"
             elif [ -n "$(ref_hit "$f")" ]; then
-                add_row "$f" SKIP "referenced by $(ref_hit "$f")"
+                add_row "$f" SKIP "referenced by $(ref_hit "$f")" "$bt"
             else
-                add_row "$f" DELETE "backup, sha differs, not running, not referenced"
+                add_row "$f" DELETE "backup, sha differs, not running, not referenced" "$bt"
             fi
         done <"$ROWS.list"
         LSUDO=0
@@ -474,13 +588,15 @@ scan_local_targets() {
         if [ -n "$1" ]; then
             add_row "$t" SKIP "live build process ($1) may be using the target"
         elif [ "$PROC_OK" != 1 ]; then
-            add_row "$t" SKIP "process table unreadable"
+            add_row "$t" SKIP "process table unreadable" proc
         elif [ -n "$(proc_in_tree "$t")" ]; then
-            add_row "$t" SKIP "live process cwd/exe inside ($(proc_in_tree "$t"))"
-        elif [ -n "$(fstat "$t" 2>/dev/null | awk 'NR>1 {print $2; exit}')" ]; then
-            add_row "$t" SKIP "live process has the directory open (fstat)"
+            add_row "$t" SKIP "live process cwd/exe inside ($(proc_in_tree "$t"))" proc
+        elif ! fo="$(rd_tab fstat 'fstat' fstat "$t")"; then
+            add_row "$t" SKIP "fstat unreadable, treated as in use" proc fstat
+        elif [ -n "$(printf '%s\n' "$fo" | awk 'NR>1 {print $2; exit}')" ]; then
+            add_row "$t" SKIP "live process has the directory open (fstat)" proc fstat
         else
-            add_row "$t" DELETE "tree-local target, policy: shared only"
+            add_row "$t" DELETE "tree-local target, policy: shared only" proc fstat
         fi
     done
 }
@@ -522,11 +638,11 @@ scan_trees() {
         elif [ "$dirty" != 0 ]; then
             add_row "$w" SKIP "uncommitted changes ($dirty)"
         elif [ "$PROC_OK" != 1 ]; then
-            add_row "$w" SKIP "process table unreadable"
+            add_row "$w" SKIP "process table unreadable" proc
         elif [ -n "$(proc_in_tree "$w")" ]; then
-            add_row "$w" SKIP "live process cwd/exe inside tree ($(proc_in_tree "$w"))"
+            add_row "$w" SKIP "live process cwd/exe inside tree ($(proc_in_tree "$w"))" proc
         else
-            add_row "$w" DELETE "branch merged, tree clean, no live process inside"
+            add_row "$w" DELETE "branch merged, tree clean, no live process inside" proc
         fi
     done
 }
@@ -534,13 +650,14 @@ scan_trees() {
 # lock_busy:start
 #   purpose: true when some process holds the build/accept lock file open (fstat, read-only)
 #   input:   KO_LOCK_FILE (default <state dir>/accept.lock)
-#   output:  "pid" on stdout when busy, empty when free or the file does not exist
+#   output:  "pid" on stdout when busy, "unreadable" when the table cannot be read (counts as busy),
+#            empty when free or the file does not exist
 #   sideEffects: runs fstat read-only; never takes the lock itself
 # lock_busy:end
 lock_busy() {
     lf="${KO_LOCK_FILE:-$KO_STATE_DIR/accept.lock}"
     [ -e "$lf" ] || return 0
-    o="$(sudo -n fstat "$lf" 2>/dev/null)"; [ -n "$o" ] || o="$(fstat "$lf" 2>/dev/null)"
+    o="$(rd_elev lock 'fstat <lock file>' fstat "$lf")" || { echo "unreadable"; return 0; }
     printf '%s\n' "$o" | awk 'NR>1 && $3 ~ /^[0-9]+$/ {print $3; exit}'
 }
 
@@ -586,16 +703,16 @@ scan_cap() {
     if [ -n "$bl" ]; then
         add_row "$cdir" SKIP "over cap, but a live build process ($bl) runs"
     elif [ -n "$lb" ]; then
-        add_row "$cdir" SKIP "over cap, but the build lock is held (pid $lb)"
+        add_row "$cdir" SKIP "over cap, but the build lock is held (pid $lb)" lock
     elif report_only "$cdir"; then
         add_row "$cdir" REPORT "over cap, report-only dir (never deleted)"
     elif [ "$PROC_OK" != 1 ]; then
-        add_row "$cdir" SKIP "over cap, process table unreadable"
+        add_row "$cdir" SKIP "over cap, process table unreadable" proc lock
     elif [ -n "$(proc_in_tree "$cdir")" ]; then
-        add_row "$cdir" SKIP "over cap, live process cwd/exe inside ($(proc_in_tree "$cdir"))"
+        add_row "$cdir" SKIP "over cap, live process cwd/exe inside ($(proc_in_tree "$cdir"))" proc lock
     else
         awk -F'\t' -v d="$cdir" '!($3=="DELETE" && index($1, d "/")==1)' "$ROWS" >"$ROWS.cap" && cat "$ROWS.cap" >"$ROWS"
-        add_row "$cdir" DELETE "over cap, rebuildable build profile"
+        add_row "$cdir" DELETE "over cap, rebuildable build profile" proc lock
     fi
 }
 
@@ -703,6 +820,12 @@ live_exe
 ref_prepare
 scan_all
 
+# header: the commands that went through sudo -n, listed once (rows decided from them say "(via sudo)")
+if [ -s "$ROWS.elev" ]; then
+    echo "keep-one: commands run with sudo -n (read-only): $(sort -u "$ROWS.elev" | tr '\n' ',' | sed 's/,$//; s/,/, /g')"
+else
+    echo "keep-one: commands run with sudo -n (read-only): none"
+fi
 printf '%-58s %9s %-6s %s\n' PATH SIZE ACTION REASON
 while IFS="	" read -r p k a r; do
     h="$(awk -v k="$k" 'BEGIN{ if (k>=1048576) printf("%.1fG", k/1048576); else printf("%.1fM", k/1024) }')"

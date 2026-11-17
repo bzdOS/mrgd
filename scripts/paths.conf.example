@@ -1,0 +1,19 @@
+# Example of the node paths config. Copy it to ${XDG_CONFIG_HOME:-$HOME/.config}/mrgd/paths.conf
+# (mode 600) and replace every placeholder. Lines are KEY=VALUE, no shell syntax, nothing is
+# sourced or evaluated. The scripts FAIL when the file or a required key is missing: there are
+# no built-in path defaults. Lists are space separated; KO_REF_ROOTS may hold globs.
+
+# keep-one-check.sh
+KO_TARGET_ROOT=/path/to/cargo-target-root
+KO_WT_ROOT=/path/to/executor-worktrees
+KO_WT_NAMES=name1 name2
+KO_CAND_TARGETS=old-target1 old-target2
+KO_MAIN_REPO=/path/to/main-repo
+KO_STATE_DIR=/path/to/dev-state-dir
+KO_REF_ROOTS=/path/to/dev-state-dir /path/to/home /path/to/repos-*
+KO_REF_NAMES=rehearsal-name1 rehearsal-name2
+KO_DENY_DIRS=/path/to/never-touch1 /path/to/never-touch2
+KO_DENY_NAMES=*never-touch-name1* *never-touch-name2*
+
+# stand-lift.sh (used only when STAND_HOME is not set in the environment)
+STAND_HOME=/path/to/stand-home
