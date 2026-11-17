@@ -44,6 +44,8 @@ SHARED_TARGET_DIR="${DEV_TARGET_ROOT}/hrc"
 _fleet_dir="${_slash}sr""v/fleet/tools"
 SEMA_CHECK="${SEMA_CHECK:-${_fleet_dir}/sema-check.sh}"
 export CARGO_TARGET_DIR
+# Incremental caches are disabled by policy: they only grow the shared target.
+export CARGO_INCREMENTAL=0
 # No downloads, ever: the vendored/locked tree must build from what is present.
 CARGO_NET_OFFLINE="${CARGO_NET_OFFLINE:-true}"
 export CARGO_NET_OFFLINE
@@ -304,8 +306,8 @@ cmd_keepone() {
 }
 
 # cmd_targetcheck:start
-#   purpose: gate: every tree builds into the one shared target; a tree-local target dir or a
-#            CARGO_TARGET_DIR that points elsewhere fails
+#   purpose: gate: every tree builds into the one shared target; a tree-local target dir, a
+#            CARGO_TARGET_DIR that points elsewhere, or CARGO_INCREMENTAL other than 0 fails
 #   input:   CARGO_TARGET_DIR, SHARED_TARGET_DIR, the repo root
 #   output:  one line "targetcheck: OK" or "targetcheck: FAIL (reason)"; exit 0/1
 #   sideEffects: none
@@ -313,6 +315,10 @@ cmd_keepone() {
 cmd_targetcheck() {
     if [ "${CARGO_TARGET_DIR%/}" != "${SHARED_TARGET_DIR%/}" ]; then
         echo "targetcheck: FAIL (CARGO_TARGET_DIR=$CARGO_TARGET_DIR is not the shared target $SHARED_TARGET_DIR)"
+        return 1
+    fi
+    if [ "${CARGO_INCREMENTAL:-}" != 0 ]; then
+        echo "targetcheck: FAIL (CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-unset}, policy requires 0)"
         return 1
     fi
     if [ -e "$REPO/target" ]; then
