@@ -119,6 +119,7 @@ pub fn dispatch_push(
             // Spawn — the HTTP POST (including DNS/connect/TLS) never blocks the
             // /send request path. Errors are logged and swallowed; a dead gateway
             // must never panic or back-pressure message sending.
+            #[cfg(feature = "http-client")]
             tokio::spawn(async move {
                 // no_proxy(): a gateway URL is dialled directly. This also sidesteps a
                 // host-specific gotcha (documented in this deployment's operating
@@ -150,6 +151,10 @@ pub fn dispatch_push(
                     Ok(_) => {}
                 }
             });
+            #[cfg(not(feature = "http-client"))]
+            {
+                let _ = (&url, &notification);
+            }
         }
     }
 }

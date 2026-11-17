@@ -268,6 +268,7 @@ mod scenario {
     /// getrusage(RUSAGE_SELF) snapshot; covers every thread, so the Zenoh
     /// background tasks are included (which is where the incident's CPU went).
     /// Portable: /proc is absent on FreeBSD.
+    #[cfg(unix)]
     fn rusage() -> Option<libc::rusage> {
         let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
         // SAFETY: ru is a valid, writable rusage; RUSAGE_SELF needs no other state.
@@ -277,6 +278,7 @@ mod scenario {
 
     // CONTRACT: utime+stime of this process in seconds; 0.0 when getrusage fails.
     /// utime+stime of this process in seconds.
+    #[cfg(unix)]
     fn cpu_seconds() -> f64 {
         let Some(ru) = rusage() else {
             return 0.0;
@@ -288,8 +290,21 @@ mod scenario {
     // CONTRACT: Peak resident set size in kB from ru_maxrss; 0 when getrusage fails.
     /// Peak resident set size in kB (ru_maxrss; kilobytes on both Linux and
     /// FreeBSD) — the metric the 9.5 GB incident was recorded in.
+    #[cfg(unix)]
     fn vm_hwm_kb() -> u64 {
         rusage().map_or(0, |ru| ru.ru_maxrss.max(0) as u64)
+    }
+
+    /// Non-unix stub: no getrusage, so the process measures read as zero.
+    #[cfg(not(unix))]
+    fn cpu_seconds() -> f64 {
+        0.0
+    }
+
+    /// Non-unix stub: no getrusage, so the peak RSS reads as zero.
+    #[cfg(not(unix))]
+    fn vm_hwm_kb() -> u64 {
+        0
     }
 
     // ── Wire encodings for the two generic families ────────────────────────────

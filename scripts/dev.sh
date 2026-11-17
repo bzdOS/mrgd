@@ -3,7 +3,7 @@
 # MODULE: scripts/dev.sh
 # PURPOSE: Single entry point for the track's commands. Every command prints its
 #          detail to a log file and ends with exactly ONE summary line on stdout.
-#          Commands: build | test | sema | privgate | psklog | accept | converge | barecargo | keepone.
+#          Commands: build | test | sema | privgate | psklog | accept | converge | barecargo | keepone | check | release-size.
 #          Every command that calls cargo takes the shared build lock itself (see
 #          DEV_LOCK_FILE) so two trees never build into the shared target at once.
 #          Usage: sh scripts/dev.sh <command>
@@ -28,7 +28,7 @@
 #                              (default: the fleet tools dir, see _fleet_dir)
 # DEPENDENCIES: cargo, git, lockf, fstat, python3, awk, grep, sockstat or nc (converge only);
 #               the shared checker script named by SEMA_CHECK (sema only)
-# PUBLIC_API: cmd_build, cmd_test, cmd_sema, cmd_privgate, cmd_psklog, cmd_accept, cmd_converge, cmd_barecargo, cmd_keepone
+# PUBLIC_API: cmd_build, cmd_test, cmd_sema, cmd_privgate, cmd_psklog, cmd_accept, cmd_converge, cmd_barecargo, cmd_keepone, cmd_check, cmd_release_size
 # END_AI_HEADER
 
 set -u
@@ -61,7 +61,7 @@ mkdir -p "$DEV_LOG_DIR"
 _state_dir="${_slash}var/tmp/mrgd""-dev"
 DEV_LOCK_FILE="${DEV_LOCK_FILE:-${_state_dir}/accept.lock}"
 case "${1:-}" in
-    build|test|psklog|accept|converge) _needs_lock=1 ;;
+    build|test|psklog|accept|converge|check|release-size) _needs_lock=1 ;;
     *) _needs_lock=0 ;;
 esac
 if [ "$_needs_lock" = 1 ] && [ "${DEVSH_LOCK_HELD:-}" != 1 ]; then
@@ -392,6 +392,58 @@ cmd_converge() {
     return "$rc"
 }
 
+# cmd_check:start
+#   purpose: cargo check of one feature set: default (all targets, default features)
+#            or minimal (library only, no default features)
+#   input:   $1: default (the default when omitted) or minimal; CARGO_TARGET_DIR
+#   output:  one line "check <mode>: OK" or "check <mode>: FAIL (log path)"; exit 0/1,
+#            2 for an unknown mode
+#   sideEffects: writes check products under CARGO_TARGET_DIR, a log file
+# cmd_check:end
+cmd_check() {
+    mode="${1:-default}"
+    log="$DEV_LOG_DIR/check-$mode.log"
+    case "$mode" in
+        default) cargo check --all-targets -j "$DEV_JOBS" >"$log" 2>&1 ;;
+        minimal) cargo check --no-default-features --lib -j "$DEV_JOBS" >"$log" 2>&1 ;;
+        *) echo "check: unknown mode $mode (default|minimal)" >&2; return 2 ;;
+    esac
+    # shellcheck disable=SC2181
+    if [ $? -eq 0 ]; then
+        echo "check $mode: OK"
+    else
+        echo "check $mode: FAIL (see $log)"
+        return 1
+    fi
+}
+
+# cmd_release_size:start
+#   purpose: release build with default features, then size of a stripped COPY of the
+#            matrix-hs binary (the built file is left untouched)
+#   input:   CARGO_TARGET_DIR, DEV_JOBS
+#   output:  one line "release-size: <bytes> bytes (stripped, default features)" or
+#            "release-size: FAIL (...)"; exit 0/1
+#   sideEffects: writes release products under CARGO_TARGET_DIR, a log, a temp dir
+#                that is removed again
+# cmd_release_size:end
+cmd_release_size() {
+    log="$DEV_LOG_DIR/release-size.log"
+    if ! cargo build --release --bin matrix-hs -j "$DEV_JOBS" >"$log" 2>&1; then
+        echo "release-size: FAIL (build, see $log)"
+        return 1
+    fi
+    tmp="$(mktemp -d "${TMPDIR:-/tmp}/relsize.XXXXXX")" || { echo "release-size: FAIL (mktemp)"; return 1; }
+    cp "$CARGO_TARGET_DIR/release/matrix-hs" "$tmp/matrix-hs" && strip "$tmp/matrix-hs"
+    rc=$?
+    bytes="$(wc -c <"$tmp/matrix-hs" | tr -d  )"
+    rm -rf "$tmp"
+    if [ "$rc" -ne 0 ]; then
+        echo "release-size: FAIL (copy or strip)"
+        return 1
+    fi
+    echo "release-size: $bytes bytes (stripped, default features)"
+}
+
 # main:start
 #   purpose: dispatch the first argument to its cmd_ function
 #   input:   $1: build | test | sema | privgate | accept | converge
@@ -408,6 +460,8 @@ case "${1:-}" in
     converge) cmd_converge ;;
     barecargo) cmd_barecargo ;;
     keepone) cmd_keepone ;;
+    check) shift; cmd_check "$@" ;;
+    release-size) cmd_release_size ;;
     tests-line) shift; summarize_tests "$@" ;;
-    *) echo "usage: sh scripts/dev.sh build|test|sema|privgate|psklog|accept|converge|barecargo|keepone|tests-line" >&2; exit 2 ;;
+    *) echo "usage: sh scripts/dev.sh build|test|sema|privgate|psklog|accept|converge|barecargo|keepone|check|release-size|tests-line" >&2; exit 2 ;;
 esac
