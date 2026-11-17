@@ -19,6 +19,8 @@
 // END_AI_HEADER
 
 pub mod auth;
+#[cfg(feature = "cluster")]
+pub mod catchup;
 pub mod cluster_psk_required;
 pub mod error;
 pub mod hubd_bridge;

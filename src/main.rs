@@ -85,7 +85,7 @@ mod cluster_env;
 #[cfg(feature = "cluster")]
 mod zenoh_session;
 #[cfg(feature = "cluster")]
-use zenoh_session::{catchup_pass, open_cluster_session, room_fingerprints};
+use zenoh_session::open_cluster_session;
 
 // main:start
 //   purpose: Process entry: install memprobe or the SIGUSR2 guard, build AppState, optionally open
@@ -684,118 +684,17 @@ async fn build_state() -> Result<std::sync::Arc<AppState>, Box<dyn std::error::E
             },
         };
 
-        // History queryable.
-        {
-            let hist_wild = format!("{prefix}/*/history");
-            let qable = match qsession
-                .clone()
-                .declare_queryable(&hist_wild)
-                .allowed_origin(zenoh::sample::Locality::Remote)
-                .await
-            {
-                Ok(q) => q,
-                Err(e) => {
-                    eprintln!("[matrix-hs] startup: declare_queryable({hist_wild}): {e}");
-                    return Ok(state);
-                }
-            };
-            let handler = qable.handler().clone();
-            let state_clone = state.clone();
-            let prefix_clone = prefix.clone();
-            let qable_task = tokio::spawn(async move {
-                while let Ok(query) = handler.recv_async().await {
-                    let known: Vec<String> = state_clone.lock_rooms().keys().cloned().collect();
-                    let wanted = ClusterState::rooms_for_query(
-                        query.key_expr().as_str(),
-                        &prefix_clone,
-                        "history",
-                        known,
-                    );
-                    for room_id in wanted {
-                        let delta_bytes: Vec<u8> = state_clone
-                            .lock_rooms()
-                            .get(&room_id)
-                            .map(|log| delta_to_bytes(&log.delta_signed()))
-                            .unwrap_or_default();
-                        // A known room with no events still replies, with an empty
-                        // delta (0 PDUs = 4 zero bytes).
-                        let payload = if delta_bytes.is_empty() {
-                            vec![0u8; 4]
-                        } else {
-                            delta_bytes
-                        };
-                        let reply_key = format!(
-                            "{prefix_clone}/{}/history",
-                            mrgd::substrate::keyexpr::encode_segment(&room_id)
-                        );
-                        let _ = query.reply(&reply_key, payload).await;
-                    }
-                }
-            });
-            // Hold the queryable struct + task for process lifetime by leaking them.
-            Box::leak(Box::new(qable));
-            Box::leak(Box::new(qable_task));
-        }
+        // Catch-up queryables (history + state) over the shared session.
+        let queryable_guard = match mrgd::catchup::serve_queryables(&state, &qsession, &prefix).await {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("[matrix-hs] startup: {e}");
+                return Ok(state);
+            }
+        };
+        // Hold the queryables + tasks for process lifetime by leaking them.
+        Box::leak(Box::new(queryable_guard));
 
-        // State queryable (Phase 1 P1.1).
-        {
-            let state_wild = format!("{prefix}/*/state");
-            let qable_state = match qsession
-                .clone()
-                .declare_queryable(&state_wild)
-                .allowed_origin(zenoh::sample::Locality::Remote)
-                .await
-            {
-                Ok(q) => q,
-                Err(e) => {
-                    eprintln!("[matrix-hs] startup: declare_queryable({state_wild}): {e}");
-                    return Ok(state);
-                }
-            };
-            let handler_state = qable_state.handler().clone();
-            let state_clone = state.clone();
-            let prefix_clone = prefix.clone();
-            let qable_state_task = tokio::spawn(async move {
-                while let Ok(query) = handler_state.recv_async().await {
-                    let known: Vec<String> = match state_clone.room_state.lock() {
-                        Ok(rs) => rs.keys().cloned().collect(),
-                        Err(e) => {
-                            eprintln!("[matrix-hs] state queryable: room_state lock: {e}");
-                            continue;
-                        }
-                    };
-                    let wanted = ClusterState::rooms_for_query(
-                        query.key_expr().as_str(),
-                        &prefix_clone,
-                        "state",
-                        known,
-                    );
-                    for room_id in wanted {
-                        let state_bytes: Vec<u8> = match state_clone.room_state.lock() {
-                            Ok(rs) => match rs.get(&room_id) {
-                                Some(events) => {
-                                    let msg: mrgd::routes::room_state::StateCatchupMsg =
-                                        events.into();
-                                    serde_json::to_vec(&msg).unwrap_or_default()
-                                }
-                                None => Vec::new(),
-                            },
-                            Err(e) => {
-                                eprintln!("[matrix-hs] state queryable: room_state lock: {e}");
-                                continue;
-                            }
-                        };
-                        let reply_key = format!(
-                            "{prefix_clone}/{}/state",
-                            mrgd::substrate::keyexpr::encode_segment(&room_id)
-                        );
-                        let _ = query.reply(&reply_key, state_bytes).await;
-                    }
-                }
-            });
-            Box::leak(Box::new(qable_state));
-            Box::leak(Box::new(qable_state_task));
-        }
 
         // Media queryable: "<prefix>/media/*" → the blob, if this node holds it.
         // Media is never gossiped (blobs would swamp the channel that carries room
@@ -864,7 +763,6 @@ async fn build_state() -> Result<std::sync::Arc<AppState>, Box<dyn std::error::E
         // startup rather than waiting for live traffic that may never come.
         // The room_id is read off each REPLY key, so an unknown room identifies
         // itself. Timeout 2 s per receive; no reply → proceed.
-        let catchup_timeout = Duration::from_secs(2);
         // Same shared session as the queryables above, and for the same reason: a
         // sibling opened from the env re-binds MATRIX_HS_ZENOH_LISTEN and dies with
         // "Address already in use" on any node that listens. Asking over the cluster's
@@ -881,266 +779,33 @@ async fn build_state() -> Result<std::sync::Arc<AppState>, Box<dyn std::error::E
             },
         };
 
-        // Peer discovery is asynchronous, and catch-up is the one thing that cannot
-        // simply be retried later — it runs once, at startup. On a cold start the
-        // session normally has no peers for the first moment, so a GET issued right
-        // away matches no queryable anywhere and comes back empty: catch-up would
-        // report success having converged nothing. Wait for the mesh before asking.
-        //
-        // Two things must be true before asking, not one:
-        //   a) a peer is connected, otherwise the GET matches nothing;
-        //   b) we hold that peer's signing key, because caught-up PDUs are verified
-        //      against key_store (apply_delta_verified). The key is announced over
-        //      the same mesh and lands asynchronously — query before it arrives and
-        //      catch-up recovers the ROOM but rejects every EVENT in it, which reads
-        //      in the log as a forgery warning rather than as a race.
-        //
-        // The two conditions get different deadlines, because they fail differently.
-        //   - No peer at all is the ordinary single-node case. Notice it quickly and
-        //     stop waiting: there is nothing to catch up from.
-        //     (MATRIX_HS_CATCHUP_PEER_WAIT_MS, default 3 s; 0 disables the wait.)
-        //   - A peer whose key has not arrived yet is a slow start, not an absence.
-        //     Key announcements re-publish on a 5 s interval and we joined after the
-        //     peer's first publish, so this legitimately takes longer than one tick;
-        //     anything under ~10 s would time out every time.
-        //     (MATRIX_HS_CATCHUP_KEY_WAIT_MS, default 12 s.)
-        let peer_wait_ms = std::env::var("MATRIX_HS_CATCHUP_PEER_WAIT_MS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(3000);
-        let key_wait_ms = std::env::var("MATRIX_HS_CATCHUP_KEY_WAIT_MS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(12000);
-        // An explicit CONNECT means a peer exists by configuration: a link that comes
-        // up after 3 s is a slow link, and starting empty makes join answer 404 until
-        // the background pass. Wait for it as long as for the key.
-        let no_peer_wait_ms = mrgd::requery_backoff::startup_no_peer_deadline_ms(
-            connect.as_deref().is_some_and(|c| !c.trim().is_empty()),
-            peer_wait_ms,
-            key_wait_ms,
-        );
-        if peer_wait_ms > 0 {
-            let started = tokio::time::Instant::now();
-            let mut peers_seen = false;
-            loop {
-                if !peers_seen && catchup_session.info().peers_zid().await.count() > 0 {
-                    peers_seen = true;
-                }
-                // Any node_id other than our own means a peer key has landed.
-                let have_peer_key = state
-                    .key_store
-                    .snapshot()
-                    .keys()
-                    .any(|k| k.as_str() != server_name.as_str());
-                if peers_seen && have_peer_key {
-                    // Connected and trusted; give queryable declarations a moment to
-                    // propagate before querying them.
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                    break;
-                }
-                let waited = started.elapsed().as_millis() as u64;
-                if !peers_seen && waited >= no_peer_wait_ms {
-                    println!(
-                        "cluster mode: no Zenoh peers after {no_peer_wait_ms} ms — \
-                         nothing to catch up from"
-                    );
-                    break;
-                }
-                if peers_seen && waited >= key_wait_ms {
-                    println!(
-                        "cluster mode: peers found but no peer signing key after \
-                         {key_wait_ms} ms — history catch-up will reject their events"
-                    );
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-        }
-
-        let mut startup_stats = mrgd::requery_backoff::CatchupStats::default();
-        let converged = catchup_pass(
+        let cfg = mrgd::catchup::CatchupConfig::from_env();
+        let explicit_connect = connect.as_deref().is_some_and(|c| !c.trim().is_empty());
+        let _ = mrgd::catchup::startup_pass(
             &state,
             &catchup_session,
             &prefix,
             data_dir.as_deref(),
-            catchup_timeout,
-            "startup catch-up",
-            &mut startup_stats,
-        // Startup asks for everything on purpose: it is the one moment where
-        // the set of rooms is genuinely unknown to us, and it runs once.
-        &mrgd::requery_backoff::PassScope::Full,
+            &server_name,
+            &cfg,
+            explicit_connect,
         )
         .await;
-        if !converged.is_empty() {
-            println!(
-                "cluster mode: catch-up complete for {} rooms",
-                converged.len()
-            );
-        }
         if let Some(g) = startup_gate.as_ref() {
             g.note_catchup_done();
         }
 
-        // ── Mid-life re-query ─────────────────────────────────────────────────
-        // Everything above happens once, at startup. A node that is already UP
-        // when a partition heals has no reason to ask again: it resumes seeing
-// The pass is level-triggered on two things, both of them still here:
-//   - when the peer set GROWS, because a peer (re)appearing is what a
-//     healed partition looks like from this side. That pass is a wildcard: a
-//     peer we did not know of can be holding rooms we never heard of;
-//   - and on a slow timer, because a link can drop samples without the
-//     transport ever going away, and no peer event fires. That pass asks
-        //     only the rooms whose fingerprint moved, and asks nothing at all when
-        //     none of them did.
-        //   - and every MATRIX_HS_CATCHUP_INTERVAL_SECS (default 300 s) a wildcard
-        //     fires on the clock, whatever the dirty set says and whether or not any
-        //     pass ran in between. That clock is the fix for the order of events the
-        //     two triggers above both miss: the startup pass runs before the peer's
-        //     handshake lands, so the peer is already in the loop's baseline (no
-        //     `peer_grew`), and a node with no local write has no dirty room (no
-        //     targeted pass) — the node then never discovers a room that has been on
-        //     the peer all along. A counter of executed passes cannot cover that; a
-        //     clock advances on its own. The pass is cheap (an idle wildcard answered
-        //     rooms=0 replies=0 in the run log), which is what buys the trade.
-        // Repeating is safe because a pass is idempotent — see catchup_pass.
-        {
-            let state_bg = state.clone();
-            let session_bg = catchup_session.clone();
-            let prefix_bg = prefix.clone();
-            let dir_bg = data_dir.clone();
-            let backstop_secs = std::env::var("MATRIX_HS_CATCHUP_INTERVAL_SECS")
-                .ok()
-                .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(300);
-            let settle_ms = std::env::var("MATRIX_HS_CATCHUP_SETTLE_MS")
-                .ok()
-                .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(6000);
-            let poll = Duration::from_secs(5);
-            let server_name_bg = server_name.clone();
-            let bg_task = tokio::spawn(async move {
-                let mut seen_peers: std::collections::HashSet<_> =
-                    session_bg.info().peers_zid().await.collect();
-    // Re-query backoff: a peer whose PDUs are systematically rejected
-    // (TOFU key mismatch, bad signature) must not cost a full-history
-    // re-query every MATRIX_HS_CATCHUP_INTERVAL_SECS forever.
-    let mut backoff =
-        mrgd::requery_backoff::RequeryBackoff::new(backstop_secs);
-    let mut stats = mrgd::requery_backoff::CatchupStats::default();
-    // Explicit-room passes. The scope is decided on EVERY poll, not only when a
-    // timer happened to fire: "ask nothing" is one of the three answers, and it
-    // has to be reachable to exist. The planner owns the clocks, so their
-    // arithmetic is a unit test rather than a thing to read and hope.
-    let mut dirty_tracker = mrgd::requery_backoff::DirtyTracker::default();
-    // Baseline before the first poll: the startup pass has just filled the
-    // state, so without this every room would look dirty on the first poll.
-    let _ = dirty_tracker.update(room_fingerprints(&state_bg));
-    // The clock that owns the periodic full pass. Zero switches it off: a node then
-    // asks for everything only when a peer appears. It used to be
-    // `if backstop_secs == 0 { CATCHUP_FULL_MIN_INTERVAL_SECS }`, i.e. asking for 0
-    // kept a 300 s timer running — the setting could not express "off", and the
-    // timer was the one thing that could still find a room the startup pass missed.
-    let full_interval = Duration::from_secs(backstop_secs);
-    let mut planner = mrgd::requery_backoff::PassPlanner::new(full_interval);
-    loop {
-        tokio::time::sleep(poll).await;
+        // Mid-life re-query: see mrgd::catchup::spawn_requery_loop. Runs for the
+        // process lifetime.
+        Box::leak(Box::new(mrgd::catchup::spawn_requery_loop(
+            state.clone(),
+            catchup_session.clone(),
+            prefix.clone(),
+            data_dir.clone(),
+            server_name.clone(),
+            cfg,
+        )));
 
-        let peers: std::collections::HashSet<_> =
-            session_bg.info().peers_zid().await.collect();
-        let grew = peers.difference(&seen_peers).next().is_some();
-        seen_peers = peers;
-
-        // Sampled every poll, because "moved since the last completed pass" is
-        // the question — not "moved since the last poll".
-        let dirty = dirty_tracker.update(room_fingerprints(&state_bg));
-        let plan = planner.plan(mrgd::requery_backoff::PollTick {
-            poll,
-            peer_grew: grew,
-            backstop_delay: Duration::from_secs(backoff.delay_secs()),
-            dirty: &dirty,
-        });
-
-        let label = if grew {
-            "re-query (peer appeared)"
-        } else {
-            "re-query (periodic)"
-        };
-
-        if !plan.execute {
-            // Nothing moved and no discovery pass is due: issue no query at all.
-            // The line prints once per interval, marked [skip], so a report can
-            // tell "asked nothing" from "asked and got nothing".
-            if plan.report_skip {
-                // reset_and_format, not format_summary: the counters still hold the
-                // last executed pass, and a [skip] line that prints them describes a
-                // pass that never happened.
-                eprintln!(
-                    "{}",
-                    mrgd::sweep_alloc::reset_and_format(&format!("{label} [skip]"))
-                );
-                planner.note_reported();
-            }
-            continue;
-        }
-
-        if grew && settle_ms > 0 {
-            // A peer that just appeared may not have announced its
-            // signing key yet (5 s republish interval). Querying before
-            // it does would reject every PDU it sends back.
-            // Wait for the key, not for the clock: settle_ms is a ceiling. If a
-            // peer key is already held (re-appearing peer) only the short pause for
-            // queryable declarations remains.
-            let t0 = tokio::time::Instant::now();
-            loop {
-                let have_peer_key = state_bg
-                    .key_store
-                    .snapshot()
-                    .keys()
-                    .any(|k| k.as_str() != server_name_bg.as_str());
-                if have_peer_key || t0.elapsed().as_millis() as u64 >= settle_ms {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-
-        stats.reset();
-        let converged = catchup_pass(
-            &state_bg,
-            &session_bg,
-            &prefix_bg,
-            dir_bg.as_deref(),
-            catchup_timeout,
-            label,
-            &mut stats,
-            &plan.scope,
-        )
-        .await;
-        backoff.note_pass(stats);
-        planner.note_executed(plan.full_due);
-        // Re-baseline: the pass just changed what we hold, so "moved since the
-        // last pass" must be measured against what the pass left behind. Without
-        // this, every room looks dirty right after a full pass.
-        let _ = dirty_tracker.update(room_fingerprints(&state_bg));
-        if backoff.delay_secs() > backstop_secs {
-            println!(
-                "cluster mode: {label}: systematic reject, next re-query in {} s",
-                backoff.delay_secs()
-            );
-        }
-        if !converged.is_empty() {
-            println!(
-                "cluster mode: {label}: {} room(s) answered",
-                converged.len()
-            );
-        }
-    }
-            });
-            // Runs for the process lifetime.
-            Box::leak(Box::new(bg_task));
-        }
 
         Ok(state)
     }
