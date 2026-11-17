@@ -28,7 +28,7 @@
 #                              (default: the fleet tools dir, see _fleet_dir)
 # DEPENDENCIES: cargo, git, lockf, fstat, python3, awk, grep, sockstat or nc (converge only);
 #               the shared checker script named by SEMA_CHECK (sema only)
-# PUBLIC_API: cmd_build, cmd_test, cmd_sema, cmd_privgate, cmd_psklog, cmd_accept, cmd_converge, cmd_barecargo, cmd_keepone, cmd_check, cmd_release_size
+# PUBLIC_API: cmd_build, cmd_test, cmd_sema, cmd_privgate, cmd_psklog, cmd_accept, cmd_converge, cmd_barecargo, cmd_keepone, cmd_check, cmd_release_size, cmd_targetcheck
 # END_AI_HEADER
 
 set -u
@@ -40,6 +40,7 @@ _root_dir="${_slash}op""t"
 DEV_TARGET_ROOT="${DEV_TARGET_ROOT:-${_root_dir}/cargo-target}"
 # BUILD-ONE: single fixed target dir, no per-sha / per-date dirs.
 CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${DEV_TARGET_ROOT}/hrc}"
+SHARED_TARGET_DIR="${DEV_TARGET_ROOT}/hrc"
 _fleet_dir="${_slash}sr""v/fleet/tools"
 SEMA_CHECK="${SEMA_CHECK:-${_fleet_dir}/sema-check.sh}"
 export CARGO_TARGET_DIR
@@ -302,6 +303,25 @@ cmd_keepone() {
     sh "$REPO/scripts/keep-one-check.sh" 2>/dev/null
 }
 
+# cmd_targetcheck:start
+#   purpose: gate: every tree builds into the one shared target; a tree-local target dir or a
+#            CARGO_TARGET_DIR that points elsewhere fails
+#   input:   CARGO_TARGET_DIR, SHARED_TARGET_DIR, the repo root
+#   output:  one line "targetcheck: OK" or "targetcheck: FAIL (reason)"; exit 0/1
+#   sideEffects: none
+# cmd_targetcheck:end
+cmd_targetcheck() {
+    if [ "${CARGO_TARGET_DIR%/}" != "${SHARED_TARGET_DIR%/}" ]; then
+        echo "targetcheck: FAIL (CARGO_TARGET_DIR=$CARGO_TARGET_DIR is not the shared target $SHARED_TARGET_DIR)"
+        return 1
+    fi
+    if [ -e "$REPO/target" ]; then
+        echo "targetcheck: FAIL (tree-local $REPO/target exists: trees must build into the shared target only)"
+        return 1
+    fi
+    echo "targetcheck: OK"
+}
+
 # cmd_accept:start
 #   purpose: the acceptance command (runs under the build lock): sema, privgate, bare-cargo
 #            gate, test binaries rebuilt right before they run, tests, psklog gate; all
@@ -318,6 +338,7 @@ cmd_accept() {
     cmd_sema || failed="sema"
     cmd_privgate || failed="${failed:+$failed, }privgate"
     cmd_barecargo || failed="${failed:+$failed, }bare-cargo"
+    cmd_targetcheck || failed="${failed:+$failed, }targetcheck"
     # Rebuild the test binaries now, under the lock, immediately before running them.
     rb="$DEV_LOG_DIR/test-rebuild.log"
     if ! { cargo test --features cluster --no-run && cargo test --lib --no-run; } >"$rb" 2>&1; then
@@ -460,8 +481,9 @@ case "${1:-}" in
     converge) cmd_converge ;;
     barecargo) cmd_barecargo ;;
     keepone) cmd_keepone ;;
+    targetcheck) cmd_targetcheck ;;
     check) shift; cmd_check "$@" ;;
     release-size) cmd_release_size ;;
     tests-line) shift; summarize_tests "$@" ;;
-    *) echo "usage: sh scripts/dev.sh build|test|sema|privgate|psklog|accept|converge|barecargo|keepone|check|release-size|tests-line" >&2; exit 2 ;;
+    *) echo "usage: sh scripts/dev.sh build|test|sema|privgate|psklog|accept|converge|barecargo|keepone|check|release-size|targetcheck|tests-line" >&2; exit 2 ;;
 esac
