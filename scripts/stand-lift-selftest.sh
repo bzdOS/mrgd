@@ -50,6 +50,74 @@
 set -eu
 
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+
+# ── LIFTCAP: потолок бэкапов, только фиктивные файлы во временном каталоге ───
+# Без аргументов гоняет только эти случаи; stand-lift.sh не запускается — из него
+# вырезаются функции между метками liftcap:start/end.
+if [ "$#" -eq 0 ]; then
+	T=$(mktemp -d "${TMPDIR:-/tmp}/liftcap.XXXXXX") || exit 2
+	trap 'rm -rf "$T"' EXIT INT TERM
+	sed -n '/^# liftcap:start$/,/^# liftcap:end$/p' "$HERE/stand-lift.sh" > "$T/lib.sh"
+	. "$T/lib.sh"
+	lc_n=0; lc_bad=0
+	lc_ok() { lc_n=$((lc_n + 1)); if [ "$2" = ok ]; then :; else lc_bad=$((lc_bad + 1)); echo "  FAIL: $1" >&2; fi; }
+	lc_has() { [ -e "$1" ] && echo ok || echo no; }
+	lc_gone() { [ ! -e "$1" ] && echo ok || echo no; }
+	# mk dir name content age_index (больше = старее)
+	lc_mk() { printf '%s' "$3" > "$1/$2"; touch -t "2024010$((9 - $4))1200" "$1/$2"; }
+	lc_fix() { D="$T/$1"; rm -rf "$D"; mkdir -p "$D"; printf 'live' > "$D/matrix-hs"; }
+	LIVE=$(printf 'live' | sha256 -q)
+
+	# 1: 5 бэкапов -> 2 свежих
+	lc_fix c1; for i in 1 2 3 4 5; do lc_mk "$D" "matrix-hs.b$i" "c$i" "$i"; done
+	lift_cap "$D" matrix-hs 2 0 "$LIVE" >/dev/null
+	lc_ok c1-new "$(lc_has "$D/matrix-hs.b1")"; lc_ok c1-new2 "$(lc_has "$D/matrix-hs.b2")"
+	for i in 3 4 5; do lc_ok c1-old$i "$(lc_gone "$D/matrix-hs.b$i")"; done
+	lc_ok c1-bin "$(lc_has "$D/matrix-hs")"
+	# 2: бэкап с sha работающего старше двух свежих -> не удалён
+	lc_fix c2; lc_mk "$D" matrix-hs.b1 c1 1; lc_mk "$D" matrix-hs.b2 c2 2
+	lc_mk "$D" matrix-hs.b3 c3 3; lc_mk "$D" matrix-hs.live live 8; lc_mk "$D" matrix-hs.b4 c4 4
+	lift_cap "$D" matrix-hs 2 0 "$LIVE" >/dev/null
+	lc_ok c2-live "$(lc_has "$D/matrix-hs.live")"
+	lc_ok c2-b3 "$(lc_gone "$D/matrix-hs.b3")"; lc_ok c2-b4 "$(lc_gone "$D/matrix-hs.b4")"
+	lc_ok c2-b1 "$(lc_has "$D/matrix-hs.b1")"; lc_ok c2-b2 "$(lc_has "$D/matrix-hs.b2")"
+	# 3: .keep не удалён, даже самый старый
+	lc_fix c3; lc_mk "$D" matrix-hs.pin.keep k 9; for i in 1 2 3 4; do lc_mk "$D" "matrix-hs.b$i" "c$i" "$i"; done
+	lift_cap "$D" matrix-hs 2 0 "$LIVE" >/dev/null
+	lc_ok c3-keep "$(lc_has "$D/matrix-hs.pin.keep")"; lc_ok c3-b4 "$(lc_gone "$D/matrix-hs.b4")"
+	# 4: 0-2 бэкапа -> ничего не удалено
+	for k in 0 1 2; do
+		lc_fix c4$k; i=0; while [ "$i" -lt "$k" ]; do i=$((i + 1)); lc_mk "$D" "matrix-hs.b$i" "c$i" "$i"; done
+		lift_cap "$D" matrix-hs 2 0 "$LIVE" >/dev/null
+		lc_ok c4-$k "$([ "$(ls "$D" | wc -l | tr -d ' ')" -eq $((k + 1)) ] && echo ok || echo no)"
+	done
+	# 5: dry ничего не меняет, но печатает DELETE
+	lc_fix c5; for i in 1 2 3 4; do lc_mk "$D" "matrix-hs.b$i" "c$i" "$i"; done
+	out=$(lift_cap "$D" matrix-hs 2 1 "$LIVE")
+	lc_ok c5-files "$([ "$(ls "$D" | wc -l | tr -d ' ')" -eq 5 ] && echo ok || echo no)"
+	lc_ok c5-table "$(printf '%s' "$out" | grep -q '^DELETE' && echo ok || echo no)"
+	# 6: чужие файлы (другое базовое имя) не трогаются
+	lc_fix c6; for i in 1 2 3 4; do lc_mk "$D" "matrix-hs.b$i" "c$i" "$i"; done; lc_mk "$D" other.1 o 9
+	lift_cap "$D" matrix-hs 2 0 "$LIVE" >/dev/null
+	lc_ok c6-other "$(lc_has "$D/other.1")"
+	# 7: без STAND_NEW_BIN замена — no-op
+	lc_fix c7; for i in 1 2 3 4; do lc_mk "$D" "matrix-hs.b$i" "c$i" "$i"; done
+	lift_replace "$D/matrix-hs" "" "$D" 2 0 >/dev/null
+	lc_ok c7-noop "$([ "$(ls "$D" | wc -l | tr -d ' ')" -eq 5 ] && [ "$(cat "$D/matrix-hs")" = live ] && echo ok || echo no)"
+	# 8: замена: бэкап с именем <base>.<sha8>, бинарь новый, sha нового защищён
+	lc_fix c8; printf 'fresh' > "$T/new"
+	lift_replace "$D/matrix-hs" "$T/new" "$D" 2 0 >/dev/null
+	lc_ok c8-bak "$(lc_has "$D/matrix-hs.$(printf '%s' "$LIVE" | cut -c1-8)")"
+	lc_ok c8-bin "$([ "$(cat "$D/matrix-hs")" = fresh ] && echo ok || echo no)"
+	# 9: dry при замене не меняет ничего
+	lc_fix c9; lift_replace "$D/matrix-hs" "$T/new" "$D" 2 1 >/dev/null
+	lc_ok c9-dry "$([ "$(ls "$D" | wc -l | tr -d ' ')" -eq 1 ] && [ "$(cat "$D/matrix-hs")" = live ] && echo ok || echo no)"
+
+	if [ "$lc_bad" -eq 0 ]; then v=PASS; else v=FAIL; fi
+	echo "LIFTCAP-SELFTEST verdict=$v n=$lc_n"
+	[ "$lc_bad" -eq 0 ]
+	exit $?
+fi
 SRC=${1:?usage: $0 <matrix-hs binary> [port]}
 [ -r "$SRC" ] || { echo "selftest: бинарь не читается: $SRC" >&2; exit 2; }
 
