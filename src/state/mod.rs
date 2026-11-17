@@ -329,6 +329,13 @@ pub struct ClusterConfig {
     pub server_name: String,
 }
 
+#[cfg(feature = "cluster")]
+impl ClusterConfig {
+    pub fn new(session: zenoh::Session, key_prefix: String, server_name: String) -> Self {
+        Self { session, key_prefix, server_name }
+    }
+}
+
 // ── ClusterState (cluster feature only) ──────────────────────────────────────
 
 // ClusterState:start

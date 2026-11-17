@@ -501,11 +501,11 @@ mod seam_test {
         let sess_b = sess_root.clone();
 
         // ── Node A: holds the blob, and serves it on the media queryable ──────
-        let state_a = AppState::with_cluster(ClusterConfig {
-            session: sess_root.clone(),
-            key_prefix: prefix.to_string(),
-            server_name: "node-a".to_string(),
-        });
+        let state_a = AppState::with_cluster(ClusterConfig::new(
+            sess_root.clone(),
+            prefix.to_string(),
+            "node-a".to_string(),
+        ));
         state_a
             .store_media(media_id, "application/octet-stream", blob.clone())
             .expect("store on A");
@@ -538,11 +538,11 @@ mod seam_test {
         });
 
         // ── Node B: does not have it ──────────────────────────────────────────
-        let state_b = AppState::with_cluster(ClusterConfig {
-            session: sess_b,
-            key_prefix: prefix.to_string(),
-            server_name: "node-b".to_string(),
-        });
+        let state_b = AppState::with_cluster(ClusterConfig::new(
+            sess_b,
+            prefix.to_string(),
+            "node-b".to_string(),
+        ));
         assert!(
             state_b.get_media(media_id).is_none(),
             "precondition: node B must not already hold the blob"
@@ -588,11 +588,11 @@ mod seam_test {
         let prefix_owned = crate::test_util::unique_prefix("mrgd/matrix/room/media-miss-test");
         let prefix = prefix_owned.as_str();
         let [sess] = crate::test_util::open_mesh().await;
-        let state = AppState::with_cluster(ClusterConfig {
-            session: sess,
-            key_prefix: prefix.to_string(),
-            server_name: "node-solo".to_string(),
-        });
+        let state = AppState::with_cluster(ClusterConfig::new(
+            sess,
+            prefix.to_string(),
+            "node-solo".to_string(),
+        ));
 
         // Keep the fetch budget short: nobody is going to answer.
         std::env::set_var("MATRIX_HS_MEDIA_FETCH_TIMEOUT_MS", "400");

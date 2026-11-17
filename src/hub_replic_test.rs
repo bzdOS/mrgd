@@ -31,11 +31,11 @@ mod tests {
         prefix: String,
     ) -> (Arc<AppState>, PathBuf) {
         let state = AppState::with_appservice(
-            AppState::with_cluster(ClusterConfig {
-                session: sess,
-                key_prefix: prefix,
-                server_name: name.to_string(),
-            }),
+            AppState::with_cluster(ClusterConfig::new(
+                sess,
+                prefix,
+                name.to_string(),
+            )),
             AppServiceConfig { token: format!("{name}-as"), prefix: format!("{name}_") },
         );
         let dir = std::env::temp_dir().join(format!(

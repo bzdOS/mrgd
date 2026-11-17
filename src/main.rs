@@ -533,11 +533,11 @@ async fn build_state() -> Result<std::sync::Arc<AppState>, Box<dyn std::error::E
         // scope key is derived from the PSK. Single-node mode without one keeps the base sink.
         let keys_sink = mrgd::cluster_psk_required::keys_sink_for(keys_sink_base, keys_psk.as_deref());
 
-        let state = AppState::with_cluster(ClusterConfig {
+        let state = AppState::with_cluster(ClusterConfig::new(
             session,
-            key_prefix: prefix.clone(),
-            server_name: server_name.clone(),
-        });
+            prefix.clone(),
+            server_name.clone(),
+        ));
         let state = AppState::with_barrier_store(state, barrier_store);
         let state = match startup_gate.as_ref() {
             Some(g) => AppState::with_startup_gate(state, g.clone()),

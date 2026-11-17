@@ -110,22 +110,22 @@ mod tests {
 
         // ── Two operators, two namespaces, one node each ──────────────────────
         let state_a = AppState::with_appservice(
-            AppState::with_cluster(ClusterConfig {
-                session: sess_a,
-                key_prefix: prefix.clone(),
-                server_name: "poola".to_string(),
-            }),
+            AppState::with_cluster(ClusterConfig::new(
+                sess_a,
+                prefix.clone(),
+                "poola".to_string(),
+            )),
             AppServiceConfig {
                 token: "poola-as-token".to_string(),
                 prefix: "poola_".to_string(),
             },
         );
         let state_b = AppState::with_appservice(
-            AppState::with_cluster(ClusterConfig {
-                session: sess_b,
-                key_prefix: prefix.clone(),
-                server_name: "poolb".to_string(),
-            }),
+            AppState::with_cluster(ClusterConfig::new(
+                sess_b,
+                prefix.clone(),
+                "poolb".to_string(),
+            )),
             AppServiceConfig {
                 token: "poolb-as-token".to_string(),
                 prefix: "poolb_".to_string(),

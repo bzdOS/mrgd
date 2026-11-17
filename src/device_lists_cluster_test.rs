@@ -89,16 +89,16 @@ mod tests {
 
         let prefix = crate::test_util::unique_prefix("mrgd/matrix/room/device-lists-cluster-test-0");
 
-        let state_a = AppState::with_cluster(ClusterConfig {
-            session: sess_a,
-            key_prefix: prefix.to_string(),
-            server_name: "node-a".to_string(),
-        });
-        let state_b = AppState::with_cluster(ClusterConfig {
-            session: sess_b,
-            key_prefix: prefix.to_string(),
-            server_name: "node-b".to_string(),
-        });
+        let state_a = AppState::with_cluster(ClusterConfig::new(
+            sess_a,
+            prefix.to_string(),
+            "node-a".to_string(),
+        ));
+        let state_b = AppState::with_cluster(ClusterConfig::new(
+            sess_b,
+            prefix.to_string(),
+            "node-b".to_string(),
+        ));
 
         let server_a = TestServer::new(router(state_a.clone()));
         let server_b = TestServer::new(router(state_b.clone()));

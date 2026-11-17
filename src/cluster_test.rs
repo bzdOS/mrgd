@@ -116,16 +116,16 @@ mod tests {
         // node-b MUST differ for the sender-binding forgery check below to be meaningful.
         let prefix = crate::test_util::unique_prefix("mrgd/matrix/room/cluster-test-0");
 
-        let state_a = AppState::with_cluster(ClusterConfig {
-            session: sess_a,
-            key_prefix: prefix.to_string(),
-            server_name: "node-a".to_string(),
-        });
-        let state_b = AppState::with_cluster(ClusterConfig {
-            session: sess_b,
-            key_prefix: prefix.to_string(),
-            server_name: "node-b".to_string(),
-        });
+        let state_a = AppState::with_cluster(ClusterConfig::new(
+            sess_a,
+            prefix.to_string(),
+            "node-a".to_string(),
+        ));
+        let state_b = AppState::with_cluster(ClusterConfig::new(
+            sess_b,
+            prefix.to_string(),
+            "node-b".to_string(),
+        ));
 
         // ── Step 3: simulate completed TOFU key distribution ──────────────────
         // See the module doc comment above for why this is manual here rather than
@@ -359,11 +359,11 @@ mod tests {
         let [sess_a, sess_spy] = crate::test_util::open_mesh().await;
 
         let prefix = crate::test_util::unique_prefix("mrgd/matrix/room/cluster-test-incr");
-        let state_a = AppState::with_cluster(ClusterConfig {
-            session: sess_a,
-            key_prefix: prefix.to_string(),
-            server_name: "node-incr".to_string(),
-        });
+        let state_a = AppState::with_cluster(ClusterConfig::new(
+            sess_a,
+            prefix.to_string(),
+            "node-incr".to_string(),
+        ));
         let server_a = TestServer::new(router(state_a.clone()));
 
         let (auth_name, auth_val) = register_and_bearer(&server_a, "carol").await;
@@ -468,11 +468,11 @@ mod tests {
         let sess_b = sess_root.clone();
 
         // ── Node A: build a RoomLog with two events ───────────────────────────
-        let state_a = AppState::with_cluster(ClusterConfig {
-            session: sess_a,
-            key_prefix: prefix.to_string(),
-            server_name: "catchup-node-a".to_string(),
-        });
+        let state_a = AppState::with_cluster(ClusterConfig::new(
+            sess_a,
+            prefix.to_string(),
+            "catchup-node-a".to_string(),
+        ));
 
         // Ensure the room exists on A and add two synthetic PDUs directly.
         {
@@ -544,11 +544,11 @@ mod tests {
         tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
 
         // ── Node B: start empty, run catch-up ─────────────────────────────────
-        let state_b = AppState::with_cluster(ClusterConfig {
-            session: sess_b,
-            key_prefix: prefix.to_string(),
-            server_name: "catchup-node-b".to_string(),
-        });
+        let state_b = AppState::with_cluster(ClusterConfig::new(
+            sess_b,
+            prefix.to_string(),
+            "catchup-node-b".to_string(),
+        ));
 
         // Ensure the room structure exists on B (a restarted node that knew about
         // this room from a previous run but lost its in-memory state).
@@ -706,16 +706,16 @@ mod tests {
 
         let prefix = crate::test_util::unique_prefix("mrgd/matrix/room/cluster-to-device-0");
 
-        let state_a = AppState::with_cluster(ClusterConfig {
-            session: sess_a,
-            key_prefix: prefix.to_string(),
-            server_name: "td-node-a".to_string(),
-        });
-        let state_b = AppState::with_cluster(ClusterConfig {
-            session: sess_b,
-            key_prefix: prefix.to_string(),
-            server_name: "td-node-b".to_string(),
-        });
+        let state_a = AppState::with_cluster(ClusterConfig::new(
+            sess_a,
+            prefix.to_string(),
+            "td-node-a".to_string(),
+        ));
+        let state_b = AppState::with_cluster(ClusterConfig::new(
+            sess_b,
+            prefix.to_string(),
+            "td-node-b".to_string(),
+        ));
 
         let server_a = TestServer::new(router(state_a.clone()));
         let server_b = TestServer::new(router(state_b.clone()));
@@ -978,21 +978,21 @@ mod tests {
         let [sess_a, sess_b, sess_c] = crate::test_util::open_mesh().await;
 
         // ── Three AppState instances with distinct server_names ──────────────────
-        let state_a = AppState::with_cluster(ClusterConfig {
-            session: sess_a,
-            key_prefix: prefix.to_string(),
-            server_name: "node-a".to_string(),
-        });
-        let state_b = AppState::with_cluster(ClusterConfig {
-            session: sess_b,
-            key_prefix: prefix.to_string(),
-            server_name: "node-b".to_string(),
-        });
-        let state_c = AppState::with_cluster(ClusterConfig {
-            session: sess_c,
-            key_prefix: prefix.to_string(),
-            server_name: "node-c".to_string(),
-        });
+        let state_a = AppState::with_cluster(ClusterConfig::new(
+            sess_a,
+            prefix.to_string(),
+            "node-a".to_string(),
+        ));
+        let state_b = AppState::with_cluster(ClusterConfig::new(
+            sess_b,
+            prefix.to_string(),
+            "node-b".to_string(),
+        ));
+        let state_c = AppState::with_cluster(ClusterConfig::new(
+            sess_c,
+            prefix.to_string(),
+            "node-c".to_string(),
+        ));
 
         // ── TOFU: each node trusts the other two ──────────────────────────────────
         let key_a = state_a.signer.verifying_key_bytes();
@@ -1215,16 +1215,16 @@ mod tests {
 
         let prefix = crate::test_util::unique_prefix("mrgd/matrix/room/discovery-test-0");
 
-        let state_a = AppState::with_cluster(ClusterConfig {
-            session: sess_a,
-            key_prefix: prefix.to_string(),
-            server_name: "node-a".to_string(),
-        });
-        let state_b = AppState::with_cluster(ClusterConfig {
-            session: sess_b,
-            key_prefix: prefix.to_string(),
-            server_name: "node-b".to_string(),
-        });
+        let state_a = AppState::with_cluster(ClusterConfig::new(
+            sess_a,
+            prefix.to_string(),
+            "node-a".to_string(),
+        ));
+        let state_b = AppState::with_cluster(ClusterConfig::new(
+            sess_b,
+            prefix.to_string(),
+            "node-b".to_string(),
+        ));
 
         // TOFU: node-b must trust node-a's signing key, or apply_delta_verified rejects
         // every discovered PDU and the test would pass/fail for the wrong reason.
@@ -1349,16 +1349,16 @@ mod tests {
 
         let prefix = crate::test_util::unique_prefix("mrgd/matrix/room/discovery-test-1");
 
-        let state_a = AppState::with_cluster(ClusterConfig {
-            session: sess_a,
-            key_prefix: prefix.to_string(),
-            server_name: "node-a".to_string(),
-        });
-        let state_b = AppState::with_cluster(ClusterConfig {
-            session: sess_b,
-            key_prefix: prefix.to_string(),
-            server_name: "node-b".to_string(),
-        });
+        let state_a = AppState::with_cluster(ClusterConfig::new(
+            sess_a,
+            prefix.to_string(),
+            "node-a".to_string(),
+        ));
+        let state_b = AppState::with_cluster(ClusterConfig::new(
+            sess_b,
+            prefix.to_string(),
+            "node-b".to_string(),
+        ));
 
         state_b
             .key_store
@@ -1991,16 +1991,16 @@ mod tests {
         let prefix = crate::test_util::unique_prefix("mrgd/matrix/room/redaction-cluster-test");
         let [sess_a, sess_b] = crate::test_util::open_mesh().await;
 
-        let state_a = AppState::with_cluster(ClusterConfig {
-            session: sess_a,
-            key_prefix: prefix.to_string(),
-            server_name: "node-a".to_string(),
-        });
-        let state_b = AppState::with_cluster(ClusterConfig {
-            session: sess_b,
-            key_prefix: prefix.to_string(),
-            server_name: "node-b".to_string(),
-        });
+        let state_a = AppState::with_cluster(ClusterConfig::new(
+            sess_a,
+            prefix.to_string(),
+            "node-a".to_string(),
+        ));
+        let state_b = AppState::with_cluster(ClusterConfig::new(
+            sess_b,
+            prefix.to_string(),
+            "node-b".to_string(),
+        ));
         state_a
             .key_store
             .insert("node-b", state_b.signer.verifying_key_bytes());
@@ -2136,16 +2136,16 @@ mod tests {
         let prefix = crate::test_util::unique_prefix("mrgd/matrix/room/gc-cluster-test");
         let [sess_a, sess_b] = crate::test_util::open_mesh().await;
 
-        let state_a = AppState::with_cluster(ClusterConfig {
-            session: sess_a,
-            key_prefix: prefix.to_string(),
-            server_name: "node-a".to_string(),
-        });
-        let state_b = AppState::with_cluster(ClusterConfig {
-            session: sess_b,
-            key_prefix: prefix.to_string(),
-            server_name: "node-b".to_string(),
-        });
+        let state_a = AppState::with_cluster(ClusterConfig::new(
+            sess_a,
+            prefix.to_string(),
+            "node-a".to_string(),
+        ));
+        let state_b = AppState::with_cluster(ClusterConfig::new(
+            sess_b,
+            prefix.to_string(),
+            "node-b".to_string(),
+        ));
         state_a
             .key_store
             .insert("node-b", state_b.signer.verifying_key_bytes());
@@ -2411,16 +2411,16 @@ mod tests {
         let [sess_a, sess_b] = crate::test_util::open_mesh().await;
         let prefix = crate::test_util::unique_prefix("mrgd/matrix/room/join-peer-known");
 
-        let state_a = AppState::with_cluster(ClusterConfig {
-            session: sess_a,
-            key_prefix: prefix.to_string(),
-            server_name: "node-a".to_string(),
-        });
-        let state_b = AppState::with_cluster(ClusterConfig {
-            session: sess_b,
-            key_prefix: prefix.to_string(),
-            server_name: "node-b".to_string(),
-        });
+        let state_a = AppState::with_cluster(ClusterConfig::new(
+            sess_a,
+            prefix.to_string(),
+            "node-a".to_string(),
+        ));
+        let state_b = AppState::with_cluster(ClusterConfig::new(
+            sess_b,
+            prefix.to_string(),
+            "node-b".to_string(),
+        ));
 
         // TOFU both ways: without this, apply_delta_verified rejects every discovered
         // sample and this test would measure the wrong thing.
