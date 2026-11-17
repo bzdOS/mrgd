@@ -9,7 +9,7 @@
 # (local pair mode: no data of the original is read or copied; both nodes start with an empty data dir)
 # PUBLIC_API: script (env: PAIR_STAND_PID*, PAIR_STAND_SHA_PREFIX*, PAIR_STAND_DATA*, PAIR_DIR*,
 #             PAIR_USER*, PAIR_HTTP_PORT, PAIR_ZENOH_PORT, PAIR_NODE_ID, PAIR_STAND_ZENOH_PORT*,
-#             PAIR_ENV_SRC, PAIR_MAX_DISK_PCT, PAIR_NICE, PAIR_LOCAL, PAIR_STAND_EXPECT, PAIR_CATCHUP_S)
+#             PAIR_ENV_SRC, PAIR_MAX_DISK_PCT, PAIR_NICE, PAIR_LOCAL, PAIR_STAND_EXPECT, PAIR_CATCHUP_S, PAIR_CLEAN and its variables)
 # END_AI_HEADER
 
 # pair-up.sh — start the copy node. Starred variables are required; nothing is built in.
@@ -35,12 +35,22 @@
 #   PAIR_CATCHUP_S  optional MATRIX_HS_CATCHUP_INTERVAL_SECS (repo default otherwise; a short period floods
 #                   the node log)
 #   PAIR_LOCAL=1  PAIR_STAND_EXPECT  see above; prints a line  LOCALPAIR a_http=.. a_zenoh=.. b_http=.. b_zenoh=..
+#
+# Clean mode (PAIR_CLEAN=1): one node, empty data dir, own generated key, own server name, loopback only,
+# no original pid involved. Variables: PAIR_DIR, PAIR_BIN (matrix-hs binary), PAIR_SERVER_NAME,
+# PAIR_LISTEN (127.0.0.1:<port>, anything else is refused), PAIR_ZENOH_LISTEN (same rule, default free
+# port from 28200), PAIR_HUB (optional Zenoh connect locator of a hub copy; port 7447 refused),
+# PAIR_PSK_FILE (required, must exist with mode 0600; the value is only written to the node env file
+# 0600 and never printed; only psk_sha8=<8 hex> is shown), PAIR_PSK_EXPECT_SHA8 (optional compare),
+# PAIR_NODE_ID, PAIR_ZENOH_PREFIX, PAIR_KEYS_PREFIX, PAIR_BARRIER_KEY (optional). The node runs as the
+# calling user. Stop with PAIR_CLEAN=1 pair-down.sh. Self-test: scripts/pair-clean-selftest.sh.
 # Exit: 0 up and asserted, 1 assertion failed (node stopped), 2 usage or refusal.
 set -u
 umask 077
 die() { echo "pair-up: $*" >&2; exit 2; }
 _req="PAIR_STAND_PID PAIR_STAND_SHA_PREFIX PAIR_STAND_DATA PAIR_DIR PAIR_USER PAIR_STAND_ZENOH_PORT"
 [ "${PAIR_LOCAL:-0}" != 1 ] || _req="PAIR_STAND_PID PAIR_STAND_SHA_PREFIX PAIR_DIR PAIR_USER PAIR_STAND_ZENOH_PORT"
+[ "${PAIR_CLEAN:-0}" != 1 ] || _req=""
 for _v in $_req; do
 	eval "_x=\${$_v:-}"; [ -n "$_x" ] || die "$_v is required"
 done
@@ -67,6 +77,95 @@ free_port() {
 #   sideEffects: none
 # stand_socks:end
 stand_socks() { sockstat -4l | awk -v p="$PAIR_STAND_PID" '$3==p{print $6}' | sort; }
+
+# clean_up:start
+#   purpose: PAIR_CLEAN mode: one clean node from an empty data dir with its own key, own server name,
+#            loopback-only listeners, PSK read only from a 0600 file; prints only psk_sha8=<8 hex>
+#   input:   PAIR_DIR PAIR_BIN PAIR_SERVER_NAME PAIR_LISTEN PAIR_PSK_FILE [PAIR_ZENOH_LISTEN PAIR_HUB PAIR_NODE_ID PAIR_PSK_EXPECT_SHA8 PAIR_NICE]
+#   output:  progress and assertion lines; returns 0 up, 1 assertion failed (node stopped), 2 refusal
+#   sideEffects: creates <PAIR_DIR>/data (empty), node.env (0600), starts one daemon
+# clean_up:end
+clean_up() {
+	for _v in PAIR_DIR PAIR_BIN PAIR_SERVER_NAME PAIR_LISTEN PAIR_PSK_FILE; do
+		eval "_x=\${$_v:-}"; [ -n "$_x" ] || die "$_v is required"
+	done
+	[ -x "$PAIR_BIN" ] || die "PAIR_BIN is not an executable file"
+	# loopback guard: host must be exactly 127.0.0.1, port numeric
+	_chk_addr() {
+		case $2 in
+			127.0.0.1:[0-9]*) ;;
+			*) die "$1 must be 127.0.0.1:<port> (refusing '$2')" ;;
+		esac
+		case ${2#127.0.0.1:} in *[!0-9]*|'') die "$1 port is not numeric" ;; esac
+	}
+	_chk_addr PAIR_LISTEN "$PAIR_LISTEN"
+	CHP=${PAIR_LISTEN#127.0.0.1:}
+	CZL=${PAIR_ZENOH_LISTEN:-}
+	if [ -z "$CZL" ]; then CZL="127.0.0.1:$(free_port 28200)"; fi
+	_chk_addr PAIR_ZENOH_LISTEN "$CZL"
+	CZP=${CZL#127.0.0.1:}
+	[ "$CHP" != "$CZP" ] || die "HTTP and Zenoh ports are equal"
+	[ "$CHP" != 7447 ] && [ "$CZP" != 7447 ] || die "port 7447 belongs to the live stand"
+	case ${PAIR_HUB:-} in *:7447|*:7447/*|*:7447#*) die "PAIR_HUB targets the live stand port 7447; use a hub copy" ;; esac
+	# PSK file: must exist, regular, mode 0600
+	[ -f "$PAIR_PSK_FILE" ] || die "PAIR_PSK_FILE does not exist"
+	_m=$(stat -f %Lp "$PAIR_PSK_FILE" 2>/dev/null || stat -c %a "$PAIR_PSK_FILE")
+	[ "$_m" = 600 ] || die "PAIR_PSK_FILE mode is $_m, must be 0600"
+	CPSK=$(head -n 1 "$PAIR_PSK_FILE") || die "cannot read PAIR_PSK_FILE"
+	[ -n "$CPSK" ] || die "PAIR_PSK_FILE is empty"
+	_sha8=$(printf '%s' "$CPSK" | sha256 -q | cut -c1-8)
+	echo "psk_sha8=$_sha8"
+	if [ -n "${PAIR_PSK_EXPECT_SHA8:-}" ] && [ "$PAIR_PSK_EXPECT_SHA8" != "$_sha8" ]; then
+		CPSK=""; die "psk_sha8 does not match PAIR_PSK_EXPECT_SHA8"
+	fi
+	[ -f "$PAIR_DIR/pid" ] && kill -0 "$(cat "$PAIR_DIR/pid" 2>/dev/null)" 2>/dev/null && die "clean node already running"
+	[ ! -e "$PAIR_DIR/data" ] || die "$PAIR_DIR/data exists; run pair-down first"
+	for _p in "$CHP" "$CZP"; do
+		! sockstat -4l | awk '{print $6}' | grep -q ":$_p\$" || die "port $_p is already in use"
+	done
+	mkdir -p "$PAIR_DIR/data" && chmod 700 "$PAIR_DIR" "$PAIR_DIR/data" || die "cannot create $PAIR_DIR"
+	CENV="$PAIR_DIR/node.env"
+	_nid=${PAIR_NODE_ID:-clean-$(date +%s)}
+	KPSK=$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n')
+	TSEC=$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n')
+	: > "$CENV"; chmod 600 "$CENV"
+	{
+		echo "export MATRIX_HS_DATA_DIR='$PAIR_DIR/data'"
+		echo "export MATRIX_HS_LISTEN='$PAIR_LISTEN'"
+		echo "export MATRIX_HS_SERVER_NAME='$PAIR_SERVER_NAME'"
+		echo "export MATRIX_HS_NODE_ID='$_nid'"
+		# PSK goes through BSDOS_OBFS_PSK, not an inline locator parameter: the node logs its locators
+		echo "export BSDOS_OBFS_PSK='$CPSK'"
+		echo "export MATRIX_HS_ZENOH_LISTEN='obfs/$CZL'"
+		[ -z "${PAIR_HUB:-}" ] || echo "export MATRIX_HS_ZENOH_CONNECT='$PAIR_HUB'"
+		echo "export MATRIX_HS_ZENOH_SCOUTING='off'"
+		echo "export MATRIX_HS_KEYS_PSK='$KPSK'"
+		echo "export MATRIX_HS_TOKEN_SECRET='$TSEC'"
+		[ -z "${PAIR_ZENOH_PREFIX:-}" ] || echo "export MATRIX_HS_ZENOH_PREFIX='$PAIR_ZENOH_PREFIX'"
+		[ -z "${PAIR_KEYS_PREFIX:-}" ] || echo "export MATRIX_HS_KEYS_PREFIX='$PAIR_KEYS_PREFIX'"
+		[ -z "${PAIR_BARRIER_KEY:-}" ] || echo "export MATRIX_HS_BARRIER_KEY='$PAIR_BARRIER_KEY'"
+	} >> "$CENV"
+	CPSK=""; KPSK=""; TSEC=""
+	[ "$(stat -f %Lp "$CENV" 2>/dev/null || stat -c %a "$CENV")" = 600 ] || die "env file mode is not 0600"
+	echo "ASSERT env-mode-0600: ok"
+	sh -c "cd '$PAIR_DIR' && . ./node.env && exec daemon -p '$PAIR_DIR/pid' -o '$PAIR_DIR/log' nice -n $NICE '$PAIR_BIN'"
+	_i=0
+	until curl -sf -m 3 "http://$PAIR_LISTEN/_matrix/client/versions" >/dev/null 2>&1; do
+		_i=$((_i + 1))
+		if [ $_i -gt 150 ]; then echo "pair-up: ASSERT FAIL node HTTP not answering"; PAIR_CLEAN=1 sh "$HERE/pair-down.sh" >/dev/null 2>&1; return 1; fi
+		sleep 1
+	done
+	CPID=$(cat "$PAIR_DIR/pid")
+	# daemon(8) pid is the supervisor; the listener belongs to its child
+	_pids="$CPID $(pgrep -P "$CPID" | tr '\n' ' ')"
+	_all=$(sockstat -4l | awk -v ps=" $_pids " 'index(ps," "$3" ")>0{print $6}' | sort | tr '\n' ' ')
+	_bad=$(sockstat -4l | awk -v ps=" $_pids " 'index(ps," "$3" ")>0 && $6 !~ /^127\.0\.0\.1:/{print $6}')
+	if [ -n "$_bad" ] || [ -z "$_all" ]; then echo "pair-up: ASSERT FAIL listeners off loopback or none: $_all $_bad"; PAIR_CLEAN=1 sh "$HERE/pair-down.sh" >/dev/null 2>&1; return 1; fi
+	echo "ASSERT listeners-loopback-only: ok ($_all)"
+	echo "pair-up: OK clean pid=$CPID http=$PAIR_LISTEN zenoh=$CZL"
+	return 0
+}
+if [ "${PAIR_CLEAN:-0}" = 1 ]; then clean_up; exit $?; fi
 
 BIN=$(sudo procstat -b "$PAIR_STAND_PID" | awk 'NR==2{print $4}')
 [ -n "$BIN" ] && sudo test -f "$BIN" || die "cannot read binary path of pid $PAIR_STAND_PID"

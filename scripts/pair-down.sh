@@ -4,7 +4,7 @@
 # PURPOSE: Stop the copy node(s) started by pair-up.sh: kills only the pids recorded in its own pidfiles.
 #          Local pair mode (PAIR_LOCAL=1) stops node B first, then node A, and can purge both data copies.
 # DEPENDENCIES: sh, sudo, kill, ps
-# PUBLIC_API: script (env: PAIR_DIR*, PAIR_PURGE=1 to also delete the node data, PAIR_LOCAL=1 for
+# PUBLIC_API: script (env: PAIR_DIR*, PAIR_PURGE=1 to also delete the node data, PAIR_CLEAN=1 for the single clean node, PAIR_LOCAL=1 for
 #             the two-node layout <PAIR_DIR>/a and <PAIR_DIR>/b)
 # END_AI_HEADER
 
@@ -39,6 +39,20 @@ if [ "${PAIR_LOCAL:-0}" = 1 ]; then
 		sudo rm -rf "$PAIR_DIR/a/data" "$PAIR_DIR/b/data" "$PAIR_DIR/a/node.env" "$PAIR_DIR/b/node.env" "$PAIR_DIR/a/log" "$PAIR_DIR/b/log" "$PAIR_DIR/test.psk"
 		echo "pair-down: purged node data and test keys"
 	fi
+	exit "$RC"
+fi
+if [ "${PAIR_CLEAN:-0}" = 1 ]; then
+	# clean mode: the node runs as the calling user, no sudo; stops only the pid in its own pidfile
+	PF="$PAIR_DIR/pid"
+	if [ ! -f "$PF" ]; then echo "pair-down: no pidfile in $PAIR_DIR, nothing to do"; RC=0
+	else
+		PID=$(cat "$PF"); case $PID in ""|*[!0-9]*) echo "pair-down: bad pidfile" >&2; exit 2 ;; esac
+		kill "$PID" 2>/dev/null; n=0
+		while ps -p "$PID" >/dev/null 2>&1 && [ $n -lt 20 ]; do sleep 1; n=$((n + 1)); done
+		ps -p "$PID" >/dev/null 2>&1 && kill -9 "$PID"
+		rm -f "$PF"; echo "pair-down: stopped pid=$PID"; RC=0
+	fi
+	[ "${PAIR_PURGE:-0}" = 1 ] && { rm -rf "$PAIR_DIR/data" "$PAIR_DIR/node.env" "$PAIR_DIR/log"; echo "pair-down: purged node data"; }
 	exit "$RC"
 fi
 stop_one "$PAIR_DIR"; RC=$?
