@@ -234,6 +234,25 @@ set -f; set -- $_line; set +f
 case "$7" in *N*) echo "  FAIL: N flag still set" >&2; fail=1 ;; esac
 # END_ROTATION_WIRING
 
+# START_PF_FILLER_ROTATION
+# pf-filler newsyslog fragment: static fields, then newsyslog -n on a copy aimed at a scratch log
+PFN=$HERE/../newsyslog.d/pf-filler.conf
+_pl=$(grep -v "^[[:space:]]*#" "$PFN" | grep -v "^[[:space:]]*$")
+echo "(newsyslog pf-filler) $_pl"
+set -f; set -- $_pl; set +f
+{ [ "$#" -eq 7 ] && [ "$3" = 664 ] && [ "$4" = 2 ] && [ "$5" = 4096 ] && [ "$7" = J ]; } \
+	|| { echo "  FAIL: pf-filler line is not 7 fields with mode 664, count 2, size 4096, flag J" >&2; fail=1; }
+_nsb="/var/tmp/mrgd-""dev"
+PFD="$_nsb/nslog-selftest-$$"
+mkdir -p "$PFD" && {
+	: >"$PFD/scratch.log"
+	grep -v "^[[:space:]]*#" "$PFN" | sed "s#^[^ ]*#$PFD/scratch.log#" >"$PFD/pf.conf"
+	if newsyslog -n -f "$PFD/pf.conf" >"$PFD/out" 2>&1; then echo "(newsyslog -n) rc=0: $(tr "\n" " " <"$PFD/out")"
+	else echo "  FAIL: newsyslog -n rejected the pf-filler fragment: $(cat "$PFD/out")" >&2; fail=1; fi
+	rm -rf "$PFD"
+}
+# END_PF_FILLER_ROTATION
+
 # START_VERDICT
 if [ "$fail" -eq 0 ]; then echo "OK: all gate cases as expected"; else echo "FAIL" >&2; fi
 exit "$fail"
