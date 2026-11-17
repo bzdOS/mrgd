@@ -350,6 +350,8 @@ pub struct ClusterState {
     key_prefix: String,
     /// Per-room sinks — created lazily.
     sinks: Mutex<HashMap<String, Arc<ZenohCrdtSink>>>,
+    /// Set once by `start_discovery`; true after the wildcard subscriber is declared.
+    discovery: std::sync::OnceLock<crate::catchup::DiscoveryReady>,
 }
 
 #[cfg(feature = "cluster")]
@@ -365,6 +367,7 @@ impl ClusterState {
             session: cfg.session,
             key_prefix: cfg.key_prefix,
             sinks: Mutex::new(HashMap::new()),
+            discovery: std::sync::OnceLock::new(),
         }
     }
 
@@ -415,20 +418,23 @@ impl ClusterState {
     //            since the room's own subscriber does not exist yet); the per-room
     //            subscriber handles everything after.
     //   input:  self — must be an Arc so the spawned task can keep the state alive
-    //   output: none
+    //   output: DiscoveryReady — true once declare_subscriber has succeeded, false (and
+    //           never true) when it failed. A second call spawns nothing and returns the
+    //           same handle.
     //   sideEffects: spawns a tokio task; declares one Zenoh wildcard subscriber
     // ClusterState::start_discovery:end
-    pub fn start_discovery(self: &Arc<Self>) {
+    pub fn start_discovery(self: &Arc<Self>) -> crate::catchup::DiscoveryReady {
+        let (tx, ready) = crate::catchup::DiscoveryReady::channel();
+        if self.discovery.set(ready.clone()).is_err() {
+            return self.discovery_ready();
+        }
         let self_arc = self.clone();
         let prefix = self.key_prefix.clone();
         tokio::spawn(async move {
             let sub_key = format!("{prefix}/**");
-            let subscriber = match self_arc.session.declare_subscriber(&sub_key).await {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("[matrix-hs] discovery subscriber declare failed: {e}");
-                    return;
-                }
+            let declared = self_arc.session.declare_subscriber(&sub_key).await;
+            let Some(subscriber) = crate::catchup::DiscoveryReady::settle(&tx, declared) else {
+                return;
             };
             while let Ok(sample) = subscriber.recv_async().await {
                 let full_key = sample.key_expr().as_str();
@@ -455,6 +461,18 @@ impl ClusterState {
             }
             // Subscriber closed (session dropped) — task exits cleanly.
         });
+        ready
+    }
+
+    // ClusterState::discovery_ready:start
+    //   purpose: The DiscoveryReady of the discovery subscription started by
+    //            start_discovery; one that never becomes ready if it was not started.
+    // ClusterState::discovery_ready:end
+    pub fn discovery_ready(&self) -> crate::catchup::DiscoveryReady {
+        self.discovery
+            .get()
+            .cloned()
+            .unwrap_or_else(crate::catchup::DiscoveryReady::never)
     }
 
     // ClusterState::list_room_ids:start

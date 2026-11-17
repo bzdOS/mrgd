@@ -370,10 +370,297 @@ pub fn startup_no_peer_deadline_ms(
     }
 }
 
+/// Quiet time after the first discovery front before a pass may start: fronts that
+/// land inside it ride on the same pass.
+pub const FRONT_DEBOUNCE: std::time::Duration = std::time::Duration::from_secs(1);
+/// Base spacing of Full passes attributed to one peer.
+pub const FRONT_PEER_WINDOW_SECS: u64 = 30;
+/// Ceiling on passes in any sliding `FRONT_CAP_SPAN`.
+pub const FRONT_CAP: usize = 6;
+pub const FRONT_CAP_SPAN: std::time::Duration = std::time::Duration::from_secs(60);
+
+// FrontLimiter:start
+//   purpose: Pure admission control for catch-up passes triggered by a peer appearing.
+//            No clock of its own: every call carries `now` (time since an arbitrary
+//            origin), so a test drives it over simulated hours.
+//            Rules: a put for a peer already seen is an echo and changes nothing; a
+//            delete clears "seen" and starts nothing; a new front waits FRONT_DEBOUNCE
+//            (later fronts inside that wait share the pass); a peer is attributed at
+//            most one pass per window (base 30 s, times the backoff multiple); at most
+//            FRONT_CAP passes in any FRONT_CAP_SPAN. A front cut by the window or the
+//            cap is kept as ONE pending entry per peer, never a queue, and runs when
+//            the limit frees.
+//   sideEffects: none
+// FrontLimiter:end
+#[derive(Debug, Clone)]
+pub struct FrontLimiter {
+    seen: std::collections::HashSet<String>,
+    /// peer -> earliest time its debounce allows a pass.
+    pending: std::collections::BTreeMap<String, std::time::Duration>,
+    debounce_end: Option<std::time::Duration>,
+    last_full: std::collections::HashMap<String, std::time::Duration>,
+    recent: std::collections::VecDeque<std::time::Duration>,
+    multiple: u64,
+}
+
+impl Default for FrontLimiter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FrontLimiter {
+    pub fn new() -> Self {
+        FrontLimiter {
+            seen: Default::default(),
+            pending: Default::default(),
+            debounce_end: None,
+            last_full: Default::default(),
+            recent: Default::default(),
+            multiple: 1,
+        }
+    }
+
+    /// Record a peer as already present (startup baseline) so its token history is an echo.
+    pub fn mark_seen(&mut self, peer: &str) {
+        self.seen.insert(peer.to_string());
+    }
+
+    /// Backoff multiple applied to the per-peer window; clamped to 1..=MAX_MULTIPLE.
+    pub fn set_multiple(&mut self, m: u64) {
+        self.multiple = m.clamp(1, MAX_MULTIPLE);
+    }
+
+    fn window(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(FRONT_PEER_WINDOW_SECS.saturating_mul(self.multiple))
+    }
+
+    /// A peer appeared. Returns false for an echo (peer already seen).
+    pub fn front(&mut self, peer: &str, now: std::time::Duration) -> bool {
+        if !self.seen.insert(peer.to_string()) {
+            return false;
+        }
+        if self.pending.contains_key(peer) {
+            return true;
+        }
+        let ready = match self.debounce_end {
+            Some(d) if d > now => d,
+            _ => {
+                let d = now + FRONT_DEBOUNCE;
+                self.debounce_end = Some(d);
+                d
+            }
+        };
+        self.pending.insert(peer.to_string(), ready);
+        true
+    }
+
+    /// A peer went away: forget that it was seen. Starts no pass, drops no pending one.
+    pub fn gone(&mut self, peer: &str) {
+        self.seen.remove(peer);
+    }
+
+    fn peer_ready_at(&self, peer: &str, ready: std::time::Duration) -> std::time::Duration {
+        match self.last_full.get(peer) {
+            Some(l) => ready.max(*l + self.window()),
+            None => ready,
+        }
+    }
+
+    /// Absolute time at which a pass is next admissible, or None when nothing is pending.
+    fn admissible_at(&self) -> Option<std::time::Duration> {
+        let t = self
+            .pending
+            .iter()
+            .map(|(p, r)| self.peer_ready_at(p, *r))
+            .min()?;
+        if self.recent.len() >= FRONT_CAP {
+            let e = self.recent[self.recent.len() - FRONT_CAP];
+            return Some(t.max(e + FRONT_CAP_SPAN));
+        }
+        Some(t)
+    }
+
+    /// How long until `due` can next yield; None when idle (no timer needed at all).
+    pub fn next_wake(&self, now: std::time::Duration) -> Option<std::time::Duration> {
+        self.admissible_at().map(|t| t.saturating_sub(now))
+    }
+
+    /// If a pass may run now, take it: returns the peers it is attributed to and books it.
+    pub fn due(&mut self, now: std::time::Duration) -> Option<Vec<String>> {
+        if self.admissible_at()? > now {
+            return None;
+        }
+        let peers: Vec<String> = self
+            .pending
+            .iter()
+            .filter(|(p, r)| self.peer_ready_at(p, **r) <= now)
+            .map(|(p, _)| p.clone())
+            .collect();
+        if peers.is_empty() {
+            return None;
+        }
+        for p in &peers {
+            self.pending.remove(p);
+            self.last_full.insert(p.clone(), now);
+        }
+        self.recent.push_back(now);
+        while self.recent.front().is_some_and(|e| *e + FRONT_CAP_SPAN <= now) {
+            self.recent.pop_front();
+        }
+        if self.pending.is_empty() {
+            self.debounce_end = None;
+        }
+        Some(peers)
+    }
+}
+
 // requery_backoff_test:start
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn s(n: u64) -> std::time::Duration {
+        std::time::Duration::from_secs(n)
+    }
+    fn ms(n: u64) -> std::time::Duration {
+        std::time::Duration::from_millis(n)
+    }
+
+    /// Run the limiter over simulated time in 100 ms steps, feeding `events` (time, kind,
+    /// peer) in order; returns the time of every pass.
+    fn simulate(events: &[(std::time::Duration, bool, &str)], until: std::time::Duration) -> Vec<std::time::Duration> {
+        let mut l = FrontLimiter::new();
+        let mut passes = Vec::new();
+        let mut t = std::time::Duration::ZERO;
+        let mut i = 0;
+        while t <= until {
+            while i < events.len() && events[i].0 <= t {
+                if events[i].1 {
+                    l.front(events[i].2, t);
+                } else {
+                    l.gone(events[i].2);
+                }
+                i += 1;
+            }
+            if l.due(t).is_some() {
+                passes.push(t);
+            }
+            t += ms(100);
+        }
+        passes
+    }
+
+    #[test]
+    fn front_waits_out_the_debounce() {
+        let p = simulate(&[(s(5), true, "a")], s(60));
+        assert_eq!(p, vec![s(6)]);
+    }
+
+    #[test]
+    fn fronts_inside_the_debounce_share_one_pass() {
+        let p = simulate(&[(s(5), true, "a"), (ms(5400), true, "b"), (ms(5900), true, "c")], s(60));
+        assert_eq!(p, vec![s(6)]);
+    }
+
+    #[test]
+    fn echo_does_not_extend_the_window_or_start_a_pass() {
+        let mut l = FrontLimiter::new();
+        assert!(l.front("a", s(0)));
+        assert!(!l.front("a", ms(900)), "second put for a seen peer is an echo");
+        assert_eq!(l.next_wake(ms(900)), Some(ms(100)), "deadline stays at first front + 1 s");
+        assert!(l.due(s(1)).is_some());
+        assert!(!l.front("a", s(2)), "still seen after its pass");
+        assert!(l.next_wake(s(2)).is_none() && l.due(s(100)).is_none());
+    }
+
+    #[test]
+    fn flap_gives_one_pass() {
+        let mut ev = Vec::new();
+        for i in 0..20u64 {
+            ev.push((ms(i * 40), true, "a"));
+            ev.push((ms(i * 40 + 20), false, "a"));
+        }
+        assert_eq!(simulate(&ev, s(25)).len(), 1);
+    }
+
+    #[test]
+    fn delete_alone_runs_nothing_but_makes_the_next_put_a_front() {
+        let mut l = FrontLimiter::new();
+        l.mark_seen("a");
+        l.gone("a");
+        assert!(l.due(s(100)).is_none() && l.next_wake(s(100)).is_none());
+        assert!(l.front("a", s(100)), "after a delete the next put is a new front");
+    }
+
+    #[test]
+    fn single_peer_is_held_to_one_full_per_window_and_the_cut_pass_survives_once() {
+        // Pass at 1 s; the peer flaps five times inside its window.
+        let mut ev = vec![(s(0), true, "a")];
+        for i in 0..5u64 {
+            ev.push((s(3 + i * 4), false, "a"));
+            ev.push((s(4 + i * 4), true, "a"));
+        }
+        let p = simulate(&ev, s(120));
+        // 1 s, then exactly one deferred pass when the 30 s window frees, then nothing.
+        assert_eq!(p, vec![s(1), s(31)]);
+    }
+
+    #[test]
+    fn storm_is_bounded_by_the_cap() {
+        // 50 peers flapping every 200 ms for two minutes.
+        let names: Vec<String> = (0..50).map(|i| format!("p{i}")).collect();
+        let mut ev: Vec<(std::time::Duration, bool, &str)> = Vec::new();
+        for step in 0..600u64 {
+            let n = names[(step % 50) as usize].as_str();
+            ev.push((ms(step * 200), true, n));
+            ev.push((ms(step * 200 + 100), false, n));
+        }
+        let p = simulate(&ev, s(120));
+        assert!(!p.is_empty());
+        assert!(p.len() <= 2 * FRONT_CAP, "storm gave {} passes", p.len());
+        for w in p.windows(FRONT_CAP + 1) {
+            assert!(w[FRONT_CAP] - w[0] >= FRONT_CAP_SPAN, "more than {FRONT_CAP} in a minute");
+        }
+    }
+
+    #[test]
+    fn backoff_multiple_stretches_the_window_up_to_the_ceiling() {
+        let mut l = FrontLimiter::new();
+        let mut t = s(0);
+        let mut gaps = Vec::new();
+        let mut last: Option<std::time::Duration> = None;
+        for m in [1u64, 2, 4, 8, 16] {
+            l.set_multiple(m);
+            l.gone("a");
+            l.front("a", t);
+            // advance until it fires
+            loop {
+                t += ms(100);
+                if l.due(t).is_some() {
+                    break;
+                }
+            }
+            if let Some(prev) = last {
+                gaps.push((t - prev).as_secs());
+            }
+            last = Some(t);
+        }
+        // Window is measured from the previous pass: 30 x multiple, multiple clamped at 8.
+        assert_eq!(gaps, vec![60, 120, 240, 240]);
+    }
+
+    #[test]
+    fn silence_is_zero_passes_for_ten_simulated_minutes() {
+        let mut l = FrontLimiter::new();
+        l.mark_seen("a");
+        let mut t = s(0);
+        while t <= s(600) {
+            assert!(l.next_wake(t).is_none(), "idle limiter must not ask for a timer");
+            assert!(l.due(t).is_none());
+            t += ms(100);
+        }
+    }
 
     fn reject_pass() -> CatchupStats {
         CatchupStats { applied: 0, rejected: 3 }

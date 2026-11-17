@@ -6,7 +6,8 @@
 //          drive the same code the binary runs.
 // PUBLIC_API: catchup_pass, room_fingerprints, merge_catchup_delta, merge_state_catchup,
 //             serve_queryables, QueryableGuard, CatchupConfig, wait_for_mesh,
-//             startup_pass, spawn_requery_loop, RequeryLoop
+//             startup_pass, spawn_requery_loop, RequeryLoop, DiscoveryReady,
+//             announce_presence, announce_when_ready, drive_fronts, presence_key
 // END_AI_HEADER
 
 use crate::persist::compact_room_pdumeta;
@@ -685,7 +686,7 @@ pub struct CatchupConfig {
 
 impl CatchupConfig {
     // Reads MATRIX_HS_CATCHUP_PEER_WAIT_MS (3000), MATRIX_HS_CATCHUP_KEY_WAIT_MS (12000),
-    // MATRIX_HS_CATCHUP_INTERVAL_SECS (300), MATRIX_HS_CATCHUP_SETTLE_MS (6000).
+    // MATRIX_HS_CATCHUP_INTERVAL_SECS (0 = no clock wildcard), MATRIX_HS_CATCHUP_SETTLE_MS (6000).
     // poll is 5 s and timeout 2 s.
     pub fn from_env() -> Self {
         let peer_wait_ms = std::env::var("MATRIX_HS_CATCHUP_PEER_WAIT_MS")
@@ -699,7 +700,7 @@ impl CatchupConfig {
         let backstop_secs = std::env::var("MATRIX_HS_CATCHUP_INTERVAL_SECS")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(300);
+            .unwrap_or(0);
         let settle_ms = std::env::var("MATRIX_HS_CATCHUP_SETTLE_MS")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
@@ -839,47 +840,236 @@ pub async fn startup_pass(
     converged
 }
 
+// DiscoveryReady:start
+//   purpose: Clone-able view of "the discovery subscription is up". False until
+//            declare_subscriber has succeeded; stays false when it failed.
+// DiscoveryReady:end
+#[derive(Clone, Debug)]
+pub struct DiscoveryReady {
+    rx: tokio::sync::watch::Receiver<bool>,
+}
+
+impl DiscoveryReady {
+    /// A fresh pair: the sender flips the flag, the DiscoveryReady observes it.
+    pub fn channel() -> (tokio::sync::watch::Sender<bool>, DiscoveryReady) {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        (tx, DiscoveryReady { rx })
+    }
+
+    /// A DiscoveryReady that can never become ready (no discovery was started).
+    pub fn never() -> DiscoveryReady {
+        let (_tx, ready) = Self::channel();
+        ready
+    }
+
+    pub fn is_ready(&self) -> bool {
+        *self.rx.borrow()
+    }
+
+    /// Resolves when the flag is true, or when the declaring side is gone without
+    /// having set it. Returns the flag, so a caller can tell the two apart.
+    pub async fn wait(&self) -> bool {
+        let mut rx = self.rx.clone();
+        let res = rx.wait_for(|v| *v).await.is_ok();
+        res
+    }
+
+    /// Outcome of the subscriber declaration: Ok sets the flag; Err logs and leaves it
+    /// false. Never panics.
+    pub fn settle<T, E: std::fmt::Display>(
+        tx: &tokio::sync::watch::Sender<bool>,
+        declared: Result<T, E>,
+    ) -> Option<T> {
+        match declared {
+            Ok(v) => {
+                tx.send_replace(true);
+                Some(v)
+            }
+            Err(e) => {
+                eprintln!("[matrix-hs] discovery subscriber declare failed: {e}");
+                None
+            }
+        }
+    }
+}
+
+// PRESENCE_SEGMENT: the liveliness key is "<prefix>/_peer/<zid>". Only the session id
+// goes into it: no path, address or machine data.
+const PRESENCE_SEGMENT: &str = "_peer";
+
+pub fn presence_key(prefix: &str, zid: &str) -> String {
+    format!("{prefix}/{PRESENCE_SEGMENT}/{zid}")
+}
+
+// announce_when_ready:start
+//   purpose: Declare the presence token only once the discovery subscription and the
+//            queryables are both up. If the queryables are not up, or the subscription
+//            is not ready within `wait` (or its declaration failed), nothing is declared
+//            and the node runs as before; the fallback peer poll still covers it.
+//   input:  ready, queryables_up, wait, declare (called at most once, only when allowed)
+//   output: the declared value, or None
+// announce_when_ready:end
+pub async fn announce_when_ready<T, Fut>(
+    ready: &DiscoveryReady,
+    queryables_up: bool,
+    wait: Duration,
+    declare: impl FnOnce() -> Fut,
+) -> Option<T>
+where
+    Fut: std::future::Future<Output = Result<T, String>>,
+{
+    if !queryables_up {
+        eprintln!("[matrix-hs] presence token not declared: queryables are not up");
+        return None;
+    }
+    match tokio::time::timeout(wait, ready.wait()).await {
+        Ok(true) => {}
+        Ok(false) => {
+            eprintln!("[matrix-hs] presence token not declared: discovery subscription failed");
+            return None;
+        }
+        Err(_) => {
+            eprintln!(
+                "[matrix-hs] presence token not declared: discovery not ready after {} ms",
+                wait.as_millis()
+            );
+            return None;
+        }
+    }
+    match declare().await {
+        Ok(v) => Some(v),
+        Err(e) => {
+            eprintln!("[matrix-hs] presence token declare failed: {e}");
+            None
+        }
+    }
+}
+
+// announce_presence:start
+//   purpose: Real-session wrapper of announce_when_ready: declares the liveliness token
+//            "<prefix>/_peer/<own zid>". The caller keeps the token alive for the
+//            process lifetime.
+// announce_presence:end
+pub async fn announce_presence(
+    session: &zenoh::Session,
+    prefix: &str,
+    ready: &DiscoveryReady,
+    queryables_up: bool,
+    wait: Duration,
+) -> Option<zenoh::liveliness::LivelinessToken> {
+    let key = presence_key(prefix, &session.zid().to_string());
+    announce_when_ready(ready, queryables_up, wait, || async {
+        session
+            .liveliness()
+            .declare_token(key)
+            .await
+            .map_err(|e| e.to_string())
+    })
+    .await
+}
+
+/// One discovery event for the limiter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FrontEvent {
+    Put(String),
+    Delete(String),
+}
+
+// drive_fronts:start
+//   purpose: Event loop around FrontLimiter. Sleeps on the channel alone while idle;
+//            a timer exists only while the limiter holds a pending pass (debounce or
+//            window release). `run` performs one pass for the given peers and reports
+//            its stats, which feed the x8 backoff on the per-peer window.
+//   output: returns when the channel closes
+// drive_fronts:end
+pub async fn drive_fronts<F, Fut>(
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<FrontEvent>,
+    mut limiter: crate::requery_backoff::FrontLimiter,
+    mut run: F,
+) where
+    F: FnMut(Vec<String>) -> Fut,
+    Fut: std::future::Future<Output = crate::requery_backoff::CatchupStats>,
+{
+    let start = tokio::time::Instant::now();
+    let mut backoff =
+        crate::requery_backoff::RequeryBackoff::new(crate::requery_backoff::FRONT_PEER_WINDOW_SECS);
+    loop {
+        let wake = limiter.next_wake(start.elapsed());
+        tokio::select! {
+            ev = rx.recv() => match ev {
+                None => return,
+                Some(FrontEvent::Put(p)) => { limiter.front(&p, start.elapsed()); }
+                Some(FrontEvent::Delete(p)) => limiter.gone(&p),
+            },
+            _ = async {
+                match wake {
+                    Some(d) => tokio::time::sleep(d).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {}
+        }
+        if let Some(peers) = limiter.due(start.elapsed()) {
+            let stats = run(peers).await;
+            backoff.note_pass(stats);
+            limiter.set_multiple(backoff.delay_secs() / crate::requery_backoff::FRONT_PEER_WINDOW_SECS);
+        }
+    }
+}
+
 // RequeryLoop:start
-//   purpose: Handle on the background re-query task. abort() stops the loop;
-//            dropping the handle detaches it (the task keeps running).
+//   purpose: Handle on the background catch-up tasks. abort() stops them;
+//            dropping the handle detaches them (they keep running).
 // RequeryLoop:end
 pub struct RequeryLoop {
-    handle: tokio::task::JoinHandle<()>,
+    handles: Vec<tokio::task::JoinHandle<()>>,
 }
 
 impl RequeryLoop {
     pub fn abort(&self) {
-        self.handle.abort();
+        for h in &self.handles {
+            h.abort();
+        }
     }
     pub fn is_finished(&self) -> bool {
-        self.handle.is_finished()
+        self.handles.iter().all(|h| h.is_finished())
     }
 }
 
+/// Wait (bounded by settle_ms) for a peer signing key: a peer that just appeared may not
+/// have announced it yet, and querying before it does would reject every PDU it sends.
+async fn settle_for_peer_key(state: &Arc<AppState>, server_name: &str, settle_ms: u64) {
+    if settle_ms == 0 {
+        return;
+    }
+    let t0 = tokio::time::Instant::now();
+    loop {
+        let have_peer_key = state
+            .key_store
+            .snapshot()
+            .keys()
+            .any(|k| k.as_str() != server_name);
+        if have_peer_key || t0.elapsed().as_millis() as u64 >= settle_ms {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+}
+
 // spawn_requery_loop:start
-//   purpose: Mid-life re-query loop.
-//   ── Mid-life re-query ─────────────────────────────────────────────────
-//   Everything above happens once, at startup. A node that is already UP
-//   when a partition heals has no reason to ask again: it resumes seeing
-//   The pass is level-triggered on two things, both of them still here:
-//   - when the peer set GROWS, because a peer (re)appearing is what a
-//   healed partition looks like from this side. That pass is a wildcard: a
-//   peer we did not know of can be holding rooms we never heard of;
-//   - and on a slow timer, because a link can drop samples without the
-//   transport ever going away, and no peer event fires. That pass asks
-//   only the rooms whose fingerprint moved, and asks nothing at all when
-//   none of them did.
-//   - and every MATRIX_HS_CATCHUP_INTERVAL_SECS (default 300 s) a wildcard
-//   fires on the clock, whatever the dirty set says and whether or not any
-//   pass ran in between. That clock is the fix for the order of events the
-//   two triggers above both miss: the startup pass runs before the peer's
-//   handshake lands, so the peer is already in the loop's baseline (no
-//   `peer_grew`), and a node with no local write has no dirty room (no
-//   targeted pass) — the node then never discovers a room that has been on
-//   the peer all along. A counter of executed passes cannot cover that; a
-//   clock advances on its own. The pass is cheap (an idle wildcard answered
-//   rooms=0 replies=0 in the run log), which is what buys the trade.
-//   Repeating is safe because a pass is idempotent — see catchup_pass.
+//   purpose: Mid-life catch-up, triggered by the discovery front.
+//   A peer appearing is what a healed partition looks like from this side, and it is the
+//   only thing that starts a Full pass now. Two sources feed one FrontLimiter:
+//   - the liveliness subscription on "<prefix>/_peer/*" with history (put = front,
+//     delete = forget; our own token is ignored). Peers of this build announce themselves;
+//   - the fallback poll of peers_zid (every cfg.poll), which is what covers a peer of an
+//     older build that declares no token. Both name a peer by its zid, so a new peer seen
+//     by both is one front and the second is an echo.
+//   The limiter spaces passes (1 s debounce, 30 s per peer, 6 per minute, one deferred
+//   pass per peer) and owns the only timer, which exists only while a pass is pending.
+//   There is no clock-driven wildcard unless MATRIX_HS_CATCHUP_INTERVAL_SECS asks for one.
+//   The same poll still plans passes for rooms whose fingerprint moved; with nothing
+//   moved it asks nothing. Repeating is safe because a pass is idempotent.
 // spawn_requery_loop:end
 pub fn spawn_requery_loop(
     state: Arc<AppState>,
@@ -889,133 +1079,359 @@ pub fn spawn_requery_loop(
     server_name: String,
     cfg: CatchupConfig,
 ) -> RequeryLoop {
-    let state_bg = state;
-    let session_bg = session;
-    let prefix_bg = prefix;
-    let dir_bg = data_dir;
     let backstop_secs = cfg.interval.as_secs();
     let settle_ms = cfg.settle.as_millis() as u64;
     let poll = cfg.poll;
     let catchup_timeout = cfg.timeout;
-    let server_name_bg = server_name;
-    let bg_task = tokio::spawn(async move {
-        let mut seen_peers: std::collections::HashSet<_> =
-            session_bg.info().peers_zid().await.collect();
-    // Re-query backoff: a peer whose PDUs are systematically rejected
-    // (TOFU key mismatch, bad signature) must not cost a full-history
-    // re-query every MATRIX_HS_CATCHUP_INTERVAL_SECS forever.
-    let mut backoff =
-crate::requery_backoff::RequeryBackoff::new(backstop_secs);
-    let mut stats = crate::requery_backoff::CatchupStats::default();
-    // Explicit-room passes. The scope is decided on EVERY poll, not only when a
-    // timer happened to fire: "ask nothing" is one of the three answers, and it
-    // has to be reachable to exist. The planner owns the clocks, so their
-    // arithmetic is a unit test rather than a thing to read and hope.
-    let mut dirty_tracker = crate::requery_backoff::DirtyTracker::default();
-    // Baseline before the first poll: the startup pass has just filled the
-    // state, so without this every room would look dirty on the first poll.
-    let _ = dirty_tracker.update(room_fingerprints(&state_bg));
-    // The clock that owns the periodic full pass. Zero switches it off: a node then
-    // asks for everything only when a peer appears. It used to be
-    // `if backstop_secs == 0 { CATCHUP_FULL_MIN_INTERVAL_SECS }`, i.e. asking for 0
-    // kept a 300 s timer running — the setting could not express "off", and the
-    // timer was the one thing that could still find a room the startup pass missed.
-    let full_interval = Duration::from_secs(backstop_secs);
-    let mut planner = crate::requery_backoff::PassPlanner::new(full_interval);
-    loop {
-tokio::time::sleep(poll).await;
+    // One pass at a time: sweep_alloc counters are a single measurement window.
+    let pass_lock = Arc::new(tokio::sync::Mutex::new(()));
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<FrontEvent>();
+    let own_zid = session.zid().to_string();
+    let mut handles = Vec::new();
 
-let peers: std::collections::HashSet<_> =
-    session_bg.info().peers_zid().await.collect();
-let grew = peers.difference(&seen_peers).next().is_some();
-seen_peers = peers;
-
-// Sampled every poll, because "moved since the last completed pass" is
-// the question — not "moved since the last poll".
-let dirty = dirty_tracker.update(room_fingerprints(&state_bg));
-let plan = planner.plan(crate::requery_backoff::PollTick {
-    poll,
-    peer_grew: grew,
-    backstop_delay: Duration::from_secs(backoff.delay_secs()),
-    dirty: &dirty,
-});
-
-let label = if grew {
-    "re-query (peer appeared)"
-} else {
-    "re-query (periodic)"
-};
-
-if !plan.execute {
-    // Nothing moved and no discovery pass is due: issue no query at all.
-    // The line prints once per interval, marked [skip], so a report can
-    // tell "asked nothing" from "asked and got nothing".
-    if plan.report_skip {
-        // reset_and_format, not format_summary: the counters still hold the
-        // last executed pass, and a [skip] line that prints them describes a
-        // pass that never happened.
-        eprintln!(
-            "{}",
-            crate::sweep_alloc::reset_and_format(&format!("{label} [skip]"))
+    // Front-driven passes.
+    {
+        let (state, session, prefix, dir, server_name, pass_lock) = (
+            state.clone(),
+            session.clone(),
+            prefix.clone(),
+            data_dir.clone(),
+            server_name.clone(),
+            pass_lock.clone(),
         );
-        planner.note_reported();
+        let mut limiter = crate::requery_backoff::FrontLimiter::new();
+        handles.push(tokio::spawn(async move {
+            for z in session.info().peers_zid().await {
+                limiter.mark_seen(&z.to_string());
+            }
+            drive_fronts(rx, limiter, move |peers: Vec<String>| {
+                let (state, session, prefix, dir, server_name, pass_lock) = (
+                    state.clone(),
+                    session.clone(),
+                    prefix.clone(),
+                    dir.clone(),
+                    server_name.clone(),
+                    pass_lock.clone(),
+                );
+                async move {
+                    let _g = pass_lock.lock().await;
+                    settle_for_peer_key(&state, &server_name, settle_ms).await;
+                    let mut stats = crate::requery_backoff::CatchupStats::default();
+                    let converged = catchup_pass(
+                        &state,
+                        &session,
+                        &prefix,
+                        dir.as_deref(),
+                        catchup_timeout,
+                        "re-query (peer appeared)",
+                        &mut stats,
+                        &crate::requery_backoff::PassScope::Full,
+                    )
+                    .await;
+                    if stats.is_systematic_reject() {
+                        println!(
+                            "cluster mode: re-query: systematic reject from {} peer(s), backing off",
+                            peers.len()
+                        );
+                    }
+                    if !converged.is_empty() {
+                        println!(
+                            "cluster mode: re-query (peer appeared): {} room(s) answered",
+                            converged.len()
+                        );
+                    }
+                    stats
+                }
+            })
+            .await;
+        }));
     }
-    continue;
+
+    // Liveliness subscription with history.
+    {
+        let (session, prefix, tx, own_zid) =
+            (session.clone(), prefix.clone(), tx.clone(), own_zid.clone());
+        handles.push(tokio::spawn(async move {
+            let wild = presence_key(&prefix, "*");
+            let sub = match session.liveliness().declare_subscriber(&wild).history(true).await {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("[matrix-hs] presence subscriber declare failed: {e}; fallback poll only");
+                    return;
+                }
+            };
+            let head = presence_key(&prefix, "");
+            while let Ok(sample) = sub.recv_async().await {
+                let key = sample.key_expr().as_str();
+                let Some(zid) = key.strip_prefix(&head) else { continue };
+                if zid.is_empty() || zid == own_zid {
+                    continue;
+                }
+                let ev = match sample.kind() {
+                    zenoh::sample::SampleKind::Put => FrontEvent::Put(zid.to_string()),
+                    zenoh::sample::SampleKind::Delete => FrontEvent::Delete(zid.to_string()),
+                };
+                if tx.send(ev).is_err() {
+                    return;
+                }
+            }
+        }));
+    }
+
+    // Fallback peer poll (older-build peers) and dirty-room passes.
+    {
+        let (state_bg, session_bg, prefix_bg, dir_bg, server_name_bg) =
+            (state, session, prefix, data_dir, server_name);
+        handles.push(tokio::spawn(async move {
+            let mut seen: std::collections::HashSet<String> = session_bg
+                .info()
+                .peers_zid()
+                .await
+                .map(|z| z.to_string())
+                .collect();
+            let _ = &server_name_bg;
+            let mut backoff = crate::requery_backoff::RequeryBackoff::new(backstop_secs);
+            let mut stats = crate::requery_backoff::CatchupStats::default();
+            let mut dirty_tracker = crate::requery_backoff::DirtyTracker::default();
+            // Baseline: the startup pass has just filled the state.
+            let _ = dirty_tracker.update(room_fingerprints(&state_bg));
+            // Zero keeps the clock-driven wildcard off.
+            let mut planner =
+                crate::requery_backoff::PassPlanner::new(Duration::from_secs(backstop_secs));
+            loop {
+                tokio::time::sleep(poll).await;
+                let now: std::collections::HashSet<String> = session_bg
+                    .info()
+                    .peers_zid()
+                    .await
+                    .map(|z| z.to_string())
+                    .collect();
+                for z in now.difference(&seen) {
+                    let _ = tx.send(FrontEvent::Put(z.clone()));
+                }
+                for z in seen.difference(&now) {
+                    let _ = tx.send(FrontEvent::Delete(z.clone()));
+                }
+                seen = now;
+
+                let dirty = dirty_tracker.update(room_fingerprints(&state_bg));
+                let plan = planner.plan(crate::requery_backoff::PollTick {
+                    poll,
+                    peer_grew: false,
+                    backstop_delay: Duration::from_secs(if backstop_secs == 0 {
+                        0
+                    } else {
+                        backoff.delay_secs()
+                    }),
+                    dirty: &dirty,
+                });
+                let label = "re-query (periodic)";
+                if !plan.execute {
+                    if plan.report_skip {
+                        eprintln!(
+                            "{}",
+                            crate::sweep_alloc::reset_and_format(&format!("{label} [skip]"))
+                        );
+                        planner.note_reported();
+                    }
+                    continue;
+                }
+                let _g = pass_lock.lock().await;
+                stats.reset();
+                let converged = catchup_pass(
+                    &state_bg,
+                    &session_bg,
+                    &prefix_bg,
+                    dir_bg.as_deref(),
+                    catchup_timeout,
+                    label,
+                    &mut stats,
+                    &plan.scope,
+                )
+                .await;
+                backoff.note_pass(stats);
+                planner.note_executed(plan.full_due);
+                let _ = dirty_tracker.update(room_fingerprints(&state_bg));
+                if backstop_secs > 0 && backoff.delay_secs() > backstop_secs {
+                    println!(
+                        "cluster mode: {label}: systematic reject, next re-query in {} s",
+                        backoff.delay_secs()
+                    );
+                }
+                if !converged.is_empty() {
+                    println!("cluster mode: {label}: {} room(s) answered", converged.len());
+                }
+            }
+        }));
+    }
+    RequeryLoop { handles }
 }
 
-if grew && settle_ms > 0 {
-    // A peer that just appeared may not have announced its
-    // signing key yet (5 s republish interval). Querying before
-    // it does would reject every PDU it sends back.
-    // Wait for the key, not for the clock: settle_ms is a ceiling. If a
-    // peer key is already held (re-appearing peer) only the short pause for
-    // queryable declarations remains.
-    let t0 = tokio::time::Instant::now();
-    loop {
-        let have_peer_key = state_bg
-            .key_store
-            .snapshot()
-            .keys()
-            .any(|k| k.as_str() != server_name_bg.as_str());
-        if have_peer_key || t0.elapsed().as_millis() as u64 >= settle_ms {
-            break;
+#[cfg(test)]
+mod front_tests {
+    use super::*;
+    use crate::requery_backoff::CatchupStats;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn put(tx: &tokio::sync::mpsc::UnboundedSender<FrontEvent>, p: &str) {
+        tx.send(FrontEvent::Put(p.to_string())).unwrap();
+    }
+    fn del(tx: &tokio::sync::mpsc::UnboundedSender<FrontEvent>, p: &str) {
+        tx.send(FrontEvent::Delete(p.to_string())).unwrap();
+    }
+
+    /// Spawn the driver with a counting pass; returns (tx, counter, pass times, join).
+    fn rig(
+        stats: CatchupStats,
+    ) -> (
+        tokio::sync::mpsc::UnboundedSender<FrontEvent>,
+        Arc<AtomicUsize>,
+        Arc<std::sync::Mutex<Vec<u64>>>,
+    ) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let n = Arc::new(AtomicUsize::new(0));
+        let times = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let start = tokio::time::Instant::now();
+        let (n2, t2) = (n.clone(), times.clone());
+        tokio::spawn(drive_fronts(
+            rx,
+            crate::requery_backoff::FrontLimiter::new(),
+            move |_p| {
+                n2.fetch_add(1, Ordering::SeqCst);
+                t2.lock().unwrap().push(start.elapsed().as_secs());
+                async move { stats }
+            },
+        ));
+        (tx, n, times)
+    }
+
+    async fn run_for(secs: u64) {
+        for _ in 0..secs {
+            tokio::time::advance(Duration::from_secs(1)).await;
+            tokio::task::yield_now().await;
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    tokio::time::sleep(Duration::from_millis(200)).await;
-}
 
-stats.reset();
-let converged = catchup_pass(
-    &state_bg,
-    &session_bg,
-    &prefix_bg,
-    dir_bg.as_deref(),
-    catchup_timeout,
-    label,
-    &mut stats,
-    &plan.scope,
-)
-.await;
-backoff.note_pass(stats);
-planner.note_executed(plan.full_due);
-// Re-baseline: the pass just changed what we hold, so "moved since the
-// last pass" must be measured against what the pass left behind. Without
-// this, every room looks dirty right after a full pass.
-let _ = dirty_tracker.update(room_fingerprints(&state_bg));
-if backoff.delay_secs() > backstop_secs {
-    println!(
-        "cluster mode: {label}: systematic reject, next re-query in {} s",
-        backoff.delay_secs()
-    );
-}
-if !converged.is_empty() {
-    println!(
-        "cluster mode: {label}: {} room(s) answered",
-        converged.len()
-    );
-}
+    #[tokio::test(start_paused = true)]
+    async fn silence_runs_no_pass_in_ten_simulated_minutes() {
+        let (_tx, n, _t) = rig(CatchupStats::default());
+        run_for(600).await;
+        assert_eq!(n.load(Ordering::SeqCst), 0);
     }
-    });
-    RequeryLoop { handle: bg_task }
+
+    #[tokio::test(start_paused = true)]
+    async fn flap_gives_one_pass() {
+        let (tx, n, _t) = rig(CatchupStats::default());
+        for _ in 0..10 {
+            put(&tx, "a");
+            del(&tx, "a");
+            tokio::task::yield_now().await;
+            tokio::time::advance(Duration::from_millis(50)).await;
+        }
+        run_for(20).await;
+        assert_eq!(n.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn storm_is_bounded() {
+        let (tx, n, t) = rig(CatchupStats::default());
+        for i in 0..600u32 {
+            let p = format!("p{}", i % 40);
+            put(&tx, &p);
+            del(&tx, &p);
+            tokio::task::yield_now().await;
+            tokio::time::advance(Duration::from_millis(200)).await;
+        }
+        run_for(5).await;
+        let times = t.lock().unwrap().clone();
+        assert!(n.load(Ordering::SeqCst) >= 1);
+        for w in times.windows(crate::requery_backoff::FRONT_CAP + 1) {
+            assert!(w[crate::requery_backoff::FRONT_CAP] - w[0] >= 59, "more than 6 passes in a minute: {times:?}");
+        }
+        assert!(times.len() <= 18, "two minutes of storm gave {} passes", times.len());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rejecting_peer_backs_off_by_eight() {
+        let (tx, _n, t) = rig(CatchupStats { applied: 0, rejected: 1 });
+        // The peer flaps every 10 s for ~25 minutes; every pass rejects everything.
+        for _ in 0..150 {
+            put(&tx, "a");
+            run_for(1).await;
+            del(&tx, "a");
+            run_for(9).await;
+        }
+        let times = t.lock().unwrap().clone();
+        let gaps: Vec<i64> = times.windows(2).map(|w| w[1] as i64 - w[0] as i64).collect();
+        // Window after each rejecting pass: 60, 120, 240 s, then held at 30 s x 8.
+        let want = [60i64, 120, 240, 240, 240];
+        assert!(gaps.len() >= want.len(), "gaps {gaps:?}");
+        for (g, w) in gaps.iter().zip(want) {
+            assert!((g - w).abs() <= 10, "gaps {gaps:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn discovery_failure_logs_and_stays_false() {
+        let (tx, ready) = DiscoveryReady::channel();
+        let r: Option<()> = DiscoveryReady::settle(&tx, Err::<(), _>("boom".to_string()));
+        assert!(r.is_none());
+        assert!(!ready.is_ready());
+        drop(tx);
+        assert!(!ready.wait().await, "declarer gone without success: not ready");
+        assert!(!DiscoveryReady::never().is_ready());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn discovery_success_sets_true() {
+        let (tx, ready) = DiscoveryReady::channel();
+        let r = DiscoveryReady::settle(&tx, Ok::<_, String>(7));
+        assert_eq!(r, Some(7));
+        assert!(ready.is_ready() && ready.clone().wait().await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn token_is_declared_only_after_subscription_and_queryables() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mk = |c: Arc<AtomicUsize>| {
+            move || {
+                c.fetch_add(1, Ordering::SeqCst);
+                async { Ok::<_, String>(()) }
+            }
+        };
+        // Subscription never comes up: timeout, no declaration.
+        let (_tx, ready) = DiscoveryReady::channel();
+        let r = announce_when_ready(&ready, true, Duration::from_secs(5), mk(calls.clone())).await;
+        assert!(r.is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        // Queryables not up: no declaration even though the subscription is ready.
+        let (tx2, ready2) = DiscoveryReady::channel();
+        tx2.send_replace(true);
+        let r = announce_when_ready(&ready2, false, Duration::from_secs(5), mk(calls.clone())).await;
+        assert!(r.is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        // Subscription failed (declarer dropped): no declaration.
+        let (tx3, ready3) = DiscoveryReady::channel();
+        drop(tx3);
+        let r = announce_when_ready(&ready3, true, Duration::from_secs(5), mk(calls.clone())).await;
+        assert!(r.is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        // Subscription comes up later: declared exactly once, and only after it.
+        let (tx4, ready4) = DiscoveryReady::channel();
+        let c4 = calls.clone();
+        let h = tokio::spawn(async move {
+            announce_when_ready(&ready4, true, Duration::from_secs(5), mk(c4)).await
+        });
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "not before the subscription is up");
+        tx4.send_replace(true);
+        assert!(h.await.unwrap().is_some());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn presence_key_carries_only_the_zid() {
+        assert_eq!(presence_key("mrgd/matrix/room", "abc123"), "mrgd/matrix/room/_peer/abc123");
+    }
 }

@@ -752,6 +752,21 @@ async fn build_state() -> Result<std::sync::Arc<AppState>, Box<dyn std::error::E
             return Ok(state);
         }
 
+        // Presence token: declared only now that the discovery subscription and every
+        // queryable are up, so a peer that reacts to it finds something to ask. On a
+        // timeout or failure no token is declared and this node works as before (peers
+        // of any build still notice it through the peers_zid fallback poll).
+        let cfg = mrgd::catchup::CatchupConfig::from_env();
+        if let Some(cluster) = state.cluster.as_ref() {
+            let ready = cluster.discovery_ready();
+            if let Some(token) =
+                mrgd::catchup::announce_presence(&qsession, &prefix, &ready, true, cfg.key_wait)
+                    .await
+            {
+                Box::leak(Box::new(token));
+            }
+        }
+
         // Keep the queryable session open for the process lifetime.
         Box::leak(Box::new(qsession));
 
@@ -778,7 +793,6 @@ async fn build_state() -> Result<std::sync::Arc<AppState>, Box<dyn std::error::E
             },
         };
 
-        let cfg = mrgd::catchup::CatchupConfig::from_env();
         let explicit_connect = connect.as_deref().is_some_and(|c| !c.trim().is_empty());
         let _ = mrgd::catchup::startup_pass(
             &state,
