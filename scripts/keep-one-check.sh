@@ -68,7 +68,8 @@
 #                              and (for the allow file) only with a path inside that root
 #            KO_LIVE_BUILD     tests only: "1" = pretend a cargo/rustc is live, "0" = none (skips ps)
 # DEPENDENCIES: sh, git, du, find, awk, grep, xargs, crontab, sha256, procstat, service; sudo -n only to READ
-#               report-only dirs and the process/lock/cron tables; never for a path that can be DELETE and never
+#               report-only dirs, procstat -f <pid> and the lock/cron tables (procstat -b -a and -f -a run
+#               without sudo); never for a path that can be DELETE and never
 #               to remove (a path the invoking user cannot remove is reported, verdict FAIL, rc != 0)
 # PUBLIC_API: script
 # END_AI_HEADER
@@ -339,16 +340,32 @@ is_denied() {
 #   purpose: snapshot the process table (cwd of every pid via procstat -f, exe via procstat -b)
 #   input:   none
 #   output:  sets PROC_OK=1 when the table was readable; fills $ROWS.pf (pid comm cwd) and $ROWS.pb (pid comm exe)
-#   sideEffects: runs procstat -f / -b read-only (sudo -n first, plain as fallback); never -e, never
+#   sideEffects: runs procstat -f / -b read-only (plain; sudo -n only for procstat -f <pid>, see below); never -e, never
 #                reads process environments; signals nothing
 # proc_load:end
 proc_load() {
     : >"$ROWS.pf"; : >"$ROWS.pb"
     PROC_OK=0
-    o="$(rd_elev proc 'procstat -f -a' procstat -f -a)" || o=""
-    printf '%s\n' "$o" | awk '$3=="cwd" {print $1" "$2" "$NF}' >"$ROWS.pf"
-    o="$(rd_elev proc 'procstat -b -a' procstat -b -a)" || o=""
+    # Measured once (same host, plain user vs sudo -n):
+    #   procstat -b -a: 230 pids / 231 rows plain vs 231 pids / 232 rows with sudo (the difference is
+    #                   only the short-lived sudo/procstat processes themselves), 196 vs 197 rows with an
+    #                   exe path -> the same table, so it is read without sudo.
+    #   procstat -f -a: 112 cwd rows (123 pids) plain vs 200 cwd rows (200 pids) with sudo -> sees less
+    #                   (other users' processes). So sudo -n stays ONLY for procstat -f <pid>, one pid at
+    #                   a time, for the pids of the exe table that the plain -f -a did not list at all.
+    pf_all="$(procstat -f -a 2>/dev/null)"
+    printf '%s\n' "$pf_all" | awk '$3=="cwd" {print $1" "$2" "$NF}' >"$ROWS.pf"
+    o="$(procstat -b -a 2>/dev/null)"
     printf '%s\n' "$o" | awk 'NR>1 {print $1" "$2" "$NF}' >"$ROWS.pb"
+    printf '%s\n' "$pf_all" | awk 'NR>1 {print $1}' | sort -u >"$ROWS.seen"
+    awk 'FILENAME==ARGV[1] {s[$1]=1; next} !($1 in s) {print $1}' "$ROWS.seen" "$ROWS.pb" >"$ROWS.miss"
+    if [ -s "$ROWS.miss" ]; then
+        vs_note proc 'procstat -f <pid>'
+        while read -r mp; do
+            case "$mp" in ''|*[!0-9]*) continue ;; esac
+            sudo -n procstat -f "$mp" 2>/dev/null | awk '$3=="cwd" {print $1" "$2" "$NF}' >>"$ROWS.pf"
+        done <"$ROWS.miss"
+    fi
     [ -s "$ROWS.pf" ] && [ -s "$ROWS.pb" ] && PROC_OK=1
 }
 

@@ -275,7 +275,8 @@ fi
 S2="$T/s2"; mkdir -p "$S2" "$T/bk"
 printf '%s\n' '#!/bin/sh' '[ "$1" = -n ] && shift' '[ -e "$S2/sudo-ok" ] || exit 1' 'echo "$*" >>"$S2/sudo.log"' 'ELEV=1 exec "$@"' >"$S2/sudo"
 printf '%s\n' '#!/bin/sh' 'echo "$*" >>"$S2/ps.log"' '[ -e "$S2/ps-plain" ] || [ "${ELEV:-}" = 1 ] || exit 1' \
-    'case "$*" in "-f -a") printf "PID COMM FD T V FLAGS REF OFFSET PRO NAME\n1 init cwd v d r- - - - /\n" ;;' \
+    'case "$*" in "-f -a") printf "PID COMM FD T V FLAGS REF OFFSET PRO NAME\n"; [ -e "$S2/ps-fblind" ] || printf "1 init cwd v d r- - - - /\n" ;;' \
+    '"-f 1") [ "${ELEV:-}" = 1 ] || exit 1; printf "PID COMM FD T V FLAGS REF OFFSET PRO NAME\n1 init cwd v d r- - - - /\n" ;;' \
     '"-b -a") printf "PID COMM PATH\n1 init /sbin/init\n" ;; *) exit 1 ;; esac' >"$S2/procstat"
 printf '%s\n' '#!/bin/sh' '[ -e "$S2/fstat-ok" ] || exit 1' 'printf "USER CMD PID FD MOUNT INUM MODE SZ R/W\n"' >"$S2/fstat"
 printf '%s\n' '#!/bin/sh' 'case "$(cat "$S2/ct-mode")" in' 'fail) echo "crontab: boom" >&2; exit 1 ;;' \
@@ -298,12 +299,16 @@ o="$(re)"
 printf '%s\n' "$o" | grep -F "$T/bk/bin-e" | grep -q ' DELETE ' || FAILS="$FAILS e1-not-delete"
 printf '%s\n' "$o" | grep -q '^keep-one: commands run with sudo -n (read-only): none$' || FAILS="$FAILS e1-header"
 printf '%s\n' "$o" | grep -qF '(via sudo)' && FAILS="$FAILS e1-mark"
-# E2: procstat is complete only through sudo: row marked, header names the commands once
-rm -f "$S2/ps-plain"; : >"$S2/sudo-ok"
+# E2: plain procstat -f -a is blind for pid 1 (other user): only procstat -f <pid> goes through sudo,
+# the row is marked, the header names the commands once; procstat -b -a never goes through sudo
+: >"$S2/ps-fblind"; : >"$S2/sudo-ok"
 o="$(re)"
+rm -f "$S2/ps-fblind"
 printf '%s\n' "$o" | grep -F "$T/bk/bin-e" | grep -q ' DELETE .*(via sudo)$' || FAILS="$FAILS e2-mark-missing"
 [ "$(printf '%s\n' "$o" | grep -c '^keep-one: commands run with sudo -n')" = 1 ] || FAILS="$FAILS e2-header-count"
-printf '%s\n' "$o" | grep '^keep-one: commands run with sudo -n' | grep -q 'procstat -f -a.*procstat -b -a\|procstat -b -a.*procstat -f -a' || FAILS="$FAILS e2-header-cmds"
+printf '%s\n' "$o" | grep '^keep-one: commands run with sudo -n' | grep -qF 'procstat -f <pid>' || FAILS="$FAILS e2-header-cmds"
+grep -qx 'procstat -f 1' "$S2/sudo.log" || FAILS="$FAILS e2-no-pid-sudo"
+grep -q 'procstat -[bf] -a' "$S2/sudo.log" && FAILS="$FAILS e2-table-via-sudo"
 printf '%s\n' "$o" | grep '^keep-one: commands run with sudo -n' | grep -qF 'crontab -l -u root' || FAILS="$FAILS e2-header-cron"
 # (2) unreadable with and without sudo = busy: SKIP, never DELETE
 rm -f "$S2/sudo-ok" "$S2/ps-plain"
