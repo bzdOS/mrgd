@@ -645,7 +645,7 @@ fast|scripts/rehearse-env-selftest.sh|^rehearse-env-selftest: PASS$|
 fast|scripts/e2e-target-selftest.sh|^e2e-target-selftest: PASS$|
 fast|scripts/dev-selftest-selftest.sh|^DEV-SELFTEST-SELFTEST verdict=PASS|
 full|scripts/keep-one-selftest.sh|^KEEP-ONE-SELFTEST verdict=PASS|
-full|scripts/soak-monitor-selftest.sh|^RESULT: PASS|
+skip|scripts/soak-monitor-selftest.sh||writes artifacts into the repo tree (soak-pending/), not TMPDIR (backlog: move to TMPDIR)
 full|scripts/stand-soak-watch-selftest.sh|^SELFTEST stand-soak-watch result=ok$|
 full|scripts/mesh-selftest.sh|^SELFTEST PASS$|
 full|scripts/localpair-rehearse-selftest.sh|^SELFTEST localpair-rehearse result=ok$|
