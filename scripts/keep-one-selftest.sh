@@ -16,6 +16,9 @@
 #          Part D: apply has no sudo (grep on its body); an unremovable path (chmod on its parent, mktemp
 #          dir, no root) stays, line "apply: FAILED", verdict FAIL, rc != 0; "listed via sudo" shows only
 #          on REPORT rows (stub sudo in PATH), and a DELETE-capable dir never reaches the stub.
+#          Part F: old worktrees under the worktree root, found without a name list, on a mktemp repo:
+#          a clean merged tree (branch and detached) is a candidate of --wt-dry and is removed by
+#          --apply; a dirty one, an unmerged one, the protected names and the tree running the script are not.
 # DEPENDENCIES: sh, git, sleep, sha256, mkdir, rm, sibling keep-one-check.sh
 # PUBLIC_API: script; exit 0 on PASS
 # END_AI_HEADER
@@ -26,6 +29,7 @@ SP=""
 T=""
 C=""
 LP=""
+F=""
 FAILS=""
 
 # cleanup:start
@@ -40,6 +44,7 @@ cleanup() {
     case "$T" in */ko-selftest.*) chmod -R u+rwx "$T" 2>/dev/null; rm -rf "$T" ;; esac
     [ -n "$LP" ] && kill "$LP" 2>/dev/null
     case "$C" in */ko-selftest.*) rm -rf "$C" ;; esac
+    case "$F" in */ko-selftest.*) rm -rf "$F" ;; esac
 }
 trap cleanup EXIT
 
@@ -357,6 +362,49 @@ o="$(env -u KO_WT_ROOT -u KO_WT_NAMES -u KO_CAND_TARGETS -u KO_MAIN_REPO -u KO_S
 printf '%s\n' "$o" | grep -qF "$T/troot/hrc" || FAILS="$FAILS cfg-values-unused"
 # the script itself carries no absolute node path of its own
 grep -v '^[[:space:]]*#' "$HERE/keep-one-check.sh" | grep -E '"(/opt|/home|/srv|/usr/home|/var/tmp)|(^|[ =])/(opt|home|srv)/' | grep -q . && FAILS="$FAILS script-has-node-path"
+
+# ---- Part F: old worktrees under the worktree root are picked up by name-less discovery ----
+# fixture (own mktemp repo): main carries a copy of the script, so the tree "own" runs it. Clean merged
+# trees (one on a branch, one detached) are candidates; dirty, unmerged, protected names, the own tree are not.
+F="$(mktemp -d -t ko-selftest)" || exit 1
+F="$(realpath "$F")"
+mkdir -p "$F/wt" "$F/bk" "$F/refs" "$F/troot/hrc" "$F/s2"
+: >"$F/none"
+$G init -q -b main "$F/main" && mkdir -p "$F/main/scripts" && cp "$HERE/keep-one-check.sh" "$F/main/scripts/" || exit 1
+$G -C "$F/main" add scripts/keep-one-check.sh && $G -C "$F/main" commit -q -m base || exit 1
+for n in old-clean old-dirty old-unmerged selftest token-front-test privgate-file own; do
+    $G -C "$F/main" worktree add -q -b "f-$n" "$F/wt/$n" || exit 1
+done
+$G -C "$F/main" worktree add -q --detach "$F/wt/old-detached" || exit 1
+echo d >"$F/wt/old-dirty/dirty"
+$G -C "$F/wt/old-unmerged" commit -q --allow-empty -m unmerged
+printf '%s\n' '#!/bin/sh' 'case "$*" in "-f -a") printf "PID COMM FD T V FLAGS REF OFFSET PRO NAME\n1 init cwd v d r- - - - /\n" ;;' \
+    '"-b -a") printf "PID COMM PATH\n1 init /sbin/init\n" ;; *) exit 1 ;; esac' >"$F/s2/procstat"
+printf '%s\n' '#!/bin/sh' 'exit 1' >"$F/s2/sudo"
+chmod 755 "$F/s2/procstat" "$F/s2/sudo"
+rf() {
+    PATH="$F/s2:$PATH" KO_LIVE_BUILD=0 KO_TARGET_ROOT="$F/troot" KO_WT_ROOT="$F/wt" KO_WT_NAMES="" KO_MAIN_REPO="$F/main" \
+    KO_BACKUP_DIRS="$F/bk" KO_REPORT_DIRS="" KO_BACKUP_GLOB='bin*' KO_CAND_TARGETS="" KO_REF_ROOTS="$F/refs" KO_REF_NAMES="x" \
+    KO_DENY_NAMES="" KO_DENY_DIRS="" KO_CRONTAB_FILE="$F/none" KO_LIVE_SHA=x KO_STATE_DIR="$F/bk" \
+    sh "$F/wt/own/scripts/keep-one-check.sh" "$@" 2>/dev/null
+}
+o="$(rf --wt-dry)"
+printf '%s\n' "$o" | grep -qx "candidate $F/wt/old-clean" || FAILS="$FAILS f-clean-not-candidate"
+printf '%s\n' "$o" | grep -qx "candidate $F/wt/old-detached" || FAILS="$FAILS f-detached-not-candidate"
+for n in old-dirty old-unmerged selftest token-front-test privgate-file own; do
+    printf '%s\n' "$o" | grep -qF "$F/wt/$n" && FAILS="$FAILS f-$n-is-candidate"
+done
+printf '%s\n' "$o" | grep -qF "$F/main" && FAILS="$FAILS f-main-is-candidate"
+# the dry-run changes nothing
+[ -d "$F/wt/old-clean" ] && [ -d "$F/wt/old-detached" ] || FAILS="$FAILS f-dry-removed"
+# apply removes only the candidates, through git worktree remove (no --force)
+rf --apply >/dev/null
+[ -e "$F/wt/old-clean" ] && FAILS="$FAILS f-clean-not-removed"
+[ -e "$F/wt/old-detached" ] && FAILS="$FAILS f-detached-not-removed"
+for n in old-dirty old-unmerged selftest token-front-test privgate-file own; do
+    [ -d "$F/wt/$n" ] || FAILS="$FAILS f-$n-removed"
+done
+case "$F" in */ko-selftest.*) rm -rf "$F" ;; esac
 
 # stand-lift.sh without STAND_HOME in env must stop with rc 2 before any write or launch
 env -u STAND_HOME XDG_CONFIG_HOME="$T/no-such-cfg" sh "$HERE/stand-lift.sh" >/dev/null 2>&1; _rc=$?

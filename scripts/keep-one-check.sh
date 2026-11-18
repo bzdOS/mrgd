@@ -10,7 +10,11 @@
 #          Rules: a worktree is DELETE only if merged, clean and no live process has its cwd or exe
 #          inside it; a state-dir binary only if sha differs, no live process runs it and no
 #          rehearsal script/config or crontab names it; the live exe dir is REPORT only.
-#          Usage: sh scripts/keep-one-check.sh [--apply | --auto] [extra-path ...]
+#          Other linked worktrees under KO_WT_ROOT (any name) are DELETE too when git status is empty and
+#          HEAD is in main (also under --auto); never selftest, token-front-test, privgate-file, the main
+#          repo, a tree with changes or the tree the script runs from. --wt-dry prints only those
+#          candidates ("candidate <path>") and changes nothing.
+#          Usage: sh scripts/keep-one-check.sh [--apply | --auto | --wt-dry] [extra-path ...]
 #          --auto is the unattended mode (dev.sh postmerge). It deletes only when ALL hold:
 #          the owner's allow file exists and is valid (see below), deny=0, every DELETE row lies
 #          inside an allow-file prefix, none is inside (or above) the service user's home dir, and
@@ -126,11 +130,13 @@ CAP_GB="${KEEP_ONE_CAP_GB:-12}"
 
 APPLY=0
 AUTO=0
+WTDRY=0
 EXTRA=""
 for a in "$@"; do
     case "$a" in
         --apply) APPLY=1 ;;
         --auto) AUTO=1 ;;
+        --wt-dry) WTDRY=1 ;;
         -*) echo "keep-one-check: unknown flag $a" >&2; exit 2 ;;
         *) EXTRA="$EXTRA
 $a" ;;
@@ -138,6 +144,7 @@ $a" ;;
 done
 
 if [ "$AUTO" = 1 ] && [ "$APPLY" = 1 ]; then echo "keep-one-check: --auto and --apply are exclusive" >&2; exit 2; fi
+if [ "$WTDRY" = 1 ] && { [ "$AUTO" = 1 ] || [ "$APPLY" = 1 ]; }; then echo "keep-one-check: --wt-dry excludes --auto and --apply" >&2; exit 2; fi
 KO_SVC_USER="mrgd"
 
 ROWS="$(mktemp)" || exit 2
@@ -673,6 +680,50 @@ scan_trees() {
             add_row "$w" DELETE "branch merged, tree clean, no live process inside" proc
         fi
     done
+    scan_old_trees
+}
+
+# scan_old_trees:start
+#   purpose: every other linked worktree under KO_WT_ROOT (any name not in KO_WT_NAMES): DELETE only when
+#            git status is empty and HEAD is contained in the main branch (detached trees count). Never:
+#            the main repo, a tree with changes, the trees named selftest, token-front-test, privgate-file,
+#            the tree this script runs from. Removal is by "git worktree remove" without --force (do_apply).
+#   input:   KO_WT_ROOT, KO_WT_NAMES, KO_MAIN_REPO, KO_MAIN_BRANCH
+#   output:  none
+#   sideEffects: adds rows; reads git
+# scan_old_trees:end
+scan_old_trees() {
+    own="$(git -C "$(dirname "$0")" rev-parse --show-toplevel 2>/dev/null)"
+    own="$(realpath "$own" 2>/dev/null || echo "$own")"
+    mainrp="$(realpath "$KO_MAIN_REPO" 2>/dev/null || echo "$KO_MAIN_REPO")"
+    for w in "$KO_WT_ROOT"/*; do
+        # a linked worktree has a .git FILE; the main repo (a .git dir) and plain dirs are not listed
+        [ -d "$w" ] && [ ! -L "$w" ] && [ -f "$w/.git" ] || continue
+        n="$(basename "$w")"
+        case " $KO_WT_NAMES " in *" $n "*) continue ;; esac
+        wrp="$(realpath "$w" 2>/dev/null || echo "$w")"
+        [ "$wrp" = "$mainrp" ] && continue
+        case "$n" in
+            selftest|token-front-test|privgate-file) add_row "$w" SKIP "protected tree"; continue ;;
+        esac
+        if [ "$wrp" = "$own" ]; then add_row "$w" SKIP "tree this script runs from"; continue; fi
+        if is_denied "$w"; then add_row "$w" DENY x; continue; fi
+        hd="$(git -C "$w" rev-parse --verify -q HEAD 2>/dev/null)"
+        dirty="$(git -C "$w" status --porcelain 2>/dev/null | wc -l | tr -d ' ')"
+        if [ -z "$hd" ]; then
+            add_row "$w" SKIP "no HEAD (not a usable worktree)"
+        elif ! git -C "$KO_MAIN_REPO" merge-base --is-ancestor "$hd" "$KO_MAIN_BRANCH" 2>/dev/null; then
+            add_row "$w" SKIP "HEAD not in $KO_MAIN_BRANCH"
+        elif [ "$dirty" != 0 ]; then
+            add_row "$w" SKIP "uncommitted changes ($dirty)"
+        elif [ "$PROC_OK" != 1 ]; then
+            add_row "$w" SKIP "process table unreadable" proc
+        elif [ -n "$(proc_in_tree "$w")" ]; then
+            add_row "$w" SKIP "live process cwd/exe inside tree ($(proc_in_tree "$w"))" proc
+        else
+            add_row "$w" DELETE "HEAD in $KO_MAIN_BRANCH, tree clean, no live process inside" proc
+        fi
+    done
 }
 
 # lock_busy:start
@@ -844,6 +895,12 @@ auto_gate() {
     return 0
 }
 
+if [ "$WTDRY" = 1 ]; then
+    # dry-run of the old-worktree pickup only: print the candidates, change nothing
+    : >"$ROWS"; proc_load; scan_old_trees
+    awk -F'\t' '$3=="DELETE" {n++; print "candidate " $1} END {if (!n) print "no candidates"}' "$ROWS"
+    exit 0
+fi
 live_exe
 ref_prepare
 scan_all
