@@ -20,7 +20,6 @@
 #            DEV_BASE_REF      ref the privacy diff is taken against (default main)
 #            DEV_TEST_FILTER   optional cargo test filter for the test command (unset = full run)
 #            DEV_JOBS          cargo -j value for build (default 6)
-#            DEV_PRIVGATE_ALLOW  regex of known pre-existing checker findings
 #            DEV_LOCK_FILE     the build/accept lock file (lockf -k). Default is
 #                              KO_STATE_DIR/accept.lock of paths.conf. Re-entrant: DEVSH_LOCK_HELD=1 is
 #                              set inside, a nested call does not block. A caller that
