@@ -3,7 +3,9 @@
 # MODULE: scripts/dev.sh
 # PURPOSE: Single entry point for the track's commands. Every command prints its
 #          detail to a log file and ends with exactly ONE summary line on stdout.
-#          Commands: build | test | sema | privgate | psklog | accept | converge | barecargo | keepone | postmerge | check | release-size | selftest [fast|full].
+#          Commands: build | test | sema | privgate | psklog | accept | converge | barecargo | keepone | postmerge | check | release-size | selftest [fast|full] | series <filter> <N>.
+#          series = run the test command with a filter up to N times under the build lock, journal
+#          each run in DEV_LOG_DIR/series.log, stop at the first red run (bad arguments: rc 2).
 #          postmerge = the step run after every accepted merge: keep-one in --auto mode.
 #          Every command that calls cargo takes the shared build lock itself (see
 #          DEV_LOCK_FILE) so two trees never build into the shared target at once.
@@ -20,6 +22,8 @@
 #            DEV_BASE_REF      ref the privacy diff is taken against (default main)
 #            DEV_TEST_FILTER   optional cargo test filter for the test command (unset = full run)
 #            DEV_JOBS          cargo -j value for build (default 6)
+#            DEV_SERIES_CMD    series only: a shell command run instead of the test command (it sees the
+#                              filter in DEV_TEST_FILTER); for the self-test, unset = the real test command
 #            DEV_LOCK_FILE     the build/accept lock file (lockf -k). Default is
 #                              KO_STATE_DIR/accept.lock of paths.conf. Re-entrant: DEVSH_LOCK_HELD=1 is
 #                              set inside, a nested call does not block. A caller that
@@ -84,8 +88,36 @@ mkdir -p "$DEV_LOG_DIR"
 # LOCK block: every cargo-calling command re-executes itself once under lockf -k.
 # Before blocking it names the holder (pid file written under the lock, plus fstat).
 if [ -z "${DEV_LOCK_FILE:-}" ]; then paths_need KO_STATE_DIR; DEV_LOCK_FILE="$KO_STATE_DIR/accept.lock"; fi
+# series_args_ok:start
+#   purpose: validate the arguments of `series` before anything is locked or run
+#   input:   $1 filter (non-empty), $2 N (integer >= 1, at most 9 digits)
+#   output:  message on stderr; return 0 when valid, 2 otherwise
+#   sideEffects: none
+# series_args_ok:end
+series_args_ok() {
+    if [ -z "${1:-}" ]; then
+        echo "dev.sh: series: the filter must be non-empty (usage: series <filter> <N>)" >&2
+        return 2
+    fi
+    case "${2:-}" in
+        ''|*[!0-9]*|??????????*)
+            echo "dev.sh: series: N must be an integer >= 1, got '${2:-}' (usage: series <filter> <N>)" >&2
+            return 2 ;;
+    esac
+    if [ "$2" -lt 1 ]; then
+        echo "dev.sh: series: N must be an integer >= 1, got '$2' (usage: series <filter> <N>)" >&2
+        return 2
+    fi
+    if [ "$#" -ne 2 ]; then
+        echo "dev.sh: series: exactly two arguments expected (usage: series <filter> <N>)" >&2
+        return 2
+    fi
+}
 case "${1:-}" in
-    build|test|psklog|accept|converge|check|release-size|postmerge) _needs_lock=1 ;;
+    series) shift; series_args_ok "$@" || exit 2; set -- series "$@" ;;
+esac
+case "${1:-}" in
+    build|test|psklog|accept|converge|check|release-size|postmerge|series) _needs_lock=1 ;;
     *) _needs_lock=0 ;;
 esac
 if [ "$_needs_lock" = 1 ] && [ "${DEVSH_LOCK_HELD:-}" != 1 ]; then
@@ -623,6 +655,43 @@ cmd_release_size() {
     echo "release-size: $bytes bytes (stripped, default features)"
 }
 
+# cmd_series:start
+#   purpose: run the test command with a filter up to N times in a row (under the build lock the
+#            wrapper took), stop at the first red run
+#   input:   $1 filter, $2 N (validated before the lock); optional DEV_SERIES_CMD (see VARIABLES)
+#   output:  journal lines appended to DEV_LOG_DIR/series.log, one per run:
+#            "series <filter> run=<i>/<N> rc=<rc> secs=<s>"; stdout gets one final line
+#            "series <filter>: passed=<k>/<N> rc=<rc>" (also appended to the journal); exit 0 if
+#            all N runs were green, else the rc of the first red run
+#   sideEffects: as the test command; run output goes to DEV_LOG_DIR/series-run.log
+# cmd_series:end
+cmd_series() {
+    se_f="$1"
+    se_n="$2"
+    se_journal="$DEV_LOG_DIR/series.log"
+    se_run="$DEV_LOG_DIR/series-run.log"
+    se_i=0
+    se_ok=0
+    se_rc=0
+    while [ "$se_i" -lt "$se_n" ]; do
+        se_i=$((se_i + 1))
+        se_t0="$(date +%s)"
+        if [ -n "${DEV_SERIES_CMD:-}" ]; then
+            ( DEV_TEST_FILTER="$se_f"; export DEV_TEST_FILTER; sh -c "$DEV_SERIES_CMD" ) >>"$se_run" 2>&1
+        else
+            ( DEV_TEST_FILTER="$se_f"; export DEV_TEST_FILTER; cmd_test ) >>"$se_run" 2>&1
+        fi
+        se_rc=$?
+        printf 'series %s run=%d/%d rc=%d secs=%d\n' "$se_f" "$se_i" "$se_n" "$se_rc" "$(( $(date +%s) - se_t0 ))" >>"$se_journal"
+        [ "$se_rc" -ne 0 ] && break
+        se_ok=$((se_ok + 1))
+    done
+    se_line="series $se_f: passed=$se_ok/$se_n rc=$se_rc"
+    printf '%s\n' "$se_line" >>"$se_journal"
+    printf '%s\n' "$se_line"
+    return "$se_rc"
+}
+
 # selftest_table:start
 #   purpose: the explicit classification of every *selftest.sh script (no glob: a script that
 #            is not listed here is a FAIL). One row per script: tier|path|pattern|extra.
@@ -644,6 +713,7 @@ fast|scripts/tests-line-selftest.sh|^TESTSLINE-SELFTEST verdict=PASS|
 fast|scripts/rehearse-env-selftest.sh|^rehearse-env-selftest: PASS$|
 fast|scripts/e2e-target-selftest.sh|^e2e-target-selftest: PASS$|
 fast|scripts/dev-selftest-selftest.sh|^DEV-SELFTEST-SELFTEST verdict=PASS|
+fast|scripts/dev-series-selftest.sh|^DEV-SERIES-SELFTEST verdict=PASS|
 full|scripts/keep-one-selftest.sh|^KEEP-ONE-SELFTEST verdict=PASS|
 skip|scripts/soak-monitor-selftest.sh||writes artifacts into the repo tree (soak-pending/), not TMPDIR (backlog: move to TMPDIR)
 full|scripts/stand-soak-watch-selftest.sh|^SELFTEST stand-soak-watch result=ok$|
@@ -753,7 +823,8 @@ case "${1:-}" in
     check) shift; cmd_check "$@" ;;
     release-size) cmd_release_size ;;
     selftest) shift; cmd_selftest "$@" ;;
+    series) shift; cmd_series "$@" ;;
     stale-verify) shift; stale_verify "$@" ;;
     tests-line) shift; summarize_tests "$@" ;;
-    *) echo "usage: sh scripts/dev.sh build|test|sema|privgate|psklog|accept|converge|barecargo|keepone|postmerge|check|release-size|targetcheck|tests-line|stale-verify|selftest" >&2; exit 2 ;;
+    *) echo "usage: sh scripts/dev.sh build|test|sema|privgate|psklog|accept|converge|barecargo|keepone|postmerge|check|release-size|targetcheck|tests-line|stale-verify|selftest|series <filter> <N>" >&2; exit 2 ;;
 esac
