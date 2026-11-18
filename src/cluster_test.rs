@@ -2922,9 +2922,10 @@ mod tests {
     }
 
     // cluster:late_subscriber_front:start
-    //   purpose: The late-subscriber hole, mirror half. B holds an event A lacks and B's
+    //   purpose: The late-subscriber hole, mirror half. B holds an event A lacks (written in
+    //            an earlier, unlinked life of B and replayed from its journal) and B's
     //            session reaches A only after A's re-query loop took its peer baseline;
-    //            nothing was published to A live. A's poll is set so long it never fires
+    //            nothing was published to A live, whatever the timing of the link. A's poll is set so long it never fires
     //            and its interval is 0, so the only trigger left is B's presence token
     //            (the front). A pulls B's event: B's history queryable saw a wildcard query
     //            (B runs no pass: A declares no token, B's poll is off), a tap on A's
@@ -2937,15 +2938,19 @@ mod tests {
         use std::time::{Duration, Instant};
         let _zg = crate::test_util::ZENOH_TEST_LOCK.acquire().await.unwrap();
         let prefix = crate::test_util::unique_prefix("mrgd/matrix/room/late-sub-front");
-        let (addr_a, addr_b) = (
+        let (addr_a, addr_b1, addr_b) = (
+            crate::test_util::free_loopback_addr(),
             crate::test_util::free_loopback_addr(),
             crate::test_util::free_loopback_addr(),
         );
+        let dir_b = std::env::temp_dir().join(format!("mhs_latefront_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir_b);
+        std::fs::create_dir_all(&dir_b).unwrap();
         let mut cc = fast_catchup();
         cc.poll = Duration::from_secs(3600); // the poll never reports a peer in this test
 
-        // A: up first, no peer, no clock. It dials B's address, which is not listening yet.
-        let sa = crate::test_util::open_at(&addr_a, &[addr_b.clone()]).await;
+        // A: up first, no peer, no clock. It listens and dials nobody.
+        let sa = crate::test_util::open_at(&addr_a, &[]).await;
         let a = AppState::with_cluster_started(
             ClusterConfig::new(sa.clone(), prefix.clone(), "node-a".to_string())
                 .with_catchup(cc)
@@ -2963,38 +2968,63 @@ mod tests {
             .await
             .unwrap();
 
-        // B: alone at first, holds an event A never got.
-        let sb = crate::test_util::open_at(&addr_b, &[]).await;
-        let b = AppState::with_cluster(
-            ClusterConfig::new(sb.clone(), prefix.clone(), "node-b".to_string()).with_catchup(cc),
+        // B, first life: a session of its own that nobody dials and that dials nobody, so
+        // nothing it writes can reach A. The event goes to B's journal and B shuts down.
+        let sb1 = crate::test_util::open_at(&addr_b1, &[]).await;
+        let b1 = AppState::with_cluster(
+            ClusterConfig::new(sb1.clone(), prefix.clone(), "node-b".to_string())
+                .with_catchup(cc)
+                .with_data_dir(Some(dir_b.clone())),
         );
-        a.key_store.insert("node-b", b.signer.verifying_key_bytes());
-        let server_b = TestServer::new(router(b.clone()));
-        let (bn, bv) = register_and_bearer(&server_b, "bob").await;
-        let create = server_b
+        let server_b1 = TestServer::new(router(b1.clone()));
+        let (bn, bv) = register_and_bearer(&server_b1, "bob").await;
+        let create = server_b1
             .post("/_matrix/client/v3/createRoom")
             .add_header(bn.clone(), bv.clone())
             .json(&json!({ "room_alias_name": "latefront", "preset": "public_chat", "visibility": "public" }))
             .await;
         create.assert_status_ok();
         let room_id = create.json::<Value>()["room_id"].as_str().unwrap().to_string();
-        server_b
+        server_b1
             .put(&format!("/_matrix/client/v3/rooms/{room_id}/send/m.room.message/txn-latefront"))
             .add_header(bn, bv)
             .json(&json!({ "msgtype": "m.text", "body": "written while apart" }))
             .await
             .assert_status_ok();
-        let want = b.lock_rooms().get(&room_id).map(|r| r.len()).unwrap();
+        let want = b1.lock_rooms().get(&room_id).map(|r| r.len()).unwrap();
         assert!(want >= 1);
+        assert_eq!(sa.info().peers_zid().await.count(), 0, "A must still be alone: the write was not live");
+        drop(server_b1);
+        drop(b1);
+        sb1.close().await.unwrap();
+
+        // B, second life: same journal and same node key, a fresh session that dials A. The
+        // event comes back from disk, not from a send, so nothing is published to A.
+        let sb = crate::test_util::open_at(&addr_b, &[addr_a.clone()]).await;
+        let b = AppState::with_cluster(
+            ClusterConfig::new(sb.clone(), prefix.clone(), "node-b".to_string())
+                .with_catchup(cc)
+                .with_data_dir(Some(dir_b.clone())),
+        );
+        crate::persist::replay_from_dir(&b, &dir_b).expect("B replays its journal");
+        a.key_store.insert("node-b", b.signer.verifying_key_bytes());
+        let want_b = b.lock_rooms().get(&room_id).map_or(0, |r| r.len());
+        assert_eq!(want_b, want, "B must hold the event again after its restart");
         assert_eq!(
             a.lock_rooms().get(&room_id).map_or(0, |r| r.len()),
             0,
             "A must not have B's event"
         );
 
-        // B's queryable count: declared after B's own startup pass, so every query is A's.
-        assert!(b.cluster_serve().await.is_none());
-        b.cluster_join().await;
+        // The link is up before B declares anything: wait for it, no timing assumed.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while sa.info().peers_zid().await.count() == 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(sa.info().peers_zid().await.count(), 1, "B's session must be linked to A");
+
+        // B's queryable count: declared before B's own startup pass, which asks it once
+        // (as in the cold-start twin), so a second query can only be A's front pass.
         let hist_queries = Arc::new(AtomicUsize::new(0));
         let hq = hist_queries.clone();
         let _spy = sb
@@ -3004,8 +3034,12 @@ mod tests {
             })
             .await
             .unwrap();
+        assert!(b.cluster_serve().await.is_none());
+        // B's token follows as a front for A; A's loop took its baseline with no peer.
+        tokio::time::timeout(Duration::from_secs(40), b.cluster_join())
+            .await
+            .expect("B's join must finish");
 
-        // The link comes up on its own (A re-dials); B's token follows as a front for A.
         let deadline = Instant::now() + Duration::from_secs(60);
         let mut got = 0;
         while Instant::now() < deadline {
@@ -3017,12 +3051,13 @@ mod tests {
         }
         assert_eq!(got, want, "A must pull B's event on B's token front");
         assert!(
-            hist_queries.load(Ordering::SeqCst) >= 1,
-            "B's history queryable must have been asked by A's front pass"
+            hist_queries.load(Ordering::SeqCst) >= 2,
+            "B's queryable must be asked by B's own startup pass and by A's front pass"
         );
         assert_eq!(live.load(Ordering::SeqCst), 0, "no live sample may reach A: the event came from the pass");
         let peers: Vec<String> = sa.info().peers_zid().await.map(|z| z.to_string()).collect();
         assert_eq!(peers, vec![sb.zid().to_string()], "the peer set must be exactly B, no growth");
+        let _ = std::fs::remove_dir_all(&dir_b);
     }
 
     // cluster:cold_start_token_after_poll_sighting:start
