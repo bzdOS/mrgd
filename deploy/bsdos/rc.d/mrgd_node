@@ -14,6 +14,8 @@
 # - the node must not listen on wildcards; Zenoh endpoints pass the allow-list
 # - a live hub path is refused unless MATRIX_HS_HUBD_READONLY is exactly "1"
 # - the log lives in a root-owned directory and is root:<node group> 0640
+# - start refuses, and stop skips, a pid file that points to a live process that is not
+#   this service (command and user are compared); stop signals only pids of its own pid files
 # - stop kills BOTH pid files (supervisor and child), else -r respawns the child
 # - the rc.conf variable for the env file is mrgd_node_config, never *_env / *_env_file
 #   (rc.subr reserved names)
@@ -29,8 +31,8 @@
 #
 # START_PUBLIC_API
 # - rc.d actions via run_rc_command: start (precheck, start), stop
-# - rc.conf knobs: mrgd_node_{enable,user,home,bin,config,log,memprobe,live_hub_paths,
-#   forbidden_listen_hosts}
+# - rc.conf knobs: mrgd_node_{enable,user,home,bin,config,log,memprobe,pidfile,
+#   sup_pidfile,live_hub_paths,forbidden_listen_hosts}
 # END_PUBLIC_API
 # END_AI_HEADER
 # mrgd_node — matrix-hs node service, runs unprivileged under its own user.
@@ -55,6 +57,8 @@
 #   mrgd_node_config=""                   # env file; default: <home>/mrgd.env
 #   mrgd_node_log=""                      # default: /var/log/mrgd_node.log
 #   mrgd_node_memprobe=""                 # default: <home>/memprobe.csv
+#   mrgd_node_pidfile=""                  # child pid file; default: /var/run/mrgd-node.pid
+#   mrgd_node_sup_pidfile=""              # supervisor pid file; default: /var/run/mrgd-node.sup.pid
 #   mrgd_node_live_hub_paths=""           # live hub dirs, ':'-separated; empty =
 #                                         # any HUBD path in the env is refused
 #   mrgd_node_forbidden_listen_hosts=""   # extra hosts MATRIX_HS_LISTEN must not
@@ -151,13 +155,15 @@
 
 name="mrgd_node"
 rcvar="mrgd_node_enable"
-pidfile="/var/run/mrgd-node.pid"
-sup_pidfile="/var/run/mrgd-node.sup.pid"
 start_precmd="${name}_precheck"
 start_cmd="${name}_start"
 stop_cmd="${name}_stop"
 
 load_rc_config ${name}
+: ${mrgd_node_pidfile:="/var/run/mrgd-node.pid"}
+: ${mrgd_node_sup_pidfile:="/var/run/mrgd-node.sup.pid"}
+pidfile="${mrgd_node_pidfile}"
+sup_pidfile="${mrgd_node_sup_pidfile}"
 
 : ${mrgd_node_enable:="NO"}
 : ${mrgd_node_user:="mrgd"}
@@ -559,6 +565,54 @@ mrgd_node_psk_gate()
 }
 # mrgd_node_psk_gate:end
 
+# mrgd_node_ours:start
+#   purpose: Decide whether a process (user and command line) is this service.
+#   input:
+#     $1: kind, "sup" (daemon supervisor) or "child" (the node binary)
+#     $2: user of the process
+#     $3: command line of the process
+#   output: rc 0 when it matches the kind, else rc 1
+#   sideEffects: none
+#   usedBy:
+#     mrgd_node_pidfile_foreign
+mrgd_node_ours()
+{
+	_ow_w=${3%% *}
+	case "$1" in
+	sup)
+		[ "$2" = "$(id -un)" ] || return 1
+		case "${_ow_w}" in daemon:|*/daemon|daemon) return 0 ;; esac
+		return 1 ;;
+	child)
+		[ "$2" = "${mrgd_node_user}" ] || return 1
+		[ "${_ow_w##*/}" = "${mrgd_node_bin##*/}" ] ;;
+	*) return 1 ;;
+	esac
+}
+# mrgd_node_ours:end
+
+# mrgd_node_pidfile_foreign:start
+#   purpose: Tell whether a pid file points to a LIVE process that is not this service.
+#   input:
+#     $1: kind (sup or child)
+#     $2: pid file path
+#   output: rc 0 when the pid is alive and is not ours (foreign), rc 1 otherwise (missing, malformed, dead or ours)
+#   sideEffects: runs ps(1)
+#   usedBy:
+#     mrgd_node_precheck, mrgd_node_stop
+mrgd_node_pidfile_foreign()
+{
+	[ -f "$2" ] || return 1
+	_pf_p=$(cat "$2" 2>/dev/null)
+	case "${_pf_p}" in ''|*[!0-9]*|0) return 1 ;; esac
+	[ -n "$(ps -o pid= -p "${_pf_p}" 2>/dev/null)" ] || return 1
+	_pf_u=$(ps -o user= -p "${_pf_p}" 2>/dev/null | tr -d '[:space:]')
+	_pf_c=$(ps -o command= -p "${_pf_p}" 2>/dev/null)
+	mrgd_node_ours "$1" "${_pf_u}" "${_pf_c}" && return 1
+	return 0
+}
+# mrgd_node_pidfile_foreign:end
+
 # mrgd_node_precheck:start
 #   purpose: Pre-start refusals (rc.subr start_precmd): run every gate on the env file and the binary before anything is started.
 #   context: The env is read as data through mrgd_node_envval. Refusal list: see the
@@ -572,6 +626,10 @@ mrgd_node_psk_gate()
 #     start_precmd (rc.subr)
 mrgd_node_precheck()
 {
+	if mrgd_node_pidfile_foreign sup "${sup_pidfile}" || mrgd_node_pidfile_foreign child "${pidfile}"; then
+		warn "pid file ${sup_pidfile} or ${pidfile} points to a live process that is not ${name} — refusing."
+		return 1
+	fi
 	if [ ! -x "${mrgd_node_bin}" ]; then
 		warn "binary missing or not executable: ${mrgd_node_bin}"
 		return 1
@@ -770,9 +828,13 @@ mrgd_node_waitgone()
 mrgd_node_stop()
 {
 	_sp=""
-	for f in ${sup_pidfile} ${pidfile}; do
-		if [ -f $f ]; then
-			_p=$(cat $f)
+	for f in "sup ${sup_pidfile}" "child ${pidfile}"; do
+		if [ -f "${f#* }" ]; then
+			if mrgd_node_pidfile_foreign "${f%% *}" "${f#* }"; then
+				warn "${f#* } points to a live process that is not ${name} — not signalled."
+				continue
+			fi
+			_p=$(cat "${f#* }")
 			case "${_p}" in
 			''|*[!0-9]*|0|1) ;;
 			*) _sp="${_sp} ${_p}"; kill "${_p}" 2>/dev/null ;;

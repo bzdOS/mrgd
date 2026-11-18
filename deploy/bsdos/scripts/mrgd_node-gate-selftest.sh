@@ -324,7 +324,7 @@ lcheck l-forb-oth 0 '203.0.113.7:8008' '192.0.2.1:198.51.100.2'
 grep -Eq 'daemon -r -R 5' "$RC" && awk '/\/usr\/sbin\/daemon/{p=1} p&&/-H /{f=1} /mrgd_node "\$\{mrgd_node_config\}"/{p=0} END{exit !f}' "$RC" \
 	|| { echo "  FAIL: daemon is not started with -H" >&2; fail=1; }
 NSL=$HERE/../newsyslog.d/mrgd_node.conf
-SUP=$(sed -n 's/^sup_pidfile="\(.*\)"/\1/p' "$RC")
+SUP=$(sed -n 's/^: \${mrgd_node_sup_pidfile:="\(.*\)"}/\1/p' "$RC")
 _line=$(grep -v '^[[:space:]]*#' "$NSL" | grep -v '^[[:space:]]*$')
 echo "(newsyslog) $_line"
 set -f; set -- $_line; set +f
@@ -350,6 +350,76 @@ PFD="$(mktemp -d)" && [ -d "$PFD" ] || { echo "  FAIL: mktemp -d for the newsysl
 	rm -rf "$PFD"
 }
 # END_PF_FILLER_ROTATION
+
+# START_INSTANCE_PATHS
+# Defaults: with no rc.conf variables every path is the historical one; overrides take effect.
+# The config block of the rc script (load_rc_config .. command=) is cut out and run with rc.subr stubbed.
+awk '/^: \$\{mrgd_node_pidfile:=/{p=1} p{print} /^command=/{p=0}' "$RC" > "$T/cfg.sh"
+grep -q 'sup_pidfile=' "$T/cfg.sh" || { echo "selftest: config block not found in $RC" >&2; exit 2; }
+cfg_run() {
+	# $1: env assignments (space separated), prints "pid sup log bin config memprobe"
+	( unset mrgd_node_pidfile mrgd_node_sup_pidfile mrgd_node_log mrgd_node_bin mrgd_node_config mrgd_node_memprobe mrgd_node_user
+	  mrgd_node_home=/h
+	  eval "$1"
+	  . "$T/cfg.sh"
+	  echo "${pidfile} ${sup_pidfile} ${mrgd_node_log} ${mrgd_node_bin} ${mrgd_node_config} ${mrgd_node_memprobe}" )
+}
+_got=$(cfg_run :)
+_want="/var/run/mrgd-node.pid /var/run/mrgd-node.sup.pid /var/log/mrgd_node.log /h/bin/matrix-hs /h/mrgd.env /h/memprobe.csv"
+echo "(paths default) $_got"
+[ "$_got" = "$_want" ] || { echo "  FAIL: default paths changed; want: $_want" >&2; fail=1; }
+_got=$(cfg_run 'mrgd_node_pidfile=/p/a.pid; mrgd_node_sup_pidfile=/p/a.sup.pid; mrgd_node_log=/p/a.log; mrgd_node_config=/p/a.env; mrgd_node_memprobe=/p/a.csv; mrgd_node_bin=/p/bin')
+echo "(paths override) $_got"
+[ "$_got" = "/p/a.pid /p/a.sup.pid /p/a.log /p/bin /p/a.env /p/a.csv" ] || { echo "  FAIL: overrides not honoured" >&2; fail=1; }
+# END_INSTANCE_PATHS
+
+# START_PID_SAFEGUARD
+# foreign-process safeguard on fake pid files; the "foreign process" is our own sleep
+awk '/^mrgd_node_ours\(\)/{p=1} /^mrgd_node_precheck\(\)/{p=0} p' "$RC" > "$T/own.sh"
+awk '/^mrgd_node_waitgone\(\)/{p=1} /^run_rc_command/{p=0} p' "$RC" > "$T/stop.sh"
+grep -q mrgd_node_pidfile_foreign "$T/own.sh" && grep -q mrgd_node_stop "$T/stop.sh" || { echo "selftest: safeguard functions not found in $RC" >&2; exit 2; }
+name=mrgd_node
+mrgd_node_user=$(id -un)
+mrgd_node_bin=/nonexistent/matrix-hs
+# shellcheck disable=SC1090
+. "$T/own.sh"; . "$T/stop.sh"
+sleep 300 & SP1=$!
+sleep 300 & SP2=$!
+echo "$SP1" > "$T/sup.pid"; echo "$SP2" > "$T/node.pid"
+fcheck() { # name expected-rc kind file
+	set +e; mrgd_node_pidfile_foreign "$3" "$4"; _r=$?; set -e
+	echo "($1) foreign-rc=$_r"
+	[ "$_r" -eq "$2" ] || { echo "  FAIL: expected $2" >&2; fail=1; }
+}
+fcheck sup-is-sleep       0 sup   "$T/sup.pid"
+fcheck child-is-sleep     0 child "$T/node.pid"
+mrgd_node_bin=$(command -v sleep)
+fcheck child-bin-matches  1 child "$T/node.pid"
+mrgd_node_user=nobody-else-x
+fcheck child-wrong-user   0 child "$T/node.pid"
+mrgd_node_user=$(id -un)
+mrgd_node_bin=/nonexistent/matrix-hs
+echo 999999 > "$T/dead.pid"; echo junk > "$T/junk.pid"; : > "$T/empty.pid"
+fcheck dead-pid           1 child "$T/dead.pid"
+fcheck junk-pid           1 child "$T/junk.pid"
+fcheck empty-pid          1 child "$T/empty.pid"
+fcheck missing-pid        1 child "$T/none.pid"
+# stop must not signal a foreign pid
+sup_pidfile="$T/sup.pid"; pidfile="$T/node.pid"
+set +e; mrgd_node_stop 2> "$T/err"; set -e
+echo "(stop foreign) $(tail -n 1 "$T/err")"
+kill -0 "$SP1" 2>/dev/null && kill -0 "$SP2" 2>/dev/null \
+	|| { echo "  FAIL: stop signalled a foreign process" >&2; fail=1; }
+# stop signals its own pid (child whose command matches the binary)
+mrgd_node_bin=$(command -v sleep)
+echo "$SP2" > "$T/node.pid"; echo 999999 > "$T/sup.pid"
+set +e; mrgd_node_stop 2> "$T/err"; set -e
+sleep 1
+if kill -0 "$SP2" 2>/dev/null; then echo "  FAIL: stop did not stop its own pid" >&2; fail=1; else echo "(stop own) stopped"; fi
+kill -0 "$SP1" 2>/dev/null || { echo "  FAIL: stop touched an unrelated pid" >&2; fail=1; }
+kill "$SP1" 2>/dev/null || true
+wait 2>/dev/null || true
+# END_PID_SAFEGUARD
 
 # START_VERDICT
 if [ "$fail" -eq 0 ]; then echo "OK: all gate cases as expected"; else echo "FAIL" >&2; fi
