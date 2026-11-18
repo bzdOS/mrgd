@@ -3,7 +3,7 @@
 # MODULE: scripts/dev.sh
 # PURPOSE: Single entry point for the track's commands. Every command prints its
 #          detail to a log file and ends with exactly ONE summary line on stdout.
-#          Commands: build | test | sema | privgate | psklog | accept | converge | barecargo | keepone | postmerge | check | release-size.
+#          Commands: build | test | sema | privgate | psklog | accept | converge | barecargo | keepone | postmerge | check | release-size | selftest [fast|full].
 #          postmerge = the step run after every accepted merge: keep-one in --auto mode.
 #          Every command that calls cargo takes the shared build lock itself (see
 #          DEV_LOCK_FILE) so two trees never build into the shared target at once.
@@ -620,6 +620,114 @@ cmd_release_size() {
     echo "release-size: $bytes bytes (stripped, default features)"
 }
 
+# selftest_table:start
+#   purpose: the explicit classification of every *selftest.sh script (no glob: a script that
+#            is not listed here is a FAIL). One row per script: tier|path|pattern|extra.
+#            tier fast|full = run (fast is also part of full); skip = never run here.
+#            pattern = ERE the LAST non-empty output line must match (rc 0 alone is not enough).
+#            extra   = for a run row, the name of an env variable that also gets the scratch dir
+#                      (empty = TMPDIR only); for a skip row, the reason.
+#   input:   DEV_SELFTEST_TABLE (a file in the same format) replaces the list; for the self-test of this step
+#   output:  the rows on stdout
+#   sideEffects: none
+# selftest_table:end
+selftest_table() {
+    if [ -n "${DEV_SELFTEST_TABLE:-}" ]; then cat "$DEV_SELFTEST_TABLE"; return; fi
+    cat <<'EOT'
+fast|scripts/build-one-check-selftest.sh|^BUILD-ONE-SELFTEST verdict=PASS|
+fast|scripts/dev-stale-selftest.sh|^STALE-SELFTEST verdict=PASS|
+fast|scripts/growset-converge-check-selftest.sh|^SELFTEST OK$|
+fast|scripts/tests-line-selftest.sh|^TESTSLINE-SELFTEST verdict=PASS|
+fast|scripts/rehearse-env-selftest.sh|^rehearse-env-selftest: PASS$|
+fast|scripts/dev-selftest-selftest.sh|^DEV-SELFTEST-SELFTEST verdict=PASS|
+full|scripts/keep-one-selftest.sh|^KEEP-ONE-SELFTEST verdict=PASS|
+full|scripts/soak-monitor-selftest.sh|^RESULT: PASS|
+full|scripts/stand-soak-watch-selftest.sh|^SELFTEST stand-soak-watch result=ok$|
+full|scripts/mesh-selftest.sh|^SELFTEST PASS$|
+full|scripts/localpair-rehearse-selftest.sh|^SELFTEST localpair-rehearse result=ok$|
+full|scripts/stand-checks-selftest.sh|^SELFTEST stand-checks result=ok$|
+full|deploy/bsdos/scripts/install-pf-filler-newsyslog-selftest.sh|^NSINST-SELFTEST verdict=PASS|NSINST_SCRATCH_BASE
+full|deploy/bsdos/scripts/mrgd_node-gate-selftest.sh|^OK: all gate cases as expected$|
+skip|scripts/stand-lift-selftest.sh||starts a stand, runs for minutes, STAND_HOME comes only from env
+skip|scripts/cut-verify-selftest.sh||writes into the shared state dir, not TMPDIR (backlog: move to mktemp)
+skip|scripts/pair-clean-selftest.sh||runs a real node from the shared target binary (needs a built matrix-hs and the shared target dir)
+EOT
+}
+
+# cmd_selftest:start
+#   purpose: run the explicitly listed self-test scripts, each with its own scratch TMPDIR
+#            (mktemp -d, removed after the run). rc != 0, or rc 0 without the expected last
+#            line, is a FAIL. A *selftest.sh file that is not in the list is a FAIL
+#            (not classified). Skip rows print one line each with the reason.
+#            Run by hand, not in parallel with accept (same shared state); accept runs the fast tier itself.
+#   input:   $1 fast|full (default full); DEV_SELFTEST_ROOT (default the repo), DEV_SELFTEST_TABLE
+#   output:  per-script lines, then the last line
+#            "SELFTEST verdict=PASS|FAIL|PARTIAL tier=fast|full ran=N fail=N skip=N";
+#            PARTIAL = full tier, no FAIL, skip > 0. Detail goes to DEV_LOG_DIR/selftest.log.
+#            exit 0 for PASS and PARTIAL, 1 for FAIL, 2 for a bad tier
+#   sideEffects: runs the listed scripts; scratch dirs under TMPDIR, removed; writes a log
+# cmd_selftest:end
+cmd_selftest() {
+    st_tier="${1:-full}"
+    case "$st_tier" in fast|full) ;; *) echo "selftest: unknown tier $st_tier (fast|full)" >&2; return 2 ;; esac
+    st_root="${DEV_SELFTEST_ROOT:-$REPO}"
+    st_log="$DEV_LOG_DIR/selftest.log"
+    : >"$st_log"
+    st_wd="$(mktemp -d "${TMPDIR:-/tmp}/devselftest.XXXXXX")" || { echo "SELFTEST verdict=FAIL tier=$st_tier ran=0 fail=1 skip=0"; return 1; }
+    selftest_table >"$st_wd/table"
+    st_ran=0; st_fail=0; st_skip=0
+    for st_f in "$st_root"/scripts/*selftest.sh "$st_root"/deploy/bsdos/scripts/*selftest.sh; do
+        [ -f "$st_f" ] || continue
+        st_rel="${st_f#"$st_root"/}"
+        if ! awk -F'|' -v r="$st_rel" '$2 == r { f = 1 } END { exit !f }' "$st_wd/table"; then
+            echo "selftest FAIL $st_rel: not classified"
+            echo "FAIL $st_rel: not classified" >>"$st_log"
+            st_fail=$((st_fail + 1))
+        fi
+    done
+    while IFS='|' read -r st_t st_rel st_pat st_extra <&3; do
+        case "$st_t" in ''|'#'*) continue ;; esac
+        if [ "$st_t" = skip ]; then
+            echo "selftest skip $st_rel: $st_extra"
+            echo "SKIP $st_rel: $st_extra" >>"$st_log"
+            st_skip=$((st_skip + 1))
+            continue
+        fi
+        [ "$st_t" = full ] && [ "$st_tier" = fast ] && continue
+        if [ ! -f "$st_root/$st_rel" ]; then
+            echo "selftest FAIL $st_rel: listed but missing"
+            echo "FAIL $st_rel: listed but missing" >>"$st_log"
+            st_fail=$((st_fail + 1))
+            continue
+        fi
+        st_t0="$(date +%s)"
+        st_dir="$(mktemp -d "$st_wd/s.XXXXXX")" || { st_fail=$((st_fail + 1)); continue; }
+        st_out="$st_dir.out"
+        ( cd "$st_root" && env TMPDIR="$st_dir" ${st_extra:+"$st_extra=$st_dir"} timeout 600 sh "$st_rel" ) </dev/null >"$st_out" 2>&1
+        st_rc=$?
+        st_last="$(grep -v '^[[:space:]]*$' "$st_out" | tail -n 1)"
+        st_secs=$(( $(date +%s) - st_t0 ))
+        st_ran=$((st_ran + 1))
+        if [ "$st_rc" -ne 0 ]; then
+            st_res="FAIL"; st_why="rc=$st_rc"
+        elif ! printf '%s\n' "$st_last" | grep -Eq -- "$st_pat"; then
+            st_res="FAIL"; st_why="rc 0 but no final line matching $st_pat"
+        else
+            st_res="ok"; st_why=""
+        fi
+        [ "$st_res" = FAIL ] && st_fail=$((st_fail + 1))
+        echo "selftest $st_res $st_rel secs=$st_secs${st_why:+ ($st_why)}"
+        { echo "== $st_res $st_rel secs=$st_secs $st_why"; cat "$st_out"; } >>"$st_log"
+        rm -rf "$st_dir" "$st_out"
+    done 3<"$st_wd/table"
+    rm -rf "$st_wd"
+    if [ "$st_fail" -gt 0 ]; then st_v=FAIL
+    elif [ "$st_tier" = full ] && [ "$st_skip" -gt 0 ]; then st_v=PARTIAL
+    else st_v=PASS; fi
+    echo "SELFTEST verdict=$st_v tier=$st_tier ran=$st_ran fail=$st_fail skip=$st_skip"
+    [ "$st_v" != FAIL ]
+}
+
 # main:start
 #   purpose: dispatch the first argument to its cmd_ function
 #   input:   $1: build | test | sema | privgate | accept | converge
@@ -640,7 +748,8 @@ case "${1:-}" in
     targetcheck) cmd_targetcheck ;;
     check) shift; cmd_check "$@" ;;
     release-size) cmd_release_size ;;
+    selftest) shift; cmd_selftest "$@" ;;
     stale-verify) shift; stale_verify "$@" ;;
     tests-line) shift; summarize_tests "$@" ;;
-    *) echo "usage: sh scripts/dev.sh build|test|sema|privgate|psklog|accept|converge|barecargo|keepone|postmerge|check|release-size|targetcheck|tests-line|stale-verify" >&2; exit 2 ;;
+    *) echo "usage: sh scripts/dev.sh build|test|sema|privgate|psklog|accept|converge|barecargo|keepone|postmerge|check|release-size|targetcheck|tests-line|stale-verify|selftest" >&2; exit 2 ;;
 esac
