@@ -769,7 +769,13 @@ lock_busy() {
     lf="${KO_LOCK_FILE:-$KO_STATE_DIR/accept.lock}"
     [ -e "$lf" ] || return 0
     o="$(rd_elev lock 'fstat <lock file>' fstat "$lf")" || { echo "unreadable"; return 0; }
-    printf '%s\n' "$o" | awk 'NR>1 && $3 ~ /^[0-9]+$/ {print $3; exit}'
+    # a holder that is an ancestor of this process (lockf/dev.sh wrapping us) is our own lock, not a foreign run
+    ch=" "; p=$$; n=0
+    while [ -n "$p" ] && [ "$p" -gt 1 ] 2>/dev/null && [ "$n" -lt 64 ]; do
+        ch="$ch$p "; n=$((n + 1))
+        p="$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')"
+    done
+    printf '%s\n' "$o" | awk -v ch="$ch" 'NR>1 && $3 ~ /^[0-9]+$/ && index(ch, " " $3 " ") == 0 {print $3; exit}'
 }
 
 # report_only:start

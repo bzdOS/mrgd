@@ -394,7 +394,7 @@ rf() {
     KO_PROTECTED_FILE="${RF_PF-$KO_PROTECTED_FILE}" \
     KO_BACKUP_DIRS="$F/bk" KO_REPORT_DIRS="" KO_BACKUP_GLOB='bin*' KO_CAND_TARGETS="" KO_REF_ROOTS="$F/refs" KO_REF_NAMES="x" \
     KO_DENY_NAMES="" KO_DENY_DIRS="" KO_CRONTAB_FILE="$F/none" KO_LIVE_SHA=x KO_STATE_DIR="$F/bk" \
-    sh "$F/wt/own/scripts/keep-one-check.sh" "$@" 2>/dev/null
+    ${RF_LK:+lockf -k "$F/bk/accept.lock"} sh "$F/wt/own/scripts/keep-one-check.sh" "$@" 2>/dev/null
 }
 o="$(rf --wt-dry)"
 printf '%s\n' "$o" | grep -qx "candidate $F/wt/old-clean" || FAILS="$FAILS f-clean-not-candidate"
@@ -457,6 +457,12 @@ grep -qF "$F/wt/g-clean" "$F/g4.out" && v=0
 ok_if accept-lock-held-skip "$v"
 rm -f "$F/g4.out"
 kill "$LP" 2>/dev/null; wait "$LP" 2>/dev/null; LP=""
+# G5: the lock is held by an ancestor of keep-one itself (lockf wraps it): own lock, not SKIP
+RF_LK=1 RF_PF="$F/prot.conf" rf --wt-dry >"$F/g5.out"
+v=1
+grep -qx "candidate $F/wt/g-clean" "$F/g5.out" || v=0
+ok_if accept-lock-own-not-skip "$v"
+rm -f "$F/g5.out"
 case "$F" in */ko-selftest.*) rm -rf "$F" ;; esac
 
 # stand-lift.sh without STAND_HOME in env must stop with rc 2 before any write or launch
