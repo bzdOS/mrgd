@@ -505,6 +505,9 @@ cmd_accept() {
     # Disk verdict line (dry-run only); fails accept only when the cap is exceeded.
     ko_out="$(cmd_keepone)" || failed="${failed:+$failed, }keep-one"
     printf '%s\n' "$ko_out" | tail -n 1
+    # Fast self-test tier; a FAIL here fails accept.
+    st_out="$(cmd_selftest fast)" || failed="${failed:+$failed, }selftest"
+    printf '%s\n' "$st_out" | tail -n 1
     tree_end="$(tree_id)"
     if [ "$tree_end" != "$tree_start" ]; then
         failed="${failed:+$failed, }tree changed during run: $tree_start -> $tree_end"
@@ -639,6 +642,7 @@ fast|scripts/dev-stale-selftest.sh|^STALE-SELFTEST verdict=PASS|
 fast|scripts/growset-converge-check-selftest.sh|^SELFTEST OK$|
 fast|scripts/tests-line-selftest.sh|^TESTSLINE-SELFTEST verdict=PASS|
 fast|scripts/rehearse-env-selftest.sh|^rehearse-env-selftest: PASS$|
+fast|scripts/e2e-target-selftest.sh|^e2e-target-selftest: PASS$|
 fast|scripts/dev-selftest-selftest.sh|^DEV-SELFTEST-SELFTEST verdict=PASS|
 full|scripts/keep-one-selftest.sh|^KEEP-ONE-SELFTEST verdict=PASS|
 full|scripts/soak-monitor-selftest.sh|^RESULT: PASS|
