@@ -19,6 +19,10 @@
 #          Part F: old worktrees under the worktree root, found without a name list, on a mktemp repo:
 #          a clean merged tree (branch and detached) is a candidate of --wt-dry and is removed by
 #          --apply; a dirty one, an unmerged one, the protected names and the tree running the script are not.
+#          Part G: the protected-trees node file (override KO_PROTECTED_FILE; the selftest points it at its own
+#          scratch file): file missing -> refusal in every mode, a listed name (also one from KO_WT_NAMES)
+#          is SKIP "protected tree", an unlisted clean merged tree is a candidate, a held accept lock -> SKIP.
+#          Each case prints "ok <name>" or "FAIL <name>" before the verdict line.
 # DEPENDENCIES: sh, git, sleep, sha256, mkdir, rm, sibling keep-one-check.sh
 # PUBLIC_API: script; exit 0 on PASS
 # END_AI_HEADER
@@ -48,6 +52,9 @@ cleanup() {
 }
 trap cleanup EXIT
 
+KO_PROTECTED_FILE="$W/protected.conf"
+export KO_PROTECTED_FILE
+printf '%s\n' '# protected trees' selftest token-front-test privgate-file >"$KO_PROTECTED_FILE"
 mkdir -p "$W/troot/hrc" "$W/troot/mrgd" "$W/troot/authz" "$W/troot/debug" "$W/rep" "$W/state" \
     "$W/refs/localpair-x" "$W/wt" "$W/denied-x" || exit 1
 echo live >"$W/rep/bin"
@@ -383,7 +390,8 @@ printf '%s\n' '#!/bin/sh' 'case "$*" in "-f -a") printf "PID COMM FD T V FLAGS R
 printf '%s\n' '#!/bin/sh' 'exit 1' >"$F/s2/sudo"
 chmod 755 "$F/s2/procstat" "$F/s2/sudo"
 rf() {
-    PATH="$F/s2:$PATH" KO_LIVE_BUILD=0 KO_TARGET_ROOT="$F/troot" KO_WT_ROOT="$F/wt" KO_WT_NAMES="" KO_MAIN_REPO="$F/main" \
+    PATH="$F/s2:$PATH" KO_LIVE_BUILD=0 KO_TARGET_ROOT="$F/troot" KO_WT_ROOT="$F/wt" KO_WT_NAMES="${RF_NAMES-}" KO_MAIN_REPO="$F/main" \
+    KO_PROTECTED_FILE="${RF_PF-$KO_PROTECTED_FILE}" \
     KO_BACKUP_DIRS="$F/bk" KO_REPORT_DIRS="" KO_BACKUP_GLOB='bin*' KO_CAND_TARGETS="" KO_REF_ROOTS="$F/refs" KO_REF_NAMES="x" \
     KO_DENY_NAMES="" KO_DENY_DIRS="" KO_CRONTAB_FILE="$F/none" KO_LIVE_SHA=x KO_STATE_DIR="$F/bk" \
     sh "$F/wt/own/scripts/keep-one-check.sh" "$@" 2>/dev/null
@@ -404,6 +412,51 @@ rf --apply >/dev/null
 for n in old-dirty old-unmerged selftest token-front-test privgate-file own; do
     [ -d "$F/wt/$n" ] || FAILS="$FAILS f-$n-removed"
 done
+
+# ---- Part G: protected-trees node file (names from the file, missing file = refusal), held lock ----
+ok_if() { if [ "$2" = 1 ]; then echo "ok $1"; else echo "FAIL $1"; FAILS="$FAILS $1"; fi; }
+for n in g-clean g-prot g-named; do $G -C "$F/main" worktree add -q -b "f-$n" "$F/wt/$n" || exit 1; done
+printf '%s\n' '# protected trees' selftest token-front-test privgate-file g-prot g-named >"$F/prot.conf"
+# G1: no protected file: every mode refuses (rc != 0), nothing is removed
+v=1
+for m in --wt-dry --auto --apply; do
+    RF_PF="$F/nofile" rf "$m" >"$F/g1.out"; rc=$?
+    [ "$rc" -ne 0 ] || v=0
+    grep -q 'KEEP-ONE verdict' "$F/g1.out" && v=0
+done
+for n in g-clean g-prot g-named; do [ -d "$F/wt/$n" ] || v=0; done
+rm -f "$F/g1.out"
+ok_if protected-file-missing-refuses "$v"
+# G2: a name from the file is SKIP "protected tree", also when the tree is in KO_WT_NAMES
+RF_PF="$F/prot.conf" RF_NAMES="g-named" rf >"$F/g2.out"
+v=1
+grep -F "$F/wt/g-prot" "$F/g2.out" | grep -q ' SKIP .*protected tree' || v=0
+ok_if protected-name-skip "$v"
+v=1
+grep -F "$F/wt/g-named" "$F/g2.out" | grep -q ' SKIP .*protected tree' || v=0
+ok_if protected-name-in-wt-names-skip "$v"
+rm -f "$F/g2.out"
+# G3: a name not in the file, clean and merged: candidate; the protected ones are not
+RF_PF="$F/prot.conf" RF_NAMES="g-named" rf --wt-dry >"$F/g3.out"
+v=1
+grep -qx "candidate $F/wt/g-clean" "$F/g3.out" || v=0
+grep -qF "$F/wt/g-prot" "$F/g3.out" && v=0
+grep -qF "$F/wt/g-named" "$F/g3.out" && v=0
+ok_if unlisted-clean-merged-candidate "$v"
+rm -f "$F/g3.out"
+# G4: the accept lock is held (same way as the over-cap case): the clean merged tree is SKIP
+: >"$F/bk/accept.lock"
+( exec sleep 600 ) <"$F/bk/accept.lock" &
+LP=$!
+sleep 1
+RF_PF="$F/prot.conf" rf >"$F/g4.out"
+v=1
+grep -F "$F/wt/g-clean" "$F/g4.out" | grep -q ' SKIP .*lock is held' || v=0
+RF_PF="$F/prot.conf" rf --wt-dry >"$F/g4.out"
+grep -qF "$F/wt/g-clean" "$F/g4.out" && v=0
+ok_if accept-lock-held-skip "$v"
+rm -f "$F/g4.out"
+kill "$LP" 2>/dev/null; wait "$LP" 2>/dev/null; LP=""
 case "$F" in */ko-selftest.*) rm -rf "$F" ;; esac
 
 # stand-lift.sh without STAND_HOME in env must stop with rc 2 before any write or launch

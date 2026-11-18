@@ -11,8 +11,9 @@
 #          inside it; a state-dir binary only if sha differs, no live process runs it and no
 #          rehearsal script/config or crontab names it; the live exe dir is REPORT only.
 #          Other linked worktrees under KO_WT_ROOT (any name) are DELETE too when git status is empty and
-#          HEAD is in main (also under --auto); never selftest, token-front-test, privgate-file, the main
-#          repo, a tree with changes or the tree the script runs from. --wt-dry prints only those
+#          HEAD is in main (also under --auto); never a tree named in the node file keep-one-protected.conf
+#          (see protected_load; missing file = refusal, rc 2), the main repo, a tree with changes, a tree
+#          while the accept/build lock is held, or the tree the script runs from. --wt-dry prints only those
 #          candidates ("candidate <path>") and changes nothing.
 #          Usage: sh scripts/keep-one-check.sh [--apply | --auto | --wt-dry] [extra-path ...]
 #          --auto is the unattended mode (dev.sh postmerge). It deletes only when ALL hold:
@@ -121,6 +122,32 @@ paths_load() {
     done
 }
 paths_load
+# protected_load:start
+#   purpose: read the protected worktree names (one per line, # comments, blank lines ignored) from the
+#            node file ${XDG_CONFIG_HOME:-$HOME/.config}/mrgd/keep-one-protected.conf, or FAIL. Path
+#            override: KO_PROTECTED_FILE (tests). No file or unreadable: exit 2, nothing is deleted
+#            in any mode (--wt-dry, --auto, --apply).
+#   input:   KO_PROTECTED_FILE
+#   output:  sets KO_PROTECTED (space-separated names)
+#   sideEffects: reads the file
+# protected_load:end
+protected_load() {
+    KO_PROTECTED_FILE="${KO_PROTECTED_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/mrgd/keep-one-protected.conf}"
+    if [ ! -f "$KO_PROTECTED_FILE" ] || [ ! -r "$KO_PROTECTED_FILE" ]; then
+        echo "keep-one-check: FAIL: protected trees file missing or unreadable: $KO_PROTECTED_FILE (one tree name per line); nothing deleted" >&2
+        exit 2
+    fi
+    KO_PROTECTED=""
+    while IFS= read -r pt_line || [ -n "$pt_line" ]; do
+        pt_line="${pt_line%%#*}"
+        pt_line="$(printf '%s' "$pt_line" | tr -d ' \t\r')"
+        [ -n "$pt_line" ] || continue
+        KO_PROTECTED="$KO_PROTECTED $pt_line"
+    done <"$KO_PROTECTED_FILE"
+    KO_PROTECTED="$KO_PROTECTED "
+}
+protected_load
+is_protected() { case "$KO_PROTECTED" in *" $1 "*) return 0 ;; esac; return 1; }
 KO_REF_EXTRA="${KO_REF_EXTRA:-}"
 KO_KEEP_TARGET="${KO_KEEP_TARGET:-${KO_TARGET_ROOT}/hrc}"
 KO_MAIN_BRANCH="${KO_MAIN_BRANCH:-main}"
@@ -659,10 +686,12 @@ scan_trees() {
         add_row "$t" DELETE "old build target"
     done
     scan_local_targets "$bl"
+    lkb="$(lock_busy)"
     merged="$(git -C "$KO_MAIN_REPO" branch --merged "$KO_MAIN_BRANCH" --format='%(refname:short)' 2>/dev/null)"
     for n in $KO_WT_NAMES; do
         w="$KO_WT_ROOT/$n"
         [ -d "$w" ] || continue
+        if is_protected "$n"; then add_row "$w" SKIP "protected tree"; continue; fi
         if is_denied "$w"; then add_row "$w" DENY x; continue; fi
         br="$(git -C "$w" branch --show-current 2>/dev/null)"
         dirty="$(git -C "$w" status --porcelain 2>/dev/null | wc -l | tr -d ' ')"
@@ -672,6 +701,8 @@ scan_trees() {
             add_row "$w" SKIP "branch not merged into $KO_MAIN_BRANCH"
         elif [ "$dirty" != 0 ]; then
             add_row "$w" SKIP "uncommitted changes ($dirty)"
+        elif [ -n "$lkb" ]; then
+            add_row "$w" SKIP "accept/build lock is held ($lkb), a run may be using this tree" lock
         elif [ "$PROC_OK" != 1 ]; then
             add_row "$w" SKIP "process table unreadable" proc
         elif [ -n "$(proc_in_tree "$w")" ]; then
@@ -686,13 +717,14 @@ scan_trees() {
 # scan_old_trees:start
 #   purpose: every other linked worktree under KO_WT_ROOT (any name not in KO_WT_NAMES): DELETE only when
 #            git status is empty and HEAD is contained in the main branch (detached trees count). Never:
-#            the main repo, a tree with changes, the trees named selftest, token-front-test, privgate-file,
-#            the tree this script runs from. Removal is by "git worktree remove" without --force (do_apply).
+#            the main repo, a tree with changes, the trees named in the protected file, any tree while the
+#            accept/build lock is held (see lock_busy), the tree this script runs from. Removal is by "git worktree remove" without --force (do_apply).
 #   input:   KO_WT_ROOT, KO_WT_NAMES, KO_MAIN_REPO, KO_MAIN_BRANCH
 #   output:  none
 #   sideEffects: adds rows; reads git
 # scan_old_trees:end
 scan_old_trees() {
+    lkb="$(lock_busy)"
     own="$(git -C "$(dirname "$0")" rev-parse --show-toplevel 2>/dev/null)"
     own="$(realpath "$own" 2>/dev/null || echo "$own")"
     mainrp="$(realpath "$KO_MAIN_REPO" 2>/dev/null || echo "$KO_MAIN_REPO")"
@@ -703,9 +735,7 @@ scan_old_trees() {
         case " $KO_WT_NAMES " in *" $n "*) continue ;; esac
         wrp="$(realpath "$w" 2>/dev/null || echo "$w")"
         [ "$wrp" = "$mainrp" ] && continue
-        case "$n" in
-            selftest|token-front-test|privgate-file) add_row "$w" SKIP "protected tree"; continue ;;
-        esac
+        if is_protected "$n"; then add_row "$w" SKIP "protected tree"; continue; fi
         if [ "$wrp" = "$own" ]; then add_row "$w" SKIP "tree this script runs from"; continue; fi
         if is_denied "$w"; then add_row "$w" DENY x; continue; fi
         hd="$(git -C "$w" rev-parse --verify -q HEAD 2>/dev/null)"
@@ -716,6 +746,8 @@ scan_old_trees() {
             add_row "$w" SKIP "HEAD not in $KO_MAIN_BRANCH"
         elif [ "$dirty" != 0 ]; then
             add_row "$w" SKIP "uncommitted changes ($dirty)"
+        elif [ -n "$lkb" ]; then
+            add_row "$w" SKIP "accept/build lock is held ($lkb), a run may be using this tree" lock
         elif [ "$PROC_OK" != 1 ]; then
             add_row "$w" SKIP "process table unreadable" proc
         elif [ -n "$(proc_in_tree "$w")" ]; then
@@ -838,6 +870,8 @@ scan_all() {
     for x in $EXTRA; do
         if [ "${x%/}" = "${KO_KEEP_TARGET%/}" ]; then
             add_row "$x" KEEP "the one shared build target"
+        elif is_protected "$(basename "$x")"; then
+            add_row "$x" SKIP "protected tree"
         elif [ -e "$x" ]; then
             add_row "$x" DELETE "passed explicitly"
         else
