@@ -44,7 +44,7 @@ than none:
 Exit 0 clean, 1 on a finding, 2 when the run could not be completed (bad usage,
 or the unpublished range could not be read — never reported as clean).
 """
-import re, subprocess, sys
+import os, re, subprocess, sys
 
 # Structural rules, deliberately not a list of literals we have already leaked.
 # A gate whose patterns name the specific host, file and account it is guarding
@@ -98,11 +98,12 @@ IPV4 = re.compile(r'\b\d{1,3}(?:\.\d{1,3}){3}\b')
 # Three deliberate choices, because a gate trusted beyond its reach is worse
 # than none:
 #
-#  * The tokens are assembled from FRAGMENTS.  Spelling out what the gate
-#    forbids publishes the list the moment the gate itself is published — and
-#    this script is inside the tree it guards, which is how an earlier tool in
-#    this project reported itself as a finding.  The fragments are a second line
-#    of defence; the self-exclusion below is the first.
+#  * The names the gate forbids are NOT written here.  They live in a file on
+#    the node (see load_names below), one rule per line.  Spelling the list out in
+#    this script would publish it the moment the script is published, and
+#    splitting the literals into pieces only hid them from a reader, not from a
+#    reviewer.  A missing or unreadable node file is a refusal (exit 2), never a
+#    pass: with no list the gate cannot say "clean".
 #
 #  * This family is scanned over the UNPUBLISHED RANGE — the commit messages of
 #    origin/main..HEAD, and the lines those commits ADD — not over the whole
@@ -128,40 +129,75 @@ IPV4 = re.compile(r'\b\d{1,3}(?:\.\d{1,3}){3}\b')
 #    carries its own HKDF domain-separation label, a protocol constant in
 #    the same class as the mrgd-scope-key label the rule above refuses to
 #    widen for.
-_T_PLANCK = 'pla' + 'nck'
-_T_BSDOS = 'bsd' + 'os'
-_T_FEDORA = 'fed' + 'ora'
-_T_AGENT = 'age' + 'nt'
-_T_NODE = 'nod' + 'e'
-_T_HOST = 'hos' + 't'
-_T_MACHINE = 'mach' + 'ine'
-_T_PEER = 'pe' + 'er'
-
 FLEET_PATTERNS = [
-    # The operator's task numbering, in both the bare and the prefixed form.
-    (r'\b' + _T_PLANCK + r'-\d+\b', 'fleet task number'),
-    (r'(?i)\b' + _T_PLANCK + r'\b', 'fleet node name'),
+    # The operator's task numbering.
     (r'(?i)\btask-\d+\b', 'hub task number'),
-    # Machine / role names of the fleet.
-    (r'(?i)\b' + _T_BSDOS + r'-[a-z0-9]+(?:-\d+)?\b', 'fleet node name'),
-    (r'(?i)\b' + _T_FEDORA + r'-\d+\b', 'fleet node name'),
-    (r'(?i)\b' + _T_AGENT + r'-\d+\b', 'fleet agent name'),
-    # The two roles that carry the operator's own name.  A generic "mrgd-.*"
-    # rule was written first and rejected: it flags "mrgd-scope-key", the
-    # domain-separation label in this project's own key derivation — a protocol
-    # constant, not a machine.  Do not widen this back to the bare prefix.
-    (r'\bmrgd-(?:' + 'bri' + 'dge|' + 'fi' + 'x)\b', 'fleet role name'),
+    # A role name shaped "<word>-head".  A generic "mrgd-.*" rule was rejected:
+    # it flags "mrgd-scope-key", the domain-separation label in this project's
+    # own key derivation, a protocol constant.  Do not widen it to the bare prefix.
     (r'\b[a-z]{3,12}-head\b', 'fleet role name'),
-    # A bare machine number is only a machine number next to a machine word, or
-    # as a pair.  A naked 185 is just as likely to be a port or a count.
-    (r'(?i)\b(?:' + _T_NODE + r'|' + _T_AGENT + r'|' + _T_HOST + r'|' + _T_MACHINE
-     + r'|' + _T_PEER + r')[- ]?18[56]\b', 'fleet node number'),
+    # A pair of bare machine numbers.
     (r'\b18[56]\s*/\s*18[56]\b', 'fleet node numbers'),
     # Where the deployment actually lives.
     (r'/opt/[A-Za-z0-9_.-]+', 'host-local deployment path'),
     (r'/srv/[A-Za-z0-9_.-]+', 'host-local deployment path'),
 ]
+
+# The node file: tab-separated lines, '#' starts a comment.
+#   rule<TAB>why<TAB>python regex   a private name, added to the fleet rules
+#   grep<TAB>ERE                    a pattern for the diff grep of dev.sh privgate
+#   allow<TAB>path-or-sha           one named exception: an exact tracked path, or a
+#                                   commit sha (at least 7 hex digits, prefix match)
+# There is no pattern-wide allowance and no environment override of the list.
+
+class NamesError(Exception):
+    pass
+
+def names_path():
+    p = os.environ.get('MRGD_PRIVATE_NAMES')
+    if p:
+        return p
+    base = os.environ.get('XDG_CONFIG_HOME') or os.path.join(os.path.expanduser('~'), '.config')
+    return os.path.join(base, 'mrgd', 'private-names.conf')
+
+def load_names(path=None):
+    """(rules, allow) from the node file; NamesError when it cannot be trusted."""
+    path = path or names_path()
+    try:
+        with open(path, encoding='utf-8') as fh:
+            lines = fh.read().split('\n')
+    except (OSError, UnicodeDecodeError) as e:
+        raise NamesError(f'private-names file missing or unreadable: {path} ({type(e).__name__})')
+    rules, allow = [], []
+    for n, raw in enumerate(lines, 1):
+        if not raw.strip() or raw.lstrip().startswith('#'):
+            continue
+        f = raw.split('\t')
+        if f[0] == 'rule' and len(f) == 3 and f[1] and f[2]:
+            try:
+                rules.append((re.compile(f[2]), f[1]))
+            except re.error:
+                raise NamesError(f'private-names file {path}: line {n}: bad regex')
+        elif f[0] == 'grep' and len(f) == 2 and f[1]:
+            pass
+        elif f[0] == 'allow' and len(f) == 2 and f[1]:
+            allow.append(f[1])
+        else:
+            raise NamesError(f'private-names file {path}: line {n}: not a rule/grep/allow line')
+    if not rules:
+        raise NamesError(f'private-names file {path}: no rule lines, refusing to certify')
+    return rules, allow
+
+def is_allowed(where, allow):
+    """True when `where` (a path, or "<sha> (commit message)") is named in `allow`."""
+    if where.endswith(' (commit message)'):
+        h = where[:-len(' (commit message)')]
+        return any(len(a) >= 7 and len(h) >= 7 and (h.startswith(a) or a.startswith(h))
+                   for a in allow)
+    return where in allow
+
 FLEET_COMPILED = [(re.compile(p), why) for p, why in FLEET_PATTERNS]
+# Extended by main() with the rules of the node file.
 # This file is its own worst hit; never report it against itself.
 SELF = 'check_no_private.py'
 RANGE_BASE = 'origin/main'
@@ -288,6 +324,12 @@ def scan_fleet_range():
 def main(argv):
     if len(argv) > 1 and argv[1] not in ('--history',):
         print(__doc__); return 2
+    try:
+        node_rules, allow = load_names()
+    except NamesError as e:
+        print(f'check_no_private: FAIL: {e}')
+        return 2
+    FLEET_COMPILED.extend(node_rules)
     if len(argv) > 1:
         revs = subprocess.run(['git','rev-list','HEAD'], capture_output=True, text=True).stdout.split()
         total = 0
@@ -317,6 +359,9 @@ def main(argv):
     # UNPUBLISHED RANGE — the commit messages of origin/main..HEAD and the
     # lines those commits add, which is the part no file scan can reach.
     bad = scan_tree(fleet=True)
+    raw_total = len(bad)
+    allowed = [b for b in bad if is_allowed(b[0], allow)]
+    bad = [b for b in bad if not is_allowed(b[0], allow)]
     for f, line, hit, why in bad:
         print(f'{f}:{line}: {why}: {hit}')
     fleet = scan_fleet_range()
@@ -327,12 +372,15 @@ def main(argv):
               f'unpublished range ({RANGE_BASE}..HEAD) could not be read — not certifying. '
               f'Fetch {RANGE_BASE} (git fetch origin) and re-run.')
         return 2
+    raw_total += len(fleet)
+    allowed += [b for b in fleet if is_allowed(b[0], allow)]
+    fleet = [b for b in fleet if not is_allowed(b[0], allow)]
     for f, line, hit, why in fleet:
         print(f'{f}:{line}: {why}: {hit}')
     commits = len(range_commits() or [])
     print(f'\ncheck_no_private: {len(bad)} finding(s) in the working tree, '
           f'{len(fleet)} finding(s) in {commits} unpublished commit(s) '
-          f'({RANGE_BASE}..HEAD)')
+          f'({RANGE_BASE}..HEAD); {raw_total} raw, {len(allowed)} allowed by name')
     return 1 if (bad or fleet) else 0
 
 if __name__ == '__main__':

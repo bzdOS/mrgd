@@ -20,7 +20,6 @@
 #            DEV_BASE_REF      ref the privacy diff is taken against (default main)
 #            DEV_TEST_FILTER   optional cargo test filter for the test command (unset = full run)
 #            DEV_JOBS          cargo -j value for build (default 6)
-#            DEV_PRIVGATE_ALLOW  regex of known pre-existing checker findings
 #            DEV_LOCK_FILE     the build/accept lock file (lockf -k). Default is
 #                              KO_STATE_DIR/accept.lock of paths.conf. Re-entrant: DEVSH_LOCK_HELD=1 is
 #                              set inside, a nested call does not block. A caller that
@@ -306,24 +305,31 @@ cmd_privgate() {
     log="$DEV_LOG_DIR/privgate.log"
     : >"$log"
     bad=""
-    # Known, pre-existing findings are tolerated by pattern (DEV_PRIVGATE_ALLOW): the
-    # soak-pending tree is not ours to edit and an already-made commit message cannot
-    # be rewritten. Anything else the checker reports is new and fails the gate.
-    allow="${DEV_PRIVGATE_ALLOW:-^soak-pending/|^047f06a1c }"
+    # The private names and the named exceptions come from one node file; no list and no
+    # exception is written in this repo, and no environment variable overrides them.
+    # Missing or unreadable file = refusal (fail-closed).
+    names="${MRGD_PRIVATE_NAMES:-${XDG_CONFIG_HOME:-$HOME/.config}/mrgd/private-names.conf}"
+    if [ ! -f "$names" ] || [ ! -r "$names" ]; then
+        echo "privgate: FAIL (private-names file missing or unreadable: $names)"
+        return 1
+    fi
+    MRGD_PRIVATE_NAMES="$names"
+    export MRGD_PRIVATE_NAMES
     raw="$DEV_LOG_DIR/privgate-raw.log"
     python3 "$REPO/scripts/check_no_private.py" >"$raw" 2>&1
     rc_py=$?
     cat "$raw" >>"$log"
-    new="$(grep -E '^[^ ]+( \(commit message\))?:[0-9]+: ' "$raw" | grep -vE "$allow" || true)"
+    new="$(grep -E '^[^ ]+( \(commit message\))?:[0-9]+: ' "$raw" || true)"
     if [ "$rc_py" -ge 2 ]; then
         bad="check_no_private.py could not run"
     elif [ -n "$new" ]; then
         bad="check_no_private.py: $(printf '%s\n' "$new" | wc -l | tr -d ' ') new finding(s)"
     fi
-    # Pattern assembled from pieces: this file must not match its own gate.
-    _s=/
-    pat="192\\.168|178\\.72|${_s}home${_s}|${_s}opt${_s}|${_s}srv${_s}"
-    pat="$pat|bsd""os-x""86|plan""ck|fed""ora|mrgd-(he""ad|d""ev|le""ad)"
+    pat="$(awk -F'\t' '$1 == "grep" && NF == 2 { p = p (p ? "|" : "") $2 } END { print p }' "$names")"
+    if [ -z "$pat" ]; then
+        echo "privgate: FAIL (no grep lines in the private-names file)"
+        return 1
+    fi
     # Added lines only, committed and uncommitted, tracked files.
     hits="$(git diff "$DEV_BASE_REF" -- . ':!vendor' | grep -E '^\+' | grep -vE '^\+\+\+' | grep -E "$pat" || true)"
     n=0
