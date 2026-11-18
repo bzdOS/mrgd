@@ -685,7 +685,7 @@ pub fn try_claim_local(
 //           or the queryable failed to declare
 //   sideEffects: declares one Zenoh queryable (owned by the spawned task, undeclared
 //                when it ends); spawns one background task that holds only a Weak of
-//                the state and ends once the state is dropped
+//                the state and ends on the cluster's shutdown signal (state dropped)
 // serve_otk_claims:end
 #[cfg(feature = "cluster")]
 pub async fn serve_otk_claims(state: Arc<AppState>) -> Result<(), String> {
@@ -706,25 +706,18 @@ pub async fn serve_otk_claims(state: Arc<AppState>) -> Result<(), String> {
     // upgraded for one query and let go before the next wait. The queryable moves into
     // the task, so it is undeclared when the task ends.
     let weak = Arc::downgrade(&state);
+    let mut shutdown = cluster.shutdown_signal();
     drop(state);
     tokio::spawn(async move {
         let _qable = qable;
         loop {
-            // Bounded wait: with no traffic the task still notices the state is gone.
-            let query = match tokio::time::timeout(
-                std::time::Duration::from_millis(500),
-                handler.recv_async(),
-            )
-            .await
-            {
-                Ok(Ok(q)) => q,
-                Ok(Err(_)) => break,
-                Err(_) => {
-                    if weak.strong_count() == 0 {
-                        break;
-                    }
-                    continue;
-                }
+            // No timer: the shutdown signal fires when the cluster state is dropped.
+            let query = tokio::select! {
+                q = handler.recv_async() => match q {
+                    Ok(q) => q,
+                    Err(_) => break,
+                },
+                _ = shutdown.changed() => break,
             };
             let Some(state_clone) = weak.upgrade() else {
                 break;

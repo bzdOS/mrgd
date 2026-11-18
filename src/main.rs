@@ -713,23 +713,19 @@ async fn build_state() -> Result<std::sync::Arc<AppState>, Box<dyn std::error::E
             let handler_media = qable_media.handler().clone();
             // Weak: the task must not keep the state alive; upgrade for one query only.
             let state_weak = Arc::downgrade(&state);
+            // Taken here, while a strong Arc exists; fires when the cluster state drops.
+            let Some(mut shutdown) = state.cluster.as_ref().map(|c| c.shutdown_signal()) else {
+                return Ok(state);
+            };
             let prefix_clone = prefix.clone();
             let qable_media_task = tokio::spawn(async move {
                 loop {
-                    let query = match tokio::time::timeout(
-                        Duration::from_millis(500),
-                        handler_media.recv_async(),
-                    )
-                    .await
-                    {
-                        Ok(Ok(q)) => q,
-                        Ok(Err(_)) => break,
-                        Err(_) => {
-                            if state_weak.strong_count() == 0 {
-                                break;
-                            }
-                            continue;
-                        }
+                    let query = tokio::select! {
+                        q = handler_media.recv_async() => match q {
+                            Ok(q) => q,
+                            Err(_) => break,
+                        },
+                        _ = shutdown.changed() => break,
                     };
                     let Some(state_clone) = state_weak.upgrade() else {
                         break;

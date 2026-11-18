@@ -839,8 +839,8 @@ impl Drop for ZenohCrdtSink {
 #[cfg(feature = "cluster")]
 impl ZenohCrdtSink {
     /// Handle for observing the drain task from tests (is_finished), without owning it.
-    #[doc(hidden)]
-    pub fn task_abort_handle(&self) -> tokio::task::AbortHandle {
+    #[cfg(test)]
+    pub(crate) fn task_abort_handle(&self) -> tokio::task::AbortHandle {
         self.task.abort_handle()
     }
 

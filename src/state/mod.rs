@@ -419,6 +419,9 @@ pub struct ClusterState {
     /// dropping the state stop everything. Async mutex: a phase holds it across its awaits,
     /// which also serialises concurrent calls of one phase.
     phases: tokio::sync::Mutex<Phases>,
+    /// Never sent on: dropping the state drops it, which makes `changed()` fail on every
+    /// receiver handed out by `shutdown_signal`.
+    shutdown: tokio::sync::watch::Sender<()>,
 }
 
 /// What the startup phases leave running. Dropping it stops all of it.
@@ -465,6 +468,7 @@ impl ClusterState {
             sinks: Mutex::new(HashMap::new()),
             discovery: std::sync::OnceLock::new(),
             discovery_task: Mutex::new(None),
+            shutdown: tokio::sync::watch::channel(()).0,
             server_name: cfg.server_name,
             data_dir: cfg.data_dir,
             catchup: cfg.catchup,
@@ -493,6 +497,18 @@ impl ClusterState {
     // ClusterState::session:end
     pub fn session(&self) -> zenoh::Session {
         self.session.clone()
+    }
+
+    // ClusterState::shutdown_signal:start
+    //   purpose: Receiver whose changed() returns Err once this state is dropped. A
+    //            background task waits on it next to its own work and ends. Take it
+    //            while a strong reference is still held, before spawning the task.
+    //   input:  none
+    //   output: watch::Receiver<()>
+    //   sideEffects: none
+    // ClusterState::shutdown_signal:end
+    pub fn shutdown_signal(&self) -> tokio::sync::watch::Receiver<()> {
+        self.shutdown.subscribe()
     }
 
     // ClusterState::key_prefix:start
