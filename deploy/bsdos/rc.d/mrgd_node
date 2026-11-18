@@ -821,25 +821,32 @@ mrgd_node_waitgone()
 #     respawn it. Both pid files are killed. Only pids read from the pid files are signalled.
 #   input:
 #     sup_pidfile, pidfile: pid files (globals)
-#   output: rc 0 when both are gone, rc 1 when one survived KILL
+#   output: rc 0 when both are gone, rc 1 when one survived KILL or a pid file pointed to a foreign process (not signalled)
 #   sideEffects: kill of the pids in both pid files; rm of both pid files; sleeps while waiting
 #   usedBy:
 #     stop_cmd (rc.subr)
 mrgd_node_stop()
 {
 	_sp=""
+	_srv=0
+	# Classify both pid files before any signal: the supervisor forwards TERM to the
+	# child, so a child looked at after the first kill may already be shutting down.
 	for f in "sup ${sup_pidfile}" "child ${pidfile}"; do
 		if [ -f "${f#* }" ]; then
 			if mrgd_node_pidfile_foreign "${f%% *}" "${f#* }"; then
 				warn "${f#* } points to a live process that is not ${name} — not signalled."
+				_srv=1
 				continue
 			fi
 			_p=$(cat "${f#* }")
 			case "${_p}" in
 			''|*[!0-9]*|0|1) ;;
-			*) _sp="${_sp} ${_p}"; kill "${_p}" 2>/dev/null ;;
+			*) _sp="${_sp} ${_p}" ;;
 			esac
 		fi
+	done
+	for _p in ${_sp}; do
+		kill "${_p}" 2>/dev/null
 	done
 	if ! mrgd_node_waitgone 10 "${_sp}"; then
 		for _p in ${_sp}; do
@@ -848,7 +855,8 @@ mrgd_node_stop()
 		mrgd_node_waitgone 5 "${_sp}" || warn "node pid still alive after KILL"
 	fi
 	rm -f ${sup_pidfile} ${pidfile}
-	mrgd_node_waitgone 0 "${_sp}"
+	mrgd_node_waitgone 0 "${_sp}" || return 1
+	return "${_srv}"
 }
 # mrgd_node_stop:end
 

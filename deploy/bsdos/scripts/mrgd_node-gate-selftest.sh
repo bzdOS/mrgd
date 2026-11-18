@@ -419,6 +419,32 @@ if kill -0 "$SP2" 2>/dev/null; then echo "  FAIL: stop did not stop its own pid"
 kill -0 "$SP1" 2>/dev/null || { echo "  FAIL: stop touched an unrelated pid" >&2; fail=1; }
 kill "$SP1" 2>/dev/null || true
 wait 2>/dev/null || true
+# start -> stop on a real daemon(8) pair: the child is a copy of sleep named matrix-hs
+mkdir "$T/ss"
+cp "$(command -v sleep)" "$T/ss/matrix-hs"
+mrgd_node_bin="$T/ss/matrix-hs"
+sup_pidfile="$T/ss/sup.pid"; pidfile="$T/ss/node.pid"
+/usr/sbin/daemon -r -R 5 -H -P "$sup_pidfile" -p "$pidfile" "$mrgd_node_bin" 300 >/dev/null 2>&1 </dev/null
+sleep 1
+SS1=$(cat "$sup_pidfile" 2>/dev/null || true); SS2=$(cat "$pidfile" 2>/dev/null || true)
+set +e; mrgd_node_stop 2> "$T/err"; _r=$?; set -e
+echo "(start-stop) rc=$_r warn=[$(tail -n 1 "$T/err")]"
+[ -n "$SS1" ] && [ -n "$SS2" ] || { echo "  FAIL: daemon did not write both pid files" >&2; fail=1; }
+[ "$_r" -eq 0 ] || { echo "  FAIL: start-stop rc not 0" >&2; fail=1; }
+[ ! -s "$T/err" ] || { echo "  FAIL: start-stop warned" >&2; fail=1; }
+if kill -0 "${SS1:-999999}" 2>/dev/null || kill -0 "${SS2:-999999}" 2>/dev/null; then echo "  FAIL: start-stop left a process" >&2; fail=1; fi
+{ [ ! -e "$sup_pidfile" ] && [ ! -e "$pidfile" ]; } || { echo "  FAIL: start-stop left a pid file" >&2; fail=1; }
+kill "${SS1:-999999}" "${SS2:-999999}" 2>/dev/null || true
+# a foreign pid in the child pid file: not signalled, stop reports failure
+sleep 300 & SP3=$!
+echo "$SP3" > "$pidfile"
+set +e; mrgd_node_stop 2> "$T/err"; _r=$?; set -e
+echo "(stop foreign rc) rc=$_r"
+[ "$_r" -ne 0 ] || { echo "  FAIL: stop of a foreign pid returned 0" >&2; fail=1; }
+kill -0 "$SP3" 2>/dev/null || { echo "  FAIL: stop signalled a foreign pid" >&2; fail=1; }
+kill "$SP3" 2>/dev/null || true
+rm -f "$T/ss/matrix-hs"
+wait 2>/dev/null || true
 # END_PID_SAFEGUARD
 
 # START_VERDICT
