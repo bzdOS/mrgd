@@ -319,6 +319,121 @@ mod tests {
         );
     }
 
+    // test:login_generates_distinct_device_ids:start
+    //   purpose: CS-API password-path device semantics: two POST /login for the
+    //            same registered user WITHOUT body.device_id must return two
+    //            DIFFERENT device_ids (each login is a new device). Regression
+    //            for the defect where record.device_id ("DEVICE1") was always
+    //            replayed, pinning every session to one device.
+    //   input:  register "devuser"/"pw", two logins without device_id
+    //   output: 200 both; device_id fields differ, both non-empty
+    //   sideEffects: user "devuser" registered in AppState
+    // test:login_generates_distinct_device_ids:end
+    #[tokio::test]
+    async fn login_generates_distinct_device_ids() {
+        let server = test_server();
+
+        let c: Value = server
+            .post("/_matrix/client/v3/register")
+            .json(&json!({ "username": "devuser", "password": "pw" }))
+            .await
+            .json();
+        let sess = c["session"].as_str().expect("session").to_string();
+        server
+            .post("/_matrix/client/v3/register")
+            .json(&json!({
+                "username": "devuser",
+                "password": "pw",
+                "auth": { "type": "m.login.dummy", "session": sess }
+            }))
+            .await
+            .assert_status_ok();
+
+        let first: Value = server
+            .post("/_matrix/client/v3/login")
+            .json(&json!({
+                "type": "m.login.password",
+                "identifier": { "type": "m.id.user", "user": "devuser" },
+                "password": "pw"
+            }))
+            .await
+            .assert_status_ok()
+            .json();
+        let second: Value = server
+            .post("/_matrix/client/v3/login")
+            .json(&json!({
+                "type": "m.login.password",
+                "identifier": { "type": "m.id.user", "user": "devuser" },
+                "password": "pw"
+            }))
+            .await
+            .assert_status_ok()
+            .json();
+
+        let d1 = first["device_id"].as_str().expect("device_id in first login");
+        let d2 = second["device_id"].as_str().expect("device_id in second login");
+        assert!(!d1.is_empty() && !d2.is_empty(), "generated device ids must be non-empty; got {d1:?} {d2:?}");
+        assert_ne!(
+            d1, d2,
+            "two logins without device_id must get DIFFERENT device ids; got {d1} and {d2}"
+        );
+    }
+
+    // test:login_honours_explicit_device_id:start
+    //   purpose: CS-API password-path: POST /login WITH body.device_id="MYDEV"
+    //            must return device_id "MYDEV" (honoured, not replaced), and the
+    //            same id again on a repeat login.
+    //   input:  register "devuser2"/"pw", two logins with device_id "MYDEV"
+    //   output: 200 both; device_id == "MYDEV" both; tokens differ (fresh nonce)
+    //   sideEffects: user "devuser2" registered in AppState
+    // test:login_honours_explicit_device_id:end
+    #[tokio::test]
+    async fn login_honours_explicit_device_id() {
+        let server = test_server();
+
+        let c: Value = server
+            .post("/_matrix/client/v3/register")
+            .json(&json!({ "username": "devuser2", "password": "pw" }))
+            .await
+            .json();
+        let sess = c["session"].as_str().expect("session").to_string();
+        server
+            .post("/_matrix/client/v3/register")
+            .json(&json!({
+                "username": "devuser2",
+                "password": "pw",
+                "auth": { "type": "m.login.dummy", "session": sess }
+            }))
+            .await
+            .assert_status_ok();
+
+        for i in 1..=2 {
+            let body: Value = server
+                .post("/_matrix/client/v3/login")
+                .json(&json!({
+                    "type": "m.login.password",
+                    "identifier": { "type": "m.id.user", "user": "devuser2" },
+                    "password": "pw",
+                    "device_id": "MYDEV"
+                }))
+                .await
+                .assert_status_ok()
+                .json();
+            assert_eq!(
+                body["device_id"].as_str(),
+                Some("MYDEV"),
+                "login #{i} with explicit device_id must echo MYDEV; got {body}"
+            );
+            assert!(
+                body["access_token"]
+                    .as_str()
+                    .unwrap_or("")
+                    .starts_with("mxt_"),
+                "login #{i} must return an mxt_ token; got {body}"
+            );
+        }
+    }
+
     // test:login_rejects_unregistered_user:start
     //   purpose: POST /login for an unregistered user "stranger" must return 403 M_FORBIDDEN.
     //            The lenient fallback was removed as part of AUTH-MINIMUM hardening — only

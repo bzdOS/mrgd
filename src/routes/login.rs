@@ -4,6 +4,8 @@
 //          Authenticates registered users against their Argon2id password hash
 //          and returns a signed HMAC-SHA256 access token (mxt_ prefix).
 //          Unregistered users get 403 M_FORBIDDEN — no lenient fallback.
+//          Password path honours body.device_id per CS-API: explicit id is used,
+//          absent id → a fresh random one per login (each login = a new device).
 //          Renamed users (losers of grow-set conflict): password verified against
 //          the new localpart's record; response user_id reflects the new identity.
 //          Stage 2: includes well_known field with homeserver base_url.
@@ -37,7 +39,8 @@ pub struct LoginRequest {
     /// Optional device for the new session. For the AS path this is the
     /// workers-as-devices knob: each fleet worker logs in with its own
     /// device_id and becomes a distinct device of the tenant account
-    /// (AGENT-USE-CASES Case 2). Ignored by the password path (unchanged).
+    /// (AGENT-USE-CASES Case 2). The password path uses it when present;
+    /// absent → a fresh random device id per login (CS-API).
     pub device_id: Option<String>,
 }
 
@@ -46,6 +49,22 @@ pub struct Identifier {
     #[serde(rename = "type")]
     pub id_type: Option<String>,
     pub user: Option<String>,
+}
+
+// session_device_id:start
+//   purpose: Pick the device id for a password-path login session per CS-API:
+//            an explicit non-empty body.device_id is honoured; absent → a fresh
+//            random id ("DEV" + 6 hex), so each login without one is a new device.
+//            Replaces the old behaviour of always replaying record.device_id,
+//            which pinned every session of an account to one device.
+//   input:  body.device_id
+//   output: device id string
+//   sideEffects: reads OsRng when generating
+// session_device_id:end
+fn session_device_id(requested: Option<String>) -> String {
+    requested
+        .filter(|d| !d.trim().is_empty())
+        .unwrap_or_else(|| format!("DEV{}", auth::random_device_suffix()))
 }
 
 // post_login:start
@@ -63,7 +82,8 @@ pub struct Identifier {
 //                 "device_id":"<device_id>","home_server":"<server>",
 //                 "well_known":{"m.homeserver":{"base_url":"<url>"}}}
 //           403 M_FORBIDDEN on unknown user or password mismatch
-//   sideEffects: none (read-only access to AppState.users + AppState.renamed)
+//   sideEffects: none (read-only access to AppState.users + AppState.renamed;
+//                reads OsRng when generating a device id for the password path)
 // post_login:end
 pub async fn post_login(
     State(state): State<Arc<AppState>>,
@@ -180,13 +200,12 @@ pub async fn post_login(
             .lock()
             .map_err(|e| HsError::Internal(e.to_string()))?;
 
-        let (device_id, hash, user_id, epoch) = if let Some(record) = users.get(new_localpart) {
+        let (hash, user_id, epoch) = if let Some(record) = users.get(new_localpart) {
             let supplied = body.password.as_deref().unwrap_or("");
             if !auth::verify_password(&record.password_hash, supplied) {
                 return Err(HsError::Forbidden("invalid password".to_string()));
             }
             (
-                record.device_id.clone(),
                 record.password_hash.clone(),
                 new_user_id.clone(),
                 record.epoch,
@@ -197,6 +216,8 @@ pub async fn post_login(
         };
         drop(users);
         let _ = hash;
+
+        let device_id = session_device_id(body.device_id.clone());
 
         let access_token = auth::sign_token(&state.token_secret, &user_id, &device_id, epoch);
         let server_name = &state.server_name;
@@ -217,7 +238,7 @@ pub async fn post_login(
     // ── Password validation for registered users ──────────────────────────────
     // If the username exists in the local store, validate the password.
     // If not registered, return 403 M_FORBIDDEN.
-    let (device_id, user_id, epoch): (String, String, u32) = {
+    let (user_id, epoch): (String, u32) = {
         let users = state
             .users
             .lock()
@@ -230,12 +251,14 @@ pub async fn post_login(
                 return Err(HsError::Forbidden("invalid password".to_string()));
             }
             let uid = format!("@{username}:{}", state.server_name);
-            (record.device_id.clone(), uid, record.epoch)
+            (uid, record.epoch)
         } else {
             // Unregistered — reject.
             return Err(HsError::Forbidden("unknown user".to_string()));
         }
     };
+
+    let device_id = session_device_id(body.device_id.clone());
 
     let access_token = auth::sign_token(&state.token_secret, &user_id, &device_id, epoch);
     let server_name = &state.server_name;
