@@ -6,8 +6,10 @@
 #          Prints one verdict line: MESH PASS|FAIL <reason>. On PASS the nodes keep running
 #          (stop with mesh-down.sh); on FAIL everything is stopped and removed unless MESH_KEEP=1.
 # DEPENDENCIES: sh, curl, jq, sockstat, stat, nice, nohup, od, base64, sibling script mesh-down.sh
-# PUBLIC_API: script (env: MESH_BIN*, MESH_N=2|3, MESH_ROOT, MESH_HOST, MESH_MAX_LOG_MB=50,
-#             MESH_WAIT_S=150, MESH_STEP_S=90, MESH_CATCHUP_S=10, MESH_KEEP); stderr line mesh-root=<dir>
+# PUBLIC_API: script (env: MESH_BIN (default: scenario build below), MESH_TARGET_DIR
+#             (default: KO_TARGET_ROOT/mesh from paths.conf), MESH_N=2|3, MESH_ROOT, MESH_HOST,
+#             MESH_MAX_LOG_MB=50, MESH_WAIT_S=150, MESH_STEP_S=90, MESH_CATCHUP_S=10, MESH_KEEP);
+#             first stdout line BIN sha256=<hex> head=<12>; stderr line mesh-root=<dir>
 # END_AI_HEADER
 # Nothing is built here. Node a listens; b (and c) connect to a. Scouting off, loopback only.
 # Ports come from 28400-28599 (first free). The PSK lives in 0600 env files only and is never printed.
@@ -41,7 +43,52 @@ verdict() {
 case $N in 2|3) ;; *) verdict FAIL "bad-MESH_N" ;; esac
 [ "$HOST" = 127.0.0.1 ] || verdict FAIL "forbidden-listen-host"
 case $MAXMB in ''|*[!0-9]*) verdict FAIL "bad-MESH_MAX_LOG_MB" ;; esac
-[ -n "${MESH_BIN:-}" ] && [ -x "$MESH_BIN" ] || verdict FAIL "MESH_BIN-not-set-or-not-executable"
+
+# mesh_bin:start
+#   purpose: default the run binary to the scenario build in its own target dir
+#            (never the shared hrc target cargo test overwrites), hash it, and
+#            lock the run to exactly that binary
+#   input:   MESH_BIN, MESH_TARGET_DIR, HERE (script dir)
+#   output:  MESH_BIN absolute path; first stdout line BIN sha256=<hex> head=<12>
+#   sideEffects: builds the cluster binary into MESH_TARGET_DIR when MESH_BIN is
+#            unset (records its sha in matrix-hs.sha256); when MESH_BIN is set and
+#            a recorded sha exists, a hash difference fails before any node starts
+# mesh_bin:end
+if [ -z "${MESH_TARGET_DIR:-}" ]; then
+	MESH_TARGET_DIR=""
+	if [ -f "$HOME/.config/mrgd/paths.conf" ]; then
+		while IFS= read -r _pc || [ -n "$_pc" ]; do
+			case "$_pc" in KO_TARGET_ROOT=*) MESH_TARGET_DIR="${_pc#*=}/mesh"; break ;; esac
+		done < "$HOME/.config/mrgd/paths.conf"
+	fi
+	[ -n "$MESH_TARGET_DIR" ] || verdict FAIL "MESH_TARGET_DIR-unset-no-KO_TARGET_ROOT"
+fi
+MESH_SCEN_SHA_FILE="$MESH_TARGET_DIR/matrix-hs.sha256"
+MESH_SCEN_BIN="$MESH_TARGET_DIR/debug/matrix-hs"
+if [ -z "${MESH_BIN:-}" ]; then
+	mkdir -p "$MESH_TARGET_DIR" || verdict FAIL "target-dir-mkdir"
+	if ! (cd "$(dirname "$HERE")" && CARGO_TARGET_DIR="$MESH_TARGET_DIR" cargo build -q --features cluster --bin matrix-hs) \
+		> "$MESH_TARGET_DIR/build.log" 2>&1; then
+		cat "$MESH_TARGET_DIR/build.log" >&2
+		verdict FAIL "scenario-build-failed"
+	fi
+	[ -x "$MESH_SCEN_BIN" ] || verdict FAIL "scenario-binary-missing"
+	sha256sum "$MESH_SCEN_BIN" | awk '{print $1}' > "$MESH_SCEN_SHA_FILE"
+	MESH_BIN="$MESH_SCEN_BIN"
+elif [ ! -x "$MESH_BIN" ]; then
+	verdict FAIL "MESH_BIN-not-set-or-not-executable"
+fi
+MESH_BIN_SHA=$(sha256sum "$MESH_BIN") || verdict FAIL "MESH_BIN-unhashable"
+MESH_BIN_SHA=${MESH_BIN_SHA%% *}
+MESH_HEAD=$(git -C "$(dirname "$HERE")" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)
+echo "BIN sha256=$MESH_BIN_SHA head=$MESH_HEAD"
+if [ -f "$MESH_SCEN_SHA_FILE" ]; then
+	MESH_SCEN_SHA=$(cat "$MESH_SCEN_SHA_FILE")
+	if [ "$MESH_BIN_SHA" != "$MESH_SCEN_SHA" ]; then
+		echo "BIN MISMATCH expected=$MESH_SCEN_SHA got=$MESH_BIN_SHA"
+		exit 1
+	fi
+fi
 for _t in curl jq sockstat; do command -v "$_t" >/dev/null 2>&1 || verdict FAIL "missing-tool-$_t"; done
 
 if [ -n "${MESH_ROOT:-}" ]; then
