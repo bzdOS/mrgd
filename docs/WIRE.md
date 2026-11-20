@@ -221,34 +221,72 @@ domain(sender) == signer_node
 where `domain(sender)` is everything after the **first** `:` in `sender`. A
 `sender` with no `:` is rejected. So `@u:a:b` has domain `a:b`.
 
-This is what limits the blast radius of §5.5's unauthenticated announcement
-channel: a node that race-claims someone else's `server_name` can sign only for
-that domain, and cannot forge senders on others.
+This limits the blast radius of a race-claimed first-use announcement (§5.5):
+a node that race-claims someone else's `server_name` can sign only for
+that domain, and cannot forge senders on others. Signed announcements (§5.5 v2)
+shrink this case further: after first learn, a key change now requires the old
+key's own signature, so a race claim can no longer rotate into anything.
 
 ### 5.5 Key announcement
 
 Published repeatedly (every 5 s in the reference implementation, because there
-is no replay) on `<K>/announce`:
+is no replay) on `<K>/announce`, as a **signed frame (v2)**. The v1 blob is
+historical: an implementation must refuse it on receipt (no magic prefix), so
+announcing requires holding the private key of the announced pubkey.
 
 ```
-u16 len(node_id)   node_id   [32 raw bytes: ed25519 public key]
+v1 (superseded, refused on receipt):
+  u16 len(node_id)   node_id   [32 raw bytes: ed25519 public key]
+
+v2 frame:
+  "MRK2"  kind:u8  u16-LE len(node_id)  node_id
+  [32 raw bytes: announced ed25519 public key]
+  [64 bytes: sig by the announced key over the CORE below]
+  [rotation only: 32 bytes old pubkey + 64 bytes sig by the old key over the same CORE]
+
+CORE = u64-LE len(node_id)  node_id  pubkey(32)  kind(1)
 ```
 
-Little-endian length. A decoder must require the total length to be **exactly**
-`2 + len + 32` — trailing bytes are a reject, not a tolerance.
+Little-endian lengths; a decoder must require the total length to be **exactly**
+right for the kind (no rotation block on a revoke; truncated or trailing bytes
+are a reject, not a tolerance). The `kind` byte is inside the signed core, so a
+revocation can never be replayed as an announcement. The 4-byte magic cannot
+collide with a v1 blob: v1 opens with the LE `u16` id length and `'MR'` LE is
+21069 — no `node_id` of that length exists (§5.1 id rules).
 
-**This channel is unauthenticated by design.** An announcement carries no
-signature, so on an unauthenticated mesh anyone can claim a `node_id` before its
-legitimate owner first announces. Two mitigations exist and an implementation
-should support both: §5.4's binding, and a pinned closed set of
-`node_id → public key` (in the reference implementation `MATRIX_HS_NODE_KEYS`,
-formatted `id=<64 hex>,id=<64 hex>`), which refuses announcements from anyone
-else rather than learning them. A malformed pin list must fail **closed** —
-trusting only oneself — because a typo in an allow-list must not silently become
-no allow-list.
+Rules an implementation applies to every v2 frame, in this order:
 
-Without pinning, the store is trust-on-first-use: the first key seen for a
-`node_id` is kept, and a later different key for the same id is refused.
+1. **Self-signature.** The announced key signed the core. Invalid → refuse.
+2. **First use (unknown `node_id`).** Accept as before under TOFU — the channel
+   is still first-come for the *first* key, and §5.4's binding plus a pinned
+   closed set (`MATRIX_HS_NODE_KEYS`, fail-closed on malformed) remain the
+   mitigations for that race. A pinned/anchored store accepts nothing new.
+3. **Key rotation.** A *different* key for a known `node_id` is trusted **only
+   when the frame carries a rotation block whose signature verifies against
+   the key currently in the store** — the old key signs the new one. Any other
+   key-change announcement (self-sig valid, no authorized rotation) is a forged
+   announcement or an unauthorized rotation: refuse, keep the stored key. A
+   rotation signed by a key that has since been revoked (rule 4) is likewise
+   refused — revocation outranks replacement.
+4. **Revocation.** A key signs its own retirement (same core with the revoke
+   kind). From then on the `(node_id, pubkey)` pair is refused on announce
+   **even when its self-signature is perfectly valid** (a stolen seed cannot
+   resurrect itself), and `verify()` of PDUs from that key fails even while the
+   store still maps the id. A revocation for a never-seen key is recorded too.
+   After a node's key is revoked, a *new* key for the same id is not silently
+   re-learned over the first-use channel: recovery is out-of-band (update the
+   pin list), never the channel the revocation just condemned.
+5. **Ordering for operators.** Rotation must be published **before** the
+   revocation of the old key (a revoke processed first invalidates any rotation
+   that signed by that key). In the reference implementation both frames are
+   published in that order at boot when `<data_dir>/node_ed25519.key.prev`
+   exists — the file survives the restart, so the rotation itself survives it:
+   the new key is read from disk and the old seed signs it out of `.prev`.
+   `.prev` is removed only after both publishes succeed.
+
+Without a signed rotation, the store keeps the trust-on-first-use key forever;
+a later different key for the same id is refused — that refusal is rule 3's
+default, not a bug.
 
 ## 6. The event channel: `RoomLogDelta`
 

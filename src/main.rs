@@ -580,24 +580,71 @@ async fn build_state() -> Result<std::sync::Arc<AppState>, Box<dyn std::error::E
             None => state,
         };
 
-        // Publish this node's own (node_id=server_name, pubkey) once immediately, then
+        // Publish this node's own signed key announcement once immediately, then
         // periodically re-publish (anti-entropy — Zenoh pub/sub has no replay, so a
         // late-joining peer only learns our key from a re-publish after its subscriber
-        // comes up) AND drain incoming announcements, TOFU-inserting each into
-        // state.key_store.
-        // ⚠ This distribution channel is UNAUTHENTICATED (the announcement itself
-        // carries no signature) — it is sound only once the mesh itself is
-        // authenticated (mTLS / PSK / out-of-band trust anchor). See internal-task (mesh auth
-        // is owner/infra scope, off-limits here). Until then, the sender-binding check
-        // in Pdu::verify_sig (mrgd::substrate::matrix_events) limits blast radius: a race-claimed
-        // key can only sign PDUs whose sender domain equals the claimed node_id, so it
-        // cannot forge senders on OTHER domains.
-        let own_announcement = mrgd::substrate::node_auth::encode_key_announcement(
-            &server_name,
-            &state.signer.verifying_key_bytes(),
-        );
+        // comes up) AND drain incoming announcement frames, applying each through
+        // state.key_store.apply_announcement (WIRE.md §5.5 v2: self-signed announce,
+        // rotation signed by the old key, revocation signed by the key itself).
+        // A v1 (unsigned) blob arriving on the wire is refused as malformed —
+        // announcing requires holding the private key of the announced pubkey.
+        let own_announcement = state.signer.signed_announcement(&server_name);
         if let Err(e) = keys_sink.publish("announce", own_announcement.clone()) {
             eprintln!("[matrix-hs] key announcement publish failed: {e}");
+        }
+        // ── Key rotation / revocation on boot (WIRE.md §5.5) ─────────────────────
+        // Presence of <data_dir>/node_ed25519.key.prev means the operator replaced
+        // the seed out-of-process: announce the CURRENT key signed by the OLD one
+        // (peers that hold the old key accept the rotation; a plain re-announce
+        // would be refused). If MATRIX_HS_REVOKE_PREV_KEY=1, also publish the old
+        // key's self-revocation so the retired key is dead mesh-wide. The .prev
+        // file is deleted only after both publishes succeed — otherwise it
+        // survives and the frames are re-published on the next boot (restart-
+        // safe by construction; this is the path the rotation test must mirror).
+        if let Some(dir) = data_dir.as_ref() {
+            let prev_path = dir.join("node_ed25519.key.prev");
+            match std::fs::read(&prev_path) {
+                Ok(bytes) if bytes.len() == 32 => {
+                    let mut seed = [0u8; 32];
+                    seed.copy_from_slice(&bytes);
+                    let old_signer =
+                        mrgd::substrate::node_auth::NodeSigner::from_seed(seed, server_name.clone());
+                    let rot = mrgd::substrate::node_auth::rotation_announcement(
+                        &old_signer,
+                        &state.signer,
+                        &server_name,
+                    );
+                    let mut published = keys_sink.publish("announce", rot).is_ok();
+                    if published && std::env::var("MATRIX_HS_REVOKE_PREV_KEY").as_deref() == Ok("1") {
+                        published = keys_sink
+                            .publish("announce", old_signer.signed_revocation(&server_name))
+                            .is_ok();
+                    }
+                    if published {
+                        if let Err(e) = std::fs::remove_file(&prev_path) {
+                            eprintln!(
+                                "[matrix-hs] rotate: frames published but .prev removal failed: {e} \
+                                 — the rotation is already trusted by peers; re-publishing it is harmless"
+                            );
+                        }
+                        eprintln!(
+                            "[matrix-hs] rotate: published rotation announcement for node {:?} (old key {}",
+                            server_name,
+                            if std::env::var("MATRIX_HS_REVOKE_PREV_KEY").as_deref() == Ok("1") { "revoked" } else { "kept alive" }
+                        );
+                    } else {
+                        eprintln!(
+                            "[matrix-hs] rotate: publish FAILED — keeping .prev, retrying on next boot"
+                        );
+                    }
+                }
+                Ok(bytes) => eprintln!(
+                    "[matrix-hs] rotate: {} has {} bytes, expected 32 — ignored",
+                    prev_path.display(),
+                    bytes.len()
+                ),
+                Err(_) => {} // no .prev: nothing to rotate
+            }
         }
         {
             let keys_sink_bg = keys_sink.clone();
@@ -613,16 +660,9 @@ async fn build_state() -> Result<std::sync::Arc<AppState>, Box<dyn std::error::E
                     match keys_sink_bg.drain("announce") {
                         Ok(blobs) => {
                             for blob in blobs {
-                                match mrgd::substrate::node_auth::decode_key_announcement(&blob) {
-                                    Some((peer_node_id, pubkey)) => {
-                                        key_store_bg.insert(&peer_node_id, pubkey);
-                                    }
-                                    None => eprintln!(
-                                        "[matrix-hs] key announcement: malformed blob \
-                                         ({} bytes) — skipped",
-                                        blob.len()
-                                    ),
-                                }
+                                // apply_announcement logs every refusal itself;
+                                // Accepted outcomes are silent at info level.
+                                key_store_bg.apply_announcement(&blob);
                             }
                         }
                         Err(e) => eprintln!("[matrix-hs] key announcement drain error: {e}"),

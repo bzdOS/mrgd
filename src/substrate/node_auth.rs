@@ -24,7 +24,9 @@
 //
 // DEPENDENCIES: ed25519-dalek, sha2, rand, std::fs
 // PUBLIC_API: canonical_bytes, NodeSigner, NodeKeyStore,
-//             encode_key_announcement, decode_key_announcement
+//             encode_key_announcement, decode_key_announcement,
+//             announcement_core_bytes, decode_announcement_frame, encode_announcement_frame,
+//             AnnFrame, rotation_announcement, AnnOutcome
 // END_AI_HEADER
 
 use std::{
@@ -190,6 +192,48 @@ impl NodeSigner {
         }
     }
 
+    // NodeSigner::rotate_on_disk:start
+    //   purpose: Persist a key rotation: read the current seed from
+    //            <data_dir>/node_ed25519.key, generate a fresh one, write it
+    //            atomically in place (tmp + rename, mode 0600), and return the
+    //            (old, new) signers so the caller can publish a rotation frame —
+    //            the old key signs the new one. The new seed survives restarts
+    //            because it lives in the file load_or_generate() reads.
+    //   input:  data_dir — existing directory holding the key file; node_id
+    //   output: Result<(NodeSigner old, NodeSigner new), String>
+    //   sideEffects: overwrites <data_dir>/node_ed25519.key atomically
+    // NodeSigner::rotate_on_disk:end
+    pub fn rotate_on_disk(data_dir: &Path, node_id: String) -> Result<(Self, Self), String> {
+        let key_path = data_dir.join("node_ed25519.key");
+        let bytes = fs::read(&key_path)
+            .map_err(|e| format!("node_auth: rotate read key {}: {e}", key_path.display()))?;
+        if bytes.len() != 32 {
+            return Err(format!(
+                "node_auth: rotate: key file {} has wrong length {} (expected 32)",
+                key_path.display(),
+                bytes.len()
+            ));
+        }
+        let mut old_seed = [0u8; 32];
+        old_seed.copy_from_slice(&bytes);
+        let new_signing_key = SigningKey::generate(&mut OsRng);
+        let tmp_path = data_dir.join("node_ed25519.key.tmp");
+        write_secret_file(&tmp_path, new_signing_key.as_bytes())
+            .map_err(|e| format!("node_auth: rotate write tmp: {e}"))?;
+        fs::rename(&tmp_path, &key_path)
+            .map_err(|e| format!("node_auth: rotate rename key: {e}"))?;
+        Ok((
+            NodeSigner {
+                signing_key: SigningKey::from_bytes(&old_seed),
+                node_id: node_id.clone(),
+            },
+            NodeSigner {
+                signing_key: new_signing_key,
+                node_id,
+            },
+        ))
+    }
+
     // NodeSigner::sign:start
     //   purpose: Produce an ed25519 signature over `bytes`.
     //            Returns the 64-byte signature as a Vec<u8>.
@@ -211,6 +255,52 @@ impl NodeSigner {
     // NodeSigner::verifying_key_bytes:end
     pub fn verifying_key_bytes(&self) -> [u8; 32] {
         self.signing_key.verifying_key().to_bytes()
+    }
+
+    // NodeSigner::signed_announcement:start
+    //   purpose: Build this signer's own signed key-announcement frame (v2, §5.5):
+    //            announces (node_id, our pubkey) with a self-signature over the
+    //            announcement core. Carries no rotation block — a DIFFERENT key for
+    //            an already-trusted node_id must go through rotation_announcement().
+    //   input:  node_id — the id to announce this key under (== server_name)
+    //   output: Vec<u8> — wire bytes for the keys-sink "announce" publication
+    //   sideEffects: none
+    // NodeSigner::signed_announcement:end
+    pub fn signed_announcement(&self, node_id: &str) -> Vec<u8> {
+        let pubkey = self.verifying_key_bytes();
+        let core = announcement_core_bytes(node_id, &pubkey, ANN_KIND_ANNOUNCE);
+        let mut sig = [0u8; 64];
+        sig.copy_from_slice(&self.sign(&core));
+        encode_announcement_frame(&AnnFrame {
+            kind: ANN_KIND_ANNOUNCE,
+            node_id: node_id.to_string(),
+            pubkey,
+            sig,
+            rotation: None,
+        })
+    }
+
+    // NodeSigner::signed_revocation:start
+    //   purpose: Build a signed revocation frame (v2, §5.5) for THIS signer's own
+    //            verifying key. The key signs its own revocation — that signature is
+    //            the authority; no out-of-band channel is needed to retire a key the
+    //            owner still holds (typically the .prev seed kept across a rotation).
+    //   input:  node_id — the id whose key is being revoked
+    //   output: Vec<u8> — wire bytes for the keys-sink "announce" publication
+    //   sideEffects: none
+    // NodeSigner::signed_revocation:end
+    pub fn signed_revocation(&self, node_id: &str) -> Vec<u8> {
+        let pubkey = self.verifying_key_bytes();
+        let core = announcement_core_bytes(node_id, &pubkey, ANN_KIND_REVOKE);
+        let mut sig = [0u8; 64];
+        sig.copy_from_slice(&self.sign(&core));
+        encode_announcement_frame(&AnnFrame {
+            kind: ANN_KIND_REVOKE,
+            node_id: node_id.to_string(),
+            pubkey,
+            sig,
+            rotation: None,
+        })
     }
 }
 
@@ -295,6 +385,11 @@ pub fn parse_node_keys(spec: &str) -> Result<HashMap<String, [u8; 32]>, String> 
 #[derive(Clone)]
 pub struct NodeKeyStore {
     inner: Arc<Mutex<HashMap<String, [u8; 32]>>>,
+    /// Revoked (node_id, pubkey) pairs. A revoked key is never trusted again —
+    /// not by an announcement with a valid self-signature, not by verify().
+    /// Revocations arrive on the wire (signed by the key itself) or are learned
+    /// before the key was ever seen; both must stick.
+    revoked: Arc<Mutex<HashMap<String, Vec<[u8; 32]>>>>,
     /// Closed set: reject node_ids that were not pinned at construction.
     /// Set once when the store is built from a configured anchor, never after.
     closed: bool,
@@ -310,6 +405,7 @@ impl NodeKeyStore {
     pub fn new() -> Self {
         NodeKeyStore {
             inner: Arc::new(Mutex::new(HashMap::new())),
+            revoked: Arc::new(Mutex::new(HashMap::new())),
             closed: false,
         }
     }
@@ -328,6 +424,7 @@ impl NodeKeyStore {
     pub fn anchored(pinned: HashMap<String, [u8; 32]>) -> Self {
         NodeKeyStore {
             inner: Arc::new(Mutex::new(pinned)),
+            revoked: Arc::new(Mutex::new(HashMap::new())),
             closed: true,
         }
     }
@@ -422,6 +519,9 @@ impl NodeKeyStore {
             None => return false, // unknown node
         };
         drop(guard);
+        if self.key_is_revoked(signer_node, &key_bytes) {
+            return false; // revoked key: dead for verification even if still in the map
+        }
 
         let vk = match VerifyingKey::from_bytes(&key_bytes) {
             Ok(vk) => vk,
@@ -509,6 +609,352 @@ pub fn decode_key_announcement(bytes: &[u8]) -> Option<(String, [u8; 32])> {
     let mut pubkey = [0u8; 32];
     pubkey.copy_from_slice(&bytes[id_end..pubkey_end]);
     Some((node_id, pubkey))
+}
+
+// ── Signed key announcements (v2): self-signed announce, rotation, revocation ──
+//
+// The v1 blob above carries no signature: whoever announces a node_id first owns
+// it, and a key change for an already-known node is unexplainable on the wire.
+// The v2 frame puts a signature on every announcement and defines two extra
+// moves the signed channel makes possible:
+//   rotation   — a new key for a known node_id, signed by BOTH keys: the new one
+//                (self-sig, proves the announcer holds the new secret) and the
+//                old one (proves the change was authorized by the key being
+//                replaced). Without the old key's signature the store refuses.
+//   revocation — a key signs its own retirement; from then on that exact
+//                (node_id, pubkey) is refused even when presented with a valid
+//                self-signature, and verify() fails for it as well.
+
+pub const ANN_MAGIC: [u8; 4] = *b"MRK2";
+pub const ANN_KIND_ANNOUNCE: u8 = 1;
+pub const ANN_KIND_REVOKE: u8 = 2;
+
+// announcement_core_bytes:start
+//   purpose: The deterministic bytes both signature kinds cover:
+//              u64-LE len(node_id) | node_id | pubkey(32) | kind(1)
+//            Length-prefixed and injective, like canonical_bytes. The kind byte
+//            domain-separates announce from revoke: a revocation can never be
+//            replayed as an announcement (or vice versa) under the same signature.
+//   input:  node_id — announced id; pubkey — 32-byte verifying key; kind — frame kind
+//   output: Vec<u8> — the signed core
+//   sideEffects: none
+// announcement_core_bytes:end
+pub fn announcement_core_bytes(node_id: &str, pubkey: &[u8; 32], kind: u8) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(8 + node_id.len() + 33);
+    buf.extend_from_slice(&(node_id.len() as u64).to_le_bytes());
+    buf.extend_from_slice(node_id.as_bytes());
+    buf.extend_from_slice(pubkey);
+    buf.push(kind);
+    buf
+}
+
+/// One decoded v2 announcement frame.
+pub struct AnnFrame {
+    pub kind: u8,
+    pub node_id: String,
+    pub pubkey: [u8; 32],
+    /// ed25519 sig over the core by `pubkey` (self-sig for announce, revoker's
+    /// own sig for revoke).
+    pub sig: [u8; 64],
+    /// For announce only: (old pubkey, sig over the same core by the old key).
+    pub rotation: Option<([u8; 32], [u8; 64])>,
+}
+
+// encode_announcement_frame:start
+//   purpose: Serialise an AnnFrame:
+//              "MRK2" | kind u8 | u16-LE id_len | id | pubkey 32 | sig 64
+//                     | [rotation: old_pubkey 32 | old_sig 64]
+//            The 4-byte magic cannot collide with a v1 blob: v1 starts with the
+//            little-endian u16 node_id length, and 'MR' LE = 21069 — a node_id
+//            longer than 2 KB does not exist in this protocol (§5.1 id rules).
+//   input:  frame — AnnFrame to serialise
+//   output: Vec<u8> — wire bytes
+//   sideEffects: none
+// encode_announcement_frame:end
+pub fn encode_announcement_frame(f: &AnnFrame) -> Vec<u8> {
+    let id = f.node_id.as_bytes();
+    let mut buf = Vec::with_capacity(4 + 1 + 2 + id.len() + 32 + 64 + if f.rotation.is_some() { 96 } else { 0 });
+    buf.extend_from_slice(&ANN_MAGIC);
+    buf.push(f.kind);
+    buf.extend_from_slice(&(id.len() as u16).to_le_bytes());
+    buf.extend_from_slice(id);
+    buf.extend_from_slice(&f.pubkey);
+    buf.extend_from_slice(&f.sig);
+    if let Some((opk, osig)) = &f.rotation {
+        buf.extend_from_slice(opk);
+        buf.extend_from_slice(osig);
+    }
+    buf
+}
+
+// decode_announcement_frame:start
+//   purpose: Parse a v2 announcement frame. Returns None on ANY deviation from
+//            the exact length for the kind (magic mismatch, unknown kind,
+//            truncated/trailing bytes, non-UTF8 id, rotation attached to a
+//            revoke) — the input comes from the mesh, so skip-and-log is the
+//            only safe handling; guessing lengths is not.
+//   input:  bytes — wire blob from CrdtSink::drain
+//   output: Option<AnnFrame>
+//   sideEffects: none
+// decode_announcement_frame:end
+pub fn decode_announcement_frame(bytes: &[u8]) -> Option<AnnFrame> {
+    if bytes.len() < 7 || bytes[0..4] != ANN_MAGIC {
+        return None; // also rejects every v1 blob: no magic
+    }
+    let kind = bytes[4];
+    if kind != ANN_KIND_ANNOUNCE && kind != ANN_KIND_REVOKE {
+        return None;
+    }
+    let id_len = u16::from_le_bytes([bytes[5], bytes[6]]) as usize;
+    let id_start = 7usize;
+    let fixed = 32 + 64; // pubkey + sig
+    let id_end = id_start.checked_add(id_len)?;
+    let with_rot = kind == ANN_KIND_ANNOUNCE && bytes.len() == id_end + fixed + 96;
+    let expect = id_end + fixed + if with_rot { 96 } else { 0 };
+    if bytes.len() != expect {
+        return None; // truncated or trailing garbage — reject, do not guess
+    }
+    let node_id = std::str::from_utf8(&bytes[id_start..id_end]).ok()?.to_string();
+    let mut pubkey = [0u8; 32];
+    pubkey.copy_from_slice(&bytes[id_end..id_end + 32]);
+    let mut sig = [0u8; 64];
+    sig.copy_from_slice(&bytes[id_end + 32..id_end + 96]);
+    let rotation = if with_rot {
+        let mut old_pk = [0u8; 32];
+        old_pk.copy_from_slice(&bytes[id_end + 96..id_end + 128]);
+        let mut old_sig = [0u8; 64];
+        old_sig.copy_from_slice(&bytes[id_end + 128..id_end + 192]);
+        Some((old_pk, old_sig))
+    } else {
+        None
+    };
+    Some(AnnFrame { kind, node_id, pubkey, sig, rotation })
+}
+
+// rotation_announcement:start
+//   purpose: Build a rotation frame: announce `new` signer's pubkey for `node_id`,
+//            signed by BOTH the new key (self-sig) and the old key (rotation sig),
+//            both over the same core (node_id, new pubkey, announce). This is the
+//            in-band proof that the key being replaced authorized its replacement.
+//   input:  old — signer for the key peers currently trust; new — signer for the
+//           replacement key; node_id — the id whose key rotates
+//   output: Vec<u8> — wire bytes
+//   sideEffects: none
+// rotation_announcement:end
+pub fn rotation_announcement(old: &NodeSigner, new: &NodeSigner, node_id: &str) -> Vec<u8> {
+    let pubkey = new.verifying_key_bytes();
+    let core = announcement_core_bytes(node_id, &pubkey, ANN_KIND_ANNOUNCE);
+    let mut sig = [0u8; 64];
+    sig.copy_from_slice(&new.sign(&core));
+    let mut old_sig = [0u8; 64];
+    old_sig.copy_from_slice(&old.sign(&core));
+    encode_announcement_frame(&AnnFrame {
+        kind: ANN_KIND_ANNOUNCE,
+        node_id: node_id.to_string(),
+        pubkey,
+        sig,
+        rotation: Some((old.verifying_key_bytes(), old_sig)),
+    })
+}
+
+/// Result of applying an announcement frame to a NodeKeyStore.
+#[derive(Debug, PartialEq, Eq)]
+pub enum AnnOutcome {
+    /// Unknown node_id, self-sig valid — TOFU-trusted (or re-confirmed after
+    /// restart; the store is in-memory, every process start re-learns).
+    Learned,
+    /// Same key already trusted — idempotent re-announcement.
+    Known,
+    /// Known node_id, new key, and the stored (old) key's signature on the
+    /// rotation verified — replaced.
+    Rotated,
+    /// A revocation frame applied (revoked pair recorded / already present).
+    Revoked,
+    /// Refused; carries the machine-readable reason (also logged to stderr).
+    Refused(&'static str),
+}
+
+impl NodeKeyStore {
+    // NodeKeyStore::key_is_revoked:start
+    //   purpose: Whether (node_id, pubkey) was revoked. A revoked key must never
+    //            be trusted again, no matter which valid signature accompanies it.
+    //   input:  node_id — announced id; key — 32-byte verifying key
+    //   output: bool
+    //   sideEffects: none
+    // NodeKeyStore::key_is_revoked:end
+    pub fn key_is_revoked(&self, node_id: &str, key: &[u8; 32]) -> bool {
+        self.revoked
+            .lock()
+            .map(|g| g.get(node_id).is_some_and(|l| l.contains(key)))
+            .unwrap_or(true) // lock poisoned → fail closed
+    }
+
+    // NodeKeyStore::key_is_revoked_any:start
+    //   purpose: Whether ANY key was ever revoked for this node_id. Used to refuse
+    //            re-learning a fresh key for a node whose identity has an active
+    //            revocation: the first-use channel is unauthenticated, and a
+    //            revoked-then-re-learned id is exactly the hole revocation closes.
+    //   input:  node_id
+    //   output: bool
+    //   sideEffects: none
+    // NodeKeyStore::key_is_revoked_any:end
+    pub fn key_is_revoked_any(&self, node_id: &str) -> bool {
+        self.revoked
+            .lock()
+            .map(|g| g.contains_key(node_id))
+            .unwrap_or(true)
+    }
+
+    // NodeKeyStore::apply_announcement:start
+    //   purpose: The single verification entry point for v2 announcement frames
+    //            (replaces the old decode → insert loop). Rules, in order:
+    //            - malformed / unsigned v1 blob               → Refused("malformed")
+    //            - revoked pair (announce)                    → Refused("revoked-key"),
+    //              checked BEFORE the signature so a revoked key is refused even
+    //              with a valid self-sig (a stolen seed replaying old announcements
+    //              must not resurrect it);
+    //            - primary sig invalid for the announced key  → Refused("bad-selfsig");
+    //            - kind revoke: valid self-sig retires (node_id, pubkey) — recorded
+    //              even for a node never seen, so a revoked key can never TOFU-learn
+    //              later. Revoking a pinned/known key does NOT remove the entry
+    //              blindly: the map keeps it (verify() consults the revocation list);
+    //            - kind announce, key already stored for id   → Known;
+    //            - kind announce, other key stored            → Rotated only if the
+    //              frame carries a rotation sig by the STORED key over the same core
+    //              and that key is not itself revoked; otherwise Refused(
+    //              "rotation-refused") — this is what makes a forged announcement
+    //              (someone else's key under a known id) fail even though its
+    //              self-sig is perfectly valid;
+    //            - kind announce, id unknown: anchored store  → Refused("anchored-unknown");
+    //              id has revocations recorded                → Refused("node-revoked")
+    //              (recovery is out-of-band re-anchoring, not the unauthenticated
+    //              first-use channel); else Learned.
+    //            Rotation before revocation is the operator's ordering: a revoke
+    //            processed first invalidates the rotation that signed by that key
+    //            (see WIRE.md §5.5).
+    //   input:  blob — wire bytes from the keys-sink drain
+    //   output: AnnOutcome
+    //   sideEffects: mutates key/revocation maps on accept; logs refusals to stderr
+    // NodeKeyStore::apply_announcement:end
+    pub fn apply_announcement(&self, blob: &[u8]) -> AnnOutcome {
+        let f = match decode_announcement_frame(blob) {
+            Some(f) => f,
+            None => {
+                eprintln!(
+                    "[node_auth] announce: malformed or unsigned-v1 blob ({} bytes) — refused",
+                    blob.len()
+                );
+                return AnnOutcome::Refused("malformed");
+            }
+        };
+        if f.kind == ANN_KIND_ANNOUNCE && self.key_is_revoked(&f.node_id, &f.pubkey) {
+            eprintln!(
+                "[node_auth] announce: pubkey for node {:?} is REVOKED — refused even with a \
+                 valid signature",
+                f.node_id
+            );
+            return AnnOutcome::Refused("revoked-key");
+        }
+        let core = announcement_core_bytes(&f.node_id, &f.pubkey, f.kind);
+        if !verify_sig(&f.pubkey, &core, &f.sig) {
+            eprintln!(
+                "[node_auth] announce: self-signature does not verify for node {:?} — refused",
+                f.node_id
+            );
+            return AnnOutcome::Refused("bad-selfsig");
+        }
+        if f.kind == ANN_KIND_REVOKE {
+            let mut rg = match self.revoked.lock() {
+                Ok(g) => g,
+                Err(_) => return AnnOutcome::Refused("lock-poisoned"),
+            };
+            let list = rg.entry(f.node_id.clone()).or_default();
+            if !list.contains(&f.pubkey) {
+                list.push(f.pubkey);
+            }
+            eprintln!(
+                "[node_auth] revoke: pubkey for node {:?} revoked — the key is dead for \
+                 announcements and verification",
+                f.node_id
+            );
+            return AnnOutcome::Revoked;
+        }
+        let mut guard = match self.inner.lock() {
+            Ok(g) => g,
+            Err(_) => return AnnOutcome::Refused("lock-poisoned"),
+        };
+        match guard.get(&f.node_id) {
+            Some(stored) if *stored == f.pubkey => AnnOutcome::Known,
+            Some(stored) => {
+                let stored = *stored;
+                let rot_ok = match &f.rotation {
+                    Some((opk, osig)) => *opk == stored && !self.key_is_revoked(&f.node_id, &stored) && verify_sig(&stored, &core, osig),
+                    None => false,
+                };
+                if rot_ok {
+                    guard.insert(f.node_id.clone(), f.pubkey);
+                    drop(guard);
+                    eprintln!(
+                        "[node_auth] rotate: new pubkey for node {:?} signed by the old key — trusted",
+                        f.node_id
+                    );
+                    AnnOutcome::Rotated
+                } else {
+                    drop(guard);
+                    eprintln!(
+                        "[node_auth] rotate: node {:?} presented a different pubkey WITHOUT a \
+                         valid signature by the key we hold — refused (forged announcement or \
+                         unauthorized rotation)",
+                        f.node_id
+                    );
+                    AnnOutcome::Refused("rotation-refused")
+                }
+            }
+            None => {
+                if self.closed {
+                    eprintln!(
+                        "[node_auth] anchored: node_id {:?} is not in the configured key list \
+                         — announcement refused",
+                        f.node_id
+                    );
+                    return AnnOutcome::Refused("anchored-unknown");
+                }
+                if self.key_is_revoked_any(&f.node_id) {
+                    eprintln!(
+                        "[node_auth] announce: node {:?} has revoked key(s); a fresh key is \
+                         not re-learned over the unauthenticated channel — re-anchor \
+                         out-of-band (MATRIX_HS_NODE_KEYS)",
+                        f.node_id
+                    );
+                    return AnnOutcome::Refused("node-revoked");
+                }
+                guard.insert(f.node_id.clone(), f.pubkey);
+                drop(guard);
+                eprintln!(
+                    "[node_auth] signed announce: first-seen pubkey for node {:?} — trusted",
+                    f.node_id
+                );
+                AnnOutcome::Learned
+            }
+        }
+    }
+}
+
+// verify_sig:start
+//   purpose: Plain ed25519 verification of a key the caller already holds (not a
+//            store lookup) — used by the announcement rules to check self-sigs and
+//            rotation sigs against exact key bytes. verify_strict: non-canonical
+//            signatures are refusals, same bar as NodeKeyStore::verify.
+//   input:  key — 32-byte verifying key; bytes — signed message; sig — 64-byte sig
+//   output: bool
+//   sideEffects: none
+// verify_sig:end
+fn verify_sig(key: &[u8; 32], bytes: &[u8], sig: &[u8; 64]) -> bool {
+    let vk = match VerifyingKey::from_bytes(key) {
+        Ok(vk) => vk,
+        Err(_) => return false,
+    };
+    vk.verify_strict(bytes, &Signature::from_bytes(sig)).is_ok()
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -767,5 +1213,319 @@ mod tests {
         assert!(!tofu.is_anchored());
         assert!(tofu.insert("node-x", intruder.verifying_key_bytes()));
         assert!(tofu.verify("node-x", msg, &intruder.sign(msg)));
+    }
+
+    // make_temp_dir:start
+    //   purpose: Unique per-test temp dir under std::env::temp_dir() (pid + a
+    //            per-test counter), same pattern as persist_test — no `tempfile`
+    //            dependency. Caller removes it at the end of the test.
+    //   input:  name — test-specific suffix
+    //   output: PathBuf (created, mode implied by umask)
+    //   sideEffects: creates the directory
+    // make_temp_dir:end
+    fn make_temp_dir(name: &str) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static SEQ: AtomicU32 = AtomicU32::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "matrix_hs_node_auth_{}_{name}_{n}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    // signed_announce_first_seen_trusted:start
+    //   purpose: A valid self-signed announcement for an unknown node_id is
+    //            learned; the identical re-announcement is an idempotent Known;
+    //            signatures from that key then verify.
+    //   input:  none
+    //   output: assertions on AnnOutcome and verify()
+    //   sideEffects: none
+    // signed_announce_first_seen_trusted:end
+    #[test]
+    fn signed_announce_first_seen_trusted() {
+        let signer = NodeSigner::from_seed([11u8; 32], "node-sa".to_string());
+        let store = NodeKeyStore::new();
+        let blob = signer.signed_announcement("node-sa");
+        assert_eq!(store.apply_announcement(&blob), AnnOutcome::Learned);
+        assert_eq!(store.apply_announcement(&blob), AnnOutcome::Known);
+        let msg = b"payload";
+        assert!(store.verify("node-sa", msg, &signer.sign(msg)));
+    }
+
+    // announce_forged_key_rejected:start
+    //   purpose: FORGED announce — someone else's key claimed under an id we
+    //            already trust, with a perfectly valid self-signature (the
+    //            attacker holds that key's secret). The store holds k1, so k2
+    //            arrives without a rotation sig by k1: refused, store unchanged,
+    //            the attacker's PDUs do not verify.
+    //   input:  none
+    //   output: AnnOutcome::Refused("rotation-refused"); old key keeps working
+    //   sideEffects: none
+    // announce_forged_key_rejected:end
+    #[test]
+    fn announce_forged_key_rejected() {
+        let real = NodeSigner::from_seed([12u8; 32], "node-fg".to_string());
+        let attacker = NodeSigner::from_seed([13u8; 32], "irrelevant".to_string());
+        let store = NodeKeyStore::new();
+        assert_eq!(store.apply_announcement(&real.signed_announcement("node-fg")), AnnOutcome::Learned);
+
+        let forged = attacker.signed_announcement("node-fg");
+        assert_eq!(
+            store.apply_announcement(&forged),
+            AnnOutcome::Refused("rotation-refused"),
+            "a valid self-sig is not authority to REPLACE a trusted key"
+        );
+        let msg = b"x";
+        assert!(store.verify("node-fg", msg, &real.sign(msg)));
+        assert!(!store.verify("node-fg", msg, &attacker.sign(msg)));
+    }
+
+    // rotate_signed_by_old_key_accepted:start
+    //   purpose: Rotation is accepted exactly when the key the peers currently
+    //            trust signs the new one over the same core; after Rotated the
+    //            new key works and a replay of the old key's plain announcement
+    //            is now a refused downgrade attempt.
+    //   input:  none
+    //   output: AnnOutcome::Rotated; new-key verify true
+    //   sideEffects: none
+    // rotate_signed_by_old_key_accepted:end
+    #[test]
+    fn rotate_signed_by_old_key_accepted() {
+        let old = NodeSigner::from_seed([14u8; 32], "node-rt".to_string());
+        let new = NodeSigner::from_seed([15u8; 32], "node-rt".to_string());
+        let store = NodeKeyStore::new();
+        assert_eq!(store.apply_announcement(&old.signed_announcement("node-rt")), AnnOutcome::Learned);
+        assert_eq!(
+            store.apply_announcement(&rotation_announcement(&old, &new, "node-rt")),
+            AnnOutcome::Rotated
+        );
+        let msg = b"after-rotation";
+        assert!(store.verify("node-rt", msg, &new.sign(msg)));
+        assert_eq!(
+            store.apply_announcement(&old.signed_announcement("node-rt")),
+            AnnOutcome::Refused("rotation-refused"),
+            "after rotation the old key's plain announce is a downgrade attempt"
+        );
+    }
+
+    // rotate_without_old_key_sig_rejected:start
+    //   purpose: A rotation frame whose old-side signature was made by a key
+    //            OTHER than the stored one (or is missing) is refused: only the
+    //            key the peers actually trust can authorize its replacement.
+    //   input:  none
+    //   output: AnnOutcome::Refused("rotation-refused") both attempts; store keeps k1
+    //   sideEffects: none
+    // rotate_without_old_key_sig_rejected:end
+    #[test]
+    fn rotate_without_old_key_sig_rejected() {
+        let real = NodeSigner::from_seed([16u8; 32], "node-rn".to_string());
+        let unrelated = NodeSigner::from_seed([17u8; 32], "node-rn-old".to_string());
+        let new = NodeSigner::from_seed([18u8; 32], "node-rn".to_string());
+        let store = NodeKeyStore::new();
+        assert_eq!(store.apply_announcement(&real.signed_announcement("node-rn")), AnnOutcome::Learned);
+        assert_eq!(
+            store.apply_announcement(&rotation_announcement(&unrelated, &new, "node-rn")),
+            AnnOutcome::Refused("rotation-refused"),
+            "rotation must be signed by the STORED key, not just any old-looking one"
+        );
+        assert_eq!(
+            store.apply_announcement(&new.signed_announcement("node-rn")),
+            AnnOutcome::Refused("rotation-refused"),
+            "a missing rotation block is not a rotation"
+        );
+        assert_eq!(store.snapshot()["node-rn"], real.verifying_key_bytes());
+    }
+
+    // rotate_survives_node_restart:start
+    //   purpose: The 1226 store is persistent — a rotation must survive a node
+    //            RESTART, not only a live process: after rotate_on_disk replaces
+    //            the key file, a fresh load_or_generate (restart) comes up with
+    //            the NEW key read from disk, and the rotation frame built before
+    //            the restart is still accepted by a peer (it is just bytes; the
+    //            old key's signature, not the process, is the authority).
+    //   input:  none (temp dir under std::env::temp_dir)
+    //   output: reloaded pubkey != old pubkey; rotation blob accepted post-restart
+    //   sideEffects: creates and removes a temp dir
+    // rotate_survives_node_restart:end
+    #[test]
+    fn rotate_survives_node_restart() {
+        let dir = make_temp_dir("rotate-restart");
+        let node_id = "node-rr";
+        let s1 = NodeSigner::load_or_generate(&dir, node_id.to_string()).expect("first boot");
+        let store = NodeKeyStore::new(); // "the peer"
+        assert_eq!(store.apply_announcement(&s1.signed_announcement(node_id)), AnnOutcome::Learned);
+
+        // Operator rotates the key on disk and rebuilds the frame...
+        let (old, new) = NodeSigner::rotate_on_disk(&dir, node_id.to_string()).expect("rotate");
+        assert_eq!(old.verifying_key_bytes(), s1.verifying_key_bytes());
+        let rotation_blob = rotation_announcement(&old, &new, node_id);
+        drop(s1);
+        drop(new);
+
+        // ...then the node RESTARTS: the new key must come from disk.
+        let reloaded = NodeSigner::load_or_generate(&dir, node_id.to_string())
+            .expect("restart must load the rotated key, not regenerate");
+        assert_ne!(
+            reloaded.verifying_key_bytes(),
+            old.verifying_key_bytes(),
+            "restart without reading the rotated key file would defeat the whole store"
+        );
+        assert_eq!(
+            store.apply_announcement(&rotation_blob),
+            AnnOutcome::Rotated,
+            "the pre-restart rotation frame is still valid afterwards"
+        );
+        let msg = b"post-restart";
+        assert!(store.verify(node_id, msg, &reloaded.sign(msg)));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // revoked_key_rejected_even_with_valid_sig:start
+    //   purpose: Revocation has teeth: after the key signs its own retirement,
+    //            re-announcing it verifies (the self-sig is still mathematically
+    //            valid — the secret is unchanged) yet the store refuses, and
+    //            signatures made by it stop verifying.
+    //   input:  none
+    //   output: AnnOutcome::Revoked then Refused("revoked-key"); verify false
+    //   sideEffects: none
+    // revoked_key_rejected_even_with_valid_sig:end
+    #[test]
+    fn revoked_key_rejected_even_with_valid_sig() {
+        let signer = NodeSigner::from_seed([19u8; 32], "node-rv".to_string());
+        let store = NodeKeyStore::new();
+        assert_eq!(store.apply_announcement(&signer.signed_announcement("node-rv")), AnnOutcome::Learned);
+        assert!(store.key_is_revoked("node-rv", &signer.verifying_key_bytes()) == false);
+        assert_eq!(
+            store.apply_announcement(&signer.signed_revocation("node-rv")),
+            AnnOutcome::Revoked
+        );
+        assert!(store.key_is_revoked("node-rv", &signer.verifying_key_bytes()));
+        assert_eq!(
+            store.apply_announcement(&signer.signed_announcement("node-rv")),
+            AnnOutcome::Refused("revoked-key"),
+            "a revoked key must be refused even with a correct signature"
+        );
+        let msg = b"stolen-seed-replay";
+        assert!(
+            !store.verify("node-rv", msg, &signer.sign(msg)),
+            "revoked keys must not verify either"
+        );
+    }
+
+    // revocation_before_first_learn_blocks_relearn:start
+    //   purpose: A revocation for a key never seen is recorded anyway (the
+    //            signature is the authority), and it then gates the whole node_id:
+    //            the revoked key is refused, and a fresh key for the same id is
+    //            not silently re-learned over the unauthenticated first-use
+    //            channel — recovery is out-of-band re-anchoring.
+    //   input:  none
+    //   output: Refused("revoked-key") / Refused("node-revoked")
+    //   sideEffects: none
+    // revocation_before_first_learn_blocks_relearn:end
+    #[test]
+    fn revocation_before_first_learn_blocks_relearn() {
+        let dead = NodeSigner::from_seed([20u8; 32], "node-dx".to_string());
+        let fresh = NodeSigner::from_seed([21u8; 32], "node-dx".to_string());
+        let store = NodeKeyStore::new();
+        assert_eq!(
+            store.apply_announcement(&dead.signed_revocation("node-dx")),
+            AnnOutcome::Revoked
+        );
+        assert_eq!(
+            store.apply_announcement(&dead.signed_announcement("node-dx")),
+            AnnOutcome::Refused("revoked-key")
+        );
+        assert_eq!(
+            store.apply_announcement(&fresh.signed_announcement("node-dx")),
+            AnnOutcome::Refused("node-revoked")
+        );
+        // The anchored escape hatch still works: pinning is out-of-band authority.
+        let mut pinned = HashMap::new();
+        pinned.insert("node-dx".to_string(), fresh.verifying_key_bytes());
+        let anchored = NodeKeyStore::anchored(pinned);
+        let msg = b"re-anchored";
+        assert!(anchored.verify("node-dx", msg, &fresh.sign(msg)));
+    }
+
+    // revoke_bad_selfsig_rejected:start
+    //   purpose: Only the key itself can revoke it: a revocation frame signed by
+    //            someone else's key over the same core is refused, and nothing is
+    //            marked revoked.
+    //   input:  none
+    //   output: Refused("bad-selfsig"); key remains trusted
+    //   sideEffects: none
+    // revoke_bad_selfsig_rejected:end
+    #[test]
+    fn revoke_bad_selfsig_rejected() {
+        let real = NodeSigner::from_seed([22u8; 32], "node-bs".to_string());
+        let attacker = NodeSigner::from_seed([23u8; 32], "node-bs".to_string());
+        let store = NodeKeyStore::new();
+        assert_eq!(store.apply_announcement(&real.signed_announcement("node-bs")), AnnOutcome::Learned);
+        let pubkey = real.verifying_key_bytes();
+        let core = announcement_core_bytes("node-bs", &pubkey, ANN_KIND_REVOKE);
+        let forged = encode_announcement_frame(&AnnFrame {
+            kind: ANN_KIND_REVOKE,
+            node_id: "node-bs".to_string(),
+            pubkey,
+            sig: {
+                let mut s = [0u8; 64];
+                s.copy_from_slice(&attacker.sign(&core));
+                s
+            },
+            rotation: None,
+        });
+        assert_eq!(
+            store.apply_announcement(&forged),
+            AnnOutcome::Refused("bad-selfsig"),
+            "revocation authority is the key's own signature only"
+        );
+        assert!(!store.key_is_revoked("node-bs", &pubkey));
+        let msg = b"still-alive";
+        assert!(store.verify("node-bs", msg, &real.sign(msg)));
+    }
+
+    // v1_unsigned_announcement_refused:start
+    //   purpose: The unauthenticated v1 blob must not be accepted anymore: an
+    //            unsigned announcement is refused as malformed (no magic), so a
+    //            downgrade attack on the announce channel is a no-op.
+    //   input:  none
+    //   output: Refused("malformed")
+    //   sideEffects: none
+    // v1_unsigned_announcement_refused:end
+    #[test]
+    fn v1_unsigned_announcement_refused() {
+        let store = NodeKeyStore::new();
+        let v1 = encode_key_announcement("node-v1", &[24u8; 32]);
+        assert_eq!(store.apply_announcement(&v1), AnnOutcome::Refused("malformed"));
+    }
+
+    // announcement_frame_roundtrip:start
+    //   purpose: encode_announcement_frame / decode_announcement_frame preserve
+    //            every field, including the rotation block, and reject any
+    //            length deviation or unknown kind.
+    //   input:  none
+    //   output: decoded fields equal; None on truncated / wrong magic
+    //   sideEffects: none
+    // announcement_frame_roundtrip:end
+    #[test]
+    fn announcement_frame_roundtrip() {
+        let old = NodeSigner::from_seed([25u8; 32], "node-fr".to_string());
+        let new = NodeSigner::from_seed([26u8; 32], "node-fr".to_string());
+        let rot = rotation_announcement(&old, &new, "node-fr");
+        let f = decode_announcement_frame(&rot).expect("valid rotation frame decodes");
+        assert_eq!(f.kind, ANN_KIND_ANNOUNCE);
+        assert_eq!(f.node_id, "node-fr");
+        assert_eq!(f.pubkey, new.verifying_key_bytes());
+        let (opk, _) = f.rotation.expect("rotation block present");
+        assert_eq!(opk, old.verifying_key_bytes());
+        assert_eq!(encode_announcement_frame(&f), rot, "encode is the exact inverse");
+
+        let mut truncated = rot.clone();
+        truncated.truncate(truncated.len() - 1);
+        assert!(decode_announcement_frame(&truncated).is_none());
+        assert!(decode_announcement_frame(&encode_key_announcement("n", &[1u8; 32])).is_none());
     }
 }
