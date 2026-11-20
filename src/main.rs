@@ -154,10 +154,44 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     tokio::spawn(async_loop_report_rss());
 
     let listener = tokio::net::TcpListener::bind(listen).await?;
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    let drain_cap = shutdown_drain_secs();
+    let serve = axum::serve(listener, app).with_graceful_shutdown(shutdown_signal());
+    // A drain with no ceiling hangs on open long-poll /sync: after the signal the
+    // listener is closed but accepted connections wait out their full timeout.
+    // Cap the wait through the environment, then exit without ceremony — the
+    // service manager sends SIGKILL after its own timeout as the backstop.
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(drain_cap),
+        serve,
+    )
+    .await
+    {
+        Ok(r) => r?,
+        Err(_) => {
+            eprintln!(
+                "[matrix-hs] shutdown: drain cap {drain_cap}s reached with requests still open — exiting"
+            );
+            std::process::exit(0);
+        }
+    }
     Ok(())
+}
+
+// shutdown_drain_secs:start
+//   purpose: Ceiling for the graceful drain after SIGTERM/SIGINT, in seconds.
+//            Open long-poll /sync holds an accepted connection up to its full
+//            timeout, so an uncapped drain hangs the exit on live subscribers.
+//   input:  env SHUTDOWN_DRAIN_SECS (bare seconds, e.g. "10"); absent or
+//            unparseable → 10
+//   output: seconds to wait for accepted requests after the signal
+//   sideEffects: reads the environment
+// shutdown_drain_secs:end
+fn shutdown_drain_secs() -> u64 {
+    std::env::var("MATRIX_HS_SHUTDOWN_DRAIN_SECS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(10)
 }
 
 // guard_sigusr2:start
