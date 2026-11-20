@@ -868,7 +868,7 @@ mrgd_node_stop()
 	done
 	if ! mrgd_node_waitgone 10 "${_sp}"; then
 		for _p in ${_sp}; do
-			kill -KILL "${_p}" 2>/dev/null
+			kill -9 "${_p}" 2>/dev/null
 		done
 		mrgd_node_waitgone 5 "${_sp}" || warn "node pid still alive after KILL"
 	fi
