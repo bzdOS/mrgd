@@ -155,24 +155,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     let listener = tokio::net::TcpListener::bind(listen).await?;
     let drain_cap = shutdown_drain_secs();
+
+    // Serve starts accepting at startup and stays up until a shutdown signal
+    // arrives; the graceful drain is then capped so an open long-poll /sync
+    // cannot hang the exit past SHUTDOWN_DRAIN_SECS. The cap clock starts at
+    // the signal, not at startup, so a live mesh is not killed by uptime.
+    // `serve` itself is awaited directly (it is not `Send`); the drain-cap
+    // backstop runs in a separate `Send` watcher task.
     let serve = axum::serve(listener, app).with_graceful_shutdown(shutdown_signal());
-    // A drain with no ceiling hangs on open long-poll /sync: after the signal the
-    // listener is closed but accepted connections wait out their full timeout.
-    // Cap the wait through the environment, then exit without ceremony — the
-    // service manager sends SIGKILL after its own timeout as the backstop.
-    match tokio::time::timeout(
-        std::time::Duration::from_secs(drain_cap),
-        serve,
-    )
-    .await
-    {
-        Ok(r) => r?,
-        Err(_) => {
-            eprintln!(
-                "[matrix-hs] shutdown: drain cap {drain_cap}s reached with requests still open — exiting"
-            );
-            std::process::exit(0);
-        }
+    let drain_cap_watcher = drain_cap;
+    tokio::spawn(async move {
+        shutdown_signal().await;
+        tokio::time::sleep(std::time::Duration::from_secs(drain_cap_watcher)).await;
+        eprintln!(
+            "[matrix-hs] shutdown: drain cap {drain_cap_watcher}s reached with requests still open — exiting"
+        );
+        std::process::exit(0);
+    });
+
+    match serve.await {
+        Ok(()) => {}
+        Err(e) => return Err(e.into()),
     }
     Ok(())
 }
