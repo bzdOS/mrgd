@@ -52,11 +52,13 @@
 #   (check_psk cases that mention the variable set mrgd_node_psk_file; it is empty by default)
 #   named instance (MRGD_NODE_INSTANCE + MRGD_NODE_INSTANCE_CONF): refused with one line: a pid file,
 #     supervisor pid file or log equal to the unnamed service's (default or configured), a data dir that
-#     equals or nests with its data dir, an HTTP or Zenoh listen port equal to its ports, no conf, an
-#     empty or malformed name, a conf without a name or a name without a conf, no user, an unreadable
-#     env of the unnamed service; accepted: name + conf -> its own derived or configured paths; neither
-#     variable -> the historical paths, unchanged; stop of an instance ends only its own pair and
-#     removes only its own pid files
+#     equals or nests with the unnamed service's home (sysrc is a stub), no conf, an empty or malformed
+#     name, a conf without a name or a name without a conf, no user; at start a listener host:port that
+#     sockstat (a stub) shows taken, a wildcard listener on the same port, sockstat failing; an obfs key
+#     file that is missing, a symlink, not 0600, foreign-owned or empty (no knob passes); accepted: name
+#     + conf -> its own derived or configured paths; neither variable -> the historical paths,
+#     unchanged; the env file of the unnamed service is never read; stop of an instance ends only its
+#     own pair and removes only its own pid files
 set -eu
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 RC=${1:-$HERE/../rc.d/mrgd_node}
@@ -513,12 +515,14 @@ wait 2>/dev/null || true
 
 # START_NAMED_INSTANCE
 # Named instance: the config block of the rc script is run as the unnamed service (rc.conf-style
-# overrides, an env file with its ports and data dir), then the instance is applied on top.
+# overrides; sysrc and sockstat are shell stubs, the env file of the unnamed service does not exist),
+# then the instance is applied on top.
 # A refusal must be exactly one warning line; an accepted case prints the paths it would use.
 _me=$(id -un)
 SENV="$T/stand.env"; IH="$T/ihome"
-mkdir -p "$IH" "$T/sdata" "$T/idata"
-printf 'MATRIX_HS_LISTEN=127.0.0.1:8008\nMATRIX_HS_ZENOH_LISTEN=obfs/203.0.113.7:7447\nMATRIX_HS_DATA_DIR=%s\n' "$T/sdata" > "$SENV"
+mkdir -p "$IH" "$T/shome" "$T/idata"
+sysrc() { [ -n "${SYSRC_HOME-}" ] || return 1; printf '%s\n' "$SYSRC_HOME"; }
+sockstat() { [ -z "${SS_FAIL-}" ] || return 1; printf '%s\n' "${SS_OUT-}"; }
 IBASE=$(printf '%s\n' 'mrgd_node_inst_b_enable="YES"' "mrgd_node_inst_b_user=$_me" "mrgd_node_inst_b_home=$IH" \
 	'MATRIX_HS_LISTEN=127.0.0.1:8010' 'MATRIX_HS_ZENOH_LISTEN=obfs/203.0.113.8:7448' "MATRIX_HS_DATA_DIR=$T/idata")
 # icase:start
@@ -579,16 +583,14 @@ icase log-default      1 'mrgd_node_inst_b_log=/var/log/mrgd_node.log' '' 'log '
 icase log-rcconf       1 "mrgd_node_inst_b_log=$T/s.log" "mrgd_node_log=$T/s.log" 'log '
 icase pid-eq-sup       1 "mrgd_node_inst_b_pidfile=$T/p
 mrgd_node_inst_b_sup_pidfile=$T/p" '' 'same file'
-# refused: data dir and ports
-icase data-same        1 "MATRIX_HS_DATA_DIR=$T/sdata" '' 'data dir'
-icase data-inside      1 "MATRIX_HS_DATA_DIR=$T/sdata/sub" '' 'data dir'
-icase data-parent      1 "MATRIX_HS_DATA_DIR=$T" '' 'data dir'
+# data dir against the home of the unnamed service (sysrc stub; without it the value of the script, /h here)
+icase data-same-home   1 "MATRIX_HS_DATA_DIR=$T/shome" "SYSRC_HOME=$T/shome" 'data dir'
+icase data-in-home     1 "MATRIX_HS_DATA_DIR=$T/shome/d" "SYSRC_HOME=$T/shome" 'data dir'
+icase data-parent      1 "MATRIX_HS_DATA_DIR=$T" "SYSRC_HOME=$T/shome" 'data dir'
+icase data-fallback    1 'MATRIX_HS_DATA_DIR=/h/data' '' 'data dir'
+icase data-ok-sysrc    0 '' "SYSRC_HOME=$T/shome" "/var/run/mrgd-node-b.pid|/var/run/mrgd-node-b.sup.pid|/var/log/mrgd_node_b.log|$IH/memprobe-b.csv|$T/i.conf|$_me|mrgd_node_inst_b_enable"
 icase data-unset       1 'MATRIX_HS_DATA_DIR=' '' 'MATRIX_HS_DATA_DIR'
-icase http-port        1 'MATRIX_HS_LISTEN=127.0.0.1:8008' '' 'MATRIX_HS_LISTEN port'
-icase http-port-v6     1 'MATRIX_HS_LISTEN=[::1]:8008' '' 'MATRIX_HS_LISTEN port'
-icase zenoh-port       1 'MATRIX_HS_ZENOH_LISTEN=obfs/203.0.113.9:7447' '' 'MATRIX_HS_ZENOH_LISTEN port'
-icase zenoh-port-list  1 'MATRIX_HS_ZENOH_LISTEN=obfs/203.0.113.9:7449,tls/h.example:7447#iface=lo' '' 'MATRIX_HS_ZENOH_LISTEN port'
-# refused: name, conf, user, unnamed env
+# refused: name, conf, user
 icase no-conf-file     1 '' '' 'not a readable regular file' b "$T/none.conf"
 icase conf-unset       1 '' '' 'MRGD_NODE_INSTANCE_CONF is not set' b UNSET
 icase conf-relative    1 '' '' 'absolute path' b 'i.conf'
@@ -599,7 +601,120 @@ icase name-hyphen      1 '' '' 'may only use' x-y
 icase name-digit-first 1 '' '' 'instance name' 1b
 icase name-long        1 '' '' 'longer than 24' abcdefghijklmnopqrstuvwxy
 icase no-user          1 'mrgd_node_inst_b_user=' '' '_user'
-icase stand-env-gone   1 '' "mrgd_node_config=$T/nostand.env" 'cannot compare'
+# listeners at start, by exact host:port from sockstat -l (stub); a wildcard listener on the same port counts
+# bcase:start
+#   purpose: Apply the instance and run mrgd_node_instance_listen_gate against a canned sockstat output.
+#   input:
+#     $1: case name
+#     $2: expected rc
+#     $3: sockstat output (SS_OUT)
+#     $4: non-empty makes the sockstat stub fail (SS_FAIL)
+#     $5: warning substring (rc 1)
+#   output: stdout case line; sets fail=1 on mismatch
+#   sideEffects: writes $T/i.conf and $T/err; prints FAIL to stderr
+bcase() {
+	printf '%s\n' "$IBASE" > "$T/i.conf"
+	set +e
+	( unset pidfile sup_pidfile mrgd_node_pidfile mrgd_node_sup_pidfile mrgd_node_log
+	  mrgd_node_home=/h; mrgd_node_user=$_me; mrgd_node_config=$SENV
+	  . "$T/cfg.sh"
+	  MRGD_NODE_INSTANCE=b; MRGD_NODE_INSTANCE_CONF=$T/i.conf; export MRGD_NODE_INSTANCE MRGD_NODE_INSTANCE_CONF
+	  mrgd_node_instance_init || exit 9
+	  SS_OUT=$3; SS_FAIL=$4
+	  mrgd_node_instance_listen_gate ) 2> "$T/err"
+	_rc=$?
+	set -e
+	echo "(listeners $1) rc=$_rc $(tail -n 1 "$T/err")"
+	[ "$_rc" -eq "$2" ] || { echo "  FAIL: expected rc=$2" >&2; fail=1; }
+	if [ "$2" -eq 1 ]; then
+		grep -qF -- "$5" "$T/err" || { echo "  FAIL: no '$5' in warning" >&2; fail=1; }
+		[ "$(wc -l < "$T/err" | tr -d ' ')" -eq 1 ] || { echo "  FAIL: refusal is not one line" >&2; fail=1; }
+	fi
+}
+# bcase:end
+SSH='USER     COMMAND    PID   FD PROTO  LOCAL ADDRESS         FOREIGN ADDRESS'
+bcase free              0 "$SSH" '' ''
+bcase http-taken        1 "$SSH
+x node 11 3 tcp4 127.0.0.1:8010 *:*" '' 'already taken'
+bcase zenoh-taken       1 "$SSH
+x node 11 3 tcp4 203.0.113.8:7448 *:*" '' 'already taken'
+bcase other-host-ok     0 "$SSH
+x node 11 3 tcp4 127.0.0.1:7448 *:*
+x node 11 4 tcp4 203.0.113.9:7448 *:*" '' ''
+bcase wild-same-port    1 "$SSH
+x node 11 3 tcp4 *:7448 *:*" '' 'already taken'
+bcase wild-http         1 "$SSH
+x node 11 3 tcp6 *:8010 *:*" '' 'already taken'
+bcase v6-other-ok       0 "$SSH
+x node 11 3 tcp6 ::1:8010 *:*" '' ''
+bcase udp-ignored       0 "$SSH
+x node 11 3 udp4 203.0.113.8:7448 *:*" '' ''
+bcase foreign-port-only 0 "$SSH
+x node 11 3 tcp4 127.0.0.1:50000 127.0.0.1:8010" '' ''
+bcase sockstat-fails    1 '' 1 'sockstat failed'
+# obfs key file of an instance: no knob passes; missing, directory, symlink, 0644, empty, foreign owner refuse
+OD="$T/obfs"; mkdir -p "$OD"
+OKEY=$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')
+printf '%s\n' "$OKEY" > "$OD/good"; chmod 0600 "$OD/good"
+printf '%s\n' "$OKEY" > "$OD/loose"; chmod 0644 "$OD/loose"
+: > "$OD/empty"; chmod 0600 "$OD/empty"
+ln -s "$OD/good" "$OD/link"
+# ocase:start
+#   purpose: Run mrgd_node_obfs_psk_gate on one key file and user; the key value and the path must not appear in the output.
+#   input:
+#     $1: case name
+#     $2: expected rc
+#     $3: key file path (empty = no knob)
+#     $4: service user
+#   output: stdout case line; sets fail=1 on mismatch or a leak
+#   sideEffects: writes $T/err; prints FAIL to stderr
+ocase() {
+	set +e
+	( mrgd_node_obfs_psk_file=$3; mrgd_node_user=$4; mrgd_node_obfs_psk_gate ) 2> "$T/err"
+	_rc=$?
+	set -e
+	echo "(obfs $1) rc=$_rc $(tail -n 1 "$T/err")"
+	[ "$_rc" -eq "$2" ] || { echo "  FAIL: expected rc=$2" >&2; fail=1; }
+	if grep -qF -- "$OKEY" "$T/err" || grep -qF -- "$OD" "$T/err"; then echo "  FAIL: key or path leaked into output" >&2; fail=1; fi
+}
+# ocase:end
+ocase no-knob       0 ''            "$_me"
+ocase good          0 "$OD/good"    "$_me"
+ocase missing       1 "$OD/none"    "$_me"
+ocase directory     1 "$OD"         "$_me"
+ocase symlink       1 "$OD/link"    "$_me"
+ocase mode-0644     1 "$OD/loose"   "$_me"
+ocase empty         1 "$OD/empty"   "$_me"
+ocase foreign-owner 1 "$OD/good"    "$_other"
+# process side: the same inline-first order as the rc start script, no daemon
+_ofn='_o=${MRGD_NODE_OBFS_PSK_FILE-}; if [ -z "$(printf %s "${BSDOS_OBFS_PSK-}" | tr -d "[:space:]")" ] && [ -n "$_o" ] && [ -f "$_o" ] && [ ! -L "$_o" ] && [ -r "$_o" ]; then BSDOS_OBFS_PSK=$(cat "$_o"); export BSDOS_OBFS_PSK; fi'
+printf 'X=1\n' > "$T/oenv"
+_got=$(MRGD_NODE_OBFS_PSK_FILE="$OD/good" sh -c 'set -a; . "$1"; set +a; '"$_ofn"'; printf %s "${BSDOS_OBFS_PSK-}"' x "$T/oenv")
+[ "$_got" = "$OKEY" ] || { echo "  FAIL: process-side obfs file export" >&2; fail=1; }
+_got=$(sh -c 'set -a; . "$1"; set +a; '"$_ofn"'; printf %s "${BSDOS_OBFS_PSK-}"' x "$T/oenv")
+[ -z "$_got" ] || { echo "  FAIL: process side exported an obfs key without a file" >&2; fail=1; }
+printf 'BSDOS_OBFS_PSK=inline-test\n' > "$T/oenv"
+_got=$(MRGD_NODE_OBFS_PSK_FILE="$OD/good" sh -c 'set -a; . "$1"; set +a; '"$_ofn"'; printf %s "${BSDOS_OBFS_PSK-}"' x "$T/oenv")
+[ "$_got" = inline-test ] || { echo "  FAIL: process-side inline obfs key must win" >&2; fail=1; }
+echo "(obfs process-side) file export and inline precedence checked"
+# the instance reads the knob; the unnamed service has none
+printf '%s\n' "$IBASE" "mrgd_node_inst_b_obfs_psk_file=$OD/good" > "$T/i.conf"
+_got=$( ( unset pidfile sup_pidfile mrgd_node_pidfile mrgd_node_sup_pidfile mrgd_node_log mrgd_node_obfs_psk_file
+	  mrgd_node_home=/h; mrgd_node_user=$_me; mrgd_node_config=$SENV
+	  . "$T/cfg.sh"
+	  MRGD_NODE_INSTANCE=b; MRGD_NODE_INSTANCE_CONF=$T/i.conf; export MRGD_NODE_INSTANCE MRGD_NODE_INSTANCE_CONF
+	  mrgd_node_instance_init || exit 1
+	  printf %s "${mrgd_node_obfs_psk_file-}" ) 2>/dev/null )
+[ "$_got" = "$OD/good" ] || { echo "  FAIL: instance did not read its obfs key file knob" >&2; fail=1; }
+_got=$( ( unset MRGD_NODE_INSTANCE MRGD_NODE_INSTANCE_CONF mrgd_node_obfs_psk_file
+	  mrgd_node_home=/h
+	  . "$T/cfg.sh"
+	  mrgd_node_instance_init || exit 1
+	  printf %s "${mrgd_node_obfs_psk_file-}" ) 2>/dev/null )
+[ -z "$_got" ] || { echo "  FAIL: unnamed service got an obfs key file" >&2; fail=1; }
+for _w in 'mrgd_node_obfs_psk_gate || return 1' 'mrgd_node_instance_listen_gate || return 1' 'MRGD_NODE_OBFS_PSK_FILE="${mrgd_node_obfs_psk_file:-}"' 'BSDOS_OBFS_PSK=$(cat "$_o"); export BSDOS_OBFS_PSK'; do
+	grep -qF -- "$_w" "$RC" || { echo "  FAIL: rc script lacks: $_w" >&2; fail=1; }
+done
 # the call is wired in the rc script before run_rc_command
 grep -qxF 'mrgd_node_instance_init || exit 1' "$RC" \
 	|| { echo "  FAIL: rc script does not call mrgd_node_instance_init" >&2; fail=1; }

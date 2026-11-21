@@ -55,7 +55,7 @@
 # one refusal line and exit 1, for every action (stop included).
 # The conf is the env file of the node (read as data here, sourced by the node
 # user at start) and also carries the rc knobs under the prefix
-# mrgd_node_inst_<name>_{enable,user,home,bin,psk_file,log,memprobe,pidfile,
+# mrgd_node_inst_<name>_{enable,user,home,bin,psk_file,obfs_psk_file,log,memprobe,pidfile,
 # sup_pidfile,live_hub_paths,forbidden_listen_hosts}. Nothing is taken from the
 # rc.conf of the unnamed service: user is required, the rest default to values
 # derived from the name (/var/run/mrgd-node-<name>.pid, .sup.pid,
@@ -63,9 +63,15 @@
 # enable switch is mrgd_node_inst_<name>_enable (the rcvar of the instance).
 # Refused before anything starts: a pid file, supervisor pid file or log that is
 # the unnamed service's (configured or default); a data dir that equals or nests
-# with its data dir; a MATRIX_HS_LISTEN or MATRIX_HS_ZENOH_LISTEN port that
-# equals one of its ports (its env must be readable for the comparison). stop
-# acts on the pid files of the instance only and removes them.
+# with the unnamed service's home (sysrc -n mrgd_node_home, else the value of
+# this script; its env file is never read). At start (precheck) also a listener
+# of the instance (MATRIX_HS_LISTEN, each MATRIX_HS_ZENOH_LISTEN endpoint) whose
+# exact host:port is already taken per sockstat -l, a wildcard listener on the
+# same port counting as taken. The obfs key comes from the knob
+# mrgd_node_inst_<name>_obfs_psk_file (regular file, not a symlink, owner = user,
+# 0600, not empty) and is exported to the node as BSDOS_OBFS_PSK, the value is
+# never printed. stop acts on the pid files of the instance only and removes
+# them.
 #
 # PROVIDE: mrgd_node
 # REQUIRE: NETWORKING DAEMON
@@ -675,48 +681,50 @@ mrgd_node_hits()
 }
 # mrgd_node_hits:end
 
-# mrgd_node_ports:start
-#   purpose: Print the ports of a comma-separated endpoint list (MATRIX_HS_LISTEN host:port, or Zenoh <scheme>/<host>:<port>[#...]), one per line.
+# mrgd_node_hostports:start
+#   purpose: Print the host:port part of each element of a comma-separated endpoint list (a MATRIX_HS_LISTEN value, or Zenoh <scheme>/<host>:<port>[#...]), one per line, with scheme, fragment and blanks removed.
 #   input:
 #     $1: the list
-#   output: stdout: the text after the last ':' of each element, without scheme and fragment
+#   output: stdout: one host:port per element
 #   sideEffects: none
 #   usedBy:
-#     mrgd_node_instance_gate
-mrgd_node_ports()
+#     mrgd_node_instance_listen_gate
+mrgd_node_hostports()
 {
-	printf '%s' "$1" | tr ',' '\n' | sed -E 's/#.*$//; s/^[[:space:]]*[a-z]+\///; s/[[:space:]]+$//; s/^.*://'
+	printf '%s' "$1" | tr ',' '\n' | sed -E 's/#.*$//; s/^[[:space:]]*[a-z]+\///; s/^[[:space:]]+//; s/[[:space:]]+$//'
 }
-# mrgd_node_ports:end
+# mrgd_node_hostports:end
 
-# mrgd_node_portclash:start
-#   purpose: Test whether two newline-separated lists of ports share a non-empty entry.
+# mrgd_node_busy:start
+#   purpose: Test whether a TCP listener already holds host:port, as sockstat -l shows it. A listener on a wildcard address of the same port counts as holding it, and so does a wildcard wanted host.
 #   input:
-#     $1: first list
-#     $2: second list
-#   output: rc 0 when a port is in both, else rc 1
-#   sideEffects: sets globals _pa _pb
+#     $1: host (brackets allowed)
+#     $2: port
+#   output: rc 0 when taken, rc 1 when free, rc 2 when sockstat fails
+#   sideEffects: runs sockstat -l -p; sets globals _bh _bo _bu _bc _bp _bf _bt _bl _br _bn
 #   usedBy:
-#     mrgd_node_instance_gate
-mrgd_node_portclash()
+#     mrgd_node_instance_listen_gate
+mrgd_node_busy()
 {
-	while IFS= read -r _pa; do
-		[ -n "${_pa}" ] || continue
-		while IFS= read -r _pb; do
-			[ "${_pa}" = "${_pb}" ] && return 0
-		done <<EOT
-$2
-EOT
+	_bh=$(mrgd_node_hostnorm "$1")
+	_bo=$(sockstat -l -p "$2" 2>/dev/null) || return 2
+	while read -r _bu _bc _bp _bf _bt _bl _br; do
+		case "${_bt}" in tcp*) ;; *) continue ;; esac
+		[ "${_bl##*:}" = "$2" ] || continue
+		_bn=${_bl%:*}
+		if mrgd_node_is_wild "${_bn}" || mrgd_node_is_wild "$1" || [ "$(mrgd_node_hostnorm "${_bn}")" = "${_bh}" ]; then
+			return 0
+		fi
 	done <<EOT
-$1
+${_bo}
 EOT
 	return 1
 }
-# mrgd_node_portclash:end
+# mrgd_node_busy:end
 
 # mrgd_node_instance_gate:start
-#   purpose: Refuse an instance that would share a path, a data dir or a port with the unnamed service. One warning line per refusal.
-#   context: Inputs are globals filled by mrgd_node_instance_apply: instance values _ipid _isup _ilog _idata _ilisten _izl, values of the unnamed service _spid _ssup _slog _sdata _slisten _szl. Defaults of the unnamed service are written here too, so a conf cannot inherit them even when rc.conf changed them.
+#   purpose: Refuse an instance that would share a pid file, the log or a data dir with the unnamed service. One warning line per refusal.
+#   context: Inputs are globals filled by mrgd_node_instance_apply: instance values _ipid _isup _ilog _idata, values of the unnamed service _spid _ssup _slog and _sdata (its home dir, from sysrc -n mrgd_node_home). Defaults of the unnamed service are written here too, so a conf cannot inherit them even when rc.conf changed them. Listeners are checked at start by mrgd_node_instance_listen_gate.
 #   input:
 #     _in: instance name (global)
 #   output: rc 0 when nothing is shared, rc 1 (with a warning) on the first overlap
@@ -747,21 +755,9 @@ mrgd_node_instance_gate()
 		_ida=$(mrgd_node_canon "${_idata}")
 		_sda=$(mrgd_node_canon "${_sdata}")
 		if mrgd_node_within "${_ida}" "${_sda}" || mrgd_node_within "${_sda}" "${_ida}"; then
-			warn "instance ${_in}: data dir ${_idata} equals or nests with the unnamed service's — refusing."
+			warn "instance ${_in}: data dir ${_idata} equals or nests with the unnamed service's home ${_sdata} — refusing."
 			return 1
 		fi
-	fi
-	if [ -z "${_ilisten}" ]; then
-		warn "instance ${_in}: MATRIX_HS_LISTEN is not set in the instance conf — refusing."
-		return 1
-	fi
-	if mrgd_node_portclash "$(mrgd_node_ports "${_ilisten}")" "$(mrgd_node_ports "${_slisten}")"; then
-		warn "instance ${_in}: MATRIX_HS_LISTEN port equals the unnamed service's — refusing."
-		return 1
-	fi
-	if mrgd_node_portclash "$(mrgd_node_ports "${_izl}")" "$(mrgd_node_ports "${_szl}")"; then
-		warn "instance ${_in}: MATRIX_HS_ZENOH_LISTEN port equals the unnamed service's — refusing."
-		return 1
 	fi
 	return 0
 }
@@ -773,9 +769,9 @@ mrgd_node_instance_gate()
 #   input:
 #     MRGD_NODE_INSTANCE: instance name (environment)
 #     MRGD_NODE_INSTANCE_CONF: absolute path of the instance conf (environment)
-#     pidfile, sup_pidfile, mrgd_node_log, mrgd_node_config: values of the unnamed service (globals)
+#     pidfile, sup_pidfile, mrgd_node_log, mrgd_node_home: values of the unnamed service (globals)
 #   output: rc 0 when the instance is set up, rc 1 after one warning line
-#   sideEffects: warn to stderr on refusal; reads the unnamed service's env file and the instance conf; sets globals _in _ic _ipf _iu _v _en _ipid _isup _ilog _idata _ilisten _izl _spid _ssup _slog _sdata _slisten _szl and the settings of the service (pidfile sup_pidfile command rcvar mrgd_node_*)
+#   sideEffects: warn to stderr on refusal; runs sysrc -n mrgd_node_home; reads the instance conf (never the env file of the unnamed service); sets globals _in _ic _ipf _iu _v _en _ipid _isup _ilog _idata _spid _ssup _slog _sdata and the settings of the service (pidfile sup_pidfile command rcvar mrgd_node_*)
 #   usedBy:
 #     mrgd_node_instance_init
 mrgd_node_instance_apply()
@@ -815,16 +811,11 @@ mrgd_node_instance_apply()
 		warn "instance ${_in}: conf ${_ic} is not a readable regular file — refusing."
 		return 1
 	fi
-	if [ ! -r "${mrgd_node_config}" ]; then
-		warn "instance ${_in}: env of the unnamed service ${mrgd_node_config} is not readable, cannot compare — refusing."
-		return 1
-	fi
 	_spid=${pidfile}
 	_ssup=${sup_pidfile}
 	_slog=${mrgd_node_log}
-	_slisten=$(mrgd_node_envval MATRIX_HS_LISTEN)
-	_szl=$(mrgd_node_envval MATRIX_HS_ZENOH_LISTEN)
-	_sdata=$(mrgd_node_envval MATRIX_HS_DATA_DIR)
+	_sdata=$(sysrc -n mrgd_node_home 2>/dev/null) || _sdata=
+	[ -n "${_sdata}" ] || _sdata=${mrgd_node_home}
 
 	_ipf=mrgd_node_inst_${_in}
 	mrgd_node_config=${_ic}
@@ -842,6 +833,7 @@ mrgd_node_instance_apply()
 	_v=$(mrgd_node_envval "${_ipf}_bin")
 	mrgd_node_bin=${_v:-${mrgd_node_home}/bin/matrix-hs}
 	mrgd_node_psk_file=$(mrgd_node_envval "${_ipf}_psk_file")
+	mrgd_node_obfs_psk_file=$(mrgd_node_envval "${_ipf}_obfs_psk_file")
 	_v=$(mrgd_node_envval "${_ipf}_log")
 	mrgd_node_log=${_v:-/var/log/mrgd_node_${_in}.log}
 	_v=$(mrgd_node_envval "${_ipf}_memprobe")
@@ -858,8 +850,6 @@ mrgd_node_instance_apply()
 	_isup=${mrgd_node_sup_pidfile}
 	_ilog=${mrgd_node_log}
 	_idata=$(mrgd_node_envval MATRIX_HS_DATA_DIR)
-	_ilisten=$(mrgd_node_envval MATRIX_HS_LISTEN)
-	_izl=$(mrgd_node_envval MATRIX_HS_ZENOH_LISTEN)
 	mrgd_node_instance_gate || return 1
 
 	pidfile=${mrgd_node_pidfile}
@@ -870,6 +860,90 @@ mrgd_node_instance_apply()
 	return 0
 }
 # mrgd_node_instance_apply:end
+
+# mrgd_node_instance_listen_gate:start
+#   purpose: Refuse to start an instance whose MATRIX_HS_LISTEN or any MATRIX_HS_ZENOH_LISTEN endpoint host:port is already taken (sockstat -l, wildcard listeners on the same port count), or when that cannot be told.
+#   context: Run by the precheck at start only, after the endpoint allow-list gates. The conf of the instance is the env read here.
+#   input:
+#     _in: instance name (global)
+#     mrgd_node_config: the instance conf (global)
+#   output: rc 0 when nothing is taken, rc 1 (with a warning) on the first taken listener or a sockstat failure
+#   sideEffects: warn to stderr on refusal; runs sockstat; sets globals _lq _lz _lhp _lhh _lhq
+#   usedBy:
+#     mrgd_node_precheck
+mrgd_node_instance_listen_gate()
+{
+	_lq=$(mrgd_node_envval MATRIX_HS_LISTEN)
+	_lz=$(mrgd_node_envval MATRIX_HS_ZENOH_LISTEN)
+	while IFS= read -r _lhp; do
+		[ -n "${_lhp}" ] || continue
+		case "${_lhp}" in
+		'['*']:'*)
+			_lhh="${_lhp%%]*}]"
+			_lhq=${_lhp##*]:} ;;
+		*)
+			_lhh=${_lhp%:*}
+			_lhq=${_lhp##*:} ;;
+		esac
+		mrgd_node_busy "${_lhh}" "${_lhq}"
+		case $? in
+		0)
+			warn "instance ${_in}: listener ${_lhp} is already taken (sockstat) — refusing."
+			return 1 ;;
+		1) ;;
+		*)
+			warn "instance ${_in}: sockstat failed, cannot check listener ${_lhp} — refusing."
+			return 1 ;;
+		esac
+	done <<EOT
+$(mrgd_node_hostports "${_lq}")
+$(mrgd_node_hostports "${_lz}")
+EOT
+	return 0
+}
+# mrgd_node_instance_listen_gate:end
+
+# mrgd_node_obfs_psk_gate:start
+#   purpose: Check the obfs key file of an instance: regular file, not a symlink, owned by the service user, mode 0600, not empty. No knob (the unnamed service) passes. The path and the value are never printed.
+#   input:
+#     mrgd_node_obfs_psk_file: key file path (global, may be unset or empty)
+#     mrgd_node_user: service account (global)
+#   output: rc 0 when no file is configured or it is usable, rc 1 (with a warning) otherwise
+#   sideEffects: warn to stderr on refusal; stat and read of the file (content discarded); sets globals _of _ost
+#   usedBy:
+#     mrgd_node_precheck
+#     external:deploy/bsdos/scripts/mrgd_node-gate-selftest.sh
+mrgd_node_obfs_psk_gate()
+{
+	_of=${mrgd_node_obfs_psk_file:-}
+	[ -n "${_of}" ] || return 0
+	if [ -L "${_of}" ]; then
+		warn "obfs PSK file (mrgd_node_inst_*_obfs_psk_file) is a symlink — refusing."
+		return 1
+	fi
+	if [ ! -f "${_of}" ]; then
+		warn "obfs PSK file (mrgd_node_inst_*_obfs_psk_file) is not a regular file — refusing."
+		return 1
+	fi
+	_ost=$(stat -f '%Su %Lp' -- "${_of}" 2>/dev/null) || {
+		warn "cannot stat the obfs PSK file — refusing."
+		return 1
+	}
+	if [ "${_ost% *}" != "${mrgd_node_user}" ]; then
+		warn "obfs PSK file is not owned by the service user — refusing."
+		return 1
+	fi
+	if [ "${_ost#* }" != 600 ]; then
+		warn "obfs PSK file mode is not 0600 — refusing."
+		return 1
+	fi
+	if ! grep -q '[^[:space:]]' -- "${_of}" 2>/dev/null; then
+		warn "obfs PSK file is empty or unreadable — refusing."
+		return 1
+	fi
+	return 0
+}
+# mrgd_node_obfs_psk_gate:end
 
 # mrgd_node_instance_init:start
 #   purpose: Entry point of the instance mechanism: do nothing unless MRGD_NODE_INSTANCE or MRGD_NODE_INSTANCE_CONF is set (even to an empty string), else apply the instance.
@@ -1009,6 +1083,8 @@ mrgd_node_precheck()
 		fi ;;
 	esac
 	mrgd_node_psk_gate || return 1
+	mrgd_node_obfs_psk_gate || return 1
+	[ -z "${_in:-}" ] || mrgd_node_instance_listen_gate || return 1
 	return 0
 }
 # mrgd_node_precheck:end
@@ -1095,13 +1171,19 @@ mrgd_node_start()
 	echo "Starting ${name}."
 	# Paths travel as positional arguments, not spliced into the command text.
 	# The rc.conf PSK file path (never the key) reaches the child via MRGD_NODE_PSK_FILE.
-	MRGD_NODE_PSK_FILE="${mrgd_node_psk_file:-}" /usr/sbin/daemon -r -R 5 \
+	# The obfs key file path of an instance reaches it via MRGD_NODE_OBFS_PSK_FILE.
+	MRGD_NODE_PSK_FILE="${mrgd_node_psk_file:-}" MRGD_NODE_OBFS_PSK_FILE="${mrgd_node_obfs_psk_file:-}" /usr/sbin/daemon -r -R 5 \
 		-H -P "${sup_pidfile}" -p "${pidfile}" -u "${mrgd_node_user}" -o "${mrgd_node_log}" \
 		/bin/sh -c 'set -a; . "$1"; set +a
 			_f=${MATRIX_HS_KEYS_PSK_FILE-}; [ -n "$_f" ] || _f=${MRGD_NODE_PSK_FILE-}
 			if [ -z "$(printf %s "${MATRIX_HS_KEYS_PSK-}" | tr -d "[:space:]")" ] && [ -n "$_f" ] && [ -f "$_f" ] && [ ! -L "$_f" ] && [ -r "$_f" ]; then
 				MATRIX_HS_KEYS_PSK=$(cat "$_f"); export MATRIX_HS_KEYS_PSK
 			fi
+			_o=${MRGD_NODE_OBFS_PSK_FILE-}
+			if [ -z "$(printf %s "${BSDOS_OBFS_PSK-}" | tr -d "[:space:]")" ] && [ -n "$_o" ] && [ -f "$_o" ] && [ ! -L "$_o" ] && [ -r "$_o" ]; then
+				BSDOS_OBFS_PSK=$(cat "$_o"); export BSDOS_OBFS_PSK
+			fi
+			unset _o MRGD_NODE_OBFS_PSK_FILE
 			unset _f MRGD_NODE_PSK_FILE
 			MATRIX_HS_MEMPROBE_LOG=${MATRIX_HS_MEMPROBE_LOG-$3}
 			MALLOC_CONF="${MALLOC_CONF-retain:false,background_thread:true,dirty_decay_ms:1000}"
