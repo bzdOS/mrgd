@@ -36,8 +36,11 @@
 #          inside it is counted as removed, the whole <keep>/debug profile is DELETE ("over cap,
 #          rebuildable build profile"); the cap is never raised and no file inside deps is guessed
 #          at. SKIP while cargo/rustc is live or the accept lock is held open; REPORT in a
-#          report-only dir or the service home. Other dirs (the sibling debug under the target
-#          root) are outside the rule. After a removal the fresh scan decides the verdict.
+#          report-only dir or the service home. The sibling debug profile under the target root
+#          stays denied as a whole, with two kinds of rows (scan_debug_root): its incremental dir
+#          is DELETE (policy: incremental is disabled; SKIP while a build or a live process uses
+#          it), its KO_BACKUP_GLOB files and any exe a live process runs from there are SKIP;
+#          deps and the rest get no row. After a removal the fresh scan decides the verdict.
 #          FAIL if the kept size exceeds the cap. Exit 0 on PASS, 1 on FAIL.
 #          Elevated reads (sudo -n, read-only, never in apply): (1) a row decided from a table that was read
 #          through sudo ends with "(via sudo)" like the report-dir listings ("listed via sudo"), and the
@@ -357,6 +360,8 @@ is_denied() {
     done
     set +f
     case "$p" in
+        # the one carve-out: the incremental cache dir of the sibling debug profile (scan_debug_root)
+        "${KO_TARGET_ROOT}/debug/incremental") ;;
         "${KO_TARGET_ROOT}/debug"|"${KO_TARGET_ROOT}/debug/"*|"${KO_TARGET_ROOT}/release"|"${KO_TARGET_ROOT}/release/"*) return 0 ;;
         "${KO_TARGET_ROOT}/aarch64-unknown-freebsd"|"${KO_TARGET_ROOT}/aarch64-unknown-freebsd/"*) return 0 ;;
         "${KO_TARGET_ROOT}/tmp"|"${KO_TARGET_ROOT}/tmp/"*) return 0 ;;
@@ -663,6 +668,56 @@ scan_local_targets() {
     done
 }
 
+# scan_debug_root:start
+#   purpose: the sibling debug profile <KO_TARGET_ROOT>/debug, which stays on the hard deny list as a
+#            whole. Only two kinds of rows are made there: <debug>/incremental is DELETE ("incremental
+#            cache, disabled by policy"; SKIP while a build is live, the process table or fstat is
+#            unreadable, or a live process has its cwd/exe inside or the dir open), and the files
+#            named by KO_BACKUP_GLOB plus every file directly inside that a live process runs as exe
+#            are SKIP (never removed). deps and everything else get no row.
+#   input:   $1 live build "pid comm" or empty; KO_TARGET_ROOT, KO_BACKUP_GLOB
+#   output:  none
+#   sideEffects: adds rows (SKIP rows are written directly, the dir is denied for add_row); runs fstat read-only
+# scan_debug_root:end
+scan_debug_root() {
+    sd="${KO_TARGET_ROOT%/}/debug"
+    [ -d "$sd" ] || return 0
+    t="$sd/incremental"
+    if [ -d "$t" ] && [ ! -L "$t" ]; then
+        if [ -n "$1" ]; then
+            add_row "$t" SKIP "live build process ($1) may be writing to the target"
+        elif [ "$PROC_OK" != 1 ]; then
+            add_row "$t" SKIP "process table unreadable" proc
+        elif [ -n "$(proc_in_tree "$t")" ]; then
+            add_row "$t" SKIP "live process cwd/exe inside ($(proc_in_tree "$t"))" proc
+        elif ! fo="$(rd_tab fstat 'fstat' fstat "$t")"; then
+            add_row "$t" SKIP "fstat unreadable, treated as in use" proc fstat
+        elif [ -n "$(printf '%s\n' "$fo" | awk 'NR>1 {print $2; exit}')" ]; then
+            add_row "$t" SKIP "live process has the directory open (fstat)" proc fstat
+        else
+            add_row "$t" DELETE "incremental cache, disabled by policy" proc fstat
+        fi
+    fi
+    {
+        set -f
+        for g in $KO_BACKUP_GLOB; do
+            find "$sd" -maxdepth 1 -type f -name "$g" 2>/dev/null
+        done
+        set +f
+        awk -v d="$sd/" 'index($3, d)==1 && index(substr($3, length(d)+1), "/")==0 {print $3}' "$ROWS.pb"
+    } | sort -u >"$ROWS.dbg"
+    while IFS= read -r f; do
+        [ -f "$f" ] || continue
+        if [ "$PROC_OK" = 1 ] && [ -n "$(proc_runs "$f")" ]; then
+            r="live process runs it as exe ($(proc_runs "$f")), not touched"
+        else
+            r="debug profile binary, not touched"
+        fi
+        printf '%s\t%s\tSKIP\t%s\n' "$f" "$(size_kb "$f" SKIP)" "$r" >>"$ROWS"
+    done <"$ROWS.dbg"
+    rm -f "$ROWS.dbg"
+}
+
 # scan_trees:start
 #   purpose: classify the build targets and the executor worktrees
 #   input:   KO_* variables
@@ -686,6 +741,7 @@ scan_trees() {
         add_row "$t" DELETE "old build target"
     done
     scan_local_targets "$bl"
+    scan_debug_root "$bl"
     lkb="$(lock_busy)"
     merged="$(git -C "$KO_MAIN_REPO" branch --merged "$KO_MAIN_BRANCH" --format='%(refname:short)' 2>/dev/null)"
     for n in $KO_WT_NAMES; do

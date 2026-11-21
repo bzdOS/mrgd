@@ -22,6 +22,10 @@
 #          Part G: the protected-trees node file (override KO_PROTECTED_FILE; the selftest points it at its own
 #          scratch file): file missing -> refusal in every mode, a listed name (also one from KO_WT_NAMES)
 #          is SKIP "protected tree", an unlisted clean merged tree is a candidate, a held accept lock -> SKIP.
+#          Part H: the sibling debug profile under the target root (mktemp dir): its incremental dir is
+#          DELETE and is removed by --apply; a binary a live process runs from there (a copy of sleep) and
+#          an idle matrix-hs-style file are SKIP and survive; deps gets no row and survives; a live build
+#          or a live cwd inside incremental -> SKIP. Kills only its own sleeps.
 #          Each case prints "ok <name>" or "FAIL <name>" before the verdict line.
 # DEPENDENCIES: sh, git, sleep, sha256, mkdir, rm, sibling keep-one-check.sh
 # PUBLIC_API: script; exit 0 on PASS
@@ -34,6 +38,9 @@ T=""
 C=""
 LP=""
 F=""
+H=""
+HP=""
+HQ=""
 FAILS=""
 
 # cleanup:start
@@ -49,6 +56,9 @@ cleanup() {
     [ -n "$LP" ] && kill "$LP" 2>/dev/null
     case "$C" in */ko-selftest.*) rm -rf "$C" ;; esac
     case "$F" in */ko-selftest.*) rm -rf "$F" ;; esac
+    [ -n "$HP" ] && kill "$HP" 2>/dev/null
+    [ -n "$HQ" ] && kill "$HQ" 2>/dev/null
+    case "$H" in */ko-selftest.*) rm -rf "$H" ;; esac
 }
 trap cleanup EXIT
 
@@ -465,6 +475,52 @@ ok_if accept-lock-own-not-skip "$v"
 rm -f "$F/g5.out"
 case "$F" in */ko-selftest.*) rm -rf "$F" ;; esac
 
+# ---- Part H: sibling debug profile: incremental DELETE, live binary SKIP, deps untouched ----
+H="$(mktemp -d -t ko-selftest)" || exit 1
+H="$(realpath "$H")"
+mkdir -p "$H/troot/hrc" "$H/troot/debug/incremental" "$H/troot/debug/deps" "$H/wt" "$H/bk" "$H/refs" "$H/state"
+: >"$H/none"
+echo i >"$H/troot/debug/incremental/f"
+echo d >"$H/troot/debug/deps/d"
+echo idle >"$H/troot/debug/bin-idle"
+cp /bin/sleep "$H/troot/debug/bin-live" || FAILS="$FAILS dbg-setup"
+"$H/troot/debug/bin-live" 600 &
+HP=$!
+sleep 1
+LBH=0
+rh() {
+    KO_LIVE_BUILD="$LBH" KO_TARGET_ROOT="$H/troot" KO_WT_ROOT="$H/wt" KO_WT_NAMES="" KO_CAND_TARGETS="" \
+    KO_MAIN_REPO="$W/main" KO_BACKUP_DIRS="$H/bk" KO_REPORT_DIRS="" KO_BACKUP_GLOB='bin*' \
+    KO_REF_ROOTS="$H/refs" KO_REF_NAMES="" KO_DENY_NAMES="" KO_DENY_DIRS="" \
+    KO_CRONTAB_FILE="$H/none" KO_LIVE_SHA=x KO_STATE_DIR="$H/state" \
+    sh "$HERE/keep-one-check.sh" "$@" 2>/dev/null
+}
+o="$(rh)"
+act "$o" troot/debug/incremental DELETE
+act "$o" troot/debug/bin-live SKIP
+act "$o" troot/debug/bin-idle SKIP
+printf '%s\n' "$o" | grep -F troot/debug/bin-live | grep -q 'live process runs it as exe' || FAILS="$FAILS dbg-live-reason"
+printf '%s\n' "$o" | grep -qF "troot/debug/deps" && FAILS="$FAILS dbg-deps-listed"
+printf '%s\n' "$o" | grep -F troot/debug/ | grep -q ' DENY ' && FAILS="$FAILS dbg-deny-row"
+LBH=1
+o="$(rh)"
+act "$o" troot/debug/incremental SKIP
+LBH=0
+( cd "$H/troot/debug/incremental" && exec sleep 600 ) &
+HQ=$!
+sleep 1
+o="$(rh)"
+act "$o" troot/debug/incremental SKIP
+rh --apply >/dev/null
+[ -d "$H/troot/debug/incremental" ] || FAILS="$FAILS dbg-live-cwd-removed-not"
+kill "$HQ" 2>/dev/null; wait "$HQ" 2>/dev/null; HQ=""
+rh --apply >/dev/null
+[ -e "$H/troot/debug/incremental" ] && FAILS="$FAILS dbg-incremental-left"
+for k in troot/debug/bin-live troot/debug/bin-idle troot/debug/deps/d; do
+    [ -e "$H/$k" ] || FAILS="$FAILS dbg-removed-$k"
+done
+kill "$HP" 2>/dev/null; wait "$HP" 2>/dev/null; HP=""
+
 # stand-lift.sh without STAND_HOME in env must stop with rc 2 before any write or launch
 env -u STAND_HOME XDG_CONFIG_HOME="$T/no-such-cfg" sh "$HERE/stand-lift.sh" >/dev/null 2>&1; _rc=$?
 [ "$_rc" = 2 ] || FAILS="$FAILS stand-lift-no-home-rc-$_rc"
@@ -474,6 +530,7 @@ cleanup
 case "$C" in */ko-selftest.*) rm -rf "$C" ;; esac
 [ -e "$C" ] && FAILS="$FAILS scratch-c-left"
 [ -e "$T" ] && FAILS="$FAILS scratch-b-left"
+[ -e "$H" ] && FAILS="$FAILS scratch-h-left"
 [ -e "$W" ] && FAILS="$FAILS scratch-left"
 if [ -z "$FAILS" ]; then echo "KEEP-ONE-SELFTEST verdict=PASS (DENY, REPORT, referenced and live-cwd trees SKIP; --apply removed only dummy DELETE entries; --auto stops on every violated condition, applies only inside the allow file)"; exit 0; fi
 echo "KEEP-ONE-SELFTEST verdict=FAIL ($FAILS)"; exit 1
