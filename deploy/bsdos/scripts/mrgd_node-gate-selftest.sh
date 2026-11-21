@@ -50,6 +50,13 @@
 #   rc.conf mrgd_node_psk_file: ok; missing/0644/foreign-owner/empty/symlink refused;
 #     env inline key and env PSK_FILE take priority; no variable and no key -> refused
 #   (check_psk cases that mention the variable set mrgd_node_psk_file; it is empty by default)
+#   named instance (MRGD_NODE_INSTANCE + MRGD_NODE_INSTANCE_CONF): refused with one line: a pid file,
+#     supervisor pid file or log equal to the unnamed service's (default or configured), a data dir that
+#     equals or nests with its data dir, an HTTP or Zenoh listen port equal to its ports, no conf, an
+#     empty or malformed name, a conf without a name or a name without a conf, no user, an unreadable
+#     env of the unnamed service; accepted: name + conf -> its own derived or configured paths; neither
+#     variable -> the historical paths, unchanged; stop of an instance ends only its own pair and
+#     removes only its own pid files
 set -eu
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 RC=${1:-$HERE/../rc.d/mrgd_node}
@@ -433,7 +440,7 @@ echo "(paths override) $_got"
 # START_PID_SAFEGUARD
 # foreign-process safeguard on fake pid files; the "foreign process" is our own sleep
 awk '/^mrgd_node_ours\(\)/{p=1} /^mrgd_node_precheck\(\)/{p=0} p' "$RC" > "$T/own.sh"
-awk '/^mrgd_node_waitgone\(\)/{p=1} /^run_rc_command/{p=0} p' "$RC" > "$T/stop.sh"
+awk '/^mrgd_node_waitgone\(\)/{p=1} /^# mrgd_node_stop:end/{p=0} p' "$RC" > "$T/stop.sh"
 grep -q mrgd_node_pidfile_foreign "$T/own.sh" && grep -q mrgd_node_stop "$T/stop.sh" || { echo "selftest: safeguard functions not found in $RC" >&2; exit 2; }
 name=mrgd_node
 mrgd_node_user=$(id -un)
@@ -503,6 +510,131 @@ kill "$SP3" 2>/dev/null || true
 rm -f "$T/ss/matrix-hs"
 wait 2>/dev/null || true
 # END_PID_SAFEGUARD
+
+# START_NAMED_INSTANCE
+# Named instance: the config block of the rc script is run as the unnamed service (rc.conf-style
+# overrides, an env file with its ports and data dir), then the instance is applied on top.
+# A refusal must be exactly one warning line; an accepted case prints the paths it would use.
+_me=$(id -un)
+SENV="$T/stand.env"; IH="$T/ihome"
+mkdir -p "$IH" "$T/sdata" "$T/idata"
+printf 'MATRIX_HS_LISTEN=127.0.0.1:8008\nMATRIX_HS_ZENOH_LISTEN=obfs/203.0.113.7:7447\nMATRIX_HS_DATA_DIR=%s\n' "$T/sdata" > "$SENV"
+IBASE=$(printf '%s\n' 'mrgd_node_inst_b_enable="YES"' "mrgd_node_inst_b_user=$_me" "mrgd_node_inst_b_home=$IH" \
+	'MATRIX_HS_LISTEN=127.0.0.1:8010' 'MATRIX_HS_ZENOH_LISTEN=obfs/203.0.113.8:7448' "MATRIX_HS_DATA_DIR=$T/idata")
+# icase:start
+#   purpose: Run the config block and mrgd_node_instance_init in a subshell on one case and compare rc and output.
+#   input:
+#     $1: case name
+#     $2: expected rc (0 accepted, 1 refused)
+#     $3: extra conf lines appended to the base instance conf (last assignment wins)
+#     $4: shell assignments for the unnamed service (rc.conf-style), run before the config block
+#     $5: rc 0: expected "pid|sup|log|memprobe|config|user|rcvar"; rc 1: a substring of the warning
+#     $6: value of MRGD_NODE_INSTANCE (default b; UNSET = not set)
+#     $7: value of MRGD_NODE_INSTANCE_CONF (default the case conf; UNSET = not set)
+#   output: stdout case line; sets fail=1 on mismatch
+#   sideEffects: writes $T/i.conf and $T/err; prints FAIL to stderr
+icase() {
+	printf '%s\n' "$IBASE" > "$T/i.conf"
+	[ -z "$3" ] || printf '%s\n' "$3" >> "$T/i.conf"
+	_tn=${6-b}; _tc=${7-$T/i.conf}
+	set +e
+	_o=$( ( unset pidfile sup_pidfile rcvar mrgd_node_pidfile mrgd_node_sup_pidfile mrgd_node_log mrgd_node_bin mrgd_node_config \
+	        mrgd_node_memprobe mrgd_node_user mrgd_node_home mrgd_node_psk_file mrgd_node_live_hub_paths \
+	        mrgd_node_forbidden_listen_hosts mrgd_node_enable mrgd_node_inst_b_enable MRGD_NODE_INSTANCE MRGD_NODE_INSTANCE_CONF
+	      mrgd_node_home=/h; mrgd_node_user=$_me; mrgd_node_config=$SENV
+	      eval "$4"
+	      . "$T/cfg.sh"
+	      if [ "$_tn" != UNSET ]; then MRGD_NODE_INSTANCE=$_tn; export MRGD_NODE_INSTANCE; fi
+	      if [ "$_tc" != UNSET ]; then MRGD_NODE_INSTANCE_CONF=$_tc; export MRGD_NODE_INSTANCE_CONF; fi
+	      mrgd_node_instance_init || exit 1
+	      echo "${pidfile}|${sup_pidfile}|${mrgd_node_log}|${mrgd_node_memprobe}|${mrgd_node_config}|${mrgd_node_user}|${rcvar-}" ) 2> "$T/err" )
+	_rc=$?
+	set -e
+	echo "(instance $1) rc=$_rc ${_o:-$(tail -n 1 "$T/err")}"
+	[ "$_rc" -eq "$2" ] || { echo "  FAIL: expected rc=$2" >&2; fail=1; }
+	if [ "$2" -eq 0 ]; then
+		[ "$_o" = "$5" ] || { echo "  FAIL: want $5" >&2; fail=1; }
+	else
+		grep -qF -- "$5" "$T/err" || { echo "  FAIL: no '$5' in warning" >&2; fail=1; }
+		[ "$(wc -l < "$T/err" | tr -d ' ')" -eq 1 ] || { echo "  FAIL: refusal is not one line" >&2; fail=1; }
+	fi
+}
+# icase:end
+# accepted
+icase named-derived    0 '' '' "/var/run/mrgd-node-b.pid|/var/run/mrgd-node-b.sup.pid|/var/log/mrgd_node_b.log|$IH/memprobe-b.csv|$T/i.conf|$_me|mrgd_node_inst_b_enable"
+icase named-own-paths  0 "mrgd_node_inst_b_pidfile=$T/o.pid
+mrgd_node_inst_b_sup_pidfile=$T/o.sup
+mrgd_node_inst_b_log=$T/o.log
+mrgd_node_inst_b_memprobe=$T/o.csv" '' "$T/o.pid|$T/o.sup|$T/o.log|$T/o.csv|$T/i.conf|$_me|mrgd_node_inst_b_enable"
+icase named-ignores-rcconf 0 '' 'mrgd_node_pidfile=/p/x.pid; mrgd_node_log=/p/x.log; mrgd_node_psk_file=/p/x.psk' "/var/run/mrgd-node-b.pid|/var/run/mrgd-node-b.sup.pid|/var/log/mrgd_node_b.log|$IH/memprobe-b.csv|$T/i.conf|$_me|mrgd_node_inst_b_enable"
+icase unnamed-unchanged 0 '' '' "/var/run/mrgd-node.pid|/var/run/mrgd-node.sup.pid|/var/log/mrgd_node.log|/h/memprobe.csv|$SENV|$_me|" UNSET UNSET
+icase unnamed-rcconf   0 '' 'mrgd_node_pidfile=/p/x.pid; mrgd_node_log=/p/x.log' "/p/x.pid|/var/run/mrgd-node.sup.pid|/p/x.log|/h/memprobe.csv|$SENV|$_me|" UNSET UNSET
+# refused: paths of the unnamed service
+icase pid-default      1 'mrgd_node_inst_b_pidfile=/var/run/mrgd-node.pid' '' 'pid file'
+icase sup-default      1 'mrgd_node_inst_b_sup_pidfile=/var/run/mrgd-node.sup.pid' '' 'pid file'
+icase pid-is-sup-def   1 'mrgd_node_inst_b_pidfile=/var/run/mrgd-node.sup.pid' '' 'pid file'
+icase pid-rcconf       1 'mrgd_node_inst_b_pidfile=/var/run/x.pid' 'mrgd_node_pidfile=/var/run/x.pid' 'pid file'
+icase sup-rcconf       1 'mrgd_node_inst_b_sup_pidfile=/var/run/x.sup' 'mrgd_node_sup_pidfile=/var/run/x.sup' 'pid file'
+icase log-default      1 'mrgd_node_inst_b_log=/var/log/mrgd_node.log' '' 'log '
+icase log-rcconf       1 "mrgd_node_inst_b_log=$T/s.log" "mrgd_node_log=$T/s.log" 'log '
+icase pid-eq-sup       1 "mrgd_node_inst_b_pidfile=$T/p
+mrgd_node_inst_b_sup_pidfile=$T/p" '' 'same file'
+# refused: data dir and ports
+icase data-same        1 "MATRIX_HS_DATA_DIR=$T/sdata" '' 'data dir'
+icase data-inside      1 "MATRIX_HS_DATA_DIR=$T/sdata/sub" '' 'data dir'
+icase data-parent      1 "MATRIX_HS_DATA_DIR=$T" '' 'data dir'
+icase data-unset       1 'MATRIX_HS_DATA_DIR=' '' 'MATRIX_HS_DATA_DIR'
+icase http-port        1 'MATRIX_HS_LISTEN=127.0.0.1:8008' '' 'MATRIX_HS_LISTEN port'
+icase http-port-v6     1 'MATRIX_HS_LISTEN=[::1]:8008' '' 'MATRIX_HS_LISTEN port'
+icase zenoh-port       1 'MATRIX_HS_ZENOH_LISTEN=obfs/203.0.113.9:7447' '' 'MATRIX_HS_ZENOH_LISTEN port'
+icase zenoh-port-list  1 'MATRIX_HS_ZENOH_LISTEN=obfs/203.0.113.9:7449,tls/h.example:7447#iface=lo' '' 'MATRIX_HS_ZENOH_LISTEN port'
+# refused: name, conf, user, unnamed env
+icase no-conf-file     1 '' '' 'not a readable regular file' b "$T/none.conf"
+icase conf-unset       1 '' '' 'MRGD_NODE_INSTANCE_CONF is not set' b UNSET
+icase conf-relative    1 '' '' 'absolute path' b 'i.conf'
+icase empty-name-conf  1 '' '' 'MRGD_NODE_INSTANCE is empty' ''
+icase name-unset-conf  1 '' '' 'MRGD_NODE_INSTANCE is empty' UNSET
+icase name-upper       1 '' '' 'instance name' B
+icase name-hyphen      1 '' '' 'may only use' x-y
+icase name-digit-first 1 '' '' 'instance name' 1b
+icase name-long        1 '' '' 'longer than 24' abcdefghijklmnopqrstuvwxy
+icase no-user          1 'mrgd_node_inst_b_user=' '' '_user'
+icase stand-env-gone   1 '' "mrgd_node_config=$T/nostand.env" 'cannot compare'
+# the call is wired in the rc script before run_rc_command
+grep -qxF 'mrgd_node_instance_init || exit 1' "$RC" \
+	|| { echo "  FAIL: rc script does not call mrgd_node_instance_init" >&2; fail=1; }
+# stop of an instance: only its own pair, only its own pid files; the unnamed service's pid files stay
+mkdir "$T/ist"
+cp "$(command -v sleep)" "$T/ist/matrix-hs"
+{ printf '%s\n' "$IBASE"; printf '%s\n' "mrgd_node_inst_b_bin=$T/ist/matrix-hs" "mrgd_node_inst_b_pidfile=$T/ist/node.pid" "mrgd_node_inst_b_sup_pidfile=$T/ist/sup.pid"; } > "$T/i.conf"
+sleep 300 & BY=$!
+echo "$BY" > "$T/st.pid"; echo 999999 > "$T/st.sup.pid"
+set +e
+( unset rcvar mrgd_node_bin mrgd_node_psk_file mrgd_node_live_hub_paths mrgd_node_forbidden_listen_hosts
+  mrgd_node_pidfile="$T/st.pid"; mrgd_node_sup_pidfile="$T/st.sup.pid"; mrgd_node_config=$SENV; mrgd_node_home=/h; mrgd_node_user=$_me
+  . "$T/cfg.sh"
+  MRGD_NODE_INSTANCE=b; MRGD_NODE_INSTANCE_CONF=$T/i.conf; export MRGD_NODE_INSTANCE MRGD_NODE_INSTANCE_CONF
+  mrgd_node_instance_init || exit 3
+  /usr/sbin/daemon -r -R 5 -H -P "$sup_pidfile" -p "$pidfile" "$mrgd_node_bin" 300 >/dev/null 2>&1 </dev/null
+  sleep 1
+  { cat "$sup_pidfile"; echo; cat "$pidfile"; echo; } > "$T/ist/pids"
+  mrgd_node_stop ) 2> "$T/err"
+_rc=$?
+set -e
+IS1=$(sed -n 1p "$T/ist/pids" 2>/dev/null || true); IS2=$(sed -n 2p "$T/ist/pids" 2>/dev/null || true)
+echo "(instance stop) rc=$_rc warn=[$(tail -n 1 "$T/err")]"
+[ "$_rc" -eq 0 ] || { echo "  FAIL: instance stop rc not 0" >&2; fail=1; }
+[ -n "$IS1" ] && [ -n "$IS2" ] || { echo "  FAIL: instance did not write both pid files (dir: $(ls "$T/ist" | tr '\n' ' ') pids: $(cat "$T/ist/pids" 2>&1 | tr '\n' ' '))" >&2; fail=1; }
+if kill -0 "${IS1:-999999}" 2>/dev/null || kill -0 "${IS2:-999999}" 2>/dev/null; then echo "  FAIL: instance stop left a process" >&2; fail=1; fi
+{ [ ! -e "$T/ist/sup.pid" ] && [ ! -e "$T/ist/node.pid" ]; } || { echo "  FAIL: instance stop left a pid file" >&2; fail=1; }
+kill -0 "$BY" 2>/dev/null || { echo "  FAIL: instance stop touched the unnamed service's process" >&2; fail=1; }
+{ [ -e "$T/st.pid" ] && [ -e "$T/st.sup.pid" ]; } || { echo "  FAIL: instance stop removed the unnamed service's pid files" >&2; fail=1; }
+kill "${IS1:-999999}" 2>/dev/null || true
+kill "${IS2:-999999}" 2>/dev/null || true
+kill "$BY" 2>/dev/null || true
+rm -f "$T/ist/matrix-hs"
+wait 2>/dev/null || true
+# END_NAMED_INSTANCE
 
 # START_VERDICT
 if [ "$fail" -eq 0 ]; then echo "OK: all gate cases as expected"; else echo "FAIL" >&2; fi

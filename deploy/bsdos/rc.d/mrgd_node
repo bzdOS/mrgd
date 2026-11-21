@@ -33,6 +33,7 @@
 # - rc.d actions via run_rc_command: start (precheck, start), stop
 # - rc.conf knobs: mrgd_node_{enable,user,home,bin,config,psk_file,log,memprobe,pidfile,
 #   sup_pidfile,live_hub_paths,forbidden_listen_hosts}
+# - named instance: env MRGD_NODE_INSTANCE (name) and MRGD_NODE_INSTANCE_CONF (conf file), see INSTANCE
 # END_PUBLIC_API
 # END_AI_HEADER
 # mrgd_node — matrix-hs node service, runs unprivileged under its own user.
@@ -44,6 +45,27 @@
 # killing the child (what -p records) makes the supervisor respawn it — "stop"
 # did not stop. -P records the supervisor too; stop kills BOTH. Restart is
 # clean, no AddrInUse race.
+#
+# INSTANCE (optional): a named second node next to the unnamed service, same script.
+#   MRGD_NODE_INSTANCE=<name>       a-z first, then a-z 0-9 _ (at most 24 characters)
+#   MRGD_NODE_INSTANCE_CONF=<path>  absolute path of the instance conf (regular file, not a symlink)
+# Both come from the environment of the script call (service(8) cleans the
+# environment: run the script by its path). Neither set: the behaviour is the
+# unnamed service, unchanged. Either set (even empty): both must be valid, else
+# one refusal line and exit 1, for every action (stop included).
+# The conf is the env file of the node (read as data here, sourced by the node
+# user at start) and also carries the rc knobs under the prefix
+# mrgd_node_inst_<name>_{enable,user,home,bin,psk_file,log,memprobe,pidfile,
+# sup_pidfile,live_hub_paths,forbidden_listen_hosts}. Nothing is taken from the
+# rc.conf of the unnamed service: user is required, the rest default to values
+# derived from the name (/var/run/mrgd-node-<name>.pid, .sup.pid,
+# /var/log/mrgd_node_<name>.log, <home>/memprobe-<name>.csv) or to empty. The
+# enable switch is mrgd_node_inst_<name>_enable (the rcvar of the instance).
+# Refused before anything starts: a pid file, supervisor pid file or log that is
+# the unnamed service's (configured or default); a data dir that equals or nests
+# with its data dir; a MATRIX_HS_LISTEN or MATRIX_HS_ZENOH_LISTEN port that
+# equals one of its ports (its env must be readable for the comparison). stop
+# acts on the pid files of the instance only and removes them.
 #
 # PROVIDE: mrgd_node
 # REQUIRE: NETWORKING DAEMON
@@ -613,6 +635,257 @@ mrgd_node_psk_gate()
 }
 # mrgd_node_psk_gate:end
 
+# mrgd_node_canon:start
+#   purpose: Print a path in a comparable form: the resolved directory plus the file name (the file need not exist); the text itself when the directory cannot be resolved.
+#   input:
+#     $1: path
+#   output: stdout: the comparable path
+#   sideEffects: sets global _cd; runs realpath
+#   usedBy:
+#     mrgd_node_hits
+#     mrgd_node_instance_gate
+mrgd_node_canon()
+{
+	_cd=$(realpath -- "$(dirname -- "$1")" 2>/dev/null) || {
+		printf '%s' "$1"
+		return 0
+	}
+	printf '%s/%s' "${_cd%/}" "$(basename -- "$1")"
+}
+# mrgd_node_canon:end
+
+# mrgd_node_hits:start
+#   purpose: Test whether a path is the same file as any of the listed paths (compared through mrgd_node_canon; empty entries are skipped).
+#   input:
+#     $1: path
+#     $2...: paths to compare with
+#   output: rc 0 when it equals one of them, else rc 1
+#   sideEffects: sets globals _hp _hq
+#   usedBy:
+#     mrgd_node_instance_gate
+mrgd_node_hits()
+{
+	_hp=$(mrgd_node_canon "$1")
+	shift
+	for _hq in "$@"; do
+		[ -n "${_hq}" ] || continue
+		[ "${_hp}" = "$(mrgd_node_canon "${_hq}")" ] && return 0
+	done
+	return 1
+}
+# mrgd_node_hits:end
+
+# mrgd_node_ports:start
+#   purpose: Print the ports of a comma-separated endpoint list (MATRIX_HS_LISTEN host:port, or Zenoh <scheme>/<host>:<port>[#...]), one per line.
+#   input:
+#     $1: the list
+#   output: stdout: the text after the last ':' of each element, without scheme and fragment
+#   sideEffects: none
+#   usedBy:
+#     mrgd_node_instance_gate
+mrgd_node_ports()
+{
+	printf '%s' "$1" | tr ',' '\n' | sed -E 's/#.*$//; s/^[[:space:]]*[a-z]+\///; s/[[:space:]]+$//; s/^.*://'
+}
+# mrgd_node_ports:end
+
+# mrgd_node_portclash:start
+#   purpose: Test whether two newline-separated lists of ports share a non-empty entry.
+#   input:
+#     $1: first list
+#     $2: second list
+#   output: rc 0 when a port is in both, else rc 1
+#   sideEffects: sets globals _pa _pb
+#   usedBy:
+#     mrgd_node_instance_gate
+mrgd_node_portclash()
+{
+	while IFS= read -r _pa; do
+		[ -n "${_pa}" ] || continue
+		while IFS= read -r _pb; do
+			[ "${_pa}" = "${_pb}" ] && return 0
+		done <<EOT
+$2
+EOT
+	done <<EOT
+$1
+EOT
+	return 1
+}
+# mrgd_node_portclash:end
+
+# mrgd_node_instance_gate:start
+#   purpose: Refuse an instance that would share a path, a data dir or a port with the unnamed service. One warning line per refusal.
+#   context: Inputs are globals filled by mrgd_node_instance_apply: instance values _ipid _isup _ilog _idata _ilisten _izl, values of the unnamed service _spid _ssup _slog _sdata _slisten _szl. Defaults of the unnamed service are written here too, so a conf cannot inherit them even when rc.conf changed them.
+#   input:
+#     _in: instance name (global)
+#   output: rc 0 when nothing is shared, rc 1 (with a warning) on the first overlap
+#   sideEffects: warn to stderr on refusal; sets globals _gp _ida _sda
+#   usedBy:
+#     mrgd_node_instance_apply
+mrgd_node_instance_gate()
+{
+	if [ "$(mrgd_node_canon "${_ipid}")" = "$(mrgd_node_canon "${_isup}")" ]; then
+		warn "instance ${_in}: pid file and supervisor pid file are the same file — refusing."
+		return 1
+	fi
+	for _gp in "${_ipid}" "${_isup}"; do
+		if mrgd_node_hits "${_gp}" "${_spid}" "${_ssup}" /var/run/mrgd-node.pid /var/run/mrgd-node.sup.pid; then
+			warn "instance ${_in}: pid file ${_gp} is the unnamed service's — refusing."
+			return 1
+		fi
+	done
+	if mrgd_node_hits "${_ilog}" "${_slog}" /var/log/mrgd_node.log; then
+		warn "instance ${_in}: log ${_ilog} is the unnamed service's — refusing."
+		return 1
+	fi
+	if [ -z "${_idata}" ]; then
+		warn "instance ${_in}: MATRIX_HS_DATA_DIR is not set in the instance conf — refusing."
+		return 1
+	fi
+	if [ -n "${_sdata}" ]; then
+		_ida=$(mrgd_node_canon "${_idata}")
+		_sda=$(mrgd_node_canon "${_sdata}")
+		if mrgd_node_within "${_ida}" "${_sda}" || mrgd_node_within "${_sda}" "${_ida}"; then
+			warn "instance ${_in}: data dir ${_idata} equals or nests with the unnamed service's — refusing."
+			return 1
+		fi
+	fi
+	if [ -z "${_ilisten}" ]; then
+		warn "instance ${_in}: MATRIX_HS_LISTEN is not set in the instance conf — refusing."
+		return 1
+	fi
+	if mrgd_node_portclash "$(mrgd_node_ports "${_ilisten}")" "$(mrgd_node_ports "${_slisten}")"; then
+		warn "instance ${_in}: MATRIX_HS_LISTEN port equals the unnamed service's — refusing."
+		return 1
+	fi
+	if mrgd_node_portclash "$(mrgd_node_ports "${_izl}")" "$(mrgd_node_ports "${_szl}")"; then
+		warn "instance ${_in}: MATRIX_HS_ZENOH_LISTEN port equals the unnamed service's — refusing."
+		return 1
+	fi
+	return 0
+}
+# mrgd_node_instance_gate:end
+
+# mrgd_node_instance_apply:start
+#   purpose: Switch the script to a named instance: validate the name and the conf path, remember the values of the unnamed service, read the instance values from the conf as data, run the overlap gate, then replace pidfile, sup_pidfile, command, rcvar and every mrgd_node_* setting.
+#   context: The unnamed service's values are already set by the config block. Nothing of rc.conf is kept: every knob is overwritten from the conf or from a name-derived default.
+#   input:
+#     MRGD_NODE_INSTANCE: instance name (environment)
+#     MRGD_NODE_INSTANCE_CONF: absolute path of the instance conf (environment)
+#     pidfile, sup_pidfile, mrgd_node_log, mrgd_node_config: values of the unnamed service (globals)
+#   output: rc 0 when the instance is set up, rc 1 after one warning line
+#   sideEffects: warn to stderr on refusal; reads the unnamed service's env file and the instance conf; sets globals _in _ic _ipf _iu _v _en _ipid _isup _ilog _idata _ilisten _izl _spid _ssup _slog _sdata _slisten _szl and the settings of the service (pidfile sup_pidfile command rcvar mrgd_node_*)
+#   usedBy:
+#     mrgd_node_instance_init
+mrgd_node_instance_apply()
+{
+	_in=${MRGD_NODE_INSTANCE-}
+	_ic=${MRGD_NODE_INSTANCE_CONF-}
+	if [ -z "${_in}" ]; then
+		warn "MRGD_NODE_INSTANCE is empty or not set while an instance is requested — refusing."
+		return 1
+	fi
+	case "${_in}" in
+	[a-z]*) ;;
+	*)
+		warn "instance name '${_in}' must start with a lowercase letter — refusing."
+		return 1 ;;
+	esac
+	case "${_in}" in
+	*[!a-z0-9_]*)
+		warn "instance name '${_in}' may only use a-z 0-9 _ — refusing."
+		return 1 ;;
+	esac
+	if [ "${#_in}" -gt 24 ]; then
+		warn "instance name '${_in}' is longer than 24 characters — refusing."
+		return 1
+	fi
+	if [ -z "${_ic}" ]; then
+		warn "instance ${_in}: MRGD_NODE_INSTANCE_CONF is not set, an instance needs its own conf file — refusing."
+		return 1
+	fi
+	case "${_ic}" in
+	/*) ;;
+	*)
+		warn "instance ${_in}: MRGD_NODE_INSTANCE_CONF must be an absolute path — refusing."
+		return 1 ;;
+	esac
+	if [ -L "${_ic}" ] || [ ! -f "${_ic}" ] || [ ! -r "${_ic}" ]; then
+		warn "instance ${_in}: conf ${_ic} is not a readable regular file — refusing."
+		return 1
+	fi
+	if [ ! -r "${mrgd_node_config}" ]; then
+		warn "instance ${_in}: env of the unnamed service ${mrgd_node_config} is not readable, cannot compare — refusing."
+		return 1
+	fi
+	_spid=${pidfile}
+	_ssup=${sup_pidfile}
+	_slog=${mrgd_node_log}
+	_slisten=$(mrgd_node_envval MATRIX_HS_LISTEN)
+	_szl=$(mrgd_node_envval MATRIX_HS_ZENOH_LISTEN)
+	_sdata=$(mrgd_node_envval MATRIX_HS_DATA_DIR)
+
+	_ipf=mrgd_node_inst_${_in}
+	mrgd_node_config=${_ic}
+	_iu=$(mrgd_node_envval "${_ipf}_user")
+	case "${_iu}" in
+	''|*[!A-Za-z0-9_.-]*)
+		warn "instance ${_in}: ${_ipf}_user is missing or not a plain account name — refusing."
+		return 1 ;;
+	esac
+	mrgd_node_user=${_iu}
+	mrgd_node_home=$(mrgd_node_envval "${_ipf}_home")
+	if [ -z "${mrgd_node_home}" ]; then
+		mrgd_node_home=$(eval echo "~${mrgd_node_user}")
+	fi
+	_v=$(mrgd_node_envval "${_ipf}_bin")
+	mrgd_node_bin=${_v:-${mrgd_node_home}/bin/matrix-hs}
+	mrgd_node_psk_file=$(mrgd_node_envval "${_ipf}_psk_file")
+	_v=$(mrgd_node_envval "${_ipf}_log")
+	mrgd_node_log=${_v:-/var/log/mrgd_node_${_in}.log}
+	_v=$(mrgd_node_envval "${_ipf}_memprobe")
+	mrgd_node_memprobe=${_v:-${mrgd_node_home}/memprobe-${_in}.csv}
+	_v=$(mrgd_node_envval "${_ipf}_pidfile")
+	mrgd_node_pidfile=${_v:-/var/run/mrgd-node-${_in}.pid}
+	_v=$(mrgd_node_envval "${_ipf}_sup_pidfile")
+	mrgd_node_sup_pidfile=${_v:-/var/run/mrgd-node-${_in}.sup.pid}
+	mrgd_node_live_hub_paths=$(mrgd_node_envval "${_ipf}_live_hub_paths")
+	mrgd_node_forbidden_listen_hosts=$(mrgd_node_envval "${_ipf}_forbidden_listen_hosts")
+	_en=$(mrgd_node_envval "${_ipf}_enable")
+
+	_ipid=${mrgd_node_pidfile}
+	_isup=${mrgd_node_sup_pidfile}
+	_ilog=${mrgd_node_log}
+	_idata=$(mrgd_node_envval MATRIX_HS_DATA_DIR)
+	_ilisten=$(mrgd_node_envval MATRIX_HS_LISTEN)
+	_izl=$(mrgd_node_envval MATRIX_HS_ZENOH_LISTEN)
+	mrgd_node_instance_gate || return 1
+
+	pidfile=${mrgd_node_pidfile}
+	sup_pidfile=${mrgd_node_sup_pidfile}
+	command=${mrgd_node_bin}
+	rcvar=${_ipf}_enable
+	eval "${rcvar}=\${_en}"
+	return 0
+}
+# mrgd_node_instance_apply:end
+
+# mrgd_node_instance_init:start
+#   purpose: Entry point of the instance mechanism: do nothing unless MRGD_NODE_INSTANCE or MRGD_NODE_INSTANCE_CONF is set (even to an empty string), else apply the instance.
+#   input:
+#     MRGD_NODE_INSTANCE, MRGD_NODE_INSTANCE_CONF: environment
+#   output: rc 0 when no instance is requested or it was set up, rc 1 after a refusal
+#   sideEffects: as mrgd_node_instance_apply
+#   usedBy:
+#     script body (before run_rc_command)
+mrgd_node_instance_init()
+{
+	[ -n "${MRGD_NODE_INSTANCE+x}${MRGD_NODE_INSTANCE_CONF+x}" ] || return 0
+	mrgd_node_instance_apply
+}
+# mrgd_node_instance_init:end
+
 # mrgd_node_ours:start
 #   purpose: Decide whether a process (user and command line) is this service.
 #   input:
@@ -910,5 +1183,7 @@ mrgd_node_stop()
 	return "${_srv}"
 }
 # mrgd_node_stop:end
+
+mrgd_node_instance_init || exit 1
 
 run_rc_command "$1"
