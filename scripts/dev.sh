@@ -3,7 +3,7 @@
 # MODULE: scripts/dev.sh
 # PURPOSE: Single entry point for the track's commands. Every command prints its
 #          detail to a log file and ends with exactly ONE summary line on stdout.
-#          Commands: build | test | sema | privgate | psklog | accept | converge | barecargo | keepone | postmerge | check | release-size | selftest [fast|full] | series <filter> <N>.
+#          Commands: build | test | sema | privgate | pskunit | psklog | accept | converge | barecargo | keepone | postmerge | check | release-size | selftest [fast|full] | series <filter> <N>.
 #          series = run the test command with a filter up to N times under the build lock, journal
 #          each run in DEV_LOG_DIR/series.log, stop at the first red run (bad arguments: rc 2).
 #          postmerge = the step run after every accepted merge: keep-one in --auto mode.
@@ -32,7 +32,7 @@
 #                              (env, else the SEMA_CHECK key of paths.conf; no default, missing = FAIL rc 2)
 # DEPENDENCIES: cargo, git, lockf, fstat, python3, awk, grep, sockstat or nc (converge only);
 #               the shared checker script named by SEMA_CHECK (sema only)
-# PUBLIC_API: cmd_build, cmd_test, cmd_sema, cmd_privgate, cmd_psklog, cmd_accept, cmd_converge, cmd_barecargo, cmd_keepone, cmd_postmerge, cmd_check, cmd_release_size, cmd_targetcheck, stale_verify, stale_gate
+# PUBLIC_API: cmd_build, cmd_test, cmd_sema, cmd_privgate, cmd_pskunit, cmd_psklog, cmd_accept, cmd_converge, cmd_barecargo, cmd_keepone, cmd_postmerge, cmd_check, cmd_release_size, cmd_targetcheck, stale_verify, stale_gate
 # END_AI_HEADER
 
 set -u
@@ -117,7 +117,7 @@ case "${1:-}" in
     series) shift; series_args_ok "$@" || exit 2; set -- series "$@" ;;
 esac
 case "${1:-}" in
-    build|test|psklog|accept|converge|check|release-size|postmerge|series) _needs_lock=1 ;;
+    build|test|pskunit|psklog|accept|converge|check|release-size|postmerge|series) _needs_lock=1 ;;
     *) _needs_lock=0 ;;
 esac
 if [ "$_needs_lock" = 1 ] && [ "${DEVSH_LOCK_HELD:-}" != 1 ]; then
@@ -377,6 +377,28 @@ cmd_privgate() {
     echo "privgate: OK"
 }
 
+# cmd_pskunit:start
+#   purpose: accept gate: run the unit tests that assert a known TEST PSK never appears
+#            in any string the node logs at startup or on a refused connect (the
+#            cluster-env site functions plus the captured zenoh locator trace), with the
+#            cluster feature so the real-zenoh case runs too. One line "PSKUNIT verdict=PASS"
+#            or "PSKUNIT verdict=FAIL (see log)"; exit 0/1. Prints no PSK value.
+#   input:   CARGO_TARGET_DIR
+#   output:  one line "PSKUNIT verdict=..."
+#   sideEffects: builds/uses test binaries under CARGO_TARGET_DIR, writes one log
+# cmd_pskunit:end
+cmd_pskunit() {
+    log="$DEV_LOG_DIR/pskunit.log"
+    if cargo test --no-fail-fast --features cluster --lib --bins psk >"$log" 2>&1 \
+        && grep -q '^test .*psk.* ok' "$log" \
+        && ! grep -q 'test result: FAILED' "$log"; then
+        echo "PSKUNIT verdict=PASS"
+    else
+        echo "PSKUNIT verdict=FAIL (see $log)"
+        return 1
+    fi
+}
+
 # cmd_psklog:start
 #   purpose: accept gate: start a node on loopback with a generated test PSK in its
 #            listen locator, then search its log for the PSK value; fail if found
@@ -533,6 +555,7 @@ cmd_accept() {
     else
         failed="${failed:+$failed, }stale-artifact"
     fi
+    cmd_pskunit || failed="${failed:+$failed, }pskunit"
     cmd_psklog || failed="${failed:+$failed, }psklog"
     # Disk verdict line (dry-run only); fails accept only when the cap is exceeded.
     ko_out="$(cmd_keepone)" || failed="${failed:+$failed, }keep-one"
@@ -813,6 +836,7 @@ case "${1:-}" in
     test) cmd_test ;;
     sema) cmd_sema ;;
     privgate) cmd_privgate ;;
+    pskunit) cmd_pskunit ;;
     psklog) cmd_psklog ;;
     accept) cmd_accept ;;
     converge) cmd_converge ;;

@@ -257,8 +257,8 @@ impl ClusterEnv {
                     let host = endpoint_host(ep);
                     if label == "MATRIX_HS_ZENOH_LISTEN" && is_wildcard_host(&host) {
                         return Err(format!(
-                            "{label}: endpoint {ep} listens on all interfaces; \
-                             name a loopback/private address"
+                            "{label}: endpoint {} listens on all interfaces; \
+                             name a loopback/private address", redact_locator(ep)
                         ));
                     }
                     if ep.starts_with("tcp/") {
@@ -627,5 +627,70 @@ mod tests {
         }
         assert!(line.contains("obfs_psk_base64=<redacted>"), "{line}");
         assert!(line.contains("iface=lo") && line.contains("tcp/127.0.0.1:7449"), "{line}");
+    }
+
+    // psk_value_absent_from_every_startup_log_line:start
+    //   purpose: The node's PSK must never reach its log. Every string the node writes at
+    //            startup or on a refused connect, as produced by the very functions the
+    //            binary calls: the "cluster mode:" marker line, the scouting warning, the
+    //            transport-security rejection (main prints it as "refusing to start: {e}").
+    //            A known TEST psk (documentation material, never a live key) must not
+    //            appear in any of them.
+    //   input:  none (ClusterEnv built through from_lookup, process env untouched)
+    //   output: () — panics naming the site whose text carries the PSK value
+    //   sideEffects: none
+    // psk_value_absent_from_every_startup_log_line:end
+    #[test]
+    fn psk_value_absent_from_every_startup_log_line() {
+        const TEST_PSK: &str = "YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXoxMjM0NTY=";
+        let listen = format!("obfs/127.0.0.1:7447#obfs_psk_base64={TEST_PSK};iface=lo");
+        let connect = format!("obfs/127.0.0.1:7448#obfs_psk_base64={TEST_PSK}");
+        let e = env_of(&[
+            ("MATRIX_HS_ZENOH_LISTEN", &listen),
+            ("MATRIX_HS_ZENOH_CONNECT", &connect),
+            ("MATRIX_HS_ZENOH_SCOUTING", "on"),
+        ]);
+        let mut lines: Vec<(&str, String)> = vec![("cluster mode marker", e.describe("mrgd/matrix/room"))];
+        if let Some(w) = e.scouting_warning() {
+            lines.push(("scouting warning", w.to_string()));
+        }
+        // A rejected configuration is fatal and its text is printed verbatim at startup:
+        // main.rs turns Err of validate_transport_security into "refusing to start: {e}".
+        let bad = env_of(&[(
+            "MATRIX_HS_ZENOH_LISTEN",
+            &format!("obfs/0.0.0.0:7447#obfs_psk_base64={TEST_PSK}"),
+        )]);
+        lines.push((
+            "transport-security rejection",
+            format!("refusing to start: {}", bad.validate_transport_security().unwrap_err()),
+        ));
+        for (site, text) in &lines {
+            assert!(!text.contains(TEST_PSK), "the PSK value leaked into the {site}: {text}");
+        }
+    }
+
+    // psk_masking_survives_regex_metacharacters:start
+    //   purpose: A PSK whose value contains regex metacharacters ("." "*" "+" "?" "|" "\"
+    //            and an embedded "=" like base64 padding) must be masked as a whole: an
+    //            implementation searching/replacing with an unescaped pattern breaks on
+    //            exactly such a value. The secret value must not appear in any startup
+    //            line, not even its tail.
+    //   input:  none
+    //   output: () — panics if any part of the value survives
+    //   sideEffects: none
+    // psk_masking_survives_regex_metacharacters:end
+    #[test]
+    fn psk_masking_survives_regex_metacharacters() {
+        const META_PSK: &str = "a.b*c?d^e$f|g\\h+i/j=k";
+        let listen = format!("obfs/127.0.0.1:7447#obfs_psk_base64={META_PSK};iface=lo");
+        let e = env_of(&[("MATRIX_HS_ZENOH_LISTEN", &listen)]);
+        let line = e.describe("p");
+        assert!(!line.contains(META_PSK), "regex-metacharacter PSK leaked: {line}");
+        // Not even a tail of it may survive next to the mask token.
+        for tail in ["h+i/j=k", "i/j=k", "j=k"] {
+            assert!(!line.contains(tail), "PSK tail {tail:?} survived masking: {line}");
+        }
+        assert!(line.contains("obfs_psk_base64=<redacted>"), "{line}");
+        assert!(line.contains("iface=lo"), "non-secret param must stay visible: {line}");
     }
 }
