@@ -64,7 +64,7 @@
 #   mrgd_node_sup_pidfile=""              # supervisor pid file; default: /var/run/mrgd-node.sup.pid
 #   mrgd_node_live_hub_paths=""           # live hub dirs, ':'-separated; empty =
 #                                         # any HUBD path in the env is refused
-#   mrgd_node_forbidden_listen_hosts=""   # extra hosts MATRIX_HS_LISTEN must not
+#   mrgd_node_forbidden_listen_hosts=""   # extra hosts MATRIX_HS_LISTEN and any ZENOH_LISTEN endpoint must not
 #                                         # use; space- or ':'-separated (a
 #                                         # [v6] entry is kept whole); empty =
 #                                         # only the wildcards are refused
@@ -92,7 +92,8 @@
 #      host is refused in LISTEN), and tcp/ only on loopback (127.0.0.1,
 #      [::1], localhost). Everything else is refused with the endpoint named:
 #      udp/, ws/, unixsock-stream/, serial/, vsock/, unknown schemes, an empty
-#      element, malformed host:port;
+#      element, malformed host:port; in LISTEN also a host listed in
+#      mrgd_node_forbidden_listen_hosts (any scheme, any element);
 #   3. hubd bridge directories in the env that touch a LIVE hub (a copy of the
 #      hub is allowed). Live paths: mrgd_node_live_hub_paths; all paths are
 #      compared by realpath (a symlink to a live hub is refused). Refused: a
@@ -417,7 +418,28 @@ mrgd_node_listen_gate()
 		warn "MATRIX_HS_LISTEN='$1' — listening outward is forbidden."
 		return 1
 	fi
-	_lhn=$(mrgd_node_hostnorm "${_lh}")
+	if mrgd_node_forbidden_host "${_lh}"; then
+		warn "MATRIX_HS_LISTEN='$1' — host '${_lh}' is in mrgd_node_forbidden_listen_hosts."
+		return 1
+	fi
+	return 0
+}
+# mrgd_node_listen_gate:end
+
+# mrgd_node_forbidden_host:start
+#   purpose: Test whether a host is in mrgd_node_forbidden_listen_hosts (compared
+#     lowercase, brackets stripped). Shared by every listener gate.
+#   input:
+#     $1: host string without port
+#     mrgd_node_forbidden_listen_hosts: space- or ':'-separated hosts; a [v6] entry is kept whole (global)
+#   output: rc 0 when the host is forbidden, rc 1 when it is not
+#   sideEffects: sets globals _lhn _ftok _f; toggles set -f and restores it
+#   usedBy:
+#     mrgd_node_listen_gate
+#     mrgd_node_zenoh_gate
+mrgd_node_forbidden_host()
+{
+	_lhn=$(mrgd_node_hostnorm "$1")
 	_ftok=
 	set -f
 	for _f in $(printf '%s' "${mrgd_node_forbidden_listen_hosts}" | tr -s '[:space:]' ' '); do
@@ -432,15 +454,14 @@ mrgd_node_listen_gate()
 	while IFS= read -r _f; do
 		[ -n "${_f}" ] || continue
 		if [ "${_lhn}" = "$(mrgd_node_hostnorm "${_f}")" ]; then
-			warn "MATRIX_HS_LISTEN='$1' — host '${_lh}' is in mrgd_node_forbidden_listen_hosts."
-			return 1
+			return 0
 		fi
 	done <<EOT
 ${_ftok}
 EOT
-	return 0
+	return 1
 }
-# mrgd_node_listen_gate:end
+# mrgd_node_forbidden_host:end
 
 # mrgd_node_zenoh_gate:start
 #   purpose: Zenoh endpoint allow-list, checked per comma-separated element. Allowed:
@@ -503,6 +524,18 @@ mrgd_node_zenoh_gate()
 			warn "$1 endpoint '${_ep}' is not allowed (obfs/ tls/ quic/ with a host, tcp/ on loopback only)."
 			return 1 ;;
 		esac
+		if [ "$2" = listen ]; then
+			case "${_za}" in
+			'['*']'*) _zh="${_za%%]*}]" ;;
+			*:*:*) _zh=${_za} ;;
+			*:*) _zh=${_za%:*} ;;
+			*) _zh=${_za} ;;
+			esac
+			if mrgd_node_forbidden_host "${_zh}"; then
+				warn "$1 endpoint '${_ep%%#*}' — host '${_zh}' is in mrgd_node_forbidden_listen_hosts."
+				return 1
+			fi
+		fi
 		case "${_zrest}" in
 		*,*) _zrest=${_zrest#*,} ;;
 		*) break ;;

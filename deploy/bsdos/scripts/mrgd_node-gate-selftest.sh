@@ -42,6 +42,8 @@
 #     serial/ vsock/ unknown, empty element, wildcard in LISTEN -> refused
 #   MATRIX_HS_LISTEN: 0.0.0.0 [::] * :: 0 *:p [::]:p empty, and the hosts of
 #     mrgd_node_forbidden_listen_hosts (space or ':' list) -> refused
+#   Zenoh LISTEN endpoint on a host of that list (any scheme, any element,
+#     case-insensitive) -> refused; CONNECT and other hosts pass
 #   rotation wiring: daemon -H, newsyslog line signals the supervisor pid file
 #   PSK gate: cluster (endpoint, client mode, scouting) without PSK, empty/0644/symlink/
 #     foreign-owner file refused; inline vs file order; single node passes
@@ -283,6 +285,7 @@ zcheck() {
 # zcheck:end
 
 # START_ZENOH_CASES
+mrgd_node_forbidden_listen_hosts=''
 for k in listen connect; do
 	zcheck udp           1 $k 'udp/203.0.113.1:7447'              "'udp/203.0.113.1:7447'"
 	zcheck ws            1 $k 'ws/203.0.113.1:7447'               "'ws/203.0.113.1:7447'"
@@ -314,6 +317,19 @@ zcheck obfs-wild     1 listen  'obfs/0.0.0.0:7447'            "listens on all in
 zcheck tls-wild6     1 listen  'tls/[::]:7447'                "listens on all interfaces"
 zcheck quic-star     1 listen  'quic/*:7447'                  "listens on all interfaces"
 zcheck obfs-wild-c   0 connect 'obfs/0.0.0.0:7447'
+# a forbidden host is refused in any LISTEN endpoint (any scheme, any element), never in CONNECT
+mrgd_node_forbidden_listen_hosts='203.0.113.9 [fd00::9] LO.example localhost'
+zcheck forb-obfs     1 listen  'obfs/203.0.113.9:7447'            "is in mrgd_node_forbidden_listen_hosts"
+zcheck forb-2nd      1 listen  'tls/h.example:7447,quic/203.0.113.9:7448' "is in mrgd_node_forbidden_listen_hosts"
+zcheck forb-v6       1 listen  'obfs/[fd00::9]:7447'            "is in mrgd_node_forbidden_listen_hosts"
+zcheck forb-case     1 listen  'tls/lo.EXAMPLE:7447'            "is in mrgd_node_forbidden_listen_hosts"
+zcheck forb-frag     1 listen  'obfs/203.0.113.9:7447#iface=lo' "is in mrgd_node_forbidden_listen_hosts"
+zcheck forb-tcp      1 listen  'tcp/localhost:7447'             "is in mrgd_node_forbidden_listen_hosts"
+zcheck forb-ok       0 listen  'obfs/203.0.113.3:7447,tls/h.example:1'
+zcheck forb-lo4-ok   0 listen  'tcp/127.0.0.1:7447'
+zcheck forb-conn-ok  0 connect 'obfs/203.0.113.9:7447'
+mrgd_node_forbidden_listen_hosts=''
+zcheck forb-empty-ok 0 listen  'obfs/203.0.113.9:7447'
 # END_ZENOH_CASES
 
 # lcheck:start
