@@ -246,7 +246,11 @@ depth_cursor_set() { # room cursor total
 # ts cursor under a load stop — the arithmetic says 0, and the silent-room run below is the
 # half of that which is measured.
 depth_since() { # room cursor-ts -> "count|newest-ts"
-	_ds_body=$(curl -s --max-time 15 -H "Authorization: Bearer $TOK" \
+	# --noproxy '*': with the environment's HTTP_PROXY set, a request to the stand's
+	# internal address is answered 502 by the proxy and the JSON parse below reads it as
+	# "no events" — measured 2026-11-13: joined_rooms returns one room via --noproxy and
+	# nothing through the proxy, so served_depth sat at 0 on a room that exists.
+	_ds_body=$(curl --noproxy '*' -s --max-time 15 -H "Authorization: Bearer $TOK" \
 		"$ENDPOINT/_matrix/client/v3/rooms/$1/messages?limit=5000" 2>/dev/null || echo "")
 	printf '%s' "$_ds_body" | python3 -c 'import sys,json
 try:
@@ -264,12 +268,12 @@ served_depth() {
 	[ -n "$TOKEN_FILE" ] && [ -r "$TOKEN_FILE" ] || { echo "-"; return 0; }
 	TOK=$(cat "$TOKEN_FILE")
 	total=0
-	rooms=$(curl -s --max-time 15 -H "Authorization: Bearer $TOK" \
+	rooms=$(curl --noproxy '*' -s --max-time 15 -H "Authorization: Bearer $TOK" \
 		"$ENDPOINT/_matrix/client/v3/joined_rooms" 2>/dev/null \
 		| python3 -c 'import sys,json
 try: print(len(json.load(sys.stdin).get("joined_rooms",[])))
 except Exception: print(0)' 2>/dev/null || echo 0)
-	for room in $(curl -s --max-time 15 -H "Authorization: Bearer $TOK" \
+	for room in $(curl --noproxy '*' -s --max-time 15 -H "Authorization: Bearer $TOK" \
 		"$ENDPOINT/_matrix/client/v3/joined_rooms" 2>/dev/null \
 		| python3 -c 'import sys,json
 try:
@@ -413,6 +417,11 @@ $(awk -F, 'NF>=7 {s=$2; r=$5; a=$4; td=$18; ty=$19; uia=$20} END{
 EOF
 		mp_res=$(awk -v b="${mp_res:-0}" 'BEGIN{printf "%.1f", b/1048576}')
 		mp_alloc=$(awk -v b="${mp_alloc:-0}" 'BEGIN{printf "%.1f", b/1048576}')
+	elif [ -n "$MEMPROBE" ]; then
+		# A probe path this user cannot read (on FreeBSD another user's data dir) is an
+		# unmeasured column, not a zero. Measured 2026-11-13: the probe data dir is 0700, so
+		# a recorder running as freebsd reads nothing there.
+		mp_alloc="UNREADABLE"
 	fi
 
 	# The growth gates read mp_alloc, the allocator's own live-byte count, NOT rss.
@@ -423,9 +432,12 @@ EOF
 	# accumulation anywhere in the data.
 	case "$mp_alloc" in
 	*[0-9]*) : ;;
-	*) mp_alloc=0.0 ;;   # memprobe unavailable: no series, no gate input
+	UNREADABLE) : ;;     # unreadable probe: keep the word, never quote it as a zero
+	*) mp_alloc=0.0 ;;   # no --memprobe given: no series, no gate input
 	esac
-	if [ "$first_row" != "1" ] && [ "$epoch" -gt "$prev_epoch" ] && [ "$epoch" -gt 0 ]; then
+	if [ "$mp_alloc" = "UNREADABLE" ]; then
+		d_mp="-"; rate_mp="-"
+	elif [ "$first_row" != "1" ] && [ "$epoch" -gt "$prev_epoch" ] && [ "$epoch" -gt 0 ]; then
 		d_mp=$(awk -v a="$mp_alloc" -v b="$prev_mp_alloc" 'BEGIN{printf "%.1f", a-b}')
 		rate_mp=$(awk -v d="$d_mp" -v dt="$(( epoch - prev_epoch ))" 'BEGIN{printf "%.2f", d/(dt/3600.0)}')
 	else
