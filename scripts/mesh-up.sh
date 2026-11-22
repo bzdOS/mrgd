@@ -67,6 +67,7 @@ MESH_SCEN_SHA_FILE="$MESH_TARGET_DIR/matrix-hs.sha256"
 MESH_SCEN_BIN="$MESH_TARGET_DIR/debug/matrix-hs"
 if [ -z "${MESH_BIN:-}" ]; then
 	mkdir -p "$MESH_TARGET_DIR" || verdict FAIL "target-dir-mkdir"
+	# bare-cargo-ok: scenario build into scratch MESH_TARGET_DIR, never the shared target
 	if ! (cd "$(dirname "$HERE")" && CARGO_TARGET_DIR="$MESH_TARGET_DIR" cargo build -q --features cluster --bin matrix-hs) \
 		> "$MESH_TARGET_DIR/build.log" 2>&1; then
 		cat "$MESH_TARGET_DIR/build.log" >&2

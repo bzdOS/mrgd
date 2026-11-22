@@ -67,6 +67,7 @@ done
 # node binary: MESH_BIN wins; else a debug build with the cluster feature
 if [ -z "${MESH_BIN:-}" ]; then
 	MESH_BIN=${CARGO_TARGET_DIR:-$REPO/target}/debug/matrix-hs
+	# bare-cargo-ok: harness builds into its own default target, incremental rebuild
 	( cd "$REPO" && cargo build -q --features cluster ) >/dev/null 2>&1 || verdict FAIL "cargo-build-cluster"
 fi
 [ -x "$MESH_BIN" ] || verdict FAIL "MESH_BIN-not-executable"
