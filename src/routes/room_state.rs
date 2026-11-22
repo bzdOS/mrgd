@@ -158,6 +158,26 @@ pub(crate) fn add_member_state_event(
     if let Some(r) = reason {
         content["reason"] = json!(r);
     }
+    // selective_invite_secret_build:start
+    //   purpose: Attach this node's selective-replication secret to an INVITE at build
+    //            time, so room_state, the timeline and the journal all get the same
+    //            content on the FIRST write (docs/selective-replication.md section 3:
+    //            the secret is carried in the invite and stored with membership in the
+    //            journal). Attaching it after add_member_state_event already persisted
+    //            the event left the origin's journal line without the secret while every
+    //            replica stored the published delta with it — the two sides never
+    //            converged. Non-invite memberships are untouched.
+    //   input:   membership, room_id, state
+    //   output:  content gains "room_secret" (base64url, no pad) when the room is in the
+    //            selective set and the secret is known here
+    //   sideEffects: none — selective_secret takes read-only locks
+    // selective_invite_secret_build:end
+    if membership == "invite" {
+        if let Some(secret) = selective_secret(state, room_id) {
+            use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+            content["room_secret"] = json!(URL_SAFE_NO_PAD.encode(&secret));
+        }
+    }
 
     let new_ev = StateEvent {
         event_type: "m.room.member".to_string(),
@@ -581,37 +601,10 @@ pub async fn post_invite_room(
         return Err(HsError::BadRequest("missing user_id".to_string()));
     }
     #[cfg_attr(not(feature = "cluster"), allow(unused_variables))]
-    let mut ev = add_member_state_event(&state, &room_id, &body.user_id, "invite", &caller, None)?;
-    // selective_invite_secret:start
-    //   purpose: Carry this room's selective-replication secret in the invite, so a
-    //            node that replicates the invite can subscribe the per-room key and
-    //            catch up without a separate invite-delivery channel (interim step
-    //            toward the signed per-node invite key of docs/selective-replication.md
-    //            section 6; the shape there is still pending the contract owner).
-    //   input:  ev — the stored invite event; state, room_id
-    //   output: none
-    //   sideEffects: mutates the stored event's content in room_state (the published
-    //                delta is built from ev below, so it carries the secret too)
-    // selective_invite_secret:end
-    if let Some(secret) = selective_secret(&state, &room_id) {
-        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-        ev.content["room_secret"] = serde_json::json!(URL_SAFE_NO_PAD.encode(&secret));
-        if let Ok(mut rs) = state.room_state.lock() {
-            if let Some(room_vec) = rs.get_mut(&room_id) {
-                if let Some(stored) = room_vec.iter_mut().find(|e| {
-                    e.event_type == "m.room.member" && e.state_key == body.user_id
-                }) {
-                    stored.content = ev.content.clone();
-                }
-            }
-        }
-        // The journal line and timeline entry were written by add_member_state_event
-        // before the secret was attached: re-append so replay and /sync see the
-        // same content as the published delta.
-        let ev_json = state_event_to_json(&ev);
-        state.append_room_timeline(&room_id, ev_json.clone());
-        state.persist_room_event(&room_id, &ev_json);
-    }
+    // The invite carries room_secret from its FIRST write (add_member_state_event's
+    // selective_invite_secret_build block), so this node and every replica persist the
+    // same content — nothing is re-appended here any more.
+    let ev = add_member_state_event(&state, &room_id, &body.user_id, "invite", &caller, None)?;
     #[cfg(feature = "cluster")]
     publish_state_event(&state, &ev).await?;
     Ok(Json(json!({})))

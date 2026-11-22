@@ -12,7 +12,7 @@
 #          greps both over the tee'd log:
 #          MESH_N=3 sh scripts/e2e-selective-keys.sh 2>&1 | tee outbox/e0-selective-keys.log;
 #          grep -q '^ISOLATION PASS' outbox/e0-selective-keys.log && grep -q '^CONVERGE PASS' outbox/e0-selective-keys.log
-# DEPENDENCIES: sh, curl, jq, sockstat, stat, nice, nohup, od, base64, sha256sum, awk, git, mkdir, cat, sibling scripts mesh-up.sh, mesh-down.sh, growset-converge-check.sh; a cluster-feature node binary (MESH_BIN, else cargo build --features cluster)
+# DEPENDENCIES: sh, curl, jq, sockstat, stat, nice, nohup, od, base64, sha256sum, awk, git, mkdir, cat, sibling scripts mesh-up.sh, mesh-down.sh, growset-converge-check.sh; a cluster-feature node binary (MESH_BIN, else mesh-up's own scenario build)
 # PUBLIC_API: script (env: MESH_BIN, MESH_N (default 3), MESH_ROOT, MESH_WAIT_S, MESH_STEP_S, MESH_CATCHUP_S, MESH_MAX_LOG_MB, ...); acceptance: MESH_N=3 sh scripts/e2e-selective-keys.sh
 # END_AI_HEADER
 set -u
@@ -51,15 +51,30 @@ for _t in curl jq sockstat stat; do
 	command -v "$_t" >/dev/null 2>&1 || verdict FAIL "missing-tool-$_t"
 done
 
-if [ -z "${MESH_BIN:-}" ]; then
-	MESH_BIN=${CARGO_TARGET_DIR:-$REPO/target}/debug/matrix-hs
-	( cd "$REPO" && cargo build -q --features cluster ) >/dev/null 2>&1 || verdict FAIL "cargo-build-cluster"
+# node binary: a caller-set MESH_BIN is passed to mesh-up unchanged (mesh-up then locks the run
+# to its sha); otherwise mesh-up builds the scenario binary itself into MESH_TARGET_DIR
+# (mesh_bin:start/end in mesh-up). Handing mesh-up a binary from another target dir trips that
+# lock (BIN MISMATCH) before any node starts. The node-B restart below needs the path either
+# way, so resolve mesh-up's documented default here (MESH_TARGET_DIR, else KO_TARGET_ROOT/mesh
+# from paths.conf): mesh-up has built it by then.
+MESH_UP_BIN=${MESH_BIN:-}
+if [ -z "$MESH_UP_BIN" ]; then
+	_mt=${MESH_TARGET_DIR:-}
+	if [ -z "$_mt" ] && [ -f "$HOME/.config/mrgd/paths.conf" ]; then
+		while IFS= read -r _pc || [ -n "$_pc" ]; do
+			case $_pc in KO_TARGET_ROOT=*) _mt="${_pc#*=}/mesh"; break ;; esac
+		done < "$HOME/.config/mrgd/paths.conf"
+	fi
+	[ -n "$_mt" ] || verdict FAIL "MESH_TARGET_DIR-unset-no-KO_TARGET_ROOT"
+	MESH_BIN=$_mt/debug/matrix-hs
 fi
 [ -x "$MESH_BIN" ] || verdict FAIL "MESH_BIN-not-executable"
 
 UP_ERR=$(mktemp "${TMPDIR:-/tmp}/e2eselective.err.XXXXXX")
-UP_OUT=$(MESH_N=$N MESH_BIN="$MESH_BIN" sh "$HERE/mesh-up.sh" 2>"$UP_ERR"); UP_RC=$?
+UP_OUT=$(MESH_N=$N MESH_BIN="$MESH_UP_BIN" sh "$HERE/mesh-up.sh" 2>"$UP_ERR"); UP_RC=$?
 ROOT=$(sed -n 's/.*mesh-root=//p' "$UP_ERR" | tail -1); rm -f "$UP_ERR"
+# mesh-up prints its reason on stdout (MESH FAIL/BIN MISMATCH); keep it in the run log, not discarded
+[ "$UP_RC" = 0 ] || log "mesh-up-out: $UP_OUT"
 [ "$UP_RC" = 0 ] || verdict FAIL "mesh-up-did-not-pass"
 case $UP_OUT in
 	*"MESH PASS"*) ;;
@@ -190,7 +205,7 @@ converge_check() {
 		_b=$(basename "$_f")
 		case $_b in
 		*"$_mid"*) ;;
-		*) _skip="$_skip ${_b%.jsonl}" ;;
+		*) _skip="$_skip $_b" ;;
 		esac
 	done
 	CONVERGE_OUT=$(CONVERGE_SKIP="$_skip" sh "$REPO/scripts/growset-converge-check.sh" "$ROOT/a/data" "$ROOT/b/data" 2>&1); CONVERGE_RC=$?
