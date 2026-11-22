@@ -256,11 +256,11 @@ pub(crate) async fn insert_pdu(
 
     // Append to room_timeline and notify.
     state.append_room_timeline(room_id, client_event.clone());
-    // Persist: append the client event to the room journal (best-effort).
-    state.persist_room_event(room_id, &client_event);
-    // internal-task: persist the signed-PDU meta sidecar so a post-restart replay can reconstruct
-    // a VERIFIABLE Pdu (a fresh peer's apply_delta_verified would otherwise reject the
-    // unsigned synthetic Pdu that replay produces without this).
+    // internal-task: persist the signed-PDU meta sidecar FIRST. The journal line written by
+    // persist_room_event below is the commit point: a crash between the two writes leaves
+    // either both, or meta-without-journal (an orphan meta entry replay never consults and
+    // compaction eventually drops), but NEVER a journal line without its meta — so replay can
+    // never resurrect an unsigned synthetic PDU from a crash between the two records.
     state.persist_room_pdu_meta(
         room_id,
         &event_id,
@@ -270,6 +270,8 @@ pub(crate) async fn insert_pdu(
         pdu_depth,
         &content,
     );
+    // Persist: append the client event to the room journal (commit point, best-effort).
+    state.persist_room_event(room_id, &client_event);
     state.notify.notify_waiters();
 
     // Push notifications: fan out to joined members' registered pushers. This is a

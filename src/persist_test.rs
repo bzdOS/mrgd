@@ -8,7 +8,9 @@
 //          VERIFIABLE Pdu (test 6, the meta path) vs. an UNVERIFIABLE one when the meta
 //          sidecar is absent (test 7, the pre-internal-task fallback path — contrast case proving
 //          test 6 actually exercises the meta reconstruction, not just luck).
-//          Test 8 (internal-task RETURN) proves replayed content is byte-exact to what was signed,
+//          Test 8 (internal-task RETURN) proves replayed content is byte-exact to what was signed.
+//          Test 9 (regression) proves a crash between the pdumeta meta write and the journal line
+//          does not resurrect an unsigned synthetic PDU after restart.
 //          not merely "parses to the same JSON value" — tests 6/7's `.json(&json!({...}))`
 //          bodies were coincidentally already alphabetical (json! is BTreeMap-backed too),
 //          masking a real bug where a JSON round-trip during replay silently reordered keys
@@ -978,6 +980,107 @@ mod persist_tests {
         if rejected < 1 {
             return Err(format!(
                 "fresh peer B must count the unsigned PDU as rejected: rejected={rejected}"
+            ));
+        }
+
+        Ok(())
+    }
+
+    // ── test 9: regression — crash between pdumeta meta write and journal line ──
+    // test:persist:crash_meta_without_journal_not_synthetic:start
+    //   purpose: Regression test for the persist defect: a crash/SIGTERM between the
+    //            pdumeta meta write and the journal line write must not produce an
+    //            unsigned synthetic PDU after restart.  The fix writes the meta
+    //            sidecar FIRST (routes/send.rs::insert_pdu) and treats the journal
+    //            line as the commit point, so a crash in the window leaves
+    //            meta-without-journal: replay never sees a journal line for that
+    //            event_id, so the event is simply absent — never synthetic, never
+    //            delivered to peers, never a prev.  The orphan meta entry survives
+    //            on disk and is dropped by the next compaction.
+    //   input:  temp dir on filesystem
+    //   output: replayed RoomLog lacks the event_id; pdumeta sidecar still holds it
+    //   sideEffects: writes pdumeta meta to temp dir, then replays from it; cleaned up
+    // test:persist:crash_meta_without_journal_not_synthetic:end
+    #[tokio::test]
+    async fn crash_meta_without_journal_not_synthetic() {
+        let data_dir = make_temp_dir();
+        let result = crash_meta_without_journal_inner(&data_dir).await;
+        let _ = std::fs::remove_dir_all(&data_dir);
+        result.expect("crash_meta_without_journal_not_synthetic failed");
+    }
+
+    async fn crash_meta_without_journal_inner(data_dir: &Path) -> Result<(), String> {
+        use crate::persist::sanitize_filename;
+        use crate::state::now_ms;
+        use crate::substrate::matrix_events::Pdu;
+
+        // Build a signed PDU exactly as insert_pdu would, then persist ONLY its pdumeta
+        // meta — simulating a crash after the meta write but before the journal line
+        // (the journal is now the commit point, so this is the safe crash window).
+        let state1 = AppState::with_data_dir(data_dir.to_path_buf());
+        let room_id = "!crash:localhost".to_string();
+        let sender = "@crashuser:localhost".to_string();
+        let content = b"crash-window payload".to_vec();
+        let pdu = Pdu::signed(
+            room_id.clone(),
+            sender.clone(),
+            "m.room.message".to_string(),
+            content.clone(),
+            vec![],
+            0,
+            now_ms(),
+            &state1.signer,
+        );
+        let event_id = pdu.event_id.clone();
+
+        state1.persist_room_pdu_meta(
+            &room_id,
+            &event_id,
+            &pdu.sig,
+            &pdu.signer_node,
+            &pdu.prev_events,
+            pdu.depth,
+            &pdu.content,
+        );
+        // CRASH: persist_room_event (the journal line / commit point) is never called.
+        drop(state1);
+
+        // Restart + replay: no journal line exists for this event_id.
+        let state2 = AppState::with_data_dir(data_dir.to_path_buf());
+        replay_from_dir(&state2, data_dir).map_err(|e| format!("replay_from_dir: {e}"))?;
+
+        // The event must not resurrect in the replayed RoomLog — in particular not
+        // as an unsigned synthetic PDU.  With meta-first ordering the journal line
+        // (commit point) was never written, so the room itself is absent; if it is
+        // present for any reason, the event_id must not be in it.
+        let in_log = {
+            let rooms = state2.rooms.lock().map_err(|e| format!("rooms lock: {e}"))?;
+            match rooms.get(&room_id) {
+                None => false,
+                Some(log) => log.ordered().iter().any(|p| p.event_id == event_id),
+            }
+        };
+        if in_log {
+            return Err(format!(
+                "crash-window event {event_id} resurfaced after replay (must not be synthetic)"
+            ));
+        }
+
+        // The meta sidecar still holds the entry (meta survived the simulated crash;
+        // compaction will drop the orphan on the next pass).
+        let meta_path = data_dir
+            .join("rooms")
+            .join(format!("{}.pdumeta.jsonl", sanitize_filename(&room_id)));
+        let meta_exists = meta_path.exists();
+        let meta_contains = meta_exists
+            && std::fs::read_to_string(&meta_path)
+                .map(|s| s.contains(&event_id))
+                .unwrap_or(false);
+        if !meta_exists || !meta_contains {
+            return Err(format!(
+                "pdumeta sidecar must survive the crash and keep {event_id}: \
+                 exists={meta_exists} contains={meta_contains} path={}",
+                meta_path.display()
             ));
         }
 
