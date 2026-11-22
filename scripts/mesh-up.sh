@@ -5,7 +5,7 @@
 #          ports, per-run test obfs PSK), check they link, and run a room/join/message round trip.
 #          Prints one verdict line: MESH PASS|FAIL <reason>. On PASS the nodes keep running
 #          (stop with mesh-down.sh); on FAIL everything is stopped and removed unless MESH_KEEP=1.
-# DEPENDENCIES: sh, curl, jq, sockstat, stat, nice, nohup, od, base64, sibling script mesh-down.sh
+# DEPENDENCIES: sh, curl, jq, sockstat, stat, nice, nohup, od, base64, sha256sum, awk, git, mkdir, cat, sibling script mesh-down.sh
 # PUBLIC_API: script (env: MESH_BIN (default: scenario build below), MESH_TARGET_DIR
 #             (default: KO_TARGET_ROOT/mesh from paths.conf), MESH_N=2|3, MESH_ROOT, MESH_HOST,
 #             MESH_MAX_LOG_MB=50, MESH_WAIT_S=150, MESH_STEP_S=90, MESH_CATCHUP_S=10, MESH_KEEP);
