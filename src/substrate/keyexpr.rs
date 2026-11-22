@@ -24,7 +24,8 @@
 //              local room ids is between two decoded strings.
 //
 // DEPENDENCIES: none (std only)
-// PUBLIC_API: encode_segment, decode_segment
+// PUBLIC_API: encode_segment, decode_segment, room_hash, room_pdu_key, room_catchup_key,
+//             room_hash_from_key, room_hash_from_any_r_key
 // END_AI_HEADER
 
 /// Percent-encode one key segment: bytes outside `[A-Za-z0-9-_]` become `%XX`.
@@ -65,6 +66,111 @@ pub fn decode_segment(seg: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+// room_hash:start
+//   purpose: Keyed, opaque room identifier for the selective-replication key layout.
+//            base32_lower_nopad(HMAC-SHA256(room_secret, room_id))[..26]. A relay or
+//            observer that knows or guesses a room_id cannot compute the key without the
+//            secret (D-key / Q6, CONTRACTS v2).
+//   input:  room_secret — per-room 32-byte secret shared only among members (carried in
+//           the signed invite, stored with membership); room_id — the Matrix room id
+//   output: 26-char base32-lowercase string (no padding)
+//   sideEffects: none
+// room_hash:end
+pub fn room_hash(room_secret: &[u8], room_id: &str) -> String {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    type HmacSha256 = Hmac<Sha256>;
+    let mut mac =
+        HmacSha256::new_from_slice(room_secret).expect("HMAC-SHA256 accepts any key length");
+    mac.update(room_id.as_bytes());
+    let digest = mac.finalize().into_bytes();
+    base32_lower_nopad(&digest)[..26].to_string()
+}
+
+// base32_lower_nopad:start
+//   purpose: RFC4648 base32, lowercase, no padding. Used for room hashes so the key
+//            segment is hash-safe and stable across nodes.
+//   input:  bytes
+//   output: base32-lowercase string without '=' padding
+//   sideEffects: none
+// base32_lower_nopad:end
+fn base32_lower_nopad(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+    let mut out = String::with_capacity((bytes.len() * 8).div_ceil(5));
+    let mut buffer: u64 = 0;
+    let mut bits: u32 = 0;
+    for &b in bytes {
+        buffer = (buffer << 8) | b as u64;
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            let idx = ((buffer >> bits) & 0x1f) as usize;
+            out.push(ALPHABET[idx] as char);
+        }
+    }
+    if bits > 0 {
+        let idx = ((buffer << (5 - bits)) & 0x1f) as usize;
+        out.push(ALPHABET[idx] as char);
+    }
+    out
+}
+
+// room_pdu_key:start
+//   purpose: New-layout pdu key "<prefix>/r/<room_hash>/pdu".
+//   input:  prefix, room_secret, room_id
+//   output: key expression string
+//   sideEffects: none
+// room_pdu_key:end
+pub fn room_pdu_key(prefix: &str, room_secret: &[u8], room_id: &str) -> String {
+    format!("{prefix}/r/{}/pdu", room_hash(room_secret, room_id))
+}
+
+// room_catchup_key:start
+//   purpose: New-layout catchup key "<prefix>/r/<room_hash>/catchup".
+//   input:  prefix, room_secret, room_id
+//   output: key expression string
+//   sideEffects: none
+// room_catchup_key:end
+pub fn room_catchup_key(prefix: &str, room_secret: &[u8], room_id: &str) -> String {
+    format!("{prefix}/r/{}/catchup", room_hash(room_secret, room_id))
+}
+
+// room_hash_from_key:start
+//   purpose: Extract the room hash from a new-layout key "<prefix>/r/<hash>/<leaf>".
+//            Returns None for keys that do not match the expected shape.
+//   input:  key, prefix, leaf
+//   output: Some(hash) or None
+//   sideEffects: none
+// room_hash_from_key:end
+pub fn room_hash_from_key<'a>(key: &'a str, prefix: &str, leaf: &str) -> Option<&'a str> {
+    let rest = key.strip_prefix(prefix)?.strip_prefix('/')?;
+    let rest = rest.strip_prefix("r/")?;
+    let hash = rest.strip_suffix(leaf)?.strip_suffix('/')?;
+    if hash.is_empty() || hash.contains('/') || hash.len() != 26 {
+        return None;
+    }
+    Some(hash)
+}
+
+// room_hash_from_pdu_key:start
+//   purpose: Extract the room hash from any "<prefix>/r/<hash>/<...>" key (no leaf check
+//            beyond structure). Useful for discovery/injection paths.
+//   input:  key, prefix
+//   output: Some((hash, tail)) where tail is the segment after hash (e.g. "pdu")
+//   sideEffects: none
+// room_hash_from_pdu_key:end
+pub fn room_hash_from_any_r_key<'a>(key: &'a str, prefix: &str) -> Option<(&'a str, &'a str)> {
+    let rest = key.strip_prefix(prefix)?.strip_prefix('/')?;
+    let rest = rest.strip_prefix("r/")?;
+    let slash = rest.find('/')?;
+    let hash = &rest[..slash];
+    let tail = &rest[slash + 1..];
+    if hash.len() != 26 || hash.contains('/') || tail.is_empty() {
+        return None;
+    }
+    Some((hash, tail))
 }
 
 #[cfg(test)]
@@ -239,5 +345,43 @@ mod zenoh_acceptance {
             "mrgd/matrix/room/{}/**",
             encode_segment("!a/b:localhost")
         )));
+    }
+}
+
+#[cfg(test)]
+mod selective_key_tests {
+    use super::*;
+
+    #[test]
+    fn room_hash_is_stable_and_26_chars() {
+        let h1 = room_hash(b"secret-32-bytes-0000000000000000", "!room:example");
+        let h2 = room_hash(b"secret-32-bytes-0000000000000000", "!room:example");
+        assert_eq!(h1, h2);
+        assert_eq!(h1.len(), 26);
+        assert!(h1.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()));
+    }
+
+    #[test]
+    fn room_hash_changes_with_secret_or_room() {
+        let h1 = room_hash(b"secret-a-00000000000000000000000", "!room:example");
+        let h2 = room_hash(b"secret-b-00000000000000000000000", "!room:example");
+        let h3 = room_hash(b"secret-a-00000000000000000000000", "!other:example");
+        assert_ne!(h1, h2);
+        assert_ne!(h1, h3);
+    }
+
+    #[test]
+    fn room_hash_keys_round_trip() {
+        let p = "mrgd/matrix/room";
+        let s = b"secret-32-bytes-0000000000000000";
+        let rid = "!r:localhost";
+        let pdu = room_pdu_key(p, s, rid);
+        let cu = room_catchup_key(p, s, rid);
+        let h = room_hash(s, rid);
+        assert_eq!(pdu, format!("{p}/r/{h}/pdu"));
+        assert_eq!(cu, format!("{p}/r/{h}/catchup"));
+        assert_eq!(room_hash_from_key(&pdu, p, "pdu"), Some(h.as_str()));
+        assert_eq!(room_hash_from_key(&cu, p, "catchup"), Some(h.as_str()));
+        assert_eq!(room_hash_from_any_r_key(&pdu, p), Some((h.as_str(), "pdu")));
     }
 }

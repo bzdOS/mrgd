@@ -581,7 +581,37 @@ pub async fn post_invite_room(
         return Err(HsError::BadRequest("missing user_id".to_string()));
     }
     #[cfg_attr(not(feature = "cluster"), allow(unused_variables))]
-    let ev = add_member_state_event(&state, &room_id, &body.user_id, "invite", &caller, None)?;
+    let mut ev = add_member_state_event(&state, &room_id, &body.user_id, "invite", &caller, None)?;
+    // selective_invite_secret:start
+    //   purpose: Carry this room's selective-replication secret in the invite, so a
+    //            node that replicates the invite can subscribe the per-room key and
+    //            catch up without a separate invite-delivery channel (interim step
+    //            toward the signed per-node invite key of docs/selective-replication.md
+    //            section 6; the shape there is still pending the contract owner).
+    //   input:  ev — the stored invite event; state, room_id
+    //   output: none
+    //   sideEffects: mutates the stored event's content in room_state (the published
+    //                delta is built from ev below, so it carries the secret too)
+    // selective_invite_secret:end
+    if let Some(secret) = selective_secret(&state, &room_id) {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+        ev.content["room_secret"] = serde_json::json!(URL_SAFE_NO_PAD.encode(&secret));
+        if let Ok(mut rs) = state.room_state.lock() {
+            if let Some(room_vec) = rs.get_mut(&room_id) {
+                if let Some(stored) = room_vec.iter_mut().find(|e| {
+                    e.event_type == "m.room.member" && e.state_key == body.user_id
+                }) {
+                    stored.content = ev.content.clone();
+                }
+            }
+        }
+        // The journal line and timeline entry were written by add_member_state_event
+        // before the secret was attached: re-append so replay and /sync see the
+        // same content as the published delta.
+        let ev_json = state_event_to_json(&ev);
+        state.append_room_timeline(&room_id, ev_json.clone());
+        state.persist_room_event(&room_id, &ev_json);
+    }
     #[cfg(feature = "cluster")]
     publish_state_event(&state, &ev).await?;
     Ok(Json(json!({})))
@@ -1248,6 +1278,12 @@ impl From<&Vec<StateEvent>> for StateCatchupMsg {
 
 #[cfg(feature = "cluster")]
 impl StateCatchupMsg {
+    pub fn from_events(events: Vec<StateEvent>) -> Self {
+        StateCatchupMsg {
+            events: events.into_iter().map(|ev| StateDeltaMsg::from(&ev)).collect(),
+        }
+    }
+
     pub fn into_events(self) -> Vec<StateEvent> {
         self.events.into_iter().map(|msg| msg.into()).collect()
     }
@@ -1391,6 +1427,115 @@ pub(crate) async fn drain_cluster_state(state: &Arc<AppState>) -> Result<(), HsE
     }
 
     Ok(())
+}
+
+// selective_in_set:start
+//   purpose: Whether `room_id` is in this node's selective-replication set: a local
+//            user is joined, or a local user holds a pending invite. Only set rooms
+//            are stored from replication and subscribed on the new per-room keys
+//            (docs/selective-replication.md section 4).
+//   input:  state, room_id
+//   output: bool
+//   sideEffects: none — read-only locks, no mutation
+// selective_in_set:end
+pub(crate) fn selective_in_set(state: &Arc<AppState>, room_id: &str) -> bool {
+    if selective_secret(state, room_id).is_some() {
+        return true;
+    }
+    let rs = match state.room_state.lock() {
+        Ok(g) => g,
+        Err(_) => return false,
+    };
+    let Some(events) = rs.get(room_id) else {
+        return false;
+    };
+    events.iter().any(|ev| {
+        ev.event_type == "m.room.member"
+            && (ev.content.get("membership").and_then(|m| m.as_str()) == Some("join")
+                || ev.content.get("membership").and_then(|m| m.as_str()) == Some("invite"))
+            && is_local_user(state, &ev.state_key)
+    })
+}
+
+// selective_is_local_user:start
+//   purpose: Whether `user_id` names an account registered on this node
+//            (@localpart:server_name with localpart in the users map).
+//   input:  state, user_id
+//   output: bool
+//   sideEffects: none — read-only locks, no mutation
+// selective_is_local_user:end
+pub(crate) fn is_local_user(state: &Arc<AppState>, user_id: &str) -> bool {
+    let stripped = match user_id.strip_prefix('@') {
+        Some(s) => s,
+        None => return false,
+    };
+    let (localpart, server) = match stripped.split_once(':') {
+        Some(p) => p,
+        None => return false,
+    };
+    if server != state.server_name {
+        return false;
+    }
+    state.users.lock().map(|u| u.contains_key(localpart)).unwrap_or(false)
+}
+
+// selective_secret:start
+//   purpose: This node's room secret for `room_id`, when the room is in the
+//            selective set AND the secret is known (creator, or learned from a
+//            merged invite). None means old-prefix only.
+//   input:  state, room_id
+//   output: Option<32-byte secret>
+//   sideEffects: none — read-only locks, no mutation
+// selective_secret:end
+pub(crate) fn selective_secret(state: &Arc<AppState>, room_id: &str) -> Option<Vec<u8>> {
+    #[cfg(feature = "cluster")]
+    if let Some(c) = state.cluster.as_ref() {
+        if let Some(s) = c.room_secret(room_id) {
+            return Some(s);
+        }
+    }
+    state.room_secrets.lock().ok().and_then(|m| m.get(room_id).cloned())
+}
+
+// selective_note_invite:start
+//   purpose: Record a received invite for a local user: persist the room secret
+//            (sidecar + both maps) so a restart resubscribes before catch-up.
+//            No-op when the invite carries no secret or names no local user.
+//   input:  state, room_id, secret bytes, invited user_id
+//   output: bool — true when recorded
+//   sideEffects: writes the secret sidecar when a data dir is set; mutates maps
+// selective_note_invite:end
+pub(crate) fn selective_note_invite(
+    state: &Arc<AppState>,
+    room_id: &str,
+    secret: &[u8],
+    invited_user: &str,
+) -> bool {
+    if secret.len() != 32 || !is_local_user(state, invited_user) {
+        return false;
+    }
+    if let Some(dir) = state.persist.data_dir.as_ref() {
+        let path = dir.join("rooms").join(format!(
+            "{}.secret",
+            crate::persist::sanitize_filename(room_id)
+        ));
+        if std::fs::write(&path, secret).is_err() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+    if let Ok(mut m) = state.room_secrets.lock() {
+        m.insert(room_id.to_string(), secret.to_vec());
+    }
+    #[cfg(feature = "cluster")]
+    if let Some(c) = state.cluster.as_ref() {
+        c.set_room_secret(room_id, secret.to_vec());
+    }
+    true
 }
 
 // room_is_known:start

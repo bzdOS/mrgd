@@ -2343,6 +2343,29 @@ fn replay_room_journal(state: &std::sync::Arc<AppState>, path: &Path) {
                 }
             }
         }
+        // selective_secret_replay:start
+        //   purpose: Reload this room's selective-replication secret sidecar
+        //            (<sanitized>.secret, 32 raw bytes), so the node resubscribes the
+        //            per-room key before the first catch-up pass after a restart
+        //            (docs/selective-replication.md section 5).
+        //   input:  state, room_id, dir (data dir)
+        //   output: none (missing or malformed sidecar is skipped silently — the room
+        //           simply stays old-prefix-only)
+        //   sideEffects: populates room_secrets (both maps)
+        // selective_secret_replay:end
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        let secret_path = dir.join("rooms").join(format!("{stem}.secret"));
+        if let Ok(secret) = std::fs::read(&secret_path) {
+            if secret.len() == 32 {
+                if let Ok(mut m) = state.room_secrets.lock() {
+                    m.insert(room_id.clone(), secret.clone());
+                }
+                #[cfg(feature = "cluster")]
+                if let Some(c) = state.cluster.as_ref() {
+                    c.set_room_secret(&room_id, secret);
+                }
+            }
+        }
     }
 }
 // replay_room_journal:end

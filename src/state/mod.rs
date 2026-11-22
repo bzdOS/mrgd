@@ -147,6 +147,26 @@ type AccountDataRoomMap = HashMap<String, HashMap<String, HashMap<String, Value>
 // HLC_MAX_DRIFT_MS:end
 pub const HLC_MAX_DRIFT_MS: u64 = 5 * 60 * 1000;
 
+// ── PendingInvite (E3b selective replication) ────────────────────────────────
+
+// PendingInvite:start
+//   purpose: A room invite received for a local user while the node may not yet be
+//            subscribed to the room. Carries the room secret (D-key) and relay hints so
+//            the node can compute the room hash, subscribe, and catch up.
+//   input:  constructed by invite handler / replay
+//   output: PendingInvite value
+//   sideEffects: none
+// PendingInvite:end
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct PendingInvite {
+    pub room_id: String,
+    pub room_secret: Vec<u8>,
+    #[serde(default)]
+    pub relays: Vec<String>,
+    pub invited_user: String,
+    pub ts: u64,
+}
+
 // ── StateEvent ────────────────────────────────────────────────────────────────
 
 // StateEvent:start
@@ -339,6 +359,13 @@ pub struct ClusterConfig {
     /// True when the node has an explicitly configured connect peer (lengthens the
     /// no-peer deadline of the startup wait).
     pub explicit_connect: bool,
+    /// Barrier claim store, injected at construction: `with_cluster` sets the AppState
+    /// field before wrapping in Arc. A post-wrap setter needs `Arc::get_mut`, which
+    /// fails while any Weak exists on the allocation — the discovery back-pointer
+    /// holds one.
+    pub barrier_store: Option<Arc<dyn ClaimStore + Send + Sync>>,
+    /// Startup gate, injected at construction for the same reason as barrier_store.
+    pub startup_gate: Option<Arc<crate::startup_gate::StartupGate>>,
 }
 
 #[cfg(feature = "cluster")]
@@ -361,6 +388,8 @@ impl ClusterConfig {
             discovery_delay_ms: 0,
             skip_presence_token: false,
             explicit_connect: false,
+            barrier_store: None,
+            startup_gate: None,
         }
     }
     pub fn with_data_dir(mut self, dir: Option<PathBuf>) -> Self {
@@ -381,6 +410,14 @@ impl ClusterConfig {
     }
     pub fn with_explicit_connect(mut self, explicit: bool) -> Self {
         self.explicit_connect = explicit;
+        self
+    }
+    pub fn with_barrier_store(mut self, store: Arc<dyn ClaimStore + Send + Sync>) -> Self {
+        self.barrier_store = Some(store);
+        self
+    }
+    pub fn with_startup_gate(mut self, gate: Option<Arc<crate::startup_gate::StartupGate>>) -> Self {
+        self.startup_gate = gate;
         self
     }
 }
@@ -404,7 +441,7 @@ pub struct ClusterState {
     session: zenoh::Session,
     /// Key prefix: "mrgd/matrix/room" — room_id appended to derive per-room key.
     key_prefix: String,
-    /// Per-room sinks — created lazily.
+    /// Per-room sinks — created lazily. Keyed by room_id.
     sinks: Mutex<HashMap<String, Arc<ZenohCrdtSink>>>,
     /// Set once by `start_discovery`; true after the wildcard subscriber is declared.
     discovery: std::sync::OnceLock<crate::catchup::DiscoveryReady>,
@@ -416,6 +453,12 @@ pub struct ClusterState {
     discovery_delay_ms: u64,
     skip_presence_token: bool,
     explicit_connect: bool,
+    /// E3b selective replication: per-room secrets (room_id -> secret bytes).
+    room_secrets: Mutex<HashMap<String, Vec<u8>>>,
+    /// E3b selective replication: hash -> room_id mapping for subscribed rooms.
+    hash_to_room: Mutex<HashMap<String, String>>,
+    /// E3b D1: mismatch counter for samples whose payload room_id hash != key hash.
+    hash_mismatch_drops: std::sync::atomic::AtomicU64,
     /// Handles of the two startup phases. Holding them here (not leaking them) is what lets
     /// dropping the state stop everything. Async mutex: a phase holds it across its awaits,
     /// which also serialises concurrent calls of one phase.
@@ -423,6 +466,10 @@ pub struct ClusterState {
     /// Never sent on: dropping the state drops it, which makes `changed()` fail on every
     /// receiver handed out by `shutdown_signal`.
     shutdown: tokio::sync::watch::Sender<()>,
+    /// Set once in with_cluster via `AppState::link_cluster`. Lets the discovery
+    /// task gate foreign keys against the selective set (membership lives in
+    /// AppState, not here).
+    app: Mutex<std::sync::Weak<AppState>>,
 }
 
 /// What the startup phases leave running. Dropping it stops all of it.
@@ -476,7 +523,11 @@ impl ClusterState {
             discovery_delay_ms: cfg.discovery_delay_ms,
             skip_presence_token: cfg.skip_presence_token,
             explicit_connect: cfg.explicit_connect,
+            room_secrets: Mutex::new(HashMap::new()),
+            hash_to_room: Mutex::new(HashMap::new()),
+            hash_mismatch_drops: std::sync::atomic::AtomicU64::new(0),
             phases: tokio::sync::Mutex::new(Phases::default()),
+            app: Mutex::new(std::sync::Weak::new()),
         }
     }
 
@@ -522,6 +573,96 @@ impl ClusterState {
     // ClusterState::key_prefix:end
     pub fn key_prefix(&self) -> &str {
         &self.key_prefix
+    }
+
+    pub fn set_room_secret(&self, room_id: &str, secret: Vec<u8>) {
+        let hash = crate::substrate::keyexpr::room_hash(&secret, room_id);
+        if let Ok(mut m) = self.room_secrets.lock() { m.insert(room_id.to_string(), secret.clone()); }
+        if let Ok(mut m) = self.hash_to_room.lock() { m.insert(hash, room_id.to_string()); }
+    }
+
+    pub fn room_secret(&self, room_id: &str) -> Option<Vec<u8>> {
+        self.room_secrets.lock().ok().and_then(|m| m.get(room_id).cloned())
+    }
+
+    pub fn room_hash_for(&self, room_id: &str) -> Option<String> {
+        self.room_secret(room_id).map(|s| crate::substrate::keyexpr::room_hash(&s, room_id))
+    }
+
+    pub fn room_id_for_hash(&self, hash: &str) -> Option<String> {
+        self.hash_to_room.lock().ok().and_then(|m| m.get(hash).cloned())
+    }
+
+    pub fn hash_mismatch_drops(&self) -> u64 {
+        self.hash_mismatch_drops.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn note_hash_mismatch_drop(&self, key_hash: &str, payload_room_id: &str) {
+        let n = self.hash_mismatch_drops.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        eprintln!("[matrix-hs] selective D1 drop #{n}: payload room_id={payload_room_id} does not match key hash={key_hash}");
+    }
+
+    pub fn room_in_selective_set(&self, room_id: &str) -> bool {
+        self.room_secrets.lock().ok().map(|m| m.contains_key(room_id)).unwrap_or(false)
+    }
+
+    pub fn selective_room_ids(&self) -> Vec<String> {
+        self.room_secrets.lock().ok().map(|m| m.keys().cloned().collect()).unwrap_or_default()
+    }
+
+    // ClusterState::ensure_subscribed:start
+    //   purpose: Ensure this node subscribes to the selective-replication pdu key for a
+    //            room it has a local member or pending invite for. Idempotent: reuses an
+    //            existing sink. The room secret must already be registered.
+    //   input:  room_id
+    //   output: Result<Arc<ZenohCrdtSink>, String>
+    //   sideEffects: may clone session, open a Zenoh subscriber, spawn a tokio task
+    // ClusterState::ensure_subscribed:end
+    pub async fn ensure_subscribed(&self, room_id: &str) -> Result<Arc<ZenohCrdtSink>, String> {
+        let Some(room_prefix) = self.selective_room_prefix(room_id) else {
+            return Err(format!("no room secret for {room_id}"));
+        };
+        {
+            let guard = self.sinks.lock().map_err(|e| e.to_string())?;
+            if let Some(sink) = guard.get(room_id) {
+                return Ok(sink.clone());
+            }
+        }
+        let session_clone = self.session.clone();
+        let sink = ZenohCrdtSink::new(session_clone, &room_prefix)
+            .await
+            .map_err(|e| format!("ZenohCrdtSink selective for room {room_id}: {e}"))?;
+        let sink = Arc::new(sink);
+        let mut guard = self.sinks.lock().map_err(|e| e.to_string())?;
+        Ok(guard.entry(room_id.to_string()).or_insert_with(|| sink.clone()).clone())
+    }
+
+    // ClusterState::drop_if_unreferenced:start
+    //   purpose: Drop a room's selective subscription when no local member remains and no
+    //            pending invite remains. Keeps stored history; removes sink and hash/secret
+    //            mapping so the node no longer receives or answers for the room.
+    //   input:  room_id, has_local_member, has_pending_invite
+    //   output: bool — true when unsubscribed
+    //   sideEffects: drops sink (abort on Drop), removes hash/secret mappings
+    // ClusterState::drop_if_unreferenced:end
+    pub fn drop_if_unreferenced(
+        &self,
+        room_id: &str,
+        has_local_member: bool,
+        has_pending_invite: bool,
+    ) -> bool {
+        if has_local_member || has_pending_invite {
+            return false;
+        }
+        let hash = self.room_hash_for(room_id);
+        if let Ok(mut sinks) = self.sinks.lock() {
+            sinks.remove(room_id);
+        }
+        if let Some(h) = hash {
+            if let Ok(mut m) = self.hash_to_room.lock() { m.remove(&h); }
+        }
+        if let Ok(mut m) = self.room_secrets.lock() { m.remove(room_id); }
+        true
     }
 
     // ClusterState::start_discovery:start
@@ -578,9 +719,39 @@ impl ClusterState {
                       let room_id = crate::substrate::keyexpr::decode_segment(&suffix[..slash]);
                     let crdt_key = &suffix[slash + 1..];
                     let bytes = sample.payload().to_bytes().to_vec();
+                    let Some(this) = weak.upgrade() else { return };
+                    // selective_discovery_gate:start
+                    //   purpose: Never create a subscription from a foreign key: samples
+                    //            for rooms outside this node's selective set are dropped,
+                    //            not stored, so no sink (and no subscriber) ever exists
+                    //            for a room with no local member or pending invite
+                    //            (docs/selective-replication.md section 4). New-layout
+                    //            keys ("r/<hash>/...") resolve through room_id_for_hash;
+                    //            an unresolvable hash is dropped the same way.
+                    //   input:  room_id decoded from the sample key (or via hash map)
+                    //   output: none (drops are silent — the periodic catch-up logs them)
+                    //   sideEffects: none for out-of-set rooms; sink + inject for set rooms
+                    // selective_discovery_gate:end
+                    let app = this.app.lock().ok().and_then(|g| g.upgrade());
+                    let Some(app) = app else { return };
+                    // New-layout key: "r/<hash>/<leaf>" — resolve the hash first.
+                    let (room_id, crdt_key) = if room_id == "r" {
+                        let mut parts = crdt_key.splitn(2, '/');
+                        let (Some(hash), Some(leaf)) = (parts.next(), parts.next()) else {
+                            continue;
+                        };
+                        let Some(rid) = this.room_id_for_hash(hash) else {
+                            continue;
+                        };
+                        (rid, leaf)
+                    } else {
+                        (room_id, crdt_key)
+                    };
+                    if !crate::routes::room_state::selective_in_set(&app, &room_id) {
+                        continue;
+                    }
                     // Lazily create the per-room sink, then hand it the sample we just
                     // took delivery of — its own subscriber was declared too late to see it.
-                    let Some(this) = weak.upgrade() else { return };
                     match this.sink_for(&room_id).await {
                         Ok(sink) => sink.inject(crdt_key, bytes),
                         Err(e) => eprintln!("[matrix-hs] discovery sink_for({room_id}): {e}"),
@@ -620,6 +791,10 @@ impl ClusterState {
             Ok(guard) => guard.keys().cloned().collect(),
             Err(_) => Vec::new(),
         }
+    }
+
+    pub fn has_room_sink(&self, room_id: &str) -> bool {
+        self.sinks.lock().map(|g| g.contains_key(room_id)).unwrap_or(false)
     }
 
     // ClusterState::sink_for:start
@@ -669,12 +844,35 @@ impl ClusterState {
     // ClusterState::crdt_key:start
     //   purpose: Return the CRDT routing key used inside each room's sink prefix.
     //            A single fixed key "events" routes all PDU deltas for a room.
+    //            E3b: new-layout rooms also use "pdu" on <P>/r/<hash>/; this keeps
+    //            the old name for the legacy per-room-id sink layout.
     //   input:  none
     //   output: &'static str "events"
     //   sideEffects: none
     // ClusterState::crdt_key:end
     pub fn crdt_key() -> &'static str {
         "events"
+    }
+
+    pub fn pdu_crdt_key() -> &'static str {
+        "pdu"
+    }
+
+    pub fn catchup_crdt_key() -> &'static str {
+        "catchup"
+    }
+
+    pub fn selective_room_prefix(&self, room_id: &str) -> Option<String> {
+        let h = self.room_hash_for(room_id)?;
+        Some(format!("{}/r/{}", self.key_prefix, h))
+    }
+
+    pub fn selective_pdu_key(&self, room_id: &str) -> Option<String> {
+        Some(format!("{}/pdu", self.selective_room_prefix(room_id)?))
+    }
+
+    pub fn selective_catchup_key(&self, room_id: &str) -> Option<String> {
+        Some(format!("{}/catchup", self.selective_room_prefix(room_id)?))
     }
 
     // ClusterState::state_crdt_key:start
@@ -1427,6 +1625,15 @@ pub struct AppState {
     /// Separate from RoomLog timeline — these go in state.events in sync, not timeline.events.
     pub room_state: Mutex<HashMap<String, Vec<StateEvent>>>,
 
+    /// Per-room replication secret (E3b selective replication, D-key/Q6).
+    /// room_id -> 32-byte secret. Generated at room creation, carried in invites,
+    /// persisted with membership. Nodes without membership do not have it.
+    pub room_secrets: Mutex<HashMap<String, Vec<u8>>>,
+
+    /// Pending invites for local users: room_id -> PendingInvite. Persisted so a
+    /// restart resubscribes before the first catch-up pass.
+    pub pending_invites: Mutex<HashMap<String, PendingInvite>>,
+
     /// Room alias → room_id mapping. "#name:server" → "!id:server"
     pub aliases: Mutex<HashMap<String, String>>,
 
@@ -1703,6 +1910,8 @@ impl Default for AppState {
             timeline_max_events: timeline_max_events_from_env(),
             roomlog_max_events: roomlog_max_events_from_env(),
             redactions_max_entries: redactions_max_entries_from_env(),
+            room_secrets: Mutex::new(HashMap::new()),
+            pending_invites: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -1801,6 +2010,8 @@ impl AppState {
             scripting: crate::scripting::Scripting::default(),
             timeline_max_events,
             roomlog_max_events,
+            room_secrets: Mutex::new(HashMap::new()),
+            pending_invites: Mutex::new(HashMap::new()),
         })
     }
 
@@ -1856,6 +2067,8 @@ impl AppState {
             timeline_max_events: timeline_max_events_from_env(),
             roomlog_max_events: roomlog_max_events_from_env(),
             redactions_max_entries: redactions_max_entries_from_env(),
+            room_secrets: Mutex::new(HashMap::new()),
+            pending_invites: Mutex::new(HashMap::new()),
         })
     }
 
@@ -1876,7 +2089,9 @@ impl AppState {
     //                cluster_serve / cluster_join (or with_cluster_started in tests).
     // AppState::with_cluster:end
     #[cfg(feature = "cluster")]
-    pub fn with_cluster(cfg: ClusterConfig) -> Arc<Self> {
+    pub fn with_cluster(mut cfg: ClusterConfig) -> Arc<Self> {
+        let barrier_store = cfg.barrier_store.take();
+        let startup_gate = cfg.startup_gate.take();
         let server_name = cfg.server_name.clone();
         let public_base_url = std::env::var("MATRIX_HS_PUBLIC_BASEURL").ok();
         let data_dir = cfg.data_dir.clone();
@@ -1884,7 +2099,7 @@ impl AppState {
         let registration_shared_secret = std::env::var("MATRIX_HS_REGISTRATION_SHARED_SECRET").ok();
         let (signer, key_store) = build_signer(&server_name, data_dir.as_deref());
 
-        Arc::new(AppState {
+        let app = AppState {
             rooms: Mutex::new(HashMap::new()),
             room_state: Mutex::new(HashMap::new()),
             aliases: Mutex::new(HashMap::new()),
@@ -1900,8 +2115,8 @@ impl AppState {
             uia_sessions: Mutex::new(HashSet::new()),
             uia_seq: AtomicU64::new(0),
             persist: PersistCtx::new(data_dir),
-            barrier_store: None,
-            startup_gate: None,
+            barrier_store,
+            startup_gate,
             renamed: Mutex::new(HashMap::new()),
             e2ee: E2ee::default(),
             to_device: ToDevice::default(),
@@ -1913,10 +2128,9 @@ impl AppState {
             signer,
             key_store,
             cluster: {
-                // Arc first, then start_discovery — the wildcard subscriber task holds
-                // a clone, so the cluster layer outlives any single request handler.
+                // Arc first — the wildcard subscriber task holds a clone of this Arc,
+                // so the cluster layer outlives any single request handler.
                 let cluster = Arc::new(ClusterState::new(cfg));
-                cluster.start_discovery();
                 Some(cluster)
             },
             ephemeral: Ephemeral::default(),
@@ -1927,7 +2141,37 @@ impl AppState {
             timeline_max_events: timeline_max_events_from_env(),
             roomlog_max_events: roomlog_max_events_from_env(),
             redactions_max_entries: redactions_max_entries_from_env(),
-        })
+            room_secrets: Mutex::new(HashMap::new()),
+            pending_invites: Mutex::new(HashMap::new()),
+        };
+        let app = Arc::new(app);
+        app.link_cluster();
+        // Discovery after the link: its task reads the back-pointer on every sample,
+        // so a sample arriving before the link existed would kill the task.
+        if let Some(cluster) = app.cluster.as_ref() {
+            cluster.start_discovery();
+        }
+        app
+    }
+
+    // AppState::link_cluster:start
+    //   purpose: Hand the cluster layer the back-pointer its discovery task uses to
+    //            gate foreign keys against the selective set (membership lives here,
+    //            not in ClusterState). Called by with_cluster right after wrapping;
+    //            idempotent.
+    //   input:  self — &Arc<Self>
+    //   output: none
+    //   sideEffects: stores a Weak in ClusterState (no refcount change)
+    // AppState::link_cluster:end
+    #[cfg(feature = "cluster")]
+    pub fn link_cluster(self: &Arc<Self>) {
+        if let Some(cluster) = self.cluster.as_ref() {
+            if let Ok(mut g) = cluster.app.lock() {
+                let weak = Arc::downgrade(self);
+                debug_assert!(weak.strong_count() == 1);
+                *g = weak;
+            }
+        }
     }
 
     // AppState::cluster_serve:start
@@ -2027,8 +2271,10 @@ impl AppState {
     // AppState::with_barrier_store:start
     //   purpose: Builder-style setter that injects a ClaimStore into an AppState
     //            constructed by new()/with_server_name()/with_data_dir() — before wrapping
-    //            in Arc.  Used by tests (inject MemClaimStore) and by build_state cluster
-    //            branch (inject KvFencedClaimStore).
+    //            in Arc.  Used by tests (inject MemClaimStore). Cluster startup injects
+    //            through ClusterConfig::with_barrier_store instead: a post-wrap setter
+    //            calls Arc::get_mut, which fails while the discovery back-pointer's
+    //            Weak exists on the allocation.
     //            Consumes the Arc<AppState>, temporarily takes ownership, sets the field,
     //            and returns the Arc.  This is safe because the Arc was just created and
     //            has a single strong reference at call time.

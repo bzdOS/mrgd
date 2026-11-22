@@ -575,13 +575,10 @@ async fn build_state() -> Result<std::sync::Arc<AppState>, Box<dyn std::error::E
             ClusterConfig::new(session, prefix.clone(), server_name.clone())
                 .with_data_dir(data_dir.clone())
                 .with_catchup(mrgd::catchup::CatchupConfig::from_env())
-                .with_explicit_connect(explicit_connect),
+                .with_explicit_connect(explicit_connect)
+                .with_barrier_store(barrier_store)
+                .with_startup_gate(startup_gate.clone()),
         );
-        let state = AppState::with_barrier_store(state, barrier_store);
-        let state = match startup_gate.as_ref() {
-            Some(g) => AppState::with_startup_gate(state, g.clone()),
-            None => state,
-        };
 
         // Publish this node's own signed key announcement once immediately, then
         // periodically re-publish (anti-entropy — Zenoh pub/sub has no replay, so a

@@ -220,6 +220,39 @@ pub async fn post_create_room(
     // key, and must be comparable with the ones later edits carry.
     let ts_base = state.hlc_now();
 
+    // E3b selective replication: a freshly created room gets a per-room secret.
+    let room_secret: Vec<u8> = (0..32).map(|_| rand::random::<u8>()).collect();
+    {
+        let mut rs = state.room_secrets.lock().map_err(|e| HsError::Internal(e.to_string()))?;
+        rs.entry(room_id.clone()).or_insert_with(|| room_secret.clone());
+    }
+    // selective_secret_persist:start
+    //   purpose: Persist the room secret beside the room journal (0600 sidecar), so a
+    //            restart resubscribes the per-room key before the first catch-up pass
+    //            (docs/selective-replication.md section 5).
+    //   input:  state (data dir), room_id, secret
+    //   output: none (best-effort; failure only logged)
+    //   sideEffects: writes <data_dir>/rooms/<sanitized>.secret
+    // selective_secret_persist:end
+    if let Some(dir) = state.persist.data_dir.as_ref() {
+        let path = dir.join("rooms").join(format!(
+            "{}.secret",
+            crate::persist::sanitize_filename(&room_id)
+        ));
+        if let Err(e) = std::fs::write(&path, &room_secret) {
+            eprintln!("[matrix-hs] selective: secret sidecar for {room_id}: {e}");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+    #[cfg(feature = "cluster")]
+    if let Some(cluster) = state.cluster.as_ref() {
+        cluster.set_room_secret(&room_id, room_secret.clone());
+    }
+
     let mut state_events: Vec<StateEvent> = Vec::new();
 
     // m.room.create

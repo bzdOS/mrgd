@@ -30,5 +30,7 @@
 /.scratch-*/
 /.fleet*.log
 /.fleetd-spawn*.log
+/.fleet-loop*
+/target-soak-node2/
 *.pid
 __pycache__/

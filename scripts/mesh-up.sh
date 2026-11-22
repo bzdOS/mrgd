@@ -280,8 +280,38 @@ for _l in $LABELS; do
 	_t=$(register "$_u" "mesh_${_l}_$TAG"); [ -n "$_t" ] || verdict FAIL "register-$_l"
 	eval "T_$_l=\$_t"
 done
+# user_ids:start
+#   purpose: learn each node's registered user_id (the invite below names it)
+#   input:   U_<label>, T_<label> (set above)
+#   output:  UID_<label>
+#   sideEffects: none (one authenticated read per node)
+# user_ids:end
+for _l in $LABELS; do
+	eval "_u=\$U_$_l; _t=\$T_$_l"
+	call GET "$_u" /_matrix/client/v3/account/whoami "$_t" || verdict FAIL "whoami-$_l:$CODE"
+	_uid=$(printf '%s' "$BODY" | jq -r '.user_id // empty')
+	[ -n "$_uid" ] || verdict FAIL "whoami-$_l-no-user-id"
+	eval "UID_$_l=\$_uid"
+done
 call POST "$U_a" /_matrix/client/v3/createRoom "$T_a" "{\"name\":\"mesh-$TAG\",\"preset\":\"public_chat\"}" || verdict FAIL "create-room"
 RID=$(printf '%s' "$BODY" | jq -r '.room_id // empty'); [ -n "$RID" ] || verdict FAIL "create-room-no-id"
+# invite_first:start
+#   purpose: A node stores nothing of a room it has no local member and no invite for
+#            (docs/selective-replication.md section 4), so a join by room id from a
+#            node that has never heard of the room cannot work however public the room
+#            is. Invite each peer first: the invite carries the room secret that puts
+#            the room into the peer's selective set, which is what lets the join below
+#            find the room at all (design section 5, invite lifecycle).
+#   input:   RID, T_a, UID_<label>
+#   output:  none
+#   sideEffects: one m.room.member(invite) per peer via POST .../invite
+# invite_first:end
+for _l in $LABELS; do
+	[ "$_l" != a ] || continue
+	eval "_uid=\$UID_$_l"
+	call POST "$U_a" "/_matrix/client/v3/rooms/$RID/invite" "$T_a" "{\"user_id\":\"$_uid\"}" || verdict FAIL "invite-$_l:$CODE"
+done
+log "invited peers"
 for _l in $LABELS; do
 	[ "$_l" != a ] || continue
 	eval "_u=\$U_$_l; _t=\$T_$_l"; _i=0

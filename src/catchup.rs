@@ -139,9 +139,15 @@ pub async fn catchup_pass(
                     reply_key.len() as u64,
                 );
                 crate::sweep_alloc::count_reply();
-                let Some(room_id) = ClusterState::room_from_key(&reply_key, prefix, "history")
+                let key_hash = crate::substrate::keyexpr::room_hash_from_key(&reply_key, prefix, "history")
+                    .or_else(|| crate::substrate::keyexpr::room_hash_from_key(&reply_key, prefix, "pdu"))
+                    .map(|h| h.to_string());
+                let Some(room_id) = key_hash
+                    .as_ref()
+                    .and_then(|h| state.cluster.as_ref().and_then(|c| c.room_id_for_hash(h)))
+                    .or_else(|| ClusterState::room_from_key(&reply_key, prefix, "history"))
                 else {
-                    eprintln!("[matrix-hs] {label}: unexpected reply key {reply_key}");
+                    eprintln!("[matrix-hs] {label}: unexpected or unowned reply key {reply_key}");
                     continue;
                 };
                 let bytes = sample.payload().to_bytes();
@@ -174,15 +180,37 @@ pub async fn catchup_pass(
                 if delta.pdus.is_empty() {
                     continue;
                 }
+                if let Some(kh) = key_hash.as_deref() {
+                    if let Some(cluster) = state.cluster.as_ref() {
+                        if let Some(secret) = cluster.room_secret(&room_id) {
+                            let mut bad = false;
+                            for pdu in &delta.pdus {
+                                let expected = crate::substrate::keyexpr::room_hash(&secret, &pdu.room_id);
+                                if expected != kh {
+                                    cluster.note_hash_mismatch_drop(kh, &pdu.room_id);
+                                    bad = true;
+                                    break;
+                                }
+                            }
+                            if bad { continue; }
+                        }
+                    }
+                }
                 // May be a room this node has never heard of: merge_catchup_delta
-                // creates the RoomLog and room state for it.
-                merge_catchup_delta(state, &room_id, &delta, data_dir, stats);
-                crate::sweep_alloc::add(
-                    crate::sweep_alloc::Site::ConvergedRoomId,
-                    room_id.len() as u64,
-                );
-                crate::sweep_alloc::count_room();
-                converged.insert(room_id.to_string());
+                // creates the RoomLog and room state for it — but only when the room
+                // is in this node's selective set; otherwise the delta is dropped, not
+                // stored (docs/selective-replication.md section 8 step 2).
+                if crate::routes::room_state::selective_in_set(state, &room_id) {
+                    merge_catchup_delta(state, &room_id, &delta, data_dir, stats);
+                    crate::sweep_alloc::add(
+                        crate::sweep_alloc::Site::ConvergedRoomId,
+                        room_id.len() as u64,
+                    );
+                    crate::sweep_alloc::count_room();
+                    converged.insert(room_id.to_string());
+                } else {
+                    eprintln!("[matrix-hs] selective drop: pdu for out-of-set room {room_id}");
+                }
             }
         }
         Err(e) => eprintln!("[matrix-hs] {label}: GET {hist_key}: {e}"),
@@ -209,8 +237,15 @@ pub async fn catchup_pass(
                     reply_key.len() as u64,
                 );
                 crate::sweep_alloc::count_reply();
-                let Some(room_id) = ClusterState::room_from_key(&reply_key, prefix, "state") else {
-                    eprintln!("[matrix-hs] {label} (state): unexpected reply key {reply_key}");
+                let key_hash = crate::substrate::keyexpr::room_hash_from_key(&reply_key, prefix, "state")
+                    .or_else(|| crate::substrate::keyexpr::room_hash_from_key(&reply_key, prefix, "catchup"))
+                    .map(|h| h.to_string());
+                let Some(room_id) = key_hash
+                    .as_ref()
+                    .and_then(|h| state.cluster.as_ref().and_then(|c| c.room_id_for_hash(h)))
+                    .or_else(|| ClusterState::room_from_key(&reply_key, prefix, "state"))
+                else {
+                    eprintln!("[matrix-hs] {label} (state): unexpected or unowned reply key {reply_key}");
                     continue;
                 };
                 let bytes = sample.payload().to_bytes();
@@ -234,7 +269,20 @@ pub async fn catchup_pass(
                 }
                 match serde_json::from_slice::<crate::routes::room_state::StateCatchupMsg>(&bytes) {
                     Ok(msg) => {
-                        merge_state_catchup(state, &room_id, msg);
+                        let events = msg.into_events();
+                        if let Some(kh) = key_hash.as_deref() {
+                            if let Some(cluster) = state.cluster.as_ref() {
+                                if let Some(secret) = cluster.room_secret(&room_id) {
+                                    if let Some(bad_ev) = events.iter().find(|ev| {
+                                        crate::substrate::keyexpr::room_hash(&secret, &ev.room_id) != kh
+                                    }) {
+                                        cluster.note_hash_mismatch_drop(kh, &bad_ev.room_id);
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                        merge_state_catchup(state, &room_id, crate::routes::room_state::StateCatchupMsg::from_events(events));
                         crate::sweep_alloc::add(
                     crate::sweep_alloc::Site::ConvergedRoomId,
                     room_id.len() as u64,
@@ -522,6 +570,54 @@ pub fn merge_state_catchup(
     room_id: &str,
     msg: crate::routes::room_state::StateCatchupMsg,
 ) {
+    // selective_store_gate:start
+    //   purpose: Store replicated state only for rooms in this node's selective
+    //            set. A batch carrying an invite for a local user promotes the
+    //            room into the set first (recording the secret it carries); any
+    //            other batch for an out-of-set room is dropped, not stored, so a
+    //            node with no membership keeps zero bytes of the room
+    //            (docs/selective-replication.md section 8 step 2).
+    //   input:  state, room_id, msg
+    //   output: none (drops print one line and return)
+    //   sideEffects: may record the room secret via selective_note_invite
+    // selective_store_gate:end
+    if !crate::routes::room_state::selective_in_set(state, room_id) {
+        let events = msg.into_events();
+        let mut promoted = false;
+        for ev in &events {
+            if ev.event_type == "m.room.member"
+                && ev.content.get("membership").and_then(|m| m.as_str()) == Some("invite")
+                && crate::routes::room_state::is_local_user(state, &ev.state_key)
+            {
+                if let Some(sec_b64) =
+                    ev.content.get("room_secret").and_then(|s| s.as_str())
+                {
+                    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+                    if let Ok(secret) = URL_SAFE_NO_PAD.decode(sec_b64) {
+                        if crate::routes::room_state::selective_note_invite(
+                            state,
+                            room_id,
+                            &secret,
+                            &ev.state_key,
+                        ) {
+                            promoted = true;
+                        }
+                    }
+                }
+                break;
+            }
+        }
+        if !promoted {
+            eprintln!("[matrix-hs] selective drop: state for out-of-set room {room_id}");
+            return;
+        }
+        merge_state_catchup(
+            state,
+            room_id,
+            crate::routes::room_state::StateCatchupMsg::from_events(events),
+        );
+        return;
+    }
     let mut applied = 0usize;
     let mut skipped = 0usize;
 
