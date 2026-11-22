@@ -152,3 +152,14 @@ Open questions:
 - Q6 (PROPOSAL, contract owner decides): the hash is keyed (HMAC-SHA256). Open: the secret source (section 3 proposes a per-room secret in the invite, stored with membership), rotation on leave, and whether the channel PSK is ever acceptable (not if a relay knows it).
 - Q7: Typing, receipt, state-delta channels (WIRE 9.1-9.3) are also per-room; are they moved under `r/<hash>/` too?
 - Q8: A relay offline at invite time: retry policy and a bound on pending-invite lifetime.
+
+## Ops эпика 1223
+
+Decisions (CONTRACTS v2 — owner verdict 22.11 12:00Z, DECIDE ×4 logged 11.51–11.52Z):
+
+- D-key (Q6 answered): the room key is HMAC-SHA256(room_secret, room_id) base32 lowercase first 26 chars, with the per-room secret carried in the signed invite and stored with membership. Alternatives: plain sha256(room_id) (rejected — a relay or observer who guesses a room_id could derive the key) vs keyed hash (accepted).
+- D-migration (D2 answered): release N dual-writes both prefixes behind a default-on flag; release N+1 retires the old prefix once the old-sample counter is 0 on all nodes. Alternatives: v0 read-but-not-write (rejected — an N-1 node never serves new data) vs dual-write (accepted).
+- D-invite (Q1 answered): invite delivery is the signed `<P>/n/<node_id_hash>/invite`, node_id_hash being a keyed derivation (HMAC/HKDF, per-node salt, >= 128 bits), no open node_id in the key; unsigned or badly signed samples are dropped; phasing per stage. Alternatives: sealed inbox `<P>/n/<node_hash>/inbox` (v1.1, not chosen for the E3-without-relay stage) vs signed per-node invite key (accepted).
+- D-open (Q2/Q7/Q8 answered): state rides pdu + eph leaf (Q2); typing/receipt/state-delta channels move under `r/<hash>/` (Q7); relay retry policy and pending-invite lifetime bound (Q8, TTL 7d). Alternatives: open questions left open (now answered) vs answered contracts (accepted).
+
+CONTRACTS v2 is closed by the owner's verdict; this section holds the decisions only.
