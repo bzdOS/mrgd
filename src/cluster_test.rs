@@ -2538,6 +2538,7 @@ mod tests {
             settle: std::time::Duration::ZERO,
             poll: std::time::Duration::from_secs(1),
             timeout: std::time::Duration::from_secs(2),
+            max_response_bytes: crate::catchup_policy::CATCHUP_MAX_RESPONSE_BYTES_DEFAULT,
         }
     }
 

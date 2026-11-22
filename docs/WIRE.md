@@ -569,10 +569,13 @@ these are what the deployed mesh currently expects.
 | Claim republish | 5 s | — |
 | Max accepted HLC drift | 5 min | — |
 | Max accepted media reply | 50 MiB | `MATRIX_HS_MEDIA_MAX_BYTES` |
+| Max accepted catch-up reply | 4 MiB (`0` disables) | `MATRIX_HS_CATCHUP_MAX_BYTES` |
 
-**Only media has a size bound on an accepted reply.** A history or state
-catch-up reply is currently accepted at any size. An implementation exposed to
-untrusted peers should impose its own.
+**Since the public-install defaults change, the bound is no longer media-only.**
+A history or state catch-up reply is now refused over the explicit oversized
+marker when it exceeds the configured bound (default 4 MiB, `MATRIX_HS_CATCHUP_MAX_BYTES=0`
+to disable) — never silently truncated. An implementation exposed to untrusted
+peers should impose its own, and must refuse explicitly rather than truncate.
 
 A node **must wait for a peer's signing key before its first catch-up**. A delta
 merged before the key lands is not deferred — every PDU in it fails

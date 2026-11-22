@@ -12,11 +12,13 @@ pub(crate) fn roomlog_gc_slack(cap: usize) -> usize {
 }
 
 // roomlog_max_events_from_env:start
-//   purpose: Read the RoomLog GC cap from MATRIX_HS_ROOMLOG_MAX_EVENTS. 0 (default)
-//            means unlimited. Kept separate from the timeline cap because they bound
-//            different things and have different risks: trimming the timeline only
-//            shortens what clients can scroll back to and is reversible from the log,
-//            whereas collecting the log discards events permanently and cluster-wide.
+//   purpose: Read the RoomLog GC cap from MATRIX_HS_ROOMLOG_MAX_EVENTS. Default
+//            10_000 keeps public installs bounded out of the box; set 0 to disable
+//            (unlimited, original behaviour) or any positive value to override.
+//            Kept separate from the timeline cap because they bound different things
+//            and have different risks: trimming the timeline only shortens what
+//            clients can scroll back to and is reversible from the log, whereas
+//            collecting the log discards events permanently and cluster-wide.
 //   input:  none
 //   output: usize
 //   sideEffects: reads an environment variable
@@ -25,7 +27,7 @@ pub(crate) fn roomlog_max_events_from_env() -> usize {
     std::env::var("MATRIX_HS_ROOMLOG_MAX_EVENTS")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(0)
+        .unwrap_or(10_000)
 }
 
 // redactions_max_entries_from_env:start
@@ -264,5 +266,48 @@ impl AppState {
             }));
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::substrate::matrix_events::Pdu;
+
+    #[test]
+    fn roomlog_cap_reached() {
+        let room_id = "!roomlog-cap:localhost";
+        let state = AppState::with_server_name_and_caps("localhost".to_string(), 0, 5, 0);
+        let mut prev: Vec<String> = Vec::new();
+        for i in 0..7u64 {
+            let pdu = Pdu::new(
+                room_id.to_string(),
+                "@u:localhost".to_string(),
+                "m.room.message".to_string(),
+                format!("{{\"body\":\"m{i}\"}}").into_bytes(),
+                prev.clone(),
+                i,
+                i,
+            );
+            prev = vec![pdu.event_id.clone()];
+            state
+                .lock_rooms()
+                .entry(room_id.to_string())
+                .or_default()
+                .add(pdu);
+            state.collect_room_log(room_id);
+        }
+
+        let rooms = state.lock_rooms();
+        let log = rooms.get(room_id).expect("room log");
+        assert!(
+            log.len() <= 5,
+            "roomlog cap must keep at most 5 events, got {}",
+            log.len()
+        );
+        let ordered = log.ordered();
+        assert!(!ordered.is_empty(), "roomlog should not be empty");
+        let newest = &ordered.last().expect("last").event_id;
+        assert!(log.contains_event_id(newest), "newest event should remain");
     }
 }

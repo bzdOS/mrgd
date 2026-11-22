@@ -111,6 +111,7 @@ pub async fn catchup_pass(
     label: &str,
     stats: &mut crate::requery_backoff::CatchupStats,
     scope: &crate::requery_backoff::PassScope,
+    max_response_bytes: usize,
 ) -> std::collections::HashSet<String> {
     let mut converged: std::collections::HashSet<String> = std::collections::HashSet::new();
     let label = format!("{label} [{}]", scope.label());
@@ -148,6 +149,17 @@ pub async fn catchup_pass(
                     crate::sweep_alloc::Site::PayloadBytes,
                     bytes.len() as u64,
                 );
+                if catchup_oversized_refusal(&bytes, max_response_bytes).is_some() {
+                    let reason = if bytes == CATCHUP_OVERSIZED_MARKER {
+                        "explicit oversized marker".to_string()
+                    } else {
+                        format!("{} bytes > limit {max_response_bytes}", bytes.len())
+                    };
+                    eprintln!(
+                        "[matrix-hs] {label}: oversized catch-up history response on {reply_key} ({reason}), refused"
+                    );
+                    continue;
+                }
                 // A reply we cannot parse is dropped rather than trusted: this is a
                 // peer's payload, and delta_from_bytes runs before any signature is
                 // checked. The empty-room sentinel (4 zero bytes) parses fine and
@@ -206,6 +218,17 @@ pub async fn catchup_pass(
                     crate::sweep_alloc::Site::PayloadBytes,
                     bytes.len() as u64,
                 );
+                if catchup_oversized_refusal(&bytes, max_response_bytes).is_some() {
+                    let reason = if bytes == CATCHUP_OVERSIZED_MARKER {
+                        "explicit oversized marker".to_string()
+                    } else {
+                        format!("{} bytes > limit {max_response_bytes}", bytes.len())
+                    };
+                    eprintln!(
+                        "[matrix-hs] {label}: oversized catch-up state response on {reply_key} ({reason}), refused"
+                    );
+                    continue;
+                }
                 if bytes.is_empty() {
                     continue;
                 }
@@ -531,6 +554,7 @@ pub async fn serve_queryables(
     state: &Arc<AppState>,
     session: &zenoh::Session,
     prefix: &str,
+    max_response_bytes: usize,
 ) -> (QueryableGuard, Option<String>) {
     let qsession = session;
     let prefix = prefix.to_string();
@@ -581,7 +605,15 @@ pub async fn serve_queryables(
                         "{prefix_clone}/{}/history",
                         crate::substrate::keyexpr::encode_segment(&room_id)
                     );
-                    let _ = query.reply(&reply_key, payload).await;
+                    if let Some(marker) = catchup_oversized_refusal(&payload, max_response_bytes) {
+                        eprintln!(
+                            "[matrix-hs] catch-up history query for {room_id}: response {} bytes exceeds limit {max_response_bytes}, refusing with explicit marker",
+                            payload.len()
+                        );
+                        let _ = query.reply(&reply_key, marker).await;
+                    } else {
+                        let _ = query.reply(&reply_key, payload).await;
+                    }
                 }
             }
         });
@@ -642,7 +674,15 @@ pub async fn serve_queryables(
                         "{prefix_clone}/{}/state",
                         crate::substrate::keyexpr::encode_segment(&room_id)
                     );
-                    let _ = query.reply(&reply_key, state_bytes).await;
+                    if let Some(marker) = catchup_oversized_refusal(&state_bytes, max_response_bytes) {
+                        eprintln!(
+                            "[matrix-hs] catch-up state query for {room_id}: response {} bytes exceeds limit {max_response_bytes}, refusing with explicit marker",
+                            state_bytes.len()
+                        );
+                        let _ = query.reply(&reply_key, marker).await;
+                    } else {
+                        let _ = query.reply(&reply_key, state_bytes).await;
+                    }
                 }
             }
         });
@@ -672,11 +712,15 @@ impl Drop for QueryableGuard {
 }
 
 // CatchupConfig:start
-//   purpose: Timing knobs of the startup wait and the re-query loop.
+//   purpose: Timing knobs of the startup wait and the re-query loop, plus the
+//            response-size cap for catch-up replies.
 //   fields: peer_wait / key_wait — startup deadlines (peer_wait 0 disables the wait);
 //           interval — period of the clock-driven safety-net pass (default 300 s, 0 = off);
 //           settle — ceiling on waiting for a new peer's key; poll — loop tick;
-//           timeout — per-receive budget of a pass.
+//           timeout — per-receive budget of a pass;
+//           max_response_bytes — upper bound for one catch-up reply body (history or
+//           state). 0 disables the limit. Oversized replies are refused explicitly
+//           (marker/error), never silently truncated.
 // CatchupConfig:end
 #[derive(Clone, Copy, Debug)]
 pub struct CatchupConfig {
@@ -686,11 +730,17 @@ pub struct CatchupConfig {
     pub settle: Duration,
     pub poll: Duration,
     pub timeout: Duration,
+    pub max_response_bytes: usize,
 }
+
+pub use crate::catchup_policy::{
+    catchup_oversized_refusal, CATCHUP_MAX_RESPONSE_BYTES_DEFAULT, CATCHUP_OVERSIZED_MARKER,
+};
 
 impl CatchupConfig {
     // Reads MATRIX_HS_CATCHUP_PEER_WAIT_MS (3000), MATRIX_HS_CATCHUP_KEY_WAIT_MS (12000),
-    // MATRIX_HS_CATCHUP_INTERVAL_SECS (300; 0 turns the clock safety-net pass off), MATRIX_HS_CATCHUP_SETTLE_MS (6000).
+    // MATRIX_HS_CATCHUP_INTERVAL_SECS (300; 0 turns the clock safety-net pass off),
+    // MATRIX_HS_CATCHUP_SETTLE_MS (6000), MATRIX_HS_CATCHUP_MAX_BYTES (4 MiB; 0 disables).
     // poll is 5 s and timeout 2 s.
     pub fn from_env() -> Self {
         let peer_wait_ms = std::env::var("MATRIX_HS_CATCHUP_PEER_WAIT_MS")
@@ -709,6 +759,10 @@ impl CatchupConfig {
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(6000);
+        let max_response_bytes = std::env::var("MATRIX_HS_CATCHUP_MAX_BYTES")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(CATCHUP_MAX_RESPONSE_BYTES_DEFAULT);
         CatchupConfig {
             peer_wait: Duration::from_millis(peer_wait_ms),
             key_wait: Duration::from_millis(key_wait_ms),
@@ -716,6 +770,7 @@ impl CatchupConfig {
             settle: Duration::from_millis(settle_ms),
             poll: Duration::from_secs(5),
             timeout: Duration::from_secs(2),
+            max_response_bytes,
         }
     }
 }
@@ -830,9 +885,10 @@ pub async fn startup_pass(
         cfg.timeout,
         "startup catch-up",
         &mut startup_stats,
-    // Startup asks for everything on purpose: it is the one moment where
-    // the set of rooms is genuinely unknown to us, and it runs once.
-    &crate::requery_backoff::PassScope::Full,
+        // Startup asks for everything on purpose: it is the one moment where
+        // the set of rooms is genuinely unknown to us, and it runs once.
+        &crate::requery_backoff::PassScope::Full,
+        cfg.max_response_bytes,
     )
     .await;
     if !converged.is_empty() {
@@ -1142,6 +1198,7 @@ pub fn spawn_requery_loop(
                         "re-query (peer appeared)",
                         &mut stats,
                         &crate::requery_backoff::PassScope::Full,
+                        cfg.max_response_bytes,
                     )
                     .await;
                     if stats.is_systematic_reject() {
@@ -1270,6 +1327,7 @@ pub fn spawn_requery_loop(
                     label,
                     &mut stats,
                     &plan.scope,
+                    cfg.max_response_bytes,
                 )
                 .await;
                 backoff.note_pass(stats);

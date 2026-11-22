@@ -1649,13 +1649,15 @@ mod persist_tests {
             "with_server_name must read MATRIX_HS_REDACTIONS_MAX_ENTRIES, not hardcode 0"
         );
 
-        // ── 3. unset means unlimited, and that is still the default ──────────
+        // ── 3. unset means unlimited for timeline, roomlog defaults to 10_000 ──
         let defaults = AppState::with_server_name("localhost".to_string());
         assert_eq!(
-            (defaults.timeline_max_events, defaults.roomlog_max_events),
-            (0, 0),
-            "with the variables unset both caps must be 0 (unlimited) -- the fix must not \
-             invent a bound that the operator did not ask for"
+            defaults.timeline_max_events, 0,
+            "with the variable unset timeline cap must be 0 (unlimited)"
+        );
+        assert_eq!(
+            defaults.roomlog_max_events, 10_000,
+            "roomlog cap is enabled by default for public installs; env 0 disables it"
         );
         assert_eq!(
             defaults.redactions_max_entries, 0,

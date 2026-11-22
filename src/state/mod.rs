@@ -356,6 +356,7 @@ impl ClusterConfig {
                 settle: std::time::Duration::from_millis(6000),
                 poll: std::time::Duration::from_secs(5),
                 timeout: std::time::Duration::from_secs(2),
+                max_response_bytes: crate::catchup_policy::CATCHUP_MAX_RESPONSE_BYTES_DEFAULT,
             },
             discovery_delay_ms: 0,
             skip_presence_token: false,
@@ -1460,9 +1461,10 @@ pub struct AppState {
     pub timeline_max_events: usize,
 
     /// GC cap on the RoomLog itself — the CRDT set, not the read projection.
-    /// 0 (default) = unlimited, the original behaviour. When exceeded,
-    /// AppState::collect_room_log raises the log's depth watermark, which both
-    /// drops the old events here and stops peers putting them back.
+    /// 0 = unlimited (explicit opt-out); default from env is 10_000 so public
+    /// installs are bounded. When exceeded, AppState::collect_room_log raises
+    /// the log's depth watermark, which both drops the old events here and stops
+    /// peers putting them back.
     /// This is the bound that actually matters: `timeline_max_events` caps what
     /// /sync can see, while the RoomLog is what grows forever underneath it.
     pub roomlog_max_events: usize,
@@ -1947,8 +1949,13 @@ impl AppState {
             return err.clone();
         }
         let session = cluster.session();
-        let (guard, err) =
-            crate::catchup::serve_queryables(self, &session, &cluster.key_prefix).await;
+        let (guard, err) = crate::catchup::serve_queryables(
+            self,
+            &session,
+            &cluster.key_prefix,
+            cluster.catchup.max_response_bytes,
+        )
+        .await;
         phases.serve = Some((Some(guard), err.clone()));
         err
     }
