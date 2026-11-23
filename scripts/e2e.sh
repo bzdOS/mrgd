@@ -5,9 +5,14 @@
 # Starts matrix-hs on a random (or specified) port, runs a few CS-API calls,
 # then tears down the server.
 #
-# The binary is taken from the build dir <KO_TARGET_ROOT>/hrc/debug/matrix-hs.
-# KO_TARGET_ROOT: env, else the same-named key of paths.conf (same file and
-# rules as dev.sh). No default: when it is set nowhere, exit 2.
+# The binary is taken from <CARGO_TARGET_DIR>/debug/matrix-hs where
+# CARGO_TARGET_DIR defaults to <DEV_TARGET_ROOT>/hrc and DEV_TARGET_ROOT
+# defaults to KO_TARGET_ROOT (env, else the same-named key of paths.conf);
+# same resolution as dev.sh. An empty value is treated as unset. No default:
+# when KO_TARGET_ROOT is set nowhere, exit 2.
+#
+# The node data dir is MATRIX_HS_DATA_DIR, set to an explicit mktemp dir
+# (never the current directory); it is removed with the server on exit.
 #
 # Dependencies: curl, jq (optional but improves output)
 
@@ -16,6 +21,7 @@ set -euo pipefail
 PORT=${1:-18448}
 
 # KO_TARGET_ROOT: env wins, else paths.conf (same parsing as dev.sh paths_need).
+# Empty (set-but-empty) is treated as unset.
 if [[ -z "${KO_TARGET_ROOT:-}" ]]; then
   PATHS_CONF="${XDG_CONFIG_HOME:-$HOME/.config}/mrgd/paths.conf"
   if [[ ! -f "$PATHS_CONF" ]]; then
@@ -30,7 +36,15 @@ if [[ -z "${KO_TARGET_ROOT:-}" ]]; then
     exit 2
   fi
 fi
-BIN="${KO_TARGET_ROOT}/hrc/debug/matrix-hs"
+
+# DEV_TARGET_ROOT: env wins, else KO_TARGET_ROOT (same resolution as dev.sh).
+if [[ -z "${DEV_TARGET_ROOT:-}" ]]; then
+  DEV_TARGET_ROOT="$KO_TARGET_ROOT"
+fi
+# CARGO_TARGET_DIR: env wins, else <DEV_TARGET_ROOT>/hrc (same as dev.sh).
+CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${DEV_TARGET_ROOT}/hrc}"
+export CARGO_TARGET_DIR
+BIN="${CARGO_TARGET_DIR}/debug/matrix-hs"
 
 # All requests target loopback — never route them through an ambient HTTP proxy.
 # `--noproxy '*'` is more reliable than exporting no_proxy for every curl.
@@ -40,17 +54,23 @@ if [[ ! -x "$BIN" ]]; then
   echo "Binary not found: $BIN — build it first with scripts/dev.sh build" >&2
   exit 1
 fi
+echo "e2e.sh: binary $BIN"
+
+# Data dir: explicit mktemp, never the current directory; removed on exit.
+DATA_DIR="$(mktemp -d "${TMPDIR:-/tmp}/e2e-data.XXXXXX")" || { echo "e2e.sh: FAIL: mktemp data dir" >&2; exit 2; }
 
 # Start server in background.
 # matrix-hs reads its bind address from MATRIX_HS_LISTEN (default 127.0.0.1:8448).
+# MATRIX_HS_DATA_DIR points at the explicit mktemp data dir.
 # The MATRIX_HS_ZENOH_PREFIX / MATRIX_HS_BARRIER_KEY vars only take effect in a
 # `--features cluster` build; harmless (ignored) in the default single-node build.
 MATRIX_HS_LISTEN="127.0.0.1:${PORT}" \
+MATRIX_HS_DATA_DIR="$DATA_DIR" \
 MATRIX_HS_ZENOH_PREFIX="mrgd/e2e/room" \
 MATRIX_HS_BARRIER_KEY="mrgd/e2e/barrier" \
   "$BIN" &
 SERVER_PID=$!
-trap "kill $SERVER_PID 2>/dev/null || true" EXIT
+trap 'kill "${SERVER_PID:-}" 2>/dev/null || true; rm -rf -- "$DATA_DIR"' EXIT
 
 # Wait for server to be ready
 for i in $(seq 1 20); do

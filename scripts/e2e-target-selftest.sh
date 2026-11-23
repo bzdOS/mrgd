@@ -15,19 +15,19 @@ printf '%s\n' '# fixture' 'KO_TARGET_ROOT="'"$T"'/confroot"' >"$T/xdg/mrgd/paths
 printf '%s\n' '# fixture' 'KO_OTHER=/x' >"$T/xdg-empty/mrgd/paths.conf"
 
 # 1. env set, config has another value: env wins
-out="$(env XDG_CONFIG_HOME="$T/xdg" KO_TARGET_ROOT="$T/envroot" "$E2E" 2>&1)"; rc=$?
+out="$(env -u CARGO_TARGET_DIR -u DEV_TARGET_ROOT XDG_CONFIG_HOME="$T/xdg" KO_TARGET_ROOT="$T/envroot" "$E2E" 2>&1)"; rc=$?
 ck "env: rc" 1 "$rc"
 case "$out" in *"$T/envroot/hrc/debug/matrix-hs"*) ck "env: path" y y ;; *) ck "env: path" y n ;; esac
 
 # 2. env unset, key in paths.conf
-out="$(env -u KO_TARGET_ROOT XDG_CONFIG_HOME="$T/xdg" "$E2E" 2>&1)"; rc=$?
+out="$(env -u CARGO_TARGET_DIR -u DEV_TARGET_ROOT -u KO_TARGET_ROOT XDG_CONFIG_HOME="$T/xdg" "$E2E" 2>&1)"; rc=$?
 ck "conf: rc" 1 "$rc"
 case "$out" in *"$T/confroot/hrc/debug/matrix-hs"*) ck "conf: path" y y ;; *) ck "conf: path" y n ;; esac
 
 # 3. nothing: no file
-env -u KO_TARGET_ROOT XDG_CONFIG_HOME="$T/xdg-none" "$E2E" >/dev/null 2>&1; ck "no file: rc" 2 "$?"
+env -u CARGO_TARGET_DIR -u DEV_TARGET_ROOT -u KO_TARGET_ROOT XDG_CONFIG_HOME="$T/xdg-none" "$E2E" >/dev/null 2>&1; ck "no file: rc" 2 "$?"
 
 # 4. nothing: file without the key
-env -u KO_TARGET_ROOT XDG_CONFIG_HOME="$T/xdg-empty" "$E2E" >/dev/null 2>&1; ck "no key: rc" 2 "$?"
+env -u CARGO_TARGET_DIR -u DEV_TARGET_ROOT -u KO_TARGET_ROOT XDG_CONFIG_HOME="$T/xdg-empty" "$E2E" >/dev/null 2>&1; ck "no key: rc" 2 "$?"
 
 if [ "$fail" = 0 ]; then echo "e2e-target-selftest: PASS"; else echo "e2e-target-selftest: FAIL"; exit 1; fi

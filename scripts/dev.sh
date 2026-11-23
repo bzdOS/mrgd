@@ -50,7 +50,10 @@ PATHS_CONF="${XDG_CONFIG_HOME:-$HOME/.config}/mrgd/paths.conf"
 paths_need() {
     pn_k="$1"
     eval "pn_set=\${$pn_k+x}"
-    [ -n "$pn_set" ] && return 0
+    if [ -n "$pn_set" ]; then
+        eval "pn_val=\${$pn_k}"
+        [ -n "$pn_val" ] && return 0
+    fi
     if [ ! -f "$PATHS_CONF" ]; then
         echo "dev.sh: FAIL: node paths config missing: $PATHS_CONF (see scripts/paths.conf.example)" >&2
         exit 2
@@ -59,7 +62,10 @@ paths_need() {
         case "$pn_line" in "$pn_k="*) pn_v="${pn_line#*=}"; case "$pn_v" in \"*\") pn_v="${pn_v#\"}"; pn_v="${pn_v%\"}" ;; esac; eval "$pn_k=\$pn_v"; break ;; esac
     done <"$PATHS_CONF"
     eval "pn_set=\${$pn_k+x}"
-    if [ -z "$pn_set" ]; then
+    if [ -n "$pn_set" ]; then
+        eval "pn_val=\${$pn_k}"
+        [ -n "$pn_val" ] || { echo "dev.sh: FAIL: key $pn_k is not set in $PATHS_CONF" >&2; exit 2; }
+    else
         echo "dev.sh: FAIL: key $pn_k is not set in $PATHS_CONF" >&2
         exit 2
     fi
