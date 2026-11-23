@@ -119,8 +119,44 @@ pub async fn catchup_pass(
     // sweep-alloc: one measurement window == exactly one catchup_pass (one sweep cycle).
     crate::sweep_alloc::reset();
 
-    // History.
-    let hist_keys = crate::requery_backoff::query_keys(prefix, "history", scope);
+    // This node's set: one (room_id, hash) pair per room it may ask about. A local member
+    // or a pending invite puts the room in the set (design section 4); an empty hash marks
+    // a set room that carries no secret and is therefore still asked on the legacy leaves
+    // (release N migration, section 8).
+    //
+    // The enumeration must not stop at the fingerprinted rooms: a room this node has just
+    // been invited to has a secret and nothing else yet — no RoomLog, no state, no
+    // timeline — and it is exactly the room whose catch-up is supposed to fill them.
+    // Secret-only rooms (selective_room_ids) and persisted pending invites are therefore
+    // part of the list; selective_in_set below then drops a replayed secret whose room has
+    // neither a member nor an invite (restart, design section 5).
+    let mut known: Vec<String> = room_fingerprints(state)
+        .into_iter()
+        .map(|(room_id, _)| room_id)
+        .collect();
+    if let Some(cluster) = state.cluster.as_ref() {
+        known.extend(cluster.selective_room_ids());
+    }
+    if let Ok(pending) = state.pending_invites.lock() {
+        known.extend(pending.keys().cloned());
+    }
+    known.sort();
+    known.dedup();
+    let set: Vec<(String, String)> = known
+        .into_iter()
+        .filter(|room_id| crate::routes::room_state::selective_in_set(state, room_id))
+        .map(|room_id| {
+            let hash = state
+                .cluster
+                .as_ref()
+                .and_then(|c| c.room_hash_for(&room_id))
+                .unwrap_or_default();
+            (room_id, hash)
+        })
+        .collect();
+
+    // History (legacy leaves — only set rooms without a secret reach this branch).
+    let hist_keys = crate::requery_backoff::query_keys(prefix, "history", scope, &set);
     for hist_key in &hist_keys {
     crate::sweep_alloc::add(crate::sweep_alloc::Site::CatchupQueries, 1);
     match session.get(hist_key).timeout(timeout).await {
@@ -217,8 +253,8 @@ pub async fn catchup_pass(
     }
     }
 
-    // State (Phase 1 P1.1).
-    let state_keys = crate::requery_backoff::query_keys(prefix, "state", scope);
+    // State (Phase 1 P1.1) — same legacy leaves, same rule.
+    let state_keys = crate::requery_backoff::query_keys(prefix, "state", scope, &set);
     for state_key in &state_keys {
     crate::sweep_alloc::add(crate::sweep_alloc::Site::CatchupQueries, 1);
     match session.get(state_key).timeout(timeout).await {
@@ -300,8 +336,190 @@ pub async fn catchup_pass(
     }
     }
 
+    // New-layout catch-up: one concrete GET per set room whose hash this node knows —
+    // "<prefix>/r/<room_hash>/catchup", never a wildcard (design sections 3, 7).
+    // Consolidation must be off: both reply kinds ride this ONE key, and zenoh's default
+    // (AUTO) keeps only the last sample per key, which silently swallows the history reply
+    // behind the state reply. Design section 3 says the payload tells them apart, so every
+    // sample has to arrive.
+    let cu_keys = crate::requery_backoff::query_keys(prefix, "catchup", scope, &set);
+    for cu_key in &cu_keys {
+    crate::sweep_alloc::add(crate::sweep_alloc::Site::CatchupQueries, 1);
+    match session
+        .get(cu_key)
+        .consolidation(zenoh::query::ConsolidationMode::None)
+        .timeout(timeout)
+        .await
+    {
+        Ok(replies) => {
+            while let Ok(Ok(reply)) = tokio::time::timeout(timeout, replies.recv_async()).await {
+                let sample = match reply.result() {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("[matrix-hs] {label}: reply error: {e}");
+                        continue;
+                    }
+                };
+                let reply_key = sample.key_expr().as_str().to_string();
+                crate::sweep_alloc::add(
+                    crate::sweep_alloc::Site::ReplyKeyString,
+                    reply_key.len() as u64,
+                );
+                crate::sweep_alloc::count_reply();
+                // The KEY carries the hash, and the hash must be one this node knows: a
+                // reply outside its own table is dropped and logged, never turned into a
+                // room. This is the isolation property of design section 7.
+                let Some((key_hash, _leaf)) =
+                    crate::substrate::keyexpr::room_hash_from_any_r_key(&reply_key, prefix)
+                else {
+                    eprintln!("[matrix-hs] {label}: catch-up reply on a foreign key {reply_key}");
+                    continue;
+                };
+                let key_hash = key_hash.to_string();
+                let Some(room_id) = state
+                    .cluster
+                    .as_ref()
+                    .and_then(|c| c.room_id_for_hash(&key_hash))
+                else {
+                    eprintln!(
+                        "[matrix-hs] {label}: drop catch-up reply for unknown room hash {key_hash}"
+                    );
+                    continue;
+                };
+                let bytes = sample.payload().to_bytes();
+                crate::sweep_alloc::add(
+                    crate::sweep_alloc::Site::PayloadBytes,
+                    bytes.len() as u64,
+                );
+                if catchup_oversized_refusal(&bytes, max_response_bytes).is_some() {
+                    let reason = if bytes == CATCHUP_OVERSIZED_MARKER {
+                        "explicit oversized marker".to_string()
+                    } else {
+                        format!("{} bytes > limit {max_response_bytes}", bytes.len())
+                    };
+                    eprintln!(
+                        "[matrix-hs] {label}: oversized catch-up response on {reply_key} ({reason}), refused"
+                    );
+                    continue;
+                }
+                if bytes.is_empty() {
+                    continue;
+                }
+                // The payload, not the key, says which reply this is (design section 3):
+                // a state reply is JSON, a history reply a length-prefixed binary delta,
+                // and each fails to parse as the other. Same merge rules as the legacy
+                // leaves below: D1 hash check first, then the selective store gate.
+                if let Some(delta) = delta_from_bytes(&bytes) {
+                    if delta.pdus.is_empty() {
+                        continue;
+                    }
+                    if let Some(cluster) = state.cluster.as_ref() {
+                        if let Some(secret) = cluster.room_secret(&room_id) {
+                            let mut bad = false;
+                            for pdu in &delta.pdus {
+                                let expected =
+                                    crate::substrate::keyexpr::room_hash(&secret, &pdu.room_id);
+                                if expected != key_hash {
+                                    cluster.note_hash_mismatch_drop(&key_hash, &pdu.room_id);
+                                    bad = true;
+                                    break;
+                                }
+                            }
+                            if bad {
+                                continue;
+                            }
+                        }
+                    }
+                    if crate::routes::room_state::selective_in_set(state, &room_id) {
+                        merge_catchup_delta(state, &room_id, &delta, data_dir, stats);
+                        crate::sweep_alloc::add(
+                            crate::sweep_alloc::Site::ConvergedRoomId,
+                            room_id.len() as u64,
+                        );
+                        crate::sweep_alloc::count_room();
+                        converged.insert(room_id);
+                    } else {
+                        eprintln!("[matrix-hs] selective drop: pdu for out-of-set room {room_id}");
+                    }
+                } else if let Ok(msg) = serde_json::from_slice::<
+                    crate::routes::room_state::StateCatchupMsg,
+                >(&bytes)
+                {
+                    let events = msg.into_events();
+                    if let Some(cluster) = state.cluster.as_ref() {
+                        if let Some(secret) = cluster.room_secret(&room_id) {
+                            if let Some(bad_ev) = events.iter().find(|ev| {
+                                crate::substrate::keyexpr::room_hash(&secret, &ev.room_id)
+                                    != key_hash
+                            }) {
+                                cluster.note_hash_mismatch_drop(&key_hash, &bad_ev.room_id);
+                                continue;
+                            }
+                        }
+                    }
+                    merge_state_catchup(
+                        state,
+                        &room_id,
+                        crate::routes::room_state::StateCatchupMsg::from_events(events),
+                    );
+                    crate::sweep_alloc::add(
+                        crate::sweep_alloc::Site::ConvergedRoomId,
+                        room_id.len() as u64,
+                    );
+                    crate::sweep_alloc::count_room();
+                    converged.insert(room_id);
+                } else {
+                    eprintln!(
+                        "[matrix-hs] {label}: malformed catch-up reply on {reply_key} ({} bytes), skipped",
+                        bytes.len()
+                    );
+                }
+            }
+        }
+        Err(e) => eprintln!("[matrix-hs] {label}: GET {cu_key}: {e}"),
+    }
+    }
+
     eprintln!("{}", crate::sweep_alloc::format_summary(&label));
     converged
+}
+
+// catchup_room:start
+//   purpose: One concrete catch-up for a single room of this node's set — the query a join
+//            and a received invite run before anything is published (design sections 5, 7).
+//            Same keys and the same reply rules as catchup_pass: the new-layout
+//            "<prefix>/r/<hash>/catchup" when this node knows the hash, else the legacy
+//            leaves for a set room without a secret, with unknown hashes dropped and logged.
+//   input:  state; session; prefix; data_dir; room_id; timeout — silence budget for this
+//           room's key; label; max_response_bytes
+//   output: the set of room_ids that answered (the room itself when it did)
+//   sideEffects: one or three Zenoh queries; merges reply payloads into RoomLog,
+//                room_timeline and room_state; logs the pass summary
+// catchup_room:end
+#[cfg(feature = "cluster")]
+pub async fn catchup_room(
+    state: &Arc<AppState>,
+    session: &zenoh::Session,
+    prefix: &str,
+    data_dir: Option<&Path>,
+    room_id: &str,
+    timeout: Duration,
+    label: &str,
+    max_response_bytes: usize,
+) -> std::collections::HashSet<String> {
+    let mut stats = crate::requery_backoff::CatchupStats::default();
+    catchup_pass(
+        state,
+        session,
+        prefix,
+        data_dir,
+        timeout,
+        label,
+        &mut stats,
+        &crate::requery_backoff::PassScope::Targeted(vec![room_id.to_string()]),
+        max_response_bytes,
+    )
+    .await
 }
 
 // merge_catchup_delta:start
@@ -784,6 +1002,140 @@ pub async fn serve_queryables(
         });
         guard.held.push(Box::new(qable_state));
         guard.tasks.push(qable_state_task);
+    }
+
+    // New-layout catch-up queryable: "<prefix>/r/*/catchup" (design sections 3, 4, 7).
+    // It answers only rooms of this node's set whose hash this node knows — a hash
+    // outside its own table answers nothing, which is what makes a non-member node
+    // silent on the wire (section 10.3). Both reply kinds ride this one key and are
+    // told apart by the payload, not by the key.
+    {
+        let catchup_wild = format!("{prefix}/r/*/catchup");
+        let qable_catchup = match qsession
+            .clone()
+            .declare_queryable(&catchup_wild)
+            .allowed_origin(zenoh::sample::Locality::Remote)
+            .await
+        {
+            Ok(q) => q,
+            Err(e) => {
+                return (guard, Some(format!("declare_queryable({catchup_wild}): {e}")));
+            }
+        };
+        let handler = qable_catchup.handler().clone();
+        let state_weak = Arc::downgrade(state);
+        let prefix_clone = prefix.clone();
+        let qable_catchup_task = tokio::spawn(async move {
+            while let Ok(query) = handler.recv_async().await {
+                let Some(state_clone) = state_weak.upgrade() else { return };
+                let qkey = query.key_expr().as_str().to_string();
+                let wanted: Vec<(String, String)> =
+                    match crate::substrate::keyexpr::room_hash_from_any_r_key(&qkey, &prefix_clone)
+                    {
+                        Some((hash, _)) => match state_clone
+                            .cluster
+                            .as_ref()
+                            .and_then(|c| c.room_id_for_hash(hash))
+                        {
+                            Some(room_id) => vec![(room_id, hash.to_string())],
+                            None => Vec::new(),
+                        },
+                        // Wildcard over the room segment: every set room whose hash is known.
+                        None => state_clone
+                            .cluster
+                            .as_ref()
+                            .map(|c| {
+                                c.selective_room_ids()
+                                    .into_iter()
+                                    .filter_map(|r| c.room_hash_for(&r).map(|h| (r, h)))
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                    };
+                for (room_id, hash) in wanted {
+                    if !crate::routes::room_state::selective_in_set(&state_clone, &room_id) {
+                        continue;
+                    }
+                    let reply_key = format!("{prefix_clone}/r/{hash}/catchup");
+                    let delta: Vec<u8> = state_clone
+                        .lock_rooms()
+                        .get(&room_id)
+                        .map(|log| delta_to_bytes(&log.delta_signed()))
+                        .unwrap_or_default();
+                    // A known room with no events still replies: the 4-byte zero delta
+                    // sentinel (WIRE 7.1).
+                    let payload = if delta.is_empty() { vec![0u8; 4] } else { delta };
+                    if let Some(marker) = catchup_oversized_refusal(&payload, max_response_bytes) {
+                        eprintln!(
+                            "[matrix-hs] catch-up history query for {room_id}: response {} bytes exceeds limit {max_response_bytes}, refusing with explicit marker",
+                            payload.len()
+                        );
+                        let _ = query.reply(&reply_key, marker).await;
+                    } else {
+                        let _ = query.reply(&reply_key, payload).await;
+                    }
+                    let state_bytes: Vec<u8> = match state_clone.room_state.lock() {
+                        Ok(rs) => rs
+                            .get(&room_id)
+                            .map(|events| {
+                                let msg: crate::routes::room_state::StateCatchupMsg = events.into();
+                                serde_json::to_vec(&msg).unwrap_or_default()
+                            })
+                            .unwrap_or_default(),
+                        Err(_) => Vec::new(),
+                    };
+                    if state_bytes.is_empty() {
+                        continue;
+                    }
+                    if let Some(marker) =
+                        catchup_oversized_refusal(&state_bytes, max_response_bytes)
+                    {
+                        eprintln!(
+                            "[matrix-hs] catch-up state query for {room_id}: response {} bytes exceeds limit {max_response_bytes}, refusing with explicit marker",
+                            state_bytes.len()
+                        );
+                        let _ = query.reply(&reply_key, marker).await;
+                    } else {
+                        let _ = query.reply(&reply_key, state_bytes).await;
+                    }
+                }
+            }
+        });
+        guard.held.push(Box::new(qable_catchup));
+        guard.tasks.push(qable_catchup_task);
+    }
+
+    // Per-node invite subscriber (design section 6): this node's own
+    // "<prefix>/n/<node_id_hash>/invite" is declared during phase 1, before the HTTP
+    // server accepts anything, so a signed invite reaches a node that holds no
+    // subscription for the room — the point of the per-node key. Declared inside the
+    // task so the subscriber borrows the session the task owns (start_discovery's shape);
+    // aborting the task undeclares it.
+    if let Some(own_key) = state
+        .cluster
+        .as_ref()
+        .and_then(|c| c.own_node_invite_key())
+    {
+        let invite_session = qsession.clone();
+        let state_weak = Arc::downgrade(state);
+        let prefix_clone = prefix.clone();
+        let invite_task = tokio::spawn(async move {
+            let subscriber = match invite_session.declare_subscriber(&own_key).await {
+                Ok(sub) => sub,
+                Err(e) => {
+                    eprintln!("[matrix-hs] startup: declare_subscriber({own_key}): {e}");
+                    return;
+                }
+            };
+            while let Ok(sample) = subscriber.recv_async().await {
+                let Some(state_clone) = state_weak.upgrade() else { return };
+                let bytes = sample.payload().to_bytes().to_vec();
+                let key = sample.key_expr().as_str().to_string();
+                crate::node_invite::handle_invite_sample(&state_clone, &prefix_clone, &key, bytes)
+                    .await;
+            }
+        });
+        guard.tasks.push(invite_task);
     }
 
     (guard, None)

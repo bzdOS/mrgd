@@ -23,6 +23,8 @@ pub mod auth;
 pub mod catchup;
 pub mod catchup_policy;
 pub mod cluster_psk_required;
+#[cfg(feature = "cluster")]
+pub mod node_invite;
 pub mod error;
 pub mod embed;
 pub mod hubd_bridge;

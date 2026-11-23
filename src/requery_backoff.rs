@@ -252,25 +252,45 @@ impl PassPlanner {
     }
 }
 
-/// The keys one pass sends on one channel. A `Full` scope is the bare wildcard;
-/// `Targeted` names rooms and therefore contains no `*`; `Skip` asks nothing.
-pub fn query_keys(prefix: &str, leaf: &str, scope: &PassScope) -> Vec<String> {
-    match scope {
-        PassScope::Full => vec![format!("{prefix}/*/{leaf}")],
-        PassScope::Targeted(rooms) => rooms
+/// The keys one pass sends on one channel. Never a wildcard: the design asks one concrete
+/// key per room of this node's set — the new-layout catch-up leaf
+/// `<prefix>/r/<hash>/catchup` when the room's hash is known, else the legacy
+/// `<prefix>/<room>/<leaf>` pair for a set room that carries no secret (release N
+/// migration, docs/selective-replication.md sections 7, 8). `Targeted` names rooms and
+/// therefore asks only those; `Skip` asks nothing.
+///
+/// `rooms` is `(room_id, room_hash)`; an empty hash marks a room without a secret. The
+/// room id is one key segment; a `#`/`?`/`*`/`/` inside it is forbidden by the router,
+/// and an unescaped `/` would forge a deeper path. Encoded here and decoded by the
+/// serving side (room_from_key).
+pub fn query_keys(
+    prefix: &str,
+    leaf: &str,
+    scope: &PassScope,
+    rooms: &[(String, String)],
+) -> Vec<String> {
+    let picked: Vec<&(String, String)> = match scope {
+        PassScope::Skip => return Vec::new(),
+        PassScope::Full => rooms.iter().collect(),
+        PassScope::Targeted(names) => rooms
             .iter()
-            // The room id is one key segment; a `#`/`?`/`*`/`/` inside it is forbidden
-            // by the router, and an unescaped `/` would forge a deeper path. Encoded
-            // here and decoded by the serving side (room_from_key).
-            .map(|r| {
-                format!(
-                    "{prefix}/{}/{leaf}",
-                    crate::substrate::keyexpr::encode_segment(r)
-                )
-            })
+            .filter(|(room_id, _)| names.iter().any(|n| n == room_id))
             .collect(),
-        PassScope::Skip => Vec::new(),
+    };
+    let mut out = Vec::with_capacity(picked.len());
+    for (room_id, hash) in picked {
+        if leaf == "catchup" {
+            if hash.len() == 26 {
+                out.push(format!("{prefix}/r/{hash}/catchup"));
+            }
+        } else if hash.len() != 26 {
+            out.push(format!(
+                "{prefix}/{}/{leaf}",
+                crate::substrate::keyexpr::encode_segment(room_id)
+            ));
+        }
     }
+    out
 }
 
 /// Remembers the last observed fingerprint per room and reports which rooms differ.
@@ -826,7 +846,7 @@ mod tests {
         assert_eq!(scope.label(), "skip");
         for leaf in ["history", "state"] {
             assert!(
-                query_keys("p", leaf, &scope).is_empty(),
+                query_keys("p", leaf, &scope, &[]).is_empty(),
                 "{leaf}: a skip must produce no keys at all"
             );
         }
@@ -850,7 +870,11 @@ mod tests {
             "dirty rooms present, no discovery due → targeted"
         );
         assert_eq!(scope.label(), "targeted");
-        let hist = query_keys("mrgd/matrix/room", "history", &scope);
+        let set = vec![
+            ("!one:localhost".to_string(), String::new()),
+            ("!two:localhost".to_string(), String::new()),
+        ];
+        let hist = query_keys("mrgd/matrix/room", "history", &scope, &set);
         assert_eq!(
             hist,
             vec![
@@ -862,7 +886,7 @@ mod tests {
             assert!(!key.contains('*'), "targeted key must not be a wildcard: {key}");
             assert!(!key.contains('!'), "the room segment must be encoded: {key}");
         }
-        assert_eq!(query_keys("mrgd/matrix/room", "state", &scope).len(), 2);
+        assert_eq!(query_keys("mrgd/matrix/room", "state", &scope, &set).len(), 2);
     }
 
     // a_discovery_pass_wins_over_an_empty_dirty_set:start
@@ -876,7 +900,19 @@ mod tests {
     #[test]
     fn a_discovery_pass_wins_over_an_empty_dirty_set() {
         assert_eq!(decide_scope(true, &[]), PassScope::Full, "dirty or not, discovery asks for everything");
-        assert_eq!(query_keys("p", "history", &PassScope::Full), vec!["p/*/history"]);
+        // Full now means "ask every room of my set", one concrete key each: the catch-up
+        // leaf for a room whose hash is known, the legacy leaf for one that has no secret.
+        let set = vec![
+            ("!hashed:localhost".to_string(), "abcdefghijklmnopqrstuvwxyz".to_string()),
+            ("!plain:localhost".to_string(), String::new()),
+        ];
+        let full = query_keys("p", "catchup", &PassScope::Full, &set);
+        assert_eq!(full, vec!["p/r/abcdefghijklmnopqrstuvwxyz/catchup"]);
+        let legacy = query_keys("p", "history", &PassScope::Full, &set);
+        assert_eq!(legacy, vec!["p/%21plain%3Alocalhost/history"]);
+        for key in full.iter().chain(legacy.iter()) {
+            assert!(!key.contains('*'), "no pass may sweep a wildcard any more: {key}");
+        }
     }
 
     // an_idle_node_asks_nothing_between_the_clock_wildcards:start

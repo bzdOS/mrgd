@@ -154,6 +154,65 @@ pub fn room_hash_from_key<'a>(key: &'a str, prefix: &str, leaf: &str) -> Option<
     Some(hash)
 }
 
+// node_id_hash:start
+//   purpose: Keyed, opaque node identifier for the per-node invite key (design section 6,
+//            D-invite): HKDF-SHA256 as specified in "Ops epic 1223" of
+//            docs/selective-replication.md — Extract with the per-node salt (the node id
+//            itself), IKM = the cluster key material (MATRIX_HS_KEYS_PSK), then one
+//            Expand block with the fixed info, truncated to 128 bits and base32-encoded.
+//            The node id never appears in the key, and without the cluster key material
+//            the hash cannot be recomputed by trying candidate node names.
+//   input:  cluster_key — shared cluster key material (32 bytes from MATRIX_HS_KEYS_PSK);
+//           node_id — the node's server name (the invitee's MXID domain)
+//   output: 26-char base32-lowercase string (128 bits of output, no padding)
+//   sideEffects: none
+// node_id_hash:end
+pub fn node_id_hash(cluster_key: &[u8], node_id: &str) -> String {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    type HmacSha256 = Hmac<Sha256>;
+    const INFO: &[u8] = b"mrgd/node-id-hash/v1";
+    let mut extract =
+        HmacSha256::new_from_slice(node_id.as_bytes()).expect("HMAC-SHA256 accepts any key");
+    extract.update(cluster_key);
+    let prk = extract.finalize().into_bytes();
+    let mut expand = HmacSha256::new_from_slice(&prk).expect("prk is 32 bytes");
+    expand.update(INFO);
+    expand.update(&[1u8]);
+    let okm = expand.finalize().into_bytes();
+    base32_lower_nopad(&okm[..16])[..26].to_string()
+}
+
+// node_invite_key:start
+//   purpose: The always-subscribed per-node invite key "<prefix>/n/<node_id_hash>/invite"
+//            (design section 6). Every node subscribes to its own; an inviter derives the
+//            invitee's key from the invitee's server name and the shared cluster key
+//            material.
+//   input:  prefix — cluster key prefix; cluster_key — cluster key material;
+//           node_id — the target node's server name
+//   output: key expression string
+//   sideEffects: none
+// node_invite_key:end
+pub fn node_invite_key(prefix: &str, cluster_key: &[u8], node_id: &str) -> String {
+    format!("{prefix}/n/{}/invite", node_id_hash(cluster_key, node_id))
+}
+
+// node_invite_from_key:start
+//   purpose: Pull the node hash out of an invite key "<prefix>/n/<hash>/invite".
+//   input:  key, prefix
+//   output: Some(hash) or None for any other shape
+//   sideEffects: none
+// node_invite_from_key:end
+pub fn node_invite_from_key<'a>(key: &'a str, prefix: &str) -> Option<&'a str> {
+    let rest = key.strip_prefix(prefix)?.strip_prefix('/')?;
+    let rest = rest.strip_prefix("n/")?;
+    let hash = rest.strip_suffix("/invite")?;
+    if hash.is_empty() || hash.contains('/') {
+        return None;
+    }
+    Some(hash)
+}
+
 // room_hash_from_pdu_key:start
 //   purpose: Extract the room hash from any "<prefix>/r/<hash>/<...>" key (no leaf check
 //            beyond structure). Useful for discovery/injection paths.
@@ -383,5 +442,37 @@ mod selective_key_tests {
         assert_eq!(room_hash_from_key(&pdu, p, "pdu"), Some(h.as_str()));
         assert_eq!(room_hash_from_key(&cu, p, "catchup"), Some(h.as_str()));
         assert_eq!(room_hash_from_any_r_key(&pdu, p), Some((h.as_str(), "pdu")));
+    }
+
+    #[test]
+    fn node_id_hash_is_keyed_opaque_and_128_bits() {
+        let key = b"cluster-key-material-32-bytes!!!!";
+        let n1 = node_id_hash(key, "node-a.test");
+        let n2 = node_id_hash(key, "node-b.test");
+        let n3 = node_id_hash(&b"another-cluster-key-material!!!!"[..], "node-a.test");
+        assert_eq!(n1.len(), 26);
+        assert!(n1.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()));
+        // Per-node salt and keyed material both change the output.
+        assert_ne!(n1, n2);
+        assert_ne!(n1, n3);
+        // The open node id is not recoverable from the hash by an unkeyed derivation
+        // of the name (the e2e scenario greps the same property on the wire key).
+        let unkeyed = {
+            use sha2::{Digest, Sha256};
+            base32_lower_nopad(&Sha256::digest(b"node-a.test"))[..26].to_string()
+        };
+        assert_ne!(n1, unkeyed);
+        assert!(!n1.contains("node"));
+    }
+
+    #[test]
+    fn node_invite_key_round_trip() {
+        let p = "mrgd/matrix/room";
+        let key = b"cluster-key-material-32-bytes!!!!";
+        let k = node_invite_key(p, key, "node-c.test");
+        let h = node_id_hash(key, "node-c.test");
+        assert_eq!(k, format!("{p}/n/{h}/invite"));
+        assert_eq!(node_invite_from_key(&k, p), Some(h.as_str()));
+        assert_eq!(node_invite_from_key(&format!("{p}/r/{h}/catchup"), p), None);
     }
 }

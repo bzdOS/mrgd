@@ -235,6 +235,10 @@ pub async fn post_join_room_or_alias(
         return Err(HsError::RoomNotFound(room_id));
     }
     require_join_allowed(&state, &room_id, &user_id)?;
+    // Design section 5: subscribe first, query second, so nothing falls in the gap —
+    // both happen before the member event below is built and published.
+    #[cfg(feature = "cluster")]
+    crate::node_invite::join_prepare(&state, &room_id).await;
     state.ensure_room_state(&room_id);
     #[cfg_attr(not(feature = "cluster"), allow(unused_variables))]
     let ev = add_member_state_event(&state, &room_id, &user_id, "join", &user_id, None)?;
@@ -265,6 +269,10 @@ pub async fn post_join_room(
         return Err(HsError::RoomNotFound(room_id));
     }
     require_join_allowed(&state, &room_id, &user_id)?;
+    // Design section 5: subscribe first, query second, so nothing falls in the gap —
+    // both happen before the member event below is built and published.
+    #[cfg(feature = "cluster")]
+    crate::node_invite::join_prepare(&state, &room_id).await;
     state.ensure_room_state(&room_id);
     #[cfg_attr(not(feature = "cluster"), allow(unused_variables))]
     let ev = add_member_state_event(&state, &room_id, &user_id, "join", &user_id, None)?;
@@ -574,6 +582,10 @@ pub async fn post_leave_room(
     let ev = add_member_state_event(&state, &room_id, &user_id, "leave", &user_id, None)?;
     #[cfg(feature = "cluster")]
     publish_state_event(&state, &ev).await?;
+    // Design section 5: when no local member and no pending invite is left in the room,
+    // drop the subscription so this node stops receiving for it (history is kept).
+    #[cfg(feature = "cluster")]
+    crate::node_invite::leave_cleanup(&state, &room_id);
     Ok(Json(json!({})))
 }
 
@@ -607,6 +619,12 @@ pub async fn post_invite_room(
     let ev = add_member_state_event(&state, &room_id, &body.user_id, "invite", &caller, None)?;
     #[cfg(feature = "cluster")]
     publish_state_event(&state, &ev).await?;
+    // Design section 6: the invitee's node by definition holds no subscription for this
+    // room, so the invite also rides the invitee node's per-node key, signed and carrying
+    // room_id, relays and room_secret. A delivery refusal is one log line, never a 500:
+    // the member event above already stands for the local case.
+    #[cfg(feature = "cluster")]
+    crate::node_invite::deliver_invite(&state, &ev, &body.user_id);
     Ok(Json(json!({})))
 }
 

@@ -197,6 +197,33 @@ fn shutdown_drain_secs() -> u64 {
         .unwrap_or(10)
 }
 
+// relay_hints:start
+//   purpose: The `relays` list a delivered invite carries (design section 6): this node's
+//            configured connect peers, then its own listen endpoint — the address the
+//            invitee can reach the inviter at. Transport params after '#' or ';' are
+//            dropped: they carry the PSK, and a payload that crosses the mesh must not.
+//   input:  none — reads MATRIX_HS_ZENOH_CONNECT and MATRIX_HS_ZENOH_LISTEN, the two env
+//           vars the binary already owns
+//   output: locators, deduplicated, in that order
+//   sideEffects: none
+// relay_hints:end
+#[cfg(feature = "cluster")]
+fn relay_hints() -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for var in ["MATRIX_HS_ZENOH_CONNECT", "MATRIX_HS_ZENOH_LISTEN"] {
+        let Ok(value) = std::env::var(var) else { continue };
+        for part in value.split(';') {
+            let locator = part.split('#').next().unwrap_or(part).trim();
+            // A locator has a transport/authority separator; a leftover param (iface=…)
+            // does not, and a param list must never travel in an invite payload.
+            if locator.contains('/') && !out.iter().any(|seen| seen == locator) {
+                out.push(locator.to_string());
+            }
+        }
+    }
+    out
+}
+
 // guard_sigusr2:start
 //   purpose: Keep SIGUSR2 from terminating the process when memprobe does not own it; log the first
 //            signal, count later ones.
@@ -577,7 +604,11 @@ async fn build_state() -> Result<std::sync::Arc<AppState>, Box<dyn std::error::E
                 .with_catchup(mrgd::catchup::CatchupConfig::from_env())
                 .with_explicit_connect(explicit_connect)
                 .with_barrier_store(barrier_store)
-                .with_startup_gate(startup_gate.clone()),
+                .with_startup_gate(startup_gate.clone())
+                // Cluster key material is the IKM of node_id_hash (design section 6): with
+                // it this node can derive its own invite key and each invitee's.
+                .with_cluster_psk(keys_psk.clone())
+                .with_relays(relay_hints()),
         );
 
         // Publish this node's own signed key announcement once immediately, then
@@ -720,9 +751,15 @@ async fn build_state() -> Result<std::sync::Arc<AppState>, Box<dyn std::error::E
         if let Some(ref dir) = data_dir {
             println!("persistence: replaying from {}", dir.display());
             replay_from_dir(&state, dir).map_err(|e| format!("replay failed: {e}"))?;
+            // Design section 5, restart: pending invites come back with the journals, so
+            // an invite received before this restart still puts its room in the set.
+            mrgd::node_invite::restore_pending_invites(&state, dir);
             println!("persistence: compacting journals after replay");
             compact_all(dir);
         }
+        // Design section 5, restart: compute the set from replayed members plus pending
+        // invites and subscribe each room before the first catch-up pass.
+        mrgd::node_invite::build_startup_set(&state).await;
 
         // ── Catch-up queryables + startup catch-up ────────────────────────────
         //

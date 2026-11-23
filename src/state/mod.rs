@@ -366,6 +366,12 @@ pub struct ClusterConfig {
     pub barrier_store: Option<Arc<dyn ClaimStore + Send + Sync>>,
     /// Startup gate, injected at construction for the same reason as barrier_store.
     pub startup_gate: Option<Arc<crate::startup_gate::StartupGate>>,
+    /// Cluster key material (MATRIX_HS_KEYS_PSK): IKM of the node_id_hash derivation,
+    /// shared by every node of the mesh, absent in tests that build a bare config.
+    pub cluster_psk: Option<String>,
+    /// Relay hints carried in a delivered invite (design section 6): locators the
+    /// invitee can reach the room's holders at, PSK params stripped by the caller.
+    pub relays: Vec<String>,
 }
 
 #[cfg(feature = "cluster")]
@@ -390,7 +396,17 @@ impl ClusterConfig {
             explicit_connect: false,
             barrier_store: None,
             startup_gate: None,
+            cluster_psk: None,
+            relays: Vec::new(),
         }
+    }
+    pub fn with_cluster_psk(mut self, psk: Option<String>) -> Self {
+        self.cluster_psk = psk;
+        self
+    }
+    pub fn with_relays(mut self, relays: Vec<String>) -> Self {
+        self.relays = relays;
+        self
     }
     pub fn with_data_dir(mut self, dir: Option<PathBuf>) -> Self {
         self.data_dir = dir;
@@ -470,6 +486,11 @@ pub struct ClusterState {
     /// task gate foreign keys against the selective set (membership lives in
     /// AppState, not here).
     app: Mutex<std::sync::Weak<AppState>>,
+    /// Cluster key material (MATRIX_HS_KEYS_PSK): IKM of node_id_hash, so this node can
+    /// derive its own invite key and the invitee's. None = per-node invites are off.
+    cluster_psk: Option<String>,
+    /// Relay hints carried in a delivered invite (design section 6).
+    relays: Vec<String>,
 }
 
 /// What the startup phases leave running. Dropping it stops all of it.
@@ -528,7 +549,71 @@ impl ClusterState {
             hash_mismatch_drops: std::sync::atomic::AtomicU64::new(0),
             phases: tokio::sync::Mutex::new(Phases::default()),
             app: Mutex::new(std::sync::Weak::new()),
+            cluster_psk: cfg.cluster_psk,
+            relays: cfg.relays,
         }
+    }
+
+    // ClusterState::relays:start
+    //   purpose: Relay hints this node advertises in a delivered invite (design section 6):
+    //            configured connect peers plus its own listen locator, params stripped.
+    //   input:  none
+    //   output: &[String]
+    //   sideEffects: none
+    // ClusterState::relays:end
+    pub fn relays(&self) -> &[String] {
+        &self.relays
+    }
+
+    // ClusterState::catchup_config:start
+    //   purpose: The timing knobs of this cluster (pass timeout, response cap) for callers
+    //            outside the module that run one scoped catch-up — join and invite receipt.
+    //   input:  none
+    //   output: a copy of CatchupConfig
+    //   sideEffects: none
+    // ClusterState::catchup_config:end
+    pub fn catchup_config(&self) -> crate::catchup::CatchupConfig {
+        self.catchup
+    }
+
+    // ClusterState::cluster_psk:start
+    //   purpose: The cluster key material this node shares with its mesh (IKM of the
+    //            node_id_hash derivation, design section 6 / D-invite). None in tests
+    //            that build a bare ClusterConfig: per-node invite delivery is then off.
+    //   input:  none
+    //   output: Option<&str>
+    //   sideEffects: none
+    // ClusterState::cluster_psk:end
+    pub fn cluster_psk(&self) -> Option<&str> {
+        self.cluster_psk.as_deref()
+    }
+
+    // ClusterState::node_invite_key:start
+    //   purpose: The invite key "<prefix>/n/<node_id_hash>/invite" for a target node,
+    //            when this node holds the cluster key material to derive the hash.
+    //   input:  node_id — the target node's server name
+    //   output: Option<String>
+    //   sideEffects: none
+    // ClusterState::node_invite_key:end
+    pub fn node_invite_key(&self, node_id: &str) -> Option<String> {
+        let psk = self.cluster_psk.as_ref()?;
+        Some(crate::substrate::keyexpr::node_invite_key(
+            &self.key_prefix,
+            psk.as_bytes(),
+            node_id,
+        ))
+    }
+
+    // ClusterState::own_node_invite_key:start
+    //   purpose: This node's own always-subscribed invite key (design section 6): every
+    //            node subscribes to it at startup so an invite can reach a node that holds
+    //            no subscription for the room.
+    //   input:  none
+    //   output: Option<String>
+    //   sideEffects: none
+    // ClusterState::own_node_invite_key:end
+    pub fn own_node_invite_key(&self) -> Option<String> {
+        self.node_invite_key(&self.server_name)
     }
 
     // ClusterState::session:start
@@ -749,6 +834,19 @@ impl ClusterState {
                     };
                     if !crate::routes::room_state::selective_in_set(&app, &room_id) {
                         continue;
+                    }
+                    // Observability: this sample is now being handed to the room's sink.
+                    // The sink's own subscriber only logs when the sample rides that
+                    // room's prefix, so a room whose traffic arrives on the other layout
+                    // would otherwise read as receiving nothing — and "receives zero" is
+                    // the isolation axis an isolation control has to be unable to fake.
+                    // Out-of-set rooms never get here: the gate above drops them first.
+                    if crate::substrate::observ::enabled() {
+                        let id = crate::substrate::observ::content_id(&bytes);
+                        crate::substrate::observ::emit(
+                            "crdt.recv",
+                            &[("key", full_key), ("id", &id), ("crdt_key", crdt_key)],
+                        );
                     }
                     // Lazily create the per-room sink, then hand it the sample we just
                     // took delivery of — its own subscriber was declared too late to see it.
