@@ -24,6 +24,7 @@ pub mod catchup;
 pub mod catchup_policy;
 pub mod cluster_psk_required;
 pub mod error;
+pub mod embed;
 pub mod hubd_bridge;
 pub mod hub_replic;
 pub mod persist;
