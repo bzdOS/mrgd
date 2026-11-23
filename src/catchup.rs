@@ -1728,6 +1728,17 @@ pub fn spawn_requery_loop(
                 tokio::time::sleep(poll).await;
                 let Some(state_strong) = state_bg.upgrade() else { return };
                 let state_bg = &state_strong;
+                // State-inbox drain: live "state" samples sit in the room sinks' inboxes
+                // until a client /sync drains them (routes/sync.rs). A node no client is
+                // syncing against would otherwise never apply a peer's state event — and
+                // the event convergence needs can be exactly one no catch-up reply can
+                // carry: the state projection serves only the current value per
+                // state_key (a membership that was superseded, e.g. leave, is gone from
+                // it), and a node outside the set answers nothing at all. Drain here so
+                // convergence does not depend on a client being connected.
+                if let Err(e) = crate::routes::room_state::drain_cluster_state(state_bg).await {
+                    eprintln!("[matrix-hs] state inbox drain: {e}");
+                }
                 let now: std::collections::HashSet<String> = session_bg
                     .info()
                     .peers_zid()
