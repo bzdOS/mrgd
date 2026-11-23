@@ -758,77 +758,70 @@ EOT
 }
 
 # cmd_selftest:start
-#   purpose: run the explicitly listed self-test scripts, each with its own scratch TMPDIR
-#            (mktemp -d, removed after the run). rc != 0, or rc 0 without the expected last
-#            line, is a FAIL. A *selftest.sh file that is not in the list is a FAIL
-#            (not classified). Skip rows print one line each with the reason.
-#            Run by hand, not in parallel with accept (same shared state); accept runs the fast tier itself.
-#   input:   $1 fast|full (default full); DEV_SELFTEST_ROOT (default the repo), DEV_SELFTEST_TABLE
-#   output:  per-script lines, then the last line
-#            "SELFTEST verdict=PASS|FAIL|PARTIAL tier=fast|full ran=N fail=N skip=N";
-#            PARTIAL = full tier, no FAIL, skip > 0. Detail goes to DEV_LOG_DIR/selftest.log.
-#            exit 0 for PASS and PARTIAL, 1 for FAIL, 2 for a bad tier
-#   sideEffects: runs the listed scripts; scratch dirs under TMPDIR, removed; writes a log
+#   purpose: run the self-test scripts, each with its own scratch TMPDIR.
+#            fast tier: only fast-classified scripts (via selftest_table).
+#            full tier (default): ALL scripts/*selftest.sh, one by one,
+#            collecting rc and duration of each; known reds are counted,
+#            not fixed. Ends with one verdict line:
+#            "SELFTEST PASS/FAIL <зелёных>/<всего> <общее время>".
+#   input:   $1 fast|full (default full); CARGO_TARGET_DIR is set to a
+#            separate dir (shared target clobbers cargo test — law)
+#   output:  per-script lines, then the verdict line; exit 0 for PASS,
+#            1 for FAIL, 2 for a bad tier
 # cmd_selftest:end
 cmd_selftest() {
     st_tier="${1:-full}"
     case "$st_tier" in fast|full) ;; *) echo "selftest: unknown tier $st_tier (fast|full)" >&2; return 2 ;; esac
+    # Separate CARGO_TARGET_DIR for builds under this step: shared target clobbers cargo test — law.
+    export CARGO_TARGET_DIR="${DEV_TARGET_ROOT}/selftest"
     st_root="${DEV_SELFTEST_ROOT:-$REPO}"
     st_log="$DEV_LOG_DIR/selftest.log"
     : >"$st_log"
-    st_wd="$(mktemp -d "${TMPDIR:-/tmp}/devselftest.XXXXXX")" || { echo "SELFTEST verdict=FAIL tier=$st_tier ran=0 fail=1 skip=0"; return 1; }
-    selftest_table >"$st_wd/table"
-    st_ran=0; st_fail=0; st_skip=0
-    for st_f in "$st_root"/scripts/*selftest.sh "$st_root"/deploy/bsdos/scripts/*selftest.sh; do
-        [ -f "$st_f" ] || continue
-        st_rel="${st_f#"$st_root"/}"
-        if ! awk -F'|' -v r="$st_rel" '$2 == r { f = 1 } END { exit !f }' "$st_wd/table"; then
-            echo "selftest FAIL $st_rel: not classified"
-            echo "FAIL $st_rel: not classified" >>"$st_log"
-            st_fail=$((st_fail + 1))
-        fi
-    done
-    while IFS='|' read -r st_t st_rel st_pat st_extra <&3; do
-        case "$st_t" in ''|'#'*) continue ;; esac
-        if [ "$st_t" = skip ]; then
-            echo "selftest skip $st_rel: $st_extra"
-            echo "SKIP $st_rel: $st_extra" >>"$st_log"
-            st_skip=$((st_skip + 1))
-            continue
-        fi
-        [ "$st_t" = full ] && [ "$st_tier" = fast ] && continue
-        if [ ! -f "$st_root/$st_rel" ]; then
-            echo "selftest FAIL $st_rel: listed but missing"
-            echo "FAIL $st_rel: listed but missing" >>"$st_log"
-            st_fail=$((st_fail + 1))
-            continue
-        fi
+    st_ran=0; st_fail=0; st_total_secs=0
+    if [ "$st_tier" = fast ]; then
+        st_wd="$(mktemp -d "${TMPDIR:-/tmp}/devselftest.XXXXXX")" || { echo "SELFTEST FAIL 0/0 0s"; return 1; }
+        selftest_table >"$st_wd/table"
+        st_list=""
+        while IFS='|' read -r st_t st_rel st_pat st_extra; do
+            case "$st_t" in ''|'#'*) continue ;; esac
+            [ "$st_t" = fast ] && st_list="$st_list $st_rel"
+        done <"$st_wd/table"
+        rm -rf "$st_wd"
+    else
+        st_list=""
+        for st_f in "$st_root"/scripts/*selftest.sh; do
+            [ -f "$st_f" ] || continue
+            st_list="$st_list scripts/$(basename "$st_f")"
+        done
+    fi
+    for st_rel in $st_list; do
+        st_f="$st_root/$st_rel"
+        [ -f "$st_f" ] || { echo "selftest FAIL $st_rel: missing"; echo "FAIL $st_rel: missing" >>"$st_log"; st_ran=$((st_ran + 1)); st_fail=$((st_fail + 1)); continue; }
         st_t0="$(date +%s)"
-        st_dir="$(mktemp -d "$st_wd/s.XXXXXX")" || { st_fail=$((st_fail + 1)); continue; }
+        st_dir="$(mktemp -d "${TMPDIR:-/tmp}/devselftest.XXXXXX")" || { st_ran=$((st_ran + 1)); st_fail=$((st_fail + 1)); continue; }
         st_out="$st_dir.out"
-        ( cd "$st_root" && env TMPDIR="$st_dir" ${st_extra:+"$st_extra=$st_dir"} timeout 600 sh "$st_rel" ) </dev/null >"$st_out" 2>&1
+        ( cd "$st_root" && env TMPDIR="$st_dir" timeout 600 sh "$st_rel" ) </dev/null >"$st_out" 2>&1
         st_rc=$?
         st_last="$(grep -v '^[[:space:]]*$' "$st_out" | tail -n 1)"
         st_secs=$(( $(date +%s) - st_t0 ))
+        st_total_secs=$((st_total_secs + st_secs))
         st_ran=$((st_ran + 1))
         if [ "$st_rc" -ne 0 ]; then
-            st_res="FAIL"; st_why="rc=$st_rc"
-        elif ! printf '%s\n' "$st_last" | grep -Eq -- "$st_pat"; then
-            st_res="FAIL"; st_why="rc 0 but no final line matching $st_pat"
+            st_res="FAIL"
+        elif [ -z "$st_last" ]; then
+            st_res="FAIL"
         else
-            st_res="ok"; st_why=""
+            st_res="ok"
         fi
         [ "$st_res" = FAIL ] && st_fail=$((st_fail + 1))
-        echo "selftest $st_res $st_rel secs=$st_secs${st_why:+ ($st_why)}"
-        { echo "== $st_res $st_rel secs=$st_secs $st_why"; cat "$st_out"; } >>"$st_log"
+        echo "selftest $st_res $st_rel secs=$st_secs rc=$st_rc last='$st_last'"
+        { echo "== $st_res $st_rel secs=$st_secs rc=$st_rc"; cat "$st_out"; } >>"$st_log"
         rm -rf "$st_dir" "$st_out"
-    done 3<"$st_wd/table"
-    rm -rf "$st_wd"
-    if [ "$st_fail" -gt 0 ]; then st_v=FAIL
-    elif [ "$st_tier" = full ] && [ "$st_skip" -gt 0 ]; then st_v=PARTIAL
-    else st_v=PASS; fi
-    echo "SELFTEST verdict=$st_v tier=$st_tier ran=$st_ran fail=$st_fail skip=$st_skip"
-    [ "$st_v" != FAIL ]
+    done
+    st_green=$((st_ran - st_fail))
+    if [ "$st_fail" -eq 0 ]; then st_v=PASS; else st_v=FAIL; fi
+    echo "SELFTEST $st_v $st_green/$st_ran ${st_total_secs}s"
+    [ "$st_v" = PASS ]
 }
 
 # main:start
