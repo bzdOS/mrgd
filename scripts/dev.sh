@@ -760,7 +760,8 @@ EOT
 # cmd_selftest:start
 #   purpose: run the self-test scripts, each with its own scratch TMPDIR.
 #            fast tier: only fast-classified scripts (via selftest_table).
-#            full tier (default): ALL scripts/*selftest.sh, one by one,
+#            full tier (default): ALL *selftest.sh under scripts/ and
+#            deploy/bsdos/scripts/, one by one,
 #            collecting rc and duration of each; known reds are counted,
 #            not fixed. Ends with one verdict line:
 #            "SELFTEST PASS/FAIL <зелёных>/<всего> <общее время>".
@@ -789,9 +790,10 @@ cmd_selftest() {
         rm -rf "$st_wd"
     else
         st_list=""
-        for st_f in "$st_root"/scripts/*selftest.sh; do
+        for st_f in "$st_root"/scripts/*selftest.sh "$st_root"/deploy/bsdos/scripts/*selftest.sh; do
             [ -f "$st_f" ] || continue
-            st_list="$st_list scripts/$(basename "$st_f")"
+            st_rel="${st_f#"$st_root"/}"
+            st_list="$st_list $st_rel"
         done
     fi
     for st_rel in $st_list; do
