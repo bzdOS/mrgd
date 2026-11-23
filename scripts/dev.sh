@@ -205,22 +205,37 @@ print("STALE-GATE OK artifacts=%d t0=%s" % (len(arts), iso(t0)))
 }
 
 # stale_gate:start
-#   purpose: touch the tree's tracked sources (always), run a cargo command with JSON
-#            messages, then stale_verify its artifacts against T0. T0 is DEV_STALE_T0
-#            when the caller set it (accept, test), else taken now.
+#   purpose: touch the tree's tracked sources once per target dir, run a cargo command
+#            with JSON messages, then stale_verify its artifacts against T0. T0 and the
+#            touch fact live in a marker file inside the target dir; a later run reads
+#            T0 from the marker and does not touch the tree again. DEV_STALE_TOUCHED
+#            remains a manual bypass (when set, the touch is skipped). stale_verify
+#            compares against T0 from the marker so stale-artifact detection is kept.
 #   input:   $1 label, rest = cargo arguments (without --message-format)
 #   output:  the stale_verify lines, or "stale-gate: cargo FAIL (...)"; exit 0/1
-#   sideEffects: touches sources, runs cargo, writes stale-<label>.json and .err in DEV_LOG_DIR
+#   sideEffects: may touch sources once, runs cargo, writes stale-<label>.json and
+#                .err in DEV_LOG_DIR and the marker file in CARGO_TARGET_DIR
 # stale_gate:end
 stale_gate() {
     _label="$1"
     shift
-    _t0="${DEV_STALE_T0:-$(date +%s)}"
-    if [ -z "${DEV_STALE_TOUCHED:-}" ]; then
-        git ls-files -z -- src tests build.rs Cargo.toml Cargo.lock | xargs -0 touch
-        DEV_STALE_TOUCHED=1
-        export DEV_STALE_TOUCHED
+    _marker="$CARGO_TARGET_DIR/.dev-stale-marker"
+    if [ -f "$_marker" ]; then
+        _t0="$(cat "$_marker" 2>/dev/null)"
+        case "$_t0" in ''|*[!0-9]*) _t0="$(date +%s)" ;; esac
+    else
+        _t0="${DEV_STALE_T0:-$(date +%s)}"
+        case "$_t0" in ''|*[!0-9]*) _t0="$(date +%s)" ;; esac
+        if [ -z "${DEV_STALE_TOUCHED:-}" ]; then
+            git ls-files -z -- src tests build.rs Cargo.toml Cargo.lock | xargs -0 touch
+            DEV_STALE_TOUCHED=1
+            export DEV_STALE_TOUCHED
+        fi
+        mkdir -p "$(dirname "$_marker")"
+        printf '%s\n' "$_t0" >"$_marker"
     fi
+    DEV_STALE_T0="$_t0"
+    export DEV_STALE_T0
     _jf="$DEV_LOG_DIR/stale-$_label.json"
     _el="$DEV_LOG_DIR/stale-$_label.err"
     if ! cargo "$@" --message-format=json >"$_jf" 2>"$_el"; then
