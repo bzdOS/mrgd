@@ -790,11 +790,19 @@ cmd_selftest() {
         rm -rf "$st_wd"
     else
         st_list=""
+        st_wd="$(mktemp -d "${TMPDIR:-/tmp}/devselftest.XXXXXX")" || { echo "SELFTEST FAIL 0/0 0s"; return 1; }
+        selftest_table >"$st_wd/table"
         for st_f in "$st_root"/scripts/*selftest.sh "$st_root"/deploy/bsdos/scripts/*selftest.sh; do
             [ -f "$st_f" ] || continue
             st_rel="${st_f#"$st_root"/}"
+            if awk -F'|' -v r="$st_rel" '$1 == "skip" && $2 == r { f = 1 } END { exit !f }' "$st_wd/table"; then
+                echo "selftest skip $st_rel: table-classified skip"
+                echo "SKIP $st_rel: table-classified skip" >>"$st_log"
+                continue
+            fi
             st_list="$st_list $st_rel"
         done
+        rm -rf "$st_wd"
     fi
     for st_rel in $st_list; do
         st_f="$st_root/$st_rel"
