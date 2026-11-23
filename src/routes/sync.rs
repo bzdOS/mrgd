@@ -585,7 +585,6 @@ pub(crate) async fn drain_all_cluster(state: &Arc<AppState>) -> Result<(), HsErr
 // drain_cluster_deltas:end
 #[cfg(feature = "cluster")]
 pub(crate) async fn drain_cluster_deltas(state: &Arc<AppState>) -> Result<(), HsError> {
-    use crate::substrate::crdt::CrdtSink as _;
     use crate::substrate::matrix_events::delta_from_bytes;
 
     let cluster = match &state.cluster {
@@ -610,11 +609,10 @@ pub(crate) async fn drain_cluster_deltas(state: &Arc<AppState>) -> Result<(), Hs
     let mut any_new = false;
 
     for room_id in &room_ids {
-        let sink = cluster.sink_for(room_id).await.map_err(HsError::Internal)?;
-
-        let blobs = sink
-            .drain(crdt_key)
-            .map_err(|e| HsError::Internal(e.to_string()))?;
+        let blobs = cluster
+            .drain_both(room_id, crdt_key)
+            .await
+            .map_err(HsError::Internal)?;
 
         if blobs.is_empty() {
             continue;

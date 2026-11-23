@@ -457,8 +457,17 @@ pub struct ClusterState {
     session: zenoh::Session,
     /// Key prefix: "mrgd/matrix/room" — room_id appended to derive per-room key.
     key_prefix: String,
-    /// Per-room sinks — created lazily. Keyed by room_id.
+    /// Per-room sinks — created lazily. Keyed by room_id. Old `<prefix>/<room_id>/` layout.
     sinks: Mutex<HashMap<String, Arc<ZenohCrdtSink>>>,
+    /// Release-N dual-write (design section 8.1): per-room sinks on the new
+    /// `<prefix>/r/<hash>/` layout. Kept apart from `sinks` so a room holds one sink per
+    /// layout — a single map made the layout depend on which call happened first, and the
+    /// loser's prefix was then never written nor drained.
+    sel_sinks: Mutex<HashMap<String, Arc<ZenohCrdtSink>>>,
+    /// Migration counter (design section 8.3): samples seen on the old
+    /// `<prefix>/<room_id>/` layout, counted before the selective-set filter, so release
+    /// N+1 can wait for it to stay 0 before retiring the old prefix.
+    old_samples: std::sync::atomic::AtomicU64,
     /// Set once by `start_discovery`; true after the wildcard subscriber is declared.
     discovery: std::sync::OnceLock<crate::catchup::DiscoveryReady>,
     /// The discovery task; aborted on drop.
@@ -535,6 +544,8 @@ impl ClusterState {
             session: cfg.session,
             key_prefix: cfg.key_prefix,
             sinks: Mutex::new(HashMap::new()),
+            sel_sinks: Mutex::new(HashMap::new()),
+            old_samples: std::sync::atomic::AtomicU64::new(0),
             discovery: std::sync::OnceLock::new(),
             discovery_task: Mutex::new(None),
             shutdown: tokio::sync::watch::channel(()).0,
@@ -708,7 +719,7 @@ impl ClusterState {
             return Err(format!("no room secret for {room_id}"));
         };
         {
-            let guard = self.sinks.lock().map_err(|e| e.to_string())?;
+            let guard = self.sel_sinks.lock().map_err(|e| e.to_string())?;
             if let Some(sink) = guard.get(room_id) {
                 return Ok(sink.clone());
             }
@@ -718,8 +729,117 @@ impl ClusterState {
             .await
             .map_err(|e| format!("ZenohCrdtSink selective for room {room_id}: {e}"))?;
         let sink = Arc::new(sink);
-        let mut guard = self.sinks.lock().map_err(|e| e.to_string())?;
+        let mut guard = self.sel_sinks.lock().map_err(|e| e.to_string())?;
         Ok(guard.entry(room_id.to_string()).or_insert_with(|| sink.clone()).clone())
+    }
+
+    // ClusterState::selective_sink:start
+    //   purpose: The existing new-layout sink for `room_id`, without creating one. Callers
+    //            that only need to read (the drains) must not open a subscription for a room
+    //            this node holds no membership in.
+    //   input:  room_id
+    //   output: Option<Arc<ZenohCrdtSink>> — None when no new-layout sink exists yet
+    //   sideEffects: none
+    // ClusterState::selective_sink:end
+    pub fn selective_sink(&self, room_id: &str) -> Option<Arc<ZenohCrdtSink>> {
+        self.sel_sinks.lock().ok().and_then(|g| g.get(room_id).cloned())
+    }
+
+    // ClusterState::dual_write_enabled:start
+    //   purpose: Release-N dual-write gate (design section 8.1) — a flag ON by default:
+    //            every room write also goes to the new `<prefix>/r/<hash>/` keys, so an N-1
+    //            peer reading only the old prefix still receives it. MATRIX_HS_DUAL_WRITE=0
+    //            (or off/false/no) turns the new-layout copy off, which is exactly the N-1
+    //            writer the mixed-fleet test needs. Read at most once per process.
+    //   input:  none (reads MATRIX_HS_DUAL_WRITE env at first call)
+    //   output: bool — true when unset (default on)
+    //   sideEffects: reads the env once, cached in a OnceLock
+    // ClusterState::dual_write_enabled:end
+    pub fn dual_write_enabled() -> bool {
+        static GATE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *GATE.get_or_init(|| match std::env::var("MATRIX_HS_DUAL_WRITE") {
+            Ok(v) => {
+                let v = v.trim();
+                !(v == "0"
+                    || v.eq_ignore_ascii_case("off")
+                    || v.eq_ignore_ascii_case("false")
+                    || v.eq_ignore_ascii_case("no"))
+            }
+            Err(_) => true,
+        })
+    }
+
+    // ClusterState::old_sample_count:start
+    //   purpose: How many samples this node has seen on the old `<prefix>/<room_id>/`
+    //            layout since start (design section 8.3). Release N+1 retires the old
+    //            prefix only once this holds at 0 across a window on every node.
+    //   input:  none
+    //   output: u64
+    //   sideEffects: none (relaxed atomic load)
+    // ClusterState::old_sample_count:end
+    pub fn old_sample_count(&self) -> u64 {
+        self.old_samples.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    // ClusterState::dual_publish:start
+    //   purpose: Publish one room sample to BOTH layouts of design section 8.1: the old
+    //            `<prefix>/<room_id>/<key>` (what an N-1 peer reads) and, when the flag is
+    //            on and the room's hash is known, `<prefix>/r/<hash>/<key>`. The old
+    //            layout is written unconditionally — turning the flag off degrades this
+    //            node to the N-1 writer rather than to a node that replicates nowhere.
+    //   input:  room_id, crdt key leaf, serialised payload
+    //   output: Err only when the OLD layout fails; a rejected new-layout copy never
+    //           undoes the write an N-1 peer must see
+    //   sideEffects: may open the new-layout subscriber (first write per room); two puts
+    // ClusterState::dual_publish:end
+    pub async fn dual_publish(
+        &self,
+        room_id: &str,
+        key: &str,
+        bytes: Vec<u8>,
+    ) -> Result<(), String> {
+        use crate::substrate::crdt::CrdtSink as _;
+
+        let old = self.sink_for(room_id).await?;
+        old.publish(key, bytes.clone()).map_err(|e| e.to_string())?;
+
+        if !Self::dual_write_enabled() || self.room_hash_for(room_id).is_none() {
+            return Ok(());
+        }
+        let new = match self.ensure_subscribed(room_id).await {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("[matrix-hs] dual-write new layout for {room_id}: {e}");
+                return Ok(());
+            }
+        };
+        new.publish(key, bytes).map_err(|e| e.to_string())
+    }
+
+    // ClusterState::drain_both:start
+    //   purpose: Drain one leaf from BOTH of a room's sinks and return their payloads. A
+    //            sample published on either layout must reach the merge exactly once per
+    //            sink it rode in on; the merges are idempotent, so the same payload seen
+    //            twice is applied once (the wildcard subscriber already delivers it twice).
+    //   input:  room_id, crdt key leaf
+    //   output: all pending payloads, old layout first
+    //   sideEffects: clears both inboxes for that leaf
+    // ClusterState::drain_both:end
+    pub async fn drain_both(
+        &self,
+        room_id: &str,
+        key: &str,
+    ) -> Result<Vec<Vec<u8>>, String> {
+        use crate::substrate::crdt::CrdtSink as _;
+
+        let mut out = match self.sink_for(room_id).await {
+            Ok(s) => s.drain(key).map_err(|e| e.to_string())?,
+            Err(e) => return Err(e),
+        };
+        if let Some(s) = self.selective_sink(room_id) {
+            out.append(&mut s.drain(key).map_err(|e| e.to_string())?);
+        }
+        Ok(out)
     }
 
     // ClusterState::drop_if_unreferenced:start
@@ -741,6 +861,9 @@ impl ClusterState {
         }
         let hash = self.room_hash_for(room_id);
         if let Ok(mut sinks) = self.sinks.lock() {
+            sinks.remove(room_id);
+        }
+        if let Ok(mut sinks) = self.sel_sinks.lock() {
             sinks.remove(room_id);
         }
         if let Some(h) = hash {
@@ -775,6 +898,15 @@ impl ClusterState {
         if self.discovery.set(ready.clone()).is_err() {
             return self.discovery_ready();
         }
+        // Migration startup line (design section 8.3): where the old-sample counter starts
+        // from and which way the dual-write flag points, so a later log line showing it
+        // grow is read against a printed baseline instead of an assumption.
+        eprintln!(
+            "[matrix-hs] selective migration: old-sample counter={} dual-write={} (old layout {}/<room_id>/**)",
+            self.old_sample_count(),
+            if Self::dual_write_enabled() { "on" } else { "off" },
+            self.key_prefix,
+        );
         // Weak: the task must not keep the cluster layer (and through it the state) alive.
         let weak = Arc::downgrade(self);
         let session = self.session.clone();
@@ -819,7 +951,10 @@ impl ClusterState {
                     // selective_discovery_gate:end
                     let app = this.app.lock().ok().and_then(|g| g.upgrade());
                     let Some(app) = app else { return };
-                    // New-layout key: "r/<hash>/<leaf>" — resolve the hash first.
+                    // New-layout key: "r/<hash>/<leaf>" — resolve the hash first. Anything
+                    // else arrived on the old `<prefix>/<room_id>/` layout, which release
+                    // N still subscribes to and release N+1 retires.
+                    let old_layout = room_id != "r";
                     let (room_id, crdt_key) = if room_id == "r" {
                         let mut parts = crdt_key.splitn(2, '/');
                         let (Some(hash), Some(leaf)) = (parts.next(), parts.next()) else {
@@ -832,7 +967,30 @@ impl ClusterState {
                     } else {
                         (room_id, crdt_key)
                     };
+                    if old_layout {
+                        this.old_samples
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    // selective_old_prefix_filter:start
+                    //   purpose: the old-prefix drain filtered by the known-room set
+                    //            (docs/selective-replication.md section 8.2, Q3): a sample
+                    //            for a room this node holds no membership or invite in is
+                    //            DROPPED, never stored, and never opens a sink — selectivity
+                    //            applies at once even while the old prefix is still read.
+                    //            The drop is logged so a misrouted prefix is visible.
+                    //   input:  room_id resolved above; old_layout marks the prefix
+                    //   output: none — drops continue past every sink and store below
+                    //   sideEffects: increments old_samples; one log line per drop
+                    // selective_old_prefix_filter:end
                     if !crate::routes::room_state::selective_in_set(&app, &room_id) {
+                        if old_layout {
+                            let n = this
+                                .old_samples
+                                .load(std::sync::atomic::Ordering::Relaxed);
+                            eprintln!(
+                                "[matrix-hs] selective old-prefix drop #{n}: outside the room set, not stored; key={full_key}"
+                            );
+                        }
                         continue;
                     }
                     // Observability: this sample is now being handed to the room's sink.
@@ -885,14 +1043,30 @@ impl ClusterState {
     //   sideEffects: none
     // ClusterState::list_room_ids:end
     pub fn list_room_ids(&self) -> Vec<String> {
-        match self.sinks.lock() {
-            Ok(guard) => guard.keys().cloned().collect(),
+        let mut ids = match self.sinks.lock() {
+            Ok(guard) => guard.keys().cloned().collect::<Vec<_>>(),
             Err(_) => Vec::new(),
+        };
+        if let Ok(guard) = self.sel_sinks.lock() {
+            for id in guard.keys() {
+                if !ids.contains(id) {
+                    ids.push(id.clone());
+                }
+            }
         }
+        ids
     }
 
     pub fn has_room_sink(&self, room_id: &str) -> bool {
-        self.sinks.lock().map(|g| g.contains_key(room_id)).unwrap_or(false)
+        self.sinks
+            .lock()
+            .map(|g| g.contains_key(room_id))
+            .unwrap_or(false)
+            || self
+                .sel_sinks
+                .lock()
+                .map(|g| g.contains_key(room_id))
+                .unwrap_or(false)
     }
 
     // ClusterState::sink_for:start

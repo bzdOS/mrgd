@@ -1338,16 +1338,14 @@ impl From<StateDeltaMsg> for StateEvent {
 //            behaviour is unaffected.
 //   input:  state — Arc<AppState>; ev — the StateEvent just written locally
 //   output: Result<(), HsError>
-//   sideEffects: opens/reuses ev.room_id's ZenohCrdtSink lazily; publishes one Zenoh
-//                sample under the "state" key
+//   sideEffects: opens/reuses ev.room_id's Zenoh sinks lazily; publishes one sample under
+//                the "state" key on both layouts
 // publish_state_event:end
 #[cfg(feature = "cluster")]
 pub(crate) async fn publish_state_event(
     state: &Arc<AppState>,
     ev: &StateEvent,
 ) -> Result<(), HsError> {
-    use crate::substrate::crdt::CrdtSink as _;
-
     let cluster = match &state.cluster {
         Some(c) => c,
         None => return Ok(()), // single-node mode — local write already happened
@@ -1356,12 +1354,10 @@ pub(crate) async fn publish_state_event(
     let msg: StateDeltaMsg = ev.into();
     let bytes = serde_json::to_vec(&msg).map_err(|e| HsError::Internal(e.to_string()))?;
 
-    let sink = cluster
-        .sink_for(&ev.room_id)
+    cluster
+        .dual_publish(&ev.room_id, crate::state::ClusterState::state_crdt_key(), bytes)
         .await
         .map_err(HsError::Internal)?;
-    sink.publish(crate::state::ClusterState::state_crdt_key(), bytes)
-        .map_err(|e| HsError::Internal(e.to_string()))?;
 
     Ok(())
 }
@@ -1387,8 +1383,6 @@ pub(crate) async fn publish_state_event(
 // drain_cluster_state:end
 #[cfg(feature = "cluster")]
 pub(crate) async fn drain_cluster_state(state: &Arc<AppState>) -> Result<(), HsError> {
-    use crate::substrate::crdt::CrdtSink as _;
-
     let cluster = match &state.cluster {
         Some(c) => c,
         None => return Ok(()),
@@ -1413,10 +1407,10 @@ pub(crate) async fn drain_cluster_state(state: &Arc<AppState>) -> Result<(), HsE
     let mut any_applied = false;
 
     for room_id in &room_ids {
-        let sink = cluster.sink_for(room_id).await.map_err(HsError::Internal)?;
-        let blobs = sink
-            .drain(state_key)
-            .map_err(|e| HsError::Internal(e.to_string()))?;
+        let blobs = cluster
+            .drain_both(room_id, state_key)
+            .await
+            .map_err(HsError::Internal)?;
 
         for bytes in blobs {
             let msg: StateDeltaMsg = match serde_json::from_slice(&bytes) {

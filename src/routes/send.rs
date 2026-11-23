@@ -300,7 +300,7 @@ pub(crate) async fn insert_pdu(
 //            does not contend with the rooms lock.
 //   input:  state, room_id, bytes — serialised delta from delta_to_bytes
 //   output: Result<(), HsError>
-//   sideEffects: opens Zenoh sink lazily (first call per room); publishes to Zenoh network
+//   sideEffects: opens Zenoh sinks lazily (first call per room); publishes to both layouts
 // publish_delta:end
 #[cfg(feature = "cluster")]
 async fn publish_delta(
@@ -308,19 +308,18 @@ async fn publish_delta(
     room_id: &str,
     bytes: Vec<u8>,
 ) -> Result<(), HsError> {
-    use crate::substrate::crdt::CrdtSink as _;
-
     let cluster = match &state.cluster {
         Some(c) => c,
         None => return Ok(()), // single-node mode even with feature compiled in
     };
 
-    let sink = cluster.sink_for(room_id).await.map_err(HsError::Internal)?;
-
     let key = crate::state::ClusterState::crdt_key();
-    // publish() uses block_in_place — safe in multi-thread tokio runtime.
-    sink.publish(key, bytes)
-        .map_err(|e| HsError::Internal(e.to_string()))?;
+    // dual_publish writes the old prefix (what an N-1 peer reads) and, behind the
+    // default-on release-N flag, the new per-room key too; block_in_place lives inside it.
+    cluster
+        .dual_publish(room_id, key, bytes)
+        .await
+        .map_err(HsError::Internal)?;
 
     Ok(())
 }
