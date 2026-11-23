@@ -154,6 +154,10 @@ mk_env() {
 		# only way a scenario can see per-room subscribe/receive lines in a node log,
 		# so nothing (a deliberate silence) is written when the caller did not ask.
 		[ -z "${MRGD_OBSERV:-}" ] || echo "export MRGD_OBSERV='$MRGD_OBSERV'"
+		# Same opt-in rule for close-reason diagnostics: MRGD_CLOSE_DIAG arms the
+		# SIGUSR1 initiator-close handler (substrate/close_log.rs). Unset, SIGUSR1
+		# keeps its default terminate, so only a diagnosed run changes behaviour.
+		[ -z "${MRGD_CLOSE_DIAG:-}" ] || echo "export MRGD_CLOSE_DIAG='$MRGD_CLOSE_DIAG'"
 	} > "$ROOT/$1/node.env"
 	chmod 600 "$ROOT/$1/node.env"
 }

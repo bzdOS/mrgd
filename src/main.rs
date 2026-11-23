@@ -847,6 +847,13 @@ async fn build_state() -> Result<std::sync::Arc<AppState>, Box<dyn std::error::E
             g.note_catchup_done();
         }
 
+        // Close-reason logging: log CLOSE-REASON initiator/replica <reason> on both
+        // sides of a session teardown. Opt-in via MRGD_OBSERV (line) and
+        // MRGD_CLOSE_DIAG (SIGUSR1 close); inert otherwise. See substrate/close_log.rs.
+        if let Some(c) = state.cluster.as_ref() {
+            mrgd::substrate::close_log::spawn(c.session(), c.shutdown_signal());
+        }
+
         Ok(state)
     }
 

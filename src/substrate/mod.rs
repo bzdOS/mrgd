@@ -1,6 +1,7 @@
 pub mod barrier;
 #[cfg(feature = "cluster")]
 pub mod barrier_growset;
+pub mod close_log;
 pub mod crdt;
 pub mod keyexpr;
 pub mod encrypted_crdt;
