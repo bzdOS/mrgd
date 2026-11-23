@@ -150,6 +150,10 @@ mk_env() {
 		echo "export MATRIX_HS_KEYS_PSK='$KPSK'"
 		echo "export MATRIX_HS_TOKEN_SECRET='$_s'"
 		echo "export MATRIX_HS_CATCHUP_INTERVAL_SECS='$CATCHUP_S'"
+		# Observability is opt-in and belongs to the caller: a set MRGD_OBSERV is the
+		# only way a scenario can see per-room subscribe/receive lines in a node log,
+		# so nothing (a deliberate silence) is written when the caller did not ask.
+		[ -z "${MRGD_OBSERV:-}" ] || echo "export MRGD_OBSERV='$MRGD_OBSERV'"
 	} > "$ROOT/$1/node.env"
 	chmod 600 "$ROOT/$1/node.env"
 }

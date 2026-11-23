@@ -8,12 +8,20 @@
 #          case 2: C holds no membership and no invite of R1 -> ISOLATION PASS;
 #          case 7: hash secrecy — a node without the room secret cannot compute <P>/r/<hash>/pdu for a room
 #                  it is not a member of.
+#          ISOLATION is measured on BOTH axes the task names (design section 10.3):
+#            network — A published R1 traffic on the wire and C's per-room receive counter
+#                      for R1 keys is zero, with a control room's counter on C non-zero so
+#                      a silent observability path cannot fake the zero;
+#            disk    — no R1 bytes in C's data dir (content and file names), room_is_known
+#                      false (404 where a known-but-unjoined room answers 403), and a direct
+#                      catch-up GET with only C alive returns nothing — paired with a control
+#                      key C does answer, so an unreachable session cannot fake the zero.
 #          Prints the acceptance lines "CONVERGE PASS ..." and "ISOLATION PASS ..."; the acceptance command
 #          greps both over the tee'd log:
 #          MESH_N=3 sh scripts/e2e-selective-keys.sh 2>&1 | tee outbox/e0-selective-keys.log;
 #          grep -q '^ISOLATION PASS' outbox/e0-selective-keys.log && grep -q '^CONVERGE PASS' outbox/e0-selective-keys.log
-# DEPENDENCIES: sh, curl, jq, sockstat, stat, nice, nohup, od, base64, sha256sum, awk, git, mkdir, cat, sibling scripts mesh-up.sh, mesh-down.sh, growset-converge-check.sh; a cluster-feature node binary (MESH_BIN, else mesh-up's own scenario build)
-# PUBLIC_API: script (env: MESH_BIN, MESH_N (default 3), MESH_ROOT, MESH_WAIT_S, MESH_STEP_S, MESH_CATCHUP_S, MESH_MAX_LOG_MB, ...); acceptance: MESH_N=3 sh scripts/e2e-selective-keys.sh
+# DEPENDENCIES: sh, curl, jq, sockstat, stat, nice, nohup, od, base64, sha256sum, awk, git, mkdir, cat, find, sed, grep, tr, cut, ps, kill, python3 (room-hash and key-segment derivations), cargo (probe build, bare-cargo-ok), sibling scripts mesh-up.sh, mesh-down.sh, growset-converge-check.sh; a cluster-feature node binary (MESH_BIN, else mesh-up's own scenario build)
+# PUBLIC_API: script (env: MESH_BIN, MESH_N (default 3), MESH_ROOT, MESH_WAIT_S, MESH_STEP_S, MESH_CATCHUP_S, MESH_MAX_LOG_MB, MRGD_OBSERV (default 1 here: per-room receive lines in node logs), ...); acceptance: MESH_N=3 sh scripts/e2e-selective-keys.sh
 # END_AI_HEADER
 set -u
 umask 077
@@ -47,7 +55,7 @@ verdict() {
 	[ "$1" = PASS ] && exit 0
 	exit 1
 }
-for _t in curl jq sockstat stat; do
+for _t in curl jq sockstat stat python3; do
 	command -v "$_t" >/dev/null 2>&1 || verdict FAIL "missing-tool-$_t"
 done
 
@@ -55,23 +63,23 @@ done
 # to its sha); otherwise mesh-up builds the scenario binary itself into MESH_TARGET_DIR
 # (mesh_bin:start/end in mesh-up). Handing mesh-up a binary from another target dir trips that
 # lock (BIN MISMATCH) before any node starts. The node-B restart below needs the path either
-# way, so resolve mesh-up's documented default here (MESH_TARGET_DIR, else KO_TARGET_ROOT/mesh
-# from paths.conf): mesh-up has built it by then.
+# way, and the catch-up probe at the end builds next to it, so resolve mesh-up's documented
+# default here (MESH_TARGET_DIR, else KO_TARGET_ROOT/mesh from paths.conf): mesh-up has built it by then.
+_mt=${MESH_TARGET_DIR:-}
+if [ -z "$_mt" ] && [ -f "$HOME/.config/mrgd/paths.conf" ]; then
+	while IFS= read -r _pc || [ -n "$_pc" ]; do
+		case $_pc in KO_TARGET_ROOT=*) _mt="${_pc#*=}/mesh"; break ;; esac
+	done < "$HOME/.config/mrgd/paths.conf"
+fi
 MESH_UP_BIN=${MESH_BIN:-}
 if [ -z "$MESH_UP_BIN" ]; then
-	_mt=${MESH_TARGET_DIR:-}
-	if [ -z "$_mt" ] && [ -f "$HOME/.config/mrgd/paths.conf" ]; then
-		while IFS= read -r _pc || [ -n "$_pc" ]; do
-			case $_pc in KO_TARGET_ROOT=*) _mt="${_pc#*=}/mesh"; break ;; esac
-		done < "$HOME/.config/mrgd/paths.conf"
-	fi
 	[ -n "$_mt" ] || verdict FAIL "MESH_TARGET_DIR-unset-no-KO_TARGET_ROOT"
 	MESH_BIN=$_mt/debug/matrix-hs
 fi
 [ -x "$MESH_BIN" ] || verdict FAIL "MESH_BIN-not-executable"
 
 UP_ERR=$(mktemp "${TMPDIR:-/tmp}/e2eselective.err.XXXXXX")
-UP_OUT=$(MESH_N=$N MESH_BIN="$MESH_UP_BIN" sh "$HERE/mesh-up.sh" 2>"$UP_ERR"); UP_RC=$?
+UP_OUT=$(MRGD_OBSERV=${MRGD_OBSERV:-1} MESH_N=$N MESH_BIN="$MESH_UP_BIN" sh "$HERE/mesh-up.sh" 2>"$UP_ERR"); UP_RC=$?
 ROOT=$(sed -n 's/.*mesh-root=//p' "$UP_ERR" | tail -1); rm -f "$UP_ERR"
 # mesh-up prints its reason on stdout (MESH FAIL/BIN MISMATCH); keep it in the run log, not discarded
 [ "$UP_RC" = 0 ] || log "mesh-up-out: $UP_OUT"
@@ -232,18 +240,216 @@ done
 until_ok "b-after-restart-seen" sees_msg "$U_B" "$T_B" "a-to-b-$TAG"
 converge_check "r1-restart"
 
-ISOLATION_OK=1
+# iso_fail:start
+#   purpose: append one violated isolation assertion to the verdict accumulator, so a FAIL
+#            line names every axis that broke instead of only the earliest one
+#   input:   $1 — failure token (reason=measured-value)
+#   output:  none
+#   sideEffects: mutates ISO_FAIL, which gates the ISOLATION PASS line
+# iso_fail:end
+ISO_FAIL=""
+iso_fail() { ISO_FAIL="$ISO_FAIL $1"; }
+
+# R1 identity: the room id's safe prefix ([A-Za-z0-9-_] run before the first ':') survives
+# percent-encoding in both key layouts and in stored file names, so it picks R1 out of
+# old-layout keys/files (<P>/<enc>/<leaf>, %XX lowercase in names) and of the new-layout
+# keys (<P>/r/<hash>/<leaf>) once the hash below is derived.
+R1_LOCAL=${RID#!}
+R1_LOCAL=${R1_LOCAL%%:*}
+[ -n "$R1_LOCAL" ] || verdict FAIL "isolation: r1-local-empty"
+
+# ---- /sync axis (design section 10.3: no R1 entry in C's sync) ----
 SYNC_BODY=$(curl --noproxy '*' -s --max-time 45 -H "Authorization: Bearer $T_C" "http://127.0.0.1:$H_C/_matrix/client/v3/sync?timeout=0")
 SYNC_JOINED=$(printf '%s' "$SYNC_BODY" | jq -r --arg r "$RID" '(.rooms.join // {}) | has($r)')
 SYNC_INVITED=$(printf '%s' "$SYNC_BODY" | jq -r --arg r "$RID" '(.rooms.invite // {}) | has($r)')
 if [ "$SYNC_JOINED" != "false" ] || [ "$SYNC_INVITED" != "false" ]; then
-	ISOLATION_OK=0
+	iso_fail "r1-in-c-sync(join=$SYNC_JOINED,invite=$SYNC_INVITED)"
 fi
-if find "$ROOT/c/data/rooms" -name '*.jsonl' 2>/dev/null | grep -qF "$RID"; then
-	ISOLATION_OK=0
+
+# ---- network axis: no R1 subscriber on C ----
+# crdt.publish/crdt.recv are the observability pair around a per-room Zenoh subscriber:
+# publish is emitted before the put, receive inside the subscriber's drain task, so
+# "A published N, C received 0" is a statement about C's subscription set, not about
+# the disk it writes. MRGD_OBSERV reaches the nodes through mesh-up's node.env; the
+# control counters below are what keep a silent log from counting as isolation.
+PUB_A_R1=$(grep 'OBSERV crdt.publish' "$ROOT/a/log" 2>/dev/null | grep -cE "$R1_LOCAL|/r/[a-z2-7]{26}/" || true)
+RECV_C_R1=$(grep 'OBSERV crdt.recv' "$ROOT/c/log" 2>/dev/null | grep -cE "$R1_LOCAL|/r/[a-z2-7]{26}/" || true)
+RECV_C_ALL=$(grep -c 'OBSERV crdt.recv' "$ROOT/c/log" 2>/dev/null || true)
+# a log grep that found no file prints nothing at all; default it, or the integer tests
+# below would compare an empty string instead of a measured zero
+[ -n "$PUB_A_R1" ] || PUB_A_R1=0
+[ -n "$RECV_C_R1" ] || RECV_C_R1=0
+[ -n "$RECV_C_ALL" ] || RECV_C_ALL=0
+log "isolation network: pub_a_r1=$PUB_A_R1 recv_c_r1=$RECV_C_R1 recv_c_all=$RECV_C_ALL"
+[ "$PUB_A_R1" -gt 0 ] || iso_fail "r1-published-on-a=$PUB_A_R1"
+[ "$RECV_C_R1" -eq 0 ] || iso_fail "r1-recv-on-c=$RECV_C_R1"
+[ "$RECV_C_ALL" -gt 0 ] || iso_fail "observ-recv-c=$RECV_C_ALL"
+
+# control room: the mesh-up round-trip room C joined, whose receive counter on C must be
+# non-zero — otherwise the R1 zero above would be indistinguishable from an observability
+# path that never logged anything.
+CTRL_FILE=$(find "$ROOT/c/data/rooms" -name '%21room_0_*.jsonl' ! -name '*.pdumeta.jsonl' 2>/dev/null | head -1)
+CTRL_ENC=""
+R0_LOCAL=""
+if [ -n "$CTRL_FILE" ]; then
+	_b=$(basename "$CTRL_FILE" .jsonl)
+	R0_LOCAL=$(printf '%s' "${_b#%21}" | sed 's/%3[aA].*$//')
+	# stored names are percent-encoded the store's way (lowercase hex, '.' kept raw);
+	# a Zenoh key segment is encode_segment's way (uppercase hex, '.' is not in the keep
+	# set). Decode the name back to the room id and encode it the key way, or the query
+	# below asks under a segment no queryable on the node matches.
+	CTRL_ENC=$(python3 -c '
+import re, sys
+room = re.sub(r"%([0-9a-fA-F]{2})", lambda m: chr(int(m.group(1), 16)), sys.argv[1])
+keep = lambda x: (48 <= x <= 57) or (65 <= x <= 90) or (97 <= x <= 122) or x in (45, 95)
+sys.stdout.write("".join(chr(b) if keep(b) else "%%%02X" % b for b in room.encode()))
+' "$_b")
 fi
-[ "$ISOLATION_OK" = 1 ] || verdict FAIL "isolation: node-c holds room $RID"
+RECV_C_CTRL=0
+[ -z "$R0_LOCAL" ] || RECV_C_CTRL=$(grep 'OBSERV crdt.recv' "$ROOT/c/log" 2>/dev/null | grep -cF "$R0_LOCAL" || true)
+log "isolation control: room0_local=${R0_LOCAL:-none} recv_c_ctrl=$RECV_C_CTRL"
+[ "$RECV_C_CTRL" -gt 0 ] || iso_fail "control-recv-on-c=$RECV_C_CTRL"
+
+# ---- disk axis: zero R1 bytes in C's data dir ----
+# Content first (a journal line carries the raw room id wherever it was written), then
+# file names (a stored room file or secret sidecar is named after the encoded room id,
+# whose safe prefix is R1_LOCAL). The old name-only check compared the raw id against a
+# percent-encoded name and could never match.
+if grep -rqF -- "$RID" "$ROOT/c/data" 2>/dev/null; then
+	iso_fail "r1-content-in-c-data"
+fi
+if find "$ROOT/c/data/rooms" -name "*${R1_LOCAL}*" 2>/dev/null | grep -q .; then
+	iso_fail "r1-file-in-c-rooms"
+fi
+
+# ---- room_is_known: false on C, true on A (design section 10.3) ----
+# The pair is what makes the 404 mean "unknown room": require_joined_room answers 404
+# for a room this node does not know and 403 for one it knows but the caller has not
+# joined, so the same call on A must come back 403 or the 404 on C proves nothing.
+# The caller must hold A's own token — access tokens are minted per node (each node has
+# its own token secret), so C's token is not a credential on A and would answer 401.
+# A freshly registered non-member on A is exactly the "known here, not joined" case.
+AT_CTL=$(register "$U_A" "isoctl$TAG")
+T_CTL=${AT_CTL% *}
+[ -n "$T_CTL" ] || verdict FAIL "isolation: control-register-on-a"
+call PUT "$U_C" "/_matrix/client/v3/rooms/$RID/send/m.room.message/iso-known-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')" "$T_C" \
+	'{"msgtype":"m.text","body":"iso-known-probe"}'
+CODE_C=$CODE
+call PUT "$U_A" "/_matrix/client/v3/rooms/$RID/send/m.room.message/iso-known-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')" "$T_CTL" \
+	'{"msgtype":"m.text","body":"iso-known-probe"}'
+CODE_A=$CODE
+log "isolation room_is_known: c=$CODE_C control_a=$CODE_A"
+[ "$CODE_C" = 404 ] || iso_fail "room-is-known-on-c=$CODE_C"
+[ "$CODE_A" = 403 ] || iso_fail "control-a-not-403=$CODE_A"
+
+# ---- direct catch-up GET: with A and B stopped, every reply can only come from C ----
+for _p in a b; do
+	_pid=$(cat "$ROOT/$_p/pid" 2>/dev/null)
+	[ -n "$_pid" ] || continue
+	echo "STOP node-$_p pid=$_pid cmd=$(ps -p "$_pid" -o command= 2>/dev/null | cut -c1-90)"
+	kill "$_pid" 2>/dev/null
+done
+_i=0
+while kill -0 "$(cat "$ROOT/a/pid" 2>/dev/null)" 2>/dev/null || kill -0 "$(cat "$ROOT/b/pid" 2>/dev/null)" 2>/dev/null; do
+	_i=$((_i + 1))
+	[ "$_i" -lt 30 ] || break
+	sleep 1
+done
+# C must outlive its two peers or the catch-up GET below would measure a dead target:
+# an unreachable session and an empty store both answer nothing
+if ! curl --noproxy '*' -sf -m 5 "http://127.0.0.1:$H_C/_matrix/client/versions" >/dev/null 2>&1; then
+	echo "NODE-C-DIED after peer loss; tail of node-c log:"
+	tail -n 20 "$ROOT/c/log"
+	verdict FAIL "isolation: node-c-dead-after-peer-loss"
+fi
+
+PROBE_BIN=$_mt/debug/catchup-probe
+# never trust a stale probe binary: it masked the source defect in the committed PASS;
+# rm then always rebuild so the run measures the current source
+rm -f "$PROBE_BIN"
+mkdir -p "$_mt"
+# bare-cargo-ok: probe builds into scratch MESH_TARGET_DIR beside the node binary
+if ! (cd "$REPO" && CARGO_TARGET_DIR="$_mt" cargo build -q --features cluster --bin catchup-probe) \
+	> "$_mt/probe-build.log" 2>&1; then
+	cat "$_mt/probe-build.log" >&2
+	verdict FAIL "probe-build-failed"
+fi
+[ -x "$PROBE_BIN" ] || verdict FAIL "probe-binary-missing"
+
+# iso_env:start
+#   purpose: read C's own Zenoh connect locator and the cluster key prefix out of its env
+#            file (0600, written by mesh-up) — the probe must join the run's obfs link with
+#            the run's PSK, and the keys below are relative to this prefix
+#   input:   $ROOT/c/node.env
+#   output:  Z_C (obfs locator incl. PSK), PFX (key prefix); FAILs when either is absent
+# iso_env:end
+Z_C=$(sed -n "s/^export MATRIX_HS_ZENOH_LISTEN='\(.*\)'$/\1/p" "$ROOT/c/node.env" | head -1)
+PFX=$(sed -n "s/^export MATRIX_HS_ZENOH_PREFIX='\(.*\)'$/\1/p" "$ROOT/c/node.env" | head -1)
+[ -n "$Z_C" ] && [ -n "$PFX" ] || verdict FAIL "isolation: c-zenoh-env-unknown"
+
+# R1's new-layout keys need the hash the design defines (section 3):
+# base32_lower_nopad(HMAC-SHA256(secret, room_id))[..26], recomputed here from A's
+# 0600 secret sidecar — a member can derive the key, and a node without the secret (C)
+# cannot, which is what the hash-secrecy case asserts.
+R1_SECRET=$(find "$ROOT/a/data/rooms" -name "*${R1_LOCAL}*.secret" 2>/dev/null | head -1)
+[ -n "$R1_SECRET" ] || verdict FAIL "isolation: r1-secret-sidecar-missing-on-a"
+R1_HASH=$(python3 -c '
+import base64, hashlib, hmac, sys
+secret = open(sys.argv[1], "rb").read()
+digest = hmac.new(secret, sys.argv[2].encode(), hashlib.sha256).digest()
+sys.stdout.write(base64.b32encode(digest).decode().lower().rstrip("=")[:26])
+' "$R1_SECRET" "$RID") || verdict FAIL "isolation: room-hash-failed"
+[ "${#R1_HASH}" = 26 ] || verdict FAIL "isolation: room-hash-len-${#R1_HASH}"
+R1_ENC=$(python3 -c '
+import sys
+b = sys.argv[1].encode()
+keep = lambda x: (48 <= x <= 57) or (65 <= x <= 90) or (97 <= x <= 122) or x in (45, 95)
+sys.stdout.write("".join(chr(x) if keep(x) else "%%%02X" % x for x in b))
+' "$RID")
+[ -n "$R1_ENC" ] || verdict FAIL "isolation: r1-key-segment-failed"
+
+# iso_probe:start
+#   purpose: one direct catch-up GET from the probe binary, connected to C alone
+#   input:   $1 key expression
+#   output:  reply count on stdout, -1 when the probe itself failed (its lines are echoed
+#            to the run log, so a -1 shows the reason rather than passing as silence)
+#   sideEffects: spawns and drops one short-lived egress-only Zenoh session
+# iso_probe:end
+iso_probe() {
+	_o=$(PROBE_CONNECT="$Z_C" PROBE_TIMEOUT_MS="${MESH_PROBE_MS:-5000}" "$PROBE_BIN" "$1" 2>&1)
+	_rc=$?
+	log "probe rc=$_rc $_o"
+	[ "$_rc" = 0 ] || { printf '%s\n' "-1"; return 0; }
+	_n=$(printf '%s' "$_o" | sed -n 's/.*replies=\([0-9][0-9]*\).*/\1/p' | head -1)
+	[ -n "$_n" ] || { printf '%s\n' "-1"; return 0; }
+	printf '%s\n' "$_n"
+}
+
+# control first: C holds the mesh-up round-trip room, so its history must come back with
+# replies. Without that, an unreachable session would read as "C answers nothing".
+CTRL_REPLIES=-1
+[ -z "$CTRL_ENC" ] || CTRL_REPLIES=$(iso_probe "$PFX/$CTRL_ENC/history")
+log "isolation catchup control: key=$PFX/${CTRL_ENC:-none} replies=$CTRL_REPLIES"
+[ "$CTRL_REPLIES" -ge 1 ] || iso_fail "catchup-control-replies=$CTRL_REPLIES"
+# encoding-free second view of the same path: the wildcard needs no room segment, so a
+# concrete-zero next to a wildcard-zero means the session, and a wildcard-one next to a
+# concrete-zero means the key form
+CTRL_WILD=$(iso_probe "$PFX/*/history")
+log "isolation catchup control-wildcard: replies=$CTRL_WILD"
+
+R1_CATCHUP=$(iso_probe "$PFX/r/$R1_HASH/catchup")
+R1_HIST=$(iso_probe "$PFX/$R1_ENC/history")
+R1_STATE=$(iso_probe "$PFX/$R1_ENC/state")
+log "isolation catchup r1: r=$R1_CATCHUP h=$R1_HIST s=$R1_STATE"
+if [ "$R1_CATCHUP" != 0 ] || [ "$R1_HIST" != 0 ] || [ "$R1_STATE" != 0 ]; then
+	iso_fail "catchup-r1-replies=$R1_CATCHUP/$R1_HIST/$R1_STATE"
+fi
+
+if [ -n "$ISO_FAIL" ]; then
+	echo "ISOLATION FAIL$ISO_FAIL"
+	verdict FAIL "isolation:$ISO_FAIL"
+fi
 
 echo "$CONVERGE_OUT"
-echo "ISOLATION PASS no-room-$RID-on-node-c"
+echo "ISOLATION PASS network=no-r1-subscriber(pub_a_r1=$PUB_A_R1,recv_c_r1=$RECV_C_R1,recv_c_ctrl=$RECV_C_CTRL) disk=no-r1-bytes room_is_known=false(404,control-403) catchup=0(control=$CTRL_REPLIES)"
 exit 0
