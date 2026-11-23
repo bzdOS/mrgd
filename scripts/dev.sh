@@ -565,6 +565,10 @@ cmd_accept() {
     tree_start="$(tree_id)"
     DEV_STALE_T0="$(date +%s)"
     export DEV_STALE_T0
+    # Accept re-establishes the fresh full-rebuild gate: drop any marker left by an
+    # earlier run so the gates below take T0 from this forced value and touch the
+    # tree once; later gates in this run (psklog) reuse the freshly stamped marker.
+    rm -f "$CARGO_TARGET_DIR/.dev-stale-marker"
     cmd_sema || failed="sema"
     cmd_privgate || failed="${failed:+$failed, }privgate"
     cmd_barecargo || failed="${failed:+$failed, }bare-cargo"
