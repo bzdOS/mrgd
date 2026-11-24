@@ -172,6 +172,17 @@ fn limiter() -> &'static Mutex<LineLimiter> {
     L.get_or_init(|| Mutex::new(LineLimiter::new(Duration::from_secs(1))))
 }
 
+// refusal_line:start
+//   purpose: Format the one log line for a failed obfs handshake attempt — accept (server)
+//            side or dial (client) side. One line per refusal, grep-able.
+//   input:  who — "accept" or "dial"; addr — remote SocketAddr; reason — stable reason token; detail — error text
+//   output: String — "[obfs-<who>] Handshake FAILED from <addr>: reason=<reason> <detail>"
+//   sideEffects: none
+// refusal_line:end
+pub fn refusal_line(who: &str, addr: std::net::SocketAddr, reason: &str, detail: &dyn std::fmt::Display) -> String {
+    format!("[obfs-{who}] Handshake FAILED from {addr:?}: reason={reason} {detail}")
+}
+
 // record:start
 //   purpose: Record one rejected connection: bump window and total counters, log one rate-limited
 //            line.
@@ -188,7 +199,7 @@ pub fn record(addr: std::net::SocketAddr, reason: RejectReason, detail: &dyn std
         .map(|mut l| l.allow(addr.ip(), Instant::now()))
         .unwrap_or(false);
     if allowed {
-        eprintln!("{REJECT_LINE_PREFIX} {addr:?}: reason={} {detail}", reason.as_str());
+        eprintln!("{}", refusal_line("accept", addr, reason.as_str(), detail));
         tracing::debug!("obfs handshake (accept) from {addr:?} failed: reason={} {detail}", reason.as_str());
     }
 }
@@ -374,5 +385,20 @@ mod tests {
             summary_line([1, 2, 3, 4, 5]).unwrap(),
             "[obfs-accept] rejected last 60s: 15 (timeout=1, auth=3, bad-hello=2, eof=4, limit=5)"
         );
+    }
+
+    // refusal_line_test:start
+    //   purpose: refusal_line formats the accept-side and dial-side lines with the reason token.
+    //   input:  who, reason, detail
+    //   output: line carries "[obfs-<who>] Handshake FAILED from" and "reason=<token>"
+    //   sideEffects: none
+    // refusal_line_test:end
+    #[test]
+    fn refusal_line_formats_expected_shape() {
+        let addr: std::net::SocketAddr = "127.0.0.1:9999".parse().unwrap();
+        let l = refusal_line("accept", addr, "auth", "bad psk");
+        assert!(l.starts_with("[obfs-accept] Handshake FAILED from 127.0.0.1:9999: reason=auth"), "{l}");
+        let d = refusal_line("dial", addr, "tcp", "refused");
+        assert!(d.starts_with("[obfs-dial] Handshake FAILED from 127.0.0.1:9999: reason=tcp"), "{d}");
     }
 }

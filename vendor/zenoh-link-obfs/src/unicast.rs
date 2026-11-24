@@ -464,12 +464,14 @@ impl LinkManagerUnicastTrait for LinkManagerUnicastObfs {
 
         // Open the raw TCP connection.
         let (tcp_stream, src_addr, dst_addr) = socket_config.new_link(&addr).await.map_err(|e| {
+            eprintln!("{}", reject::refusal_line("dial", addr, "tcp", &e));
             zerror!("Cannot create a new obfs link to {:?}: {}", addr, e)
         })?;
 
         // AEAD handshake (client role). Socket options (NODELAY/LINGER) are applied
         // afterwards in `from_stream` on the owned inner stream.
         let obfs_stream = ObfsStream::connect(tcp_stream, &psk).await.map_err(|e| {
+            eprintln!("{}", reject::refusal_line("dial", dst_addr, "handshake", &e));
             zerror!("obfs handshake (connect) to {:?} failed: {}", addr, e)
         })?;
 

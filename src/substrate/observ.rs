@@ -9,7 +9,9 @@
 //          Design invariants:
 //            - MRGD_OBSERV unset or empty → `enabled()` returns false (OnceLock, checked once).
 //            - All emit calls return immediately when !enabled() with NO heap allocation.
-//            - emit() prints ONE line: "OBSERV <event> node=<id> <k=v...> mono=<millis>".
+//            - emit() prints ONE line: "OBSERV <event> node=<id> <k=v...> mono=<millis> wall=<unix_secs>".
+//            - mono is milliseconds since process start; wall is the UTC unix epoch second —
+//              together they bind a relative order to an absolute instant.
 //            - content_id() is a pure function of the bytes: same bytes → same id on any node.
 //            - No external crates; no unsafe; no unwrap() outside the OnceLock init helper.
 //
@@ -52,10 +54,28 @@ pub fn enabled() -> bool {
 //   output: u64 milliseconds since first call (process start proxy)
 //   sideEffects: initialises start Instant on first call (OnceLock)
 // mono_millis:end
-fn mono_millis() -> u64 {
+pub(crate) fn mono_millis() -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
     let start = START.get_or_init(Instant::now);
     start.elapsed().as_millis() as u64
+}
+
+// ── Wall clock ──────────────────────────────────────────────────────────────────
+
+// wall_unix_secs:start
+//   purpose: Return the current UTC unix epoch second as a u64.
+//            Emitted next to `mono` so a process-start-relative order can be tied to
+//            an absolute instant — the wall second is what lets events from two nodes
+//            or two processes be put on one timeline.
+//   input:  none
+//   output: u64 seconds since the unix epoch
+//   sideEffects: reads the system clock (std::time::SystemTime); no caching
+// wall_unix_secs:end
+pub(crate) fn wall_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 // ── Node identity ─────────────────────────────────────────────────────────────
@@ -83,7 +103,7 @@ fn node_id() -> &'static str {
 
 // emit:start
 //   purpose: Write ONE structured line to stderr if observability is enabled.
-//            Format: "OBSERV <event> node=<id> <k=v ...> mono=<millis>"
+//            Format: "OBSERV <event> node=<id> <k=v ...> mono=<millis> wall=<unix_secs>"
 //            All k=v pairs are joined with spaces on a single line so the output
 //            is grep-friendly (each event == one line, no multi-line blobs).
 //            Returns immediately (no-op) when !enabled() — callers should also
@@ -113,6 +133,10 @@ pub fn emit(event: &str, fields: &[(&str, &str)]) {
     let ms = mono_millis();
     let ms_str = ms.to_string();
     buf.push_str(&ms_str);
+    buf.push_str(" wall=");
+    let wall = wall_unix_secs();
+    let wall_str = wall.to_string();
+    buf.push_str(&wall_str);
     eprintln!("{buf}");
 }
 
@@ -227,5 +251,17 @@ mod tests {
         let t1 = mono_millis();
         let t2 = mono_millis();
         assert!(t2 >= t1, "mono_millis must be non-decreasing");
+    }
+
+    // wall_unix_secs_test:start
+    //   purpose: wall_unix_secs() returns a unix epoch second in the plausible era.
+    //   input:  none
+    //   output: u64 seconds since the unix epoch, within [1.5e9, 4e9]
+    //   sideEffects: none
+    // wall_unix_secs_test:end
+    #[test]
+    fn wall_unix_secs_is_unix_epoch_seconds() {
+        let w = wall_unix_secs();
+        assert!(w > 1_500_000_000 && w < 4_000_000_000, "wall_unix_secs must be a unix epoch second: {w}");
     }
 }

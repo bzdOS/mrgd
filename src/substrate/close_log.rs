@@ -1,7 +1,7 @@
 //! Session close-reason logging for the cluster data plane.
 //!
 //! Each node appends one line to its own log when an obfs/zenoh session closes:
-//!   CLOSE-REASON <сторона> <причина>
+//!   CLOSE-REASON <сторона> <причина> mono=<ms> wall=<unix_secs>
 //!
 //! <сторона> is one of:
 //!   initiator — this node asked for the session to close (operator signal)
@@ -25,6 +25,7 @@
 //! polled with session.info().peers_zid(), which zenoh's base (non-unstable)
 //! API exposes and which drops a peer the moment its transport is removed.
 
+#[cfg(feature = "cluster")]
 use std::collections::HashSet;
 
 #[cfg(feature = "cluster")]
@@ -47,11 +48,15 @@ pub fn close_diags_wanted() -> bool {
 // close_reason_line:start
 //   purpose: Build the one log line this module owns.
 //   input:  side — "initiator" or "replica"; reason — e.g. "signal" or "eof"
-//   output: "CLOSE-REASON <side> <reason>"
-//   sideEffects: none
+//   output: "CLOSE-REASON <side> <reason> mono=<ms> wall=<unix_secs>"
+//   sideEffects: reads the process (mono) and the wall clocks
 // close_reason_line:end
 pub fn close_reason_line(side: &str, reason: &str) -> String {
-    format!("CLOSE-REASON {side} {reason}")
+    format!(
+        "CLOSE-REASON {side} {reason} mono={} wall={}",
+        crate::substrate::observ::mono_millis(),
+        crate::substrate::observ::wall_unix_secs()
+    )
 }
 
 // emit_close:start
@@ -184,5 +189,25 @@ fn install_sigusr1_close(
                 libc::signal(libc::SIGUSR1, libc::SIG_IGN);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // close_reason_wall_test:start
+    //   purpose: The close line carries the wall (UTC unix epoch second) and mono (ms since start) stamps.
+    //   input:  side, reason
+    //   output: line starts with "CLOSE-REASON <side> <reason>" and carries mono= and wall=
+    //   sideEffects: none
+    // close_reason_wall_test:end
+    #[test]
+    fn close_reason_line_carries_wall_time() {
+        let line = super::close_reason_line("initiator", "signal");
+        assert!(line.starts_with("CLOSE-REASON initiator signal"), "{line}");
+        assert!(line.contains("mono="), "{line}");
+        assert!(line.contains("wall="), "{line}");
+        let wall = line.split("wall=").nth(1).expect("wall= in close line");
+        let secs: u64 = wall.trim().parse().expect("wall must be a unix epoch second");
+        assert!(secs > 1_500_000_000, "wall must be a plausible unix epoch second: {secs}");
     }
 }
