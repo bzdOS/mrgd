@@ -238,6 +238,20 @@ impl RelayConfig {
     }
 }
 
+// room_hash_guard:start
+//   purpose: Hard form check on the relay-visible room_hash before it becomes a storage
+//            key. The hash must be exactly 26 chars of the base32-lowercase alphabet
+//            [a-z2-7] — the format keyexpr::room_hash produces — so a forged key segment
+//            carrying path separators or traversal cannot escape the relay storage dir.
+//   input:  room_hash — string from a sealed envelope
+//   output: true iff the hash is well formed (26 chars of [a-z2-7])
+//   sideEffects: none
+// room_hash_guard:end
+pub fn is_valid_room_hash(room_hash: &str) -> bool {
+    room_hash.len() == 26
+        && room_hash.bytes().all(|b| b.is_ascii_lowercase() || (b'2'..=b'7').contains(&b))
+}
+
 // RelayStore:start
 //   purpose: On-disk sealed envelope storage for relay mode. Per-room JSONL files named by
 //            room_hash under <data_dir>/relay/<hash>.jsonl. Stores only envelope metadata
@@ -323,7 +337,7 @@ impl RelayStore {
             return Err(REASON_PLAINTEXT_DEPOSIT.to_string());
         }
         let env = SealedEnvelope::decode(bytes).map_err(|_| REASON_BAD_ENVELOPE.to_string())?;
-        if env.room_hash.is_empty() || env.room_hash.len() != 26 {
+        if !is_valid_room_hash(&env.room_hash) {
             return Err(REASON_BAD_ENVELOPE.to_string());
         }
         let record = serde_json::to_string(&env).map_err(|_| REASON_BAD_ENVELOPE.to_string())?;
@@ -626,5 +640,41 @@ mod tests {
         let sealed = seal(&secret, "!r:localhost", 1, 1000, 2000, b"hello").unwrap();
         let bad = [9u8; 32];
         assert!(unseal(&bad, &sealed).is_err());
+    }
+
+    // deposit_rejects_unsafe_room_hash:start
+    //   purpose: A room_hash that is not the 26-char base32 form — traversal payloads like
+    //            "../"+padding included — must be refused with bad-envelope and must not
+    //            create a storage file.
+    //   input:  sealed envelope whose room_hash contains '/' and ".."
+    //   output: Err(REASON_BAD_ENVELOPE), no file written
+    //   sideEffects: none
+    // deposit_rejects_unsafe_room_hash:end
+    #[test]
+    fn deposit_rejects_unsafe_room_hash() {
+        let tmp = std::env::temp_dir().join(format!("relay-hash-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let store = RelayStore::open(
+            tmp.clone(),
+            RelayConfig { ttl_secs: 60, global_cap_bytes: 1024, room_cap_bytes: 1024 },
+        )
+        .unwrap();
+        let bad = format!("../{}", "a".repeat(23));
+        assert_eq!(bad.len(), 26);
+        let env = SealedEnvelope {
+            v: 1,
+            room_hash: bad,
+            seq: 1,
+            len: 4,
+            ts: 1,
+            ttl_deadline: 2,
+            nonce: "AAAAAAAAAAAAAAAA".to_string(),
+            ct: "AAAA".to_string(),
+        };
+        let bytes = env.encode().unwrap();
+        let err = store.deposit(&bytes).unwrap_err();
+        assert_eq!(err, REASON_BAD_ENVELOPE);
+        let rd = std::fs::read_dir(tmp.join("relay")).unwrap();
+        assert!(rd.flatten().all(|e| e.path().extension().and_then(|s| s.to_str()) != Some("jsonl")));
     }
 }
