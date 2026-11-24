@@ -31,6 +31,8 @@ pub mod hubd_bridge;
 pub mod hub_replic;
 pub mod persist;
 pub mod requery_backoff;
+#[cfg(feature = "cluster")]
+pub mod relay;
 pub mod routes;
 pub mod scripting;
 pub mod substrate;

@@ -24,6 +24,11 @@ name = "catchup-probe"
 path = "src/bin/catchup_probe.rs"
 required-features = ["cluster"]
 
+[[bin]]
+name = "relay-e0"
+path = "src/bin/relay_e0.rs"
+required-features = ["cluster"]
+
 # the process-level PSK tests spawn the node binary and assert cluster-mode refusal,
 # which only exists in a cluster build; without the feature the refused node would
 # simply start and never exit (same required-features pattern as scope-canary above).

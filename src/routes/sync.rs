@@ -654,6 +654,24 @@ pub(crate) async fn drain_cluster_deltas(state: &Arc<AppState>) -> Result<(), Hs
             let mut total_accepted = 0usize;
             let mut total_rejected = 0usize;
             for bytes in &blobs {
+                // Relay-sealed envelope: decrypt with room secret before parsing delta.
+                #[cfg(feature = "cluster")]
+                let plain_bytes;
+                #[cfg(feature = "cluster")]
+                let bytes: &[u8] = if crate::relay::is_sealed_envelope(bytes) {
+                    let Some(secret) = state.cluster.as_ref().and_then(|c| c.room_secret(room_id)) else {
+                        total_rejected += 1;
+                        continue;
+                    };
+                    match crate::relay::unseal(&secret, bytes) {
+                        Ok(p) => { plain_bytes = p; &plain_bytes }
+                        Err(_) => { total_rejected += 1; continue; }
+                    }
+                } else {
+                    bytes
+                };
+                #[cfg(not(feature = "cluster"))]
+                let bytes: &[u8] = bytes;
                 // Untrusted bytes straight off the Zenoh inbox, decoded before any
                 // signature check — a blob that will not parse is counted as a
                 // rejection and dropped, never allowed to abort this request.

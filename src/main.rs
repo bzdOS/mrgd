@@ -145,14 +145,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Relay mode (docs/relay-mailbox.md §3, DECIDE): MATRIX_HS_RELAY=1 — no CS-API (axum not
     // started, no /_matrix/client, no accounts/tokens), no wildcard discovery, no proactive
     // catch-up; the relay accepts sealed deposits <P>/r/<hash>/pdu and answers catchup-queryable
-    // hosted rooms, TTL purge is E4b. Until the sealed deposit path lands, relay mode holds the
-    // process on the shutdown signal without binding the CS-API listener.
+    // hosted rooms, TTL purge is E4b.
     let relay_flag = std::env::var("MATRIX_HS_RELAY").ok().map(|s| s.trim().to_ascii_lowercase());
     let relay_mode = relay_flag.as_deref().map(|s| s == "1" || s == "true").unwrap_or(false);
     if relay_mode {
-        println!("matrix-hs relay mode (MATRIX_HS_RELAY=1): CS-API not started");
-        let _ = shutdown_signal().await;
-        return Ok(());
+        #[cfg(feature = "cluster")]
+        {
+            println!("matrix-hs relay mode (MATRIX_HS_RELAY=1): CS-API not started");
+            mrgd::relay::run_relay(shutdown_signal()).await?;
+            return Ok(());
+        }
+        #[cfg(not(feature = "cluster"))]
+        {
+            eprintln!("matrix-hs relay mode requires --features cluster");
+            std::process::exit(2);
+        }
     }
 
     let app = router(state);

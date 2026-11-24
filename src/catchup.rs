@@ -405,6 +405,33 @@ pub async fn catchup_pass(
                 if bytes.is_empty() {
                     continue;
                 }
+                // Relay catchup payload: length-prefixed sealed envelopes.
+                #[cfg(feature = "cluster")]
+                if crate::relay::looks_like_relay_catchup(&bytes) {
+                    if let Some(secret) = state.cluster.as_ref().and_then(|c| c.room_secret(&room_id)) {
+                        let envs = crate::relay::decode_relay_catchup(&bytes);
+                        let mut pdus = Vec::new();
+                        for env in envs {
+                            if let Ok(env_bytes) = env.encode() {
+                                if let Ok(plain) = crate::relay::unseal(&secret, &env_bytes) {
+                                    if let Some(delta) = delta_from_bytes(&plain) {
+                                        pdus.extend(delta.pdus);
+                                    }
+                                }
+                            }
+                        }
+                        if !pdus.is_empty() {
+                            let delta = crate::substrate::matrix_events::RoomLogDelta { pdus, collected_depth: 0 };
+                            if crate::routes::room_state::selective_in_set(state, &room_id) {
+                                merge_catchup_delta(state, &room_id, &delta, data_dir, stats);
+                                crate::sweep_alloc::add(crate::sweep_alloc::Site::ConvergedRoomId, room_id.len() as u64);
+                                crate::sweep_alloc::count_room();
+                                converged.insert(room_id);
+                            }
+                        }
+                    }
+                    continue;
+                }
                 // The payload, not the key, says which reply this is (design section 3):
                 // a state reply is JSON, a history reply a length-prefixed binary delta,
                 // and each fails to parse as the other. Same merge rules as the legacy
