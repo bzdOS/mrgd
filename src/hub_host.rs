@@ -157,6 +157,35 @@ impl HubHost for HubState {
         })
     }
 
+    fn publish_state<'a>(
+        &'a self,
+        event: &'a HubStateEvent,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        #[cfg(not(feature = "cluster"))]
+        {
+            let _ = event;
+            Box::pin(async {})
+        }
+        #[cfg(feature = "cluster")]
+        {
+            let state = self.state.clone();
+            let ev = crate::state::StateEvent {
+                event_type: event.event_type.clone(),
+                state_key: event.state_key.clone(),
+                sender: event.sender.clone(),
+                content: event.content.clone(),
+                event_id: event.event_id.clone(),
+                room_id: event.room_id.clone(),
+                origin_server_ts: event.origin_server_ts,
+            };
+            Box::pin(async move {
+                if let Err(e) = crate::routes::room_state::publish_state_event(&state, &ev).await {
+                    eprintln!("[matrix-hs] hub-replic: publish state {}: {e}", ev.event_id);
+                }
+            })
+        }
+    }
+
     fn room_state(&self, room_id: &str) -> Vec<HubStateEvent> {
         self.state
             .room_state

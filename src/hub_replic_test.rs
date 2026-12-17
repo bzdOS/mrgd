@@ -16,7 +16,7 @@ mod tests {
     use crate::{hub_host::HubState, AppState};
     use runtime::hub::{
         ensure_project_room_with_hub, hub_room_id, project_room_id, spawn_with, HubHost,
-        HubReplicConfig, CONFLICT_CONTENT_KEY,
+        HubReplicConfig, CONFLICT_CONTENT_KEY, HUB_CONTENT_KEY,
     };
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -1109,21 +1109,17 @@ mod tests {
 
         let host_b = HubState::new(state_b.clone());
         let hub = hub_room_id();
+        // Sections are typed state events now: the text rides the hub payload
+        // in room state, not a top-level message body.
         let has_body = |host: &HubState, marker: &str| -> bool {
-            host.room_log(&hub)
-                .map(|log| {
-                    log.iter().any(|p| {
-                        serde_json::from_slice::<serde_json::Value>(&p.content)
-                            .ok()
-                            .and_then(|ev| {
-                                ev.get("body")
-                                    .and_then(|b| b.as_str())
-                                    .map(|b| b.contains(marker))
-                            })
-                            .unwrap_or(false)
-                    })
-                })
-                .unwrap_or(false)
+            host.room_state(&hub).iter().any(|e| {
+                e.content
+                    .get(HUB_CONTENT_KEY)
+                    .and_then(|m| m.get("body"))
+                    .and_then(|b| b.as_str())
+                    .map(|b| b.contains(marker))
+                    .unwrap_or(false)
+            })
         };
         assert!(
             wait_for(|| has_body(&host_a, "facts from A")).await,

@@ -110,6 +110,14 @@ pub trait HubHost: Send + Sync {
     fn hlc_now(&self) -> u64;
     /// Apply a remote room-host event by LWW; Err carries the reason.
     fn apply_state_event(&self, event: StateEvent) -> Result<bool, String>;
+    /// Ship one locally applied state event to the cluster, so peers merge it
+    /// into their room state (a no-op without a cluster).
+    fn publish_state<'a>(
+        &'a self,
+        _event: &'a StateEvent,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async {})
+    }
     /// The current host events of one room.
     fn room_state(&self, room_id: &str) -> Vec<StateEvent>;
     /// The hub room's timeline as client-event JSON, newest DAG order.
@@ -1674,8 +1682,14 @@ async fn publish_section_event(
         room_id: room_id.to_string(),
         origin_server_ts: ts,
     };
-    match host.apply_state_event(ev) {
-        Ok(_) => Some(event_id),
+    match host.apply_state_event(ev.clone()) {
+        Ok(_) => {
+            // The state channel is how a peer learns this event: it never
+            // enters the PDU log, so a local-only apply would be invisible to
+            // every other node (and to their materialise).
+            host.publish_state(&ev).await;
+            Some(event_id)
+        }
         Err(e) => {
             eprintln!("[matrix-hs] hub-replic: publish section {path} {heading:?}: {e}");
             None
@@ -6278,6 +6292,226 @@ async fn notify_conflicts(host: &dyn HubHost, cfg: &HubReplicConfig, events: &[V
     }
 }
 
+// StateConflict:start
+//   purpose: One concurrent same-version section write: the typed state event
+//            the room kept (winner) and the register event it replaced
+//            (loser, held by THIS node before the merge).
+//   input:  built by apply_section_state
+//   output: plain data
+//   sideEffects: none
+// StateConflict:end
+#[derive(Clone, Debug)]
+struct StateConflict {
+    path: String,
+    heading: String,
+    winner: String,
+    loser: String,
+}
+
+// apply_section_state:start
+//   purpose: Apply the hub room's typed section state to the local hub files,
+//            over whatever the legacy timeline fold has already written. Per
+//            state event: skip when the register already holds it (or a
+//            higher version); keep a local run that differs from the register
+//            (an unpublished edit) instead of overwriting it; otherwise
+//            replace/remove the run and write the assembled card, recording
+//            the file as applied so ingest does not echo it back. A
+//            same-version replacement of a different event is a concurrent
+//            edit: it is returned so the losing node can be told.
+//   input:  cfg, card memory, section memory, the room's typed section state
+//   output: conflicts (winner event id, replaced register event id)
+//   sideEffects: writes hub files and card/section memory
+// apply_section_state:end
+fn apply_section_state(
+    cfg: &HubReplicConfig,
+    mem: &mut CardMem,
+    smem: &mut SectionMem,
+    state_events: &[(String, HubEventView)],
+) -> Vec<StateConflict> {
+    let mut conflicts = Vec::new();
+    for (id, h) in state_events {
+        let Some(rel) = sanitize_rel_path(&h.path) else { continue };
+        let Some(heading) = h.section.clone() else { continue };
+        let disk = std::fs::read_to_string(cfg.hub_dir.join(&rel)).unwrap_or_default();
+        let path_regs = smem.cards.entry(rel.clone()).or_insert_with(|| {
+            split_card_sections(&disk)
+                .into_iter()
+                .enumerate()
+                .map(|(i, (ph, text))| {
+                    (
+                        ph,
+                        SectionReg { body: text, order: i as u64, gone: false, event_id: String::new(), version: 0 },
+                    )
+                })
+                .collect()
+        });
+        let old = path_regs.get(&heading).cloned();
+        if !section_state_is_newer(old.as_ref(), id.as_str(), h) {
+            continue; // already applied (or an older version)
+        }
+        if let Some(r) = old.as_ref() {
+            if r.version == h.version && r.event_id != id.as_str() && r.body != h.body {
+                conflicts.push(StateConflict {
+                    path: rel.clone(),
+                    heading: heading.clone(),
+                    winner: id.clone(),
+                    loser: r.event_id.clone(),
+                });
+            }
+        }
+        let mut secs: HashMap<String, String> = split_card_sections(&disk).into_iter().collect();
+        let local = secs.get(&heading).cloned();
+        let synced = match old.as_ref() {
+            Some(r) => match &local {
+                Some(l) => *l == r.body,
+                None => r.gone,
+            },
+            None => local.is_none(),
+        };
+        if synced {
+            if h.gone {
+                secs.remove(&heading);
+            } else {
+                secs.insert(heading.clone(), h.body.clone());
+            }
+            path_regs.insert(
+                heading.clone(),
+                SectionReg {
+                    body: h.body.clone(),
+                    order: h.order,
+                    gone: h.gone,
+                    event_id: id.clone(),
+                    version: h.version,
+                },
+            );
+            let headings: HashSet<String> = secs.keys().cloned().collect();
+            let next_order = path_regs.values().map(|r| r.order).max().map(|m| m + 1).unwrap_or(0);
+            let mut parts: Vec<(u64, String, String)> = secs
+                .into_iter()
+                .enumerate()
+                .map(|(i, (h, t))| {
+                    (
+                        path_regs.get(&h).map(|r| r.order).unwrap_or(next_order + i as u64),
+                        h,
+                        t,
+                    )
+                })
+                .collect();
+            parts.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            let assembled: String = parts.iter().map(|(_, _, t)| t.as_str()).collect();
+            // A run that differs from its register (or has none) is a local
+            // edit: keep CardMem stale so the ingest tick ships it.
+            let local_kept = parts.iter().any(|(_, h, t)| {
+                path_regs.get(h).map(|r| r.gone || r.body != *t).unwrap_or(true)
+            }) || path_regs.iter().any(|(h, r)| !r.gone && !headings.contains(h));
+            let path = cfg.hub_dir.join(&rel);
+            let current = std::fs::read_to_string(&path).unwrap_or_default();
+            if assembled != current {
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let tmp = path.with_extension("mrgdhub.tmp");
+                if std::fs::write(&tmp, assembled.as_bytes()).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
+                    if !local_kept {
+                        mem.cards.insert(
+                            rel.clone(),
+                            CardState { hash: sha256_hex(assembled.as_bytes()), applied: true },
+                        );
+                        mem.dirty = true;
+                    }
+                }
+            } else if !local_kept {
+                mem.cards.insert(
+                    rel.clone(),
+                    CardState { hash: sha256_hex(assembled.as_bytes()), applied: true },
+                );
+                mem.dirty = true;
+            }
+        } else {
+            // The local run is not the one the register knows: an unpublished
+            // local edit. Keep the text, but record the state version so the
+            // next ingest ships the edit as a newer version instead of
+            // reusing the one just merged.
+            path_regs.insert(
+                heading.clone(),
+                SectionReg {
+                    body: h.body.clone(),
+                    order: h.order,
+                    gone: h.gone,
+                    event_id: id.clone(),
+                    version: h.version,
+                },
+            );
+        }
+        smem.dirty = true;
+    }
+    conflicts
+}
+
+// notify_state_conflicts:start
+//   purpose: One room message per concurrent typed section pair. Only the
+//            node that held the losing register sees the conflict (the
+//            winner's node already has the event applied and stays silent),
+//            and the sorted event-id pair dedups it in
+//            state_dir/hubrep-conflicts.seen, so a restart or a rebuild never
+//            re-sends it. Routed like the legacy notice: a project card goes
+//            to its project room, anything else to the hub room.
+//   input:  host, cfg, conflicts from apply_section_state
+//   output: none
+//   sideEffects: inserts room messages; may seed the project room; appends to
+//            the seen file
+// notify_state_conflicts:end
+async fn notify_state_conflicts(host: &dyn HubHost, cfg: &HubReplicConfig, conflicts: &[StateConflict]) {
+    if conflicts.is_empty() {
+        return;
+    }
+    let seen_path = cfg.state_dir.join("hubrep-conflicts.seen");
+    let mut seen: HashSet<String> = std::fs::read_to_string(&seen_path)
+        .map(|s| s.lines().map(str::to_string).collect())
+        .unwrap_or_default();
+    for c in conflicts {
+        let mut pair = [c.winner.clone(), c.loser.clone()];
+        pair.sort();
+        let key = pair.join(" ");
+        if seen.contains(&key) {
+            continue;
+        }
+        let slug = conflict_project(&c.path, &cfg.hub_dir);
+        let room = match &slug {
+            Some(s) => ensure_project_room_with_hub(host, s, Some(&cfg.hub_dir), &cfg.operators),
+            None => ensure_hub_room(host, &cfg.operators),
+        };
+        let body = format!(
+            "Хаб: конфликт правок. Раздел «{h}» карточки {p} правили одновременно; в комнате оставлено событие {w}, не слито событие {l}. Нужна ручная сверка раздела.",
+            h = c.heading,
+            p = c.path,
+            w = c.winner,
+            l = c.loser,
+        );
+        let content = json!({
+            "msgtype": "m.text",
+            "body": body,
+            CONFLICT_CONTENT_KEY: {
+                "card": c.path,
+                "section": c.heading,
+                "project": slug,
+                "winner": c.winner,
+                "loser": c.loser,
+            }
+        });
+        let Some(bytes) = serde_json::to_vec(&content).ok() else { continue };
+        let sender = format!("@hubd:{}", host.server_name());
+        match host.insert_event(&room, &sender, "m.room.message", bytes, json!({}), None).await {
+            Ok(_) => {
+                if append(&seen_path, &format!("{key}\n")).is_ok() {
+                    seen.insert(key);
+                }
+            }
+            Err(e) => eprintln!("[matrix-hs] hub-replic: state conflict notice {room}: {e}"),
+        }
+    }
+}
+
 // materialise:start
 //   purpose: Bring the local hub dir in line with the room.
 //
@@ -6321,7 +6555,26 @@ async fn materialise(
         return;
     }
     let events = room_events(host);
+    // Typed section state lives in room state, not in the PDU log, so it is
+    // read once here and applied after (or without) any timeline fold.
+    let state_events = section_state_events(host);
+    if events.is_empty() && state_events.is_empty() {
+        return;
+    }
+    let mut conflicts: Vec<StateConflict> = Vec::new();
     if events.is_empty() {
+        // State-only room: nothing to fold, no cursor to advance (it tracks
+        // room-log ids). The typed state is the whole input.
+        conflicts.extend(apply_section_state(cfg, mem, smem, &state_events));
+        notify_state_conflicts(host, cfg, &conflicts).await;
+        if mem.dirty {
+            save_card_mem(&cfg.state_dir, mem);
+            mem.dirty = false;
+        }
+        if smem.dirty {
+            save_section_mem(&cfg.state_dir, smem);
+            smem.dirty = false;
+        }
         return;
     }
     let cursor_path = cfg.state_dir.join("hubrep-cursor");
@@ -6419,31 +6672,6 @@ async fn materialise(
                 _ => {}
             }
         }
-        // Typed section state is the authority over the timeline: overlay it
-        // last, so a legacy fold can never regress the current version.
-        for (id, h) in section_state_events(host) {
-            let Some(rel) = sanitize_rel_path(&h.path) else { continue };
-            let Some(heading) = h.section.clone() else { continue };
-            if !content.contains_key(&rel) {
-                content.insert(rel.clone(), std::fs::read_to_string(cfg.hub_dir.join(&rel)).unwrap_or_default());
-            }
-            let path_regs = regs.entry(rel.clone()).or_insert_with(|| {
-                split_card_sections(content.get(&rel).map(String::as_str).unwrap_or(""))
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, (ph, text))| {
-                        (ph, SectionReg { body: text, order: i as u64, gone: false, event_id: String::new(), version: 0 })
-                    })
-                    .collect()
-            });
-            path_regs.insert(
-                heading,
-                SectionReg { body: h.body.clone(), order: h.order, gone: h.gone, event_id: id, version: h.version },
-            );
-            let assembled = assemble_card(path_regs, &[]);
-            content.insert(rel.clone(), assembled);
-            note(&mut order, &rel);
-        }
         for rel in order {
             let body = content.remove(&rel).unwrap_or_default();
             let view = HubEventView {
@@ -6471,6 +6699,10 @@ async fn materialise(
                 );
             }
         }
+        // Typed section state is the authority over the timeline: apply it
+        // after the fold, with the local-edit guard, so a rebuild never
+        // overwrites an unpublished local run with the last published state.
+        conflicts.extend(apply_section_state(cfg, mem, smem, &state_events));
         mem.dirty = true;
     } else {
         // ordered() is a (depth, ts, id) linearisation, so an event from a peer
@@ -6568,53 +6800,6 @@ async fn materialise(
                 mem.dirty = true;
             }
         }
-        // Typed section state is the authority over the timeline: apply it
-        // after the fold. The state holds the latest version per heading; the
-        // register keeps the local-edit guard, so an unpublished local run is
-        // never overwritten by an older state event.
-        for (id, h) in section_state_events(host) {
-            let Some(rel) = sanitize_rel_path(&h.path) else { continue };
-            let Some(heading) = h.section.clone() else { continue };
-            let disk = std::fs::read_to_string(cfg.hub_dir.join(&rel)).unwrap_or_default();
-            let path_regs = smem.cards.entry(rel.clone()).or_insert_with(|| {
-                split_card_sections(&disk)
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, (ph, text))| {
-                        (ph, SectionReg { body: text, order: i as u64, gone: false, event_id: String::new(), version: 0 })
-                    })
-                    .collect()
-            });
-            let old = path_regs.get(&heading).cloned();
-            if !section_state_is_newer(old.as_ref(), &id, &h) {
-                continue; // already applied (or an older version)
-            }
-            let secs = file_secs
-                .entry(rel.clone())
-                .or_insert_with(|| split_card_sections(&disk).into_iter().collect());
-            let local = secs.get(&heading).cloned();
-            let synced = match old.as_ref() {
-                Some(r) => match &local {
-                    Some(l) => *l == r.body,
-                    None => r.gone,
-                },
-                None => local.is_none(),
-            };
-            if synced {
-                if h.gone {
-                    secs.remove(&heading);
-                } else {
-                    secs.insert(heading.clone(), h.body.clone());
-                }
-            } else {
-                kept_local.insert(rel.clone());
-            }
-            path_regs.insert(
-                heading,
-                SectionReg { body: h.body.clone(), order: h.order, gone: h.gone, event_id: id, version: h.version },
-            );
-            smem.dirty = true;
-        }
         for (rel, secs) in file_secs {
             let path_regs = smem.cards.get(&rel).cloned().unwrap_or_default();
             let next_order = path_regs.values().map(|r| r.order).max().map(|m| m + 1).unwrap_or(0);
@@ -6664,6 +6849,11 @@ async fn materialise(
                 mem.dirty = true;
             }
         }
+        // Typed section state is the authority over the timeline: apply it
+        // after the fold. The state holds the latest version per heading; the
+        // register keeps the local-edit guard, so an unpublished local run is
+        // never overwritten by an older state event.
+        conflicts.extend(apply_section_state(cfg, mem, smem, &state_events));
     }
 
     // Everything in the room is now considered; persist the id set (pruned to
@@ -6716,6 +6906,8 @@ async fn materialise(
     // dropped edit goes to the project room of its owner agent (see
     // notify_conflicts). Runs on every pass; the seen file keeps it at one.
     notify_conflicts(host, cfg, &events).await;
+    // Same for a concurrent typed section pair the state merge replaced.
+    notify_state_conflicts(host, cfg, &conflicts).await;
     if mem.dirty {
         save_card_mem(&cfg.state_dir, mem);
         mem.dirty = false;
