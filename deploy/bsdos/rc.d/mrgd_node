@@ -1401,7 +1401,8 @@ mrgd_node_start()
 			unset _o MRGD_NODE_OBFS_PSK_FILE
 			unset _f MRGD_NODE_PSK_FILE
 			MATRIX_HS_MEMPROBE_LOG=${MATRIX_HS_MEMPROBE_LOG-$3}
-			MALLOC_CONF="${MALLOC_CONF-retain:false,background_thread:true,dirty_decay_ms:1000}"
+			# :- (not -): an inherited empty value must not defeat the default; a non-empty one still wins
+			MALLOC_CONF="${MALLOC_CONF:-retain:false,background_thread:true,dirty_decay_ms:1000}"
 			export MATRIX_HS_MEMPROBE_LOG MALLOC_CONF
 			exec "$2"' \
 		mrgd_node "${mrgd_node_config}" "${mrgd_node_bin}" "${mrgd_node_memprobe}"
