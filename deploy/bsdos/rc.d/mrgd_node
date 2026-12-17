@@ -1384,8 +1384,11 @@ mrgd_node_start()
 	# Paths travel as positional arguments, not spliced into the command text.
 	# The rc.conf PSK file path (never the key) reaches the child via MRGD_NODE_PSK_FILE.
 	# The obfs key file path of an instance reaches it via MRGD_NODE_OBFS_PSK_FILE.
+	# -f: the caller's stdin/stdout/stderr go to /dev/null before -o takes the child's
+	# stdout/stderr. Without it the supervisor kept the pipes of whoever ran the start, and
+	# `service mrgd_node restart` over ssh never returned (17.12: the session hung on a live node).
 	MRGD_NODE_PSK_FILE="${mrgd_node_psk_file:-}" MRGD_NODE_OBFS_PSK_FILE="${mrgd_node_obfs_psk_file:-}" /usr/sbin/daemon -r -R 5 \
-		-H -P "${sup_pidfile}" -p "${pidfile}" -u "${mrgd_node_user}" -o "${mrgd_node_log}" \
+		-H -f -P "${sup_pidfile}" -p "${pidfile}" -u "${mrgd_node_user}" -o "${mrgd_node_log}" \
 		/bin/sh -c 'set -a; . "$1"; set +a
 			_f=${MATRIX_HS_KEYS_PSK_FILE-}; [ -n "$_f" ] || _f=${MRGD_NODE_PSK_FILE-}
 			if [ -z "$(printf %s "${MATRIX_HS_KEYS_PSK-}" | tr -d "[:space:]")" ] && [ -n "$_f" ] && [ -f "$_f" ] && [ ! -L "$_f" ] && [ -r "$_f" ]; then
