@@ -1668,15 +1668,13 @@ async fn publish_section_event(
             return Some(e.event_id.clone());
         }
     }
-    // Same id rule as every other host state write: the first write of a slot
-    // keeps the stable seed id, a content change is an update bound to the new
-    // content + ts so it supersedes instead of deduping.
+    // A section slot's id is ALWAYS bound to its content + ts, never the
+    // content-free seed id: two nodes writing different first contents to the
+    // same heading would mint one id, and the state merge then drops the
+    // peer's event as a duplicate (equal id = no-op) - both nodes keep their
+    // own body forever and the losing write is never reported.
     let ts = host.hlc_now();
-    let event_id = if cur.is_some() {
-        hub_update_event_id(room_id, ty, heading, &content, ts)
-    } else {
-        hub_event_id(room_id, ty, heading)
-    };
+    let event_id = hub_update_event_id(room_id, ty, heading, &content, ts);
     let ev = StateEvent {
         event_type: ty.to_string(),
         state_key: heading.to_string(),
