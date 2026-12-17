@@ -189,6 +189,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// net.hubd.queue — a vendor-namespaced bag inside m.room.message content.
 pub const HUB_CONTENT_KEY: &str = "net.hubd.hub";
 
+/// Content key of a conflict notice: a service message about a hub card in a
+/// project room. It carries no hub path, so no node applies it as hub file
+/// material, and it is not agent chat, so the journal ingest never files it
+/// back into the hub.
+pub const CONFLICT_CONTENT_KEY: &str = "net.hubd.conflict";
+
 /// The synthetic user hub events are sent by (same as the queue bridge).
 pub const HUB_USER: &str = "@hubd:hubd";
 
@@ -1203,6 +1209,71 @@ mod card_section_merge_guard {
     }
 }
 
+// section_conflict_guard:start
+//   purpose: In-process guard for the conflict scan: concurrent same-section
+//            writes from two nodes are ONE conflict, the event later in room
+//            order being the winner; a write whose base already covers the
+//            previous event is a sequential edit, not a conflict; equal
+//            bodies and different headings drop nothing.
+//   input:  none (synthetic room events)
+//   output: assertions
+//   sideEffects: none
+// section_conflict_guard:end
+#[cfg(test)]
+mod section_conflict_guard {
+    use super::{section_conflicts, HUB_CONTENT_KEY};
+    use serde_json::json;
+
+    fn ev(id: &str, node: &str, heading: &str, body: &str, base: &str) -> serde_json::Value {
+        json!({
+            "event_id": id,
+            "body": body,
+            HUB_CONTENT_KEY: {
+                "kind": "section",
+                "path": "projects/demo.md",
+                "node": node,
+                "hash": "",
+                "section": heading,
+                "order": 0,
+                "gone": false,
+                "base": base,
+            }
+        })
+    }
+
+    #[test]
+    fn concurrent_same_section_is_one_conflict_with_the_later_winner() {
+        let events = vec![
+            ev("$a1", "alpha", "## Facts", "from A", ""),
+            ev("$b1", "beta", "## Facts", "from B", ""),
+        ];
+        let cs = section_conflicts(&events);
+        assert_eq!(cs.len(), 1, "one concurrent pair, one conflict");
+        assert_eq!(cs[0].winner, "$b1", "the later event in room order wins");
+        assert_eq!(cs[0].loser, "$a1");
+        assert_eq!(cs[0].loser_node, "alpha", "the loser's node is the notice sender");
+    }
+
+    #[test]
+    fn a_base_that_covers_the_previous_event_is_no_conflict() {
+        let events = vec![
+            ev("$a1", "alpha", "## Facts", "from A", ""),
+            ev("$b1", "beta", "## Facts", "from B", "$a1"),
+        ];
+        assert!(section_conflicts(&events).is_empty(), "B saw A: sequential edit");
+    }
+
+    #[test]
+    fn equal_bodies_and_other_headings_are_no_conflict() {
+        let events = vec![
+            ev("$a1", "alpha", "## Facts", "same", ""),
+            ev("$b1", "beta", "## Facts", "same", ""),
+            ev("$b2", "beta", "## Digest", "other", ""),
+        ];
+        assert!(section_conflicts(&events).is_empty(), "nothing was dropped");
+    }
+}
+
 // publish_event:start
 //   purpose: Insert one m.room.message carrying the hub payload — the same
 //            insert_pdu path the queue bridge uses, so persistence, cluster
@@ -1252,10 +1323,12 @@ async fn publish_event(
 
 // publish_section_event:start
 //   purpose: Insert one section event for (card, heading): the section text,
-//            its assembly order and a tombstone flag, signed like any hub
-//            timeline event. Returns the event id, so the sender's register can
-//            compare by room order later.
-//   input:  host, room_id, card path, heading, section text, order, gone, node
+//            its assembly order, a tombstone flag and the event id it was
+//            written against (`base`, the causal marker the conflict scan
+//            reads), signed like any hub timeline event. Returns the event id,
+//            so the sender's register can compare by room order later.
+//   input:  host, room_id, card path, heading, section text, order, gone,
+//           base event id (empty = no known previous section event), node
 //   output: Some(event id) on success
 //   sideEffects: inserts one PDU
 // publish_section_event:end
@@ -1268,6 +1341,7 @@ async fn publish_section_event(
     body: &str,
     order: u64,
     gone: bool,
+    base: &str,
     node: &str,
 ) -> Option<String> {
     // Secrets never reach the room: a section passes the same cut as a card.
@@ -1283,6 +1357,7 @@ async fn publish_section_event(
             "section": heading,
             "order": order,
             "gone": gone,
+            "base": base,
         }
     });
     let sender = format!("@hubd:{}", host.server_name());
@@ -1435,7 +1510,8 @@ async fn ingest_cards(
             if same {
                 continue;
             }
-            match publish_section_event(host, room_id, &rel, h, text, i as u64, false, &cfg.node).await {
+            let base = regs.get(h).map(|r| r.event_id.clone()).unwrap_or_default();
+            match publish_section_event(host, room_id, &rel, h, text, i as u64, false, &base, &cfg.node).await {
                 Some(id) => {
                     regs.insert(
                         h.clone(),
@@ -1453,7 +1529,8 @@ async fn ingest_cards(
             .map(|(h, r)| (h.clone(), r.order))
             .collect();
         for (h, order) in removed {
-            match publish_section_event(host, room_id, &rel, &h, "", order, true, &cfg.node).await {
+            let base = regs.get(&h).map(|r| r.event_id.clone()).unwrap_or_default();
+            match publish_section_event(host, room_id, &rel, &h, "", order, true, &base, &cfg.node).await {
                 Some(id) => {
                     if let Some(r) = regs.get_mut(&h) {
                         r.gone = true;
@@ -5521,6 +5598,265 @@ fn room_events(host: &dyn HubHost) -> Vec<Value> {
         .collect()
 }
 
+// SectionEv:start
+//   purpose: One section event as the conflict scan reads it: the event id,
+//            the card path and heading it addresses, its author node, the
+//            section body and the event id it was written against (base).
+//   input:  parsed from one room event by section_ev
+//   output: plain data
+//   sideEffects: none
+// SectionEv:end
+#[derive(Clone, Debug)]
+struct SectionEv {
+    id: String,
+    path: String,
+    heading: String,
+    node: String,
+    body: String,
+    base: String,
+}
+
+// SectionConflict:start
+//   purpose: One concurrent same-section write pair: the event later in room
+//            order (winner, the body the fold keeps) and the one it overrode
+//            (loser, whose body is dropped).
+//   input:  built by section_conflicts
+//   output: plain data
+//   sideEffects: none
+// SectionConflict:end
+#[derive(Clone, Debug)]
+struct SectionConflict {
+    path: String,
+    heading: String,
+    winner: String,
+    winner_node: String,
+    loser: String,
+    loser_node: String,
+}
+
+// section_ev:start
+//   purpose: Read one room event as a section event: our content key, kind
+//            "section", an event id and a body. Anything else (journal
+//            appends, whole-card snapshots, chat, the conflict notice
+//            itself) is None.
+//   input:  client-event JSON (event_id and content fields)
+//   output: Option<SectionEv>
+//   sideEffects: none
+// section_ev:end
+fn section_ev(ev: &Value) -> Option<SectionEv> {
+    let meta = ev.get(HUB_CONTENT_KEY)?;
+    if meta.get("kind")?.as_str()? != "section" {
+        return None;
+    }
+    Some(SectionEv {
+        id: ev.get("event_id")?.as_str()?.to_string(),
+        path: meta.get("path")?.as_str()?.to_string(),
+        heading: meta.get("section")?.as_str()?.to_string(),
+        node: meta.get("node").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        body: ev.get("body")?.as_str()?.to_string(),
+        base: meta.get("base").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+    })
+}
+
+// section_conflicts:start
+//   purpose: Find concurrent same-section writes among one room's hub events,
+//            read in room order (the only clock every node shares). Journals
+//            and task event logs are append-only per node and cannot
+//            conflict; cards are last-writer-wins per section, so the one
+//            divergence a merge cannot decide is two nodes writing the SAME
+//            (card, heading) from different bases: the later event keeps the
+//            section and the other body is dropped. A section event carries
+//            `base`, the event id of the section it was written against;
+//            walking the base chain tells whether it had already seen the
+//            other event. A pair conflicts when its bodies and nodes differ
+//            and neither base chain reaches the other event. A whole-card
+//            snapshot resets the chain of its card: it is a new base.
+//   input:  events in room order (client-event JSON, as room_events builds them)
+//   output: conflicts, winner = the event later in room order
+//   sideEffects: none
+// section_conflicts:end
+fn section_conflicts(events: &[Value]) -> Vec<SectionConflict> {
+    enum Item {
+        Full(String),
+        Sec(SectionEv),
+    }
+    let mut chain: HashMap<String, String> = HashMap::new();
+    let mut items: Vec<Item> = Vec::new();
+    for ev in events {
+        let meta = ev.get(HUB_CONTENT_KEY);
+        if meta.and_then(|m| m.get("kind")).and_then(|k| k.as_str()) == Some("full") {
+            if let Some(path) = meta.and_then(|m| m.get("path")).and_then(|p| p.as_str()) {
+                items.push(Item::Full(path.to_string()));
+                continue;
+            }
+        }
+        if let Some(s) = section_ev(ev) {
+            chain.insert(s.id.clone(), s.base.clone());
+            items.push(Item::Sec(s));
+        }
+    }
+    // Did `from` (a base id) get written after `target`? The chain is bounded
+    // so a malformed cycle can never spin the projection.
+    let covered = |from: &str, target: &str| -> bool {
+        let mut cur = from.to_string();
+        let mut hops = 0usize;
+        while !cur.is_empty() && hops < 1024 {
+            if cur == target {
+                return true;
+            }
+            cur = chain.get(&cur).cloned().unwrap_or_default();
+            hops += 1;
+        }
+        false
+    };
+    let mut last: HashMap<(String, String), SectionEv> = HashMap::new();
+    let mut out = Vec::new();
+    for item in items {
+        match item {
+            Item::Full(path) => last.retain(|(p, _), _| p != &path),
+            Item::Sec(s) => {
+                let key = (s.path.clone(), s.heading.clone());
+                if let Some(prev) = last.get(&key) {
+                    if prev.node != s.node
+                        && prev.body != s.body
+                        && !covered(&s.base, &prev.id)
+                        && !covered(&prev.base, &s.id)
+                    {
+                        out.push(SectionConflict {
+                            path: s.path.clone(),
+                            heading: s.heading.clone(),
+                            winner: s.id.clone(),
+                            winner_node: s.node.clone(),
+                            loser: prev.id.clone(),
+                            loser_node: prev.node.clone(),
+                        });
+                    }
+                }
+                last.insert(key, s);
+            }
+        }
+    }
+    out
+}
+
+// conflict_project:start
+//   purpose: The project a conflicting card belongs to, for room routing:
+//            projects/<slug>.md is that project; a resource card is its
+//            frontmatter `project`, else the fleet-infra room the journal uses
+//            for resources; sections.json (or anything else) is hub-wide and
+//            has no project, so its notice goes to the hub room.
+//   input:  card path relative to the hub, hub dir (one resource card read)
+//   output: Some(project slug) or None
+//   sideEffects: none
+// conflict_project:end
+fn conflict_project(path: &str, hub_dir: &Path) -> Option<String> {
+    if let Some(slug) = path.strip_prefix("projects/").and_then(|p| p.strip_suffix(".md")) {
+        return Some(role_slug(slug));
+    }
+    if path.starts_with("resources/") && path.ends_with(".md") {
+        let text = std::fs::read_to_string(hub_dir.join(path)).unwrap_or_default();
+        let project = front_matter_pairs(&text)
+            .into_iter()
+            .find(|(k, _)| k == "project")
+            .map(|(_, v)| v)
+            .unwrap_or_default();
+        if !project.trim().is_empty() {
+            return Some(role_slug(&project));
+        }
+        return Some(RESOURCE_ROOM_SLUG.to_string());
+    }
+    None
+}
+
+// notify_conflicts:start
+//   purpose: Turn each detected section conflict into ONE room message to the
+//            project's owner agent. Exactly one node sends per pair - the node
+//            whose edit lost the room-order race - so every node computes the
+//            same sender and the room holds one notice, not one per node. The
+//            pair is recorded in state_dir/hubrep-conflicts.seen only after the
+//            insert succeeded, so a restart or a rebuild never re-sends it. The
+//            notice is a plain room message (CONFLICT_CONTENT_KEY), not hub
+//            file material and not agent chat; the transport that carried the
+//            card events does not matter.
+//   input:  host, cfg, events in room order
+//   output: none
+//   sideEffects: inserts room messages; appends to the seen file
+// notify_conflicts:end
+async fn notify_conflicts(host: &dyn HubHost, cfg: &HubReplicConfig, events: &[Value]) {
+    let conflicts = section_conflicts(events);
+    if conflicts.is_empty() {
+        return;
+    }
+    let seen_path = cfg.state_dir.join("hubrep-conflicts.seen");
+    let mut seen: HashSet<String> = std::fs::read_to_string(&seen_path)
+        .map(|s| s.lines().map(str::to_string).collect())
+        .unwrap_or_default();
+    let mut heads: Option<HashMap<String, String>> = None;
+    for c in conflicts {
+        if c.loser_node != cfg.node {
+            continue;
+        }
+        let mut pair = [c.winner.clone(), c.loser.clone()];
+        pair.sort();
+        let key = pair.join(" ");
+        if seen.contains(&key) {
+            continue;
+        }
+        let slug = conflict_project(&c.path, &cfg.hub_dir);
+        let room = match &slug {
+            Some(s) => ensure_project_room_with_hub(host, s, Some(&cfg.hub_dir), &cfg.operators),
+            None => ensure_hub_room(host, &cfg.operators),
+        };
+        let head = {
+            let map = heads.get_or_insert_with(|| head_role_map(&cfg.hub_dir));
+            slug.as_ref()
+                .and_then(|s| map.get(s))
+                .map(|h| journal_agent_localpart(Some(h.as_str())))
+        };
+        let who = match (&head, &slug) {
+            (Some(h), Some(s)) => format!("@{h}:{} (глава проекта {s})", host.server_name()),
+            (None, Some(s)) => format!("владельцу проекта {s}"),
+            (None, None) => "владельцу хаба".to_string(),
+        };
+        let body = format!(
+            "Хаб: конфликт правок. Кому: {who}.\nРаздел «{heading}» карточки {path} правили одновременно узлы {wn} и {ln}; в комнате оставлено событие {w} (узел {wn}), не слито событие {l} (узел {ln}). Нужна ручная сверка раздела.",
+            heading = c.heading,
+            path = c.path,
+            wn = c.winner_node,
+            ln = c.loser_node,
+            w = c.winner,
+            l = c.loser,
+        );
+        let content = json!({
+            "msgtype": "m.text",
+            "body": body,
+            CONFLICT_CONTENT_KEY: {
+                "card": c.path,
+                "section": c.heading,
+                "project": slug,
+                "winner": c.winner,
+                "winner_node": c.winner_node,
+                "loser": c.loser,
+                "loser_node": c.loser_node,
+            }
+        });
+        let Some(bytes) = serde_json::to_vec(&content).ok() else { continue };
+        let sender = format!("@hubd:{}", host.server_name());
+        match host.insert_event(&room, &sender, "m.room.message", bytes, json!({}), None).await {
+            Ok(_) => {
+                if let Err(e) = append(&seen_path, &format!("{key}\n")) {
+                    eprintln!(
+                        "[matrix-hs] hub-replic: conflict notice sent but not recorded ({e}); it may repeat after a restart"
+                    );
+                } else {
+                    seen.insert(key);
+                }
+            }
+            Err(e) => eprintln!("[matrix-hs] hub-replic: conflict notice {room}: {e}"),
+        }
+    }
+}
+
 // materialise:start
 //   purpose: Bring the local hub dir in line with the room.
 //
@@ -5870,6 +6206,10 @@ async fn materialise(
             }
         }
     }
+    // Conflicts the fold resolved by room order are not silent: one notice per
+    // dropped edit goes to the project room of its owner agent (see
+    // notify_conflicts). Runs on every pass; the seen file keeps it at one.
+    notify_conflicts(host, cfg, &events).await;
     if mem.dirty {
         save_card_mem(&cfg.state_dir, mem);
         mem.dirty = false;

@@ -14,7 +14,9 @@
 mod tests {
     use crate::state::{AppServiceConfig, ClusterConfig};
     use crate::{hub_host::HubState, AppState};
-    use runtime::hub::{HubReplicConfig, spawn_with};
+    use runtime::hub::{
+        hub_room_id, project_room_id, spawn_with, HubHost, HubReplicConfig, CONFLICT_CONTENT_KEY,
+    };
     use std::path::PathBuf;
     use std::sync::Arc;
 
@@ -1030,6 +1032,143 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn hub_replic_concurrent_card_section_edits_reverse_order_converge() {
         card_section_scenario(true).await;
+    }
+
+    // test:hub_replic_conflict_notifies_project_room_once:start
+    //   purpose: Two nodes rewrite the SAME card section while neither can
+    //            see the other (peer keys are exchanged only afterwards), so
+    //            the writes are concurrent by construction, not by timing.
+    //            After the merge: both nodes assemble byte-identical cards
+    //            and exactly ONE conflict notice sits in the project room -
+    //            the node whose edit lost the room-order race sends it, and
+    //            every node computes that same sender, so it is not doubled.
+    //   input:  none
+    //   output: assertions
+    //   sideEffects: writes two temp hub dirs; spawns two replicators
+    // test:hub_replic_conflict_notifies_project_room_once:end
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hub_replic_conflict_notifies_project_room_once() {
+        let _zg = crate::test_util::ZENOH_TEST_LOCK.acquire().await.unwrap();
+        let [sess_a, sess_b] = crate::test_util::open_mesh().await;
+        let shared_prefix = crate::test_util::unique_prefix("mrgd/matrix/room/hubreplic_conflict");
+        let (state_a, dir_a) = mk_node("poola", sess_a, shared_prefix.clone());
+        let (state_b, dir_b) = mk_node("beta", sess_b, shared_prefix);
+        for dir in [&dir_a, &dir_b] {
+            std::fs::create_dir_all(dir.join(".mxstate")).unwrap();
+            std::fs::create_dir_all(dir.join("projects")).unwrap();
+        }
+        for (state, dir, node) in [
+            (state_a.clone(), dir_a.clone(), "poola"),
+            (state_b.clone(), dir_b.clone(), "beta"),
+        ] {
+            spawn_with(
+                Arc::new(HubState::new(state)),
+                HubReplicConfig {
+                    hub_dir: dir.clone(),
+                    node: node.to_string(),
+                    poll_ms: 250,
+                    state_dir: dir.join(".mxstate"),
+                    readonly: false,
+                    per_project: false,
+                    send_cmd: None,
+                    owner_mxid: None,
+                    owner_name: None,
+                    notice_gap_ms: 60_000,
+                    operators: Vec::new(),
+                    decisions: false,
+                    keep: Default::default(),
+                },
+            );
+        }
+
+        // No peer keys yet: drain_cluster returns early, so neither node can
+        // deliver to the other and each section write below is made against
+        // its own register - concurrent by construction, not by timing.
+        let base = "## Digest\n\nsame digest\n\n";
+        std::fs::write(dir_a.join("projects/demo.md"), format!("{base}## Facts\n\nfacts from A\n")).unwrap();
+        std::fs::write(dir_b.join("projects/demo.md"), format!("{base}## Facts\n\nfacts from B\n")).unwrap();
+
+        let host_a = HubState::new(state_a.clone());
+        let host_b = HubState::new(state_b.clone());
+        let hub = hub_room_id();
+        let has_body = |host: &HubState, marker: &str| -> bool {
+            host.room_log(&hub)
+                .map(|log| {
+                    log.iter().any(|p| {
+                        serde_json::from_slice::<serde_json::Value>(&p.content)
+                            .ok()
+                            .and_then(|ev| {
+                                ev.get("body")
+                                    .and_then(|b| b.as_str())
+                                    .map(|b| b.contains(marker))
+                            })
+                            .unwrap_or(false)
+                    })
+                })
+                .unwrap_or(false)
+        };
+        assert!(
+            wait_for(|| has_body(&host_a, "facts from A")).await,
+            "node A must publish its section while it cannot see node B"
+        );
+        assert!(
+            wait_for(|| has_body(&host_b, "facts from B")).await,
+            "node B must publish its section while it cannot see node A"
+        );
+        assert!(!has_body(&host_a, "facts from B"), "B's edit must not have reached A before the merge");
+        assert!(!has_body(&host_b, "facts from A"), "A's edit must not have reached B before the merge");
+
+        state_a.key_store.insert("beta", state_b.signer.verifying_key_bytes());
+        state_b.key_store.insert("poola", state_a.signer.verifying_key_bytes());
+
+        let conflict_count = |host: &HubState| -> usize {
+            host.room_log(&project_room_id("demo"))
+                .map(|log| {
+                    log.iter()
+                        .filter(|p| {
+                            serde_json::from_slice::<serde_json::Value>(&p.content)
+                                .ok()
+                                .and_then(|ev| ev.get(CONFLICT_CONTENT_KEY).cloned())
+                                .is_some()
+                        })
+                        .count()
+                })
+                .unwrap_or(0)
+        };
+        assert!(
+            wait_for_secs(
+                || conflict_count(&host_a) == 1 && conflict_count(&host_b) == 1,
+                std::time::Duration::from_secs(35)
+            )
+            .await,
+            "exactly one conflict notice in the project room on both nodes (A={}, B={})",
+            conflict_count(&host_a),
+            conflict_count(&host_b)
+        );
+        assert!(
+            wait_for_secs(
+                || {
+                    let ca =
+                        std::fs::read_to_string(dir_a.join("projects/demo.md")).unwrap_or_default();
+                    let cb =
+                        std::fs::read_to_string(dir_b.join("projects/demo.md")).unwrap_or_default();
+                    !ca.is_empty() && ca == cb
+                },
+                std::time::Duration::from_secs(35)
+            )
+            .await,
+            "both nodes must assemble the same card"
+        );
+        let card = std::fs::read_to_string(dir_a.join("projects/demo.md")).unwrap();
+        assert!(
+            card.contains("facts from A") ^ card.contains("facts from B"),
+            "the card keeps exactly one of the two concurrent section bodies: {card:?}"
+        );
+        assert_eq!(
+            file_sha(&dir_a.join("projects/demo.md")),
+            file_sha(&dir_b.join("projects/demo.md")),
+            "assembled cards must be byte-identical"
+        );
     }
 
 }
