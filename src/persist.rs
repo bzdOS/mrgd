@@ -1931,6 +1931,9 @@ pub fn replay_rooms_from_dir_sync(
         replay_room_journal(state, &path);
     }
     backfill_missing_room_secrets(state, data_dir);
+    // Replay is the process's largest transient peak: hand its address space
+    // back now instead of leaving it in the allocator's retained pool.
+    crate::alloc_bound::release_retained_extents();
     Ok(())
 }
 
@@ -1966,6 +1969,8 @@ pub async fn replay_rooms_from_dir(
         }
     }
     backfill_missing_room_secrets(state, data_dir);
+    // Same peak as the sync path, released as soon as the replay task ends.
+    crate::alloc_bound::release_retained_extents();
     Ok(())
 }
 

@@ -18,6 +18,7 @@
 // PUBLIC_API: AppState, router, substrate
 // END_AI_HEADER
 
+pub mod alloc_bound;
 pub mod auth;
 pub mod carriers;
 pub mod cluster_env;
@@ -364,6 +365,8 @@ pub(crate) mod test_util {
     }
 }
 
+#[cfg(test)]
+mod alloc_bound_test;
 #[cfg(test)]
 mod sweep_alloc_test;
 #[cfg(test)]
