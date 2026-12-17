@@ -37,6 +37,10 @@ use std::sync::Arc;
 use std::sync::{LazyLock, Mutex};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use hub_rooms::cards_matrix::{
+    kind as card_kind, ProjectSection, SectionPointer, MAX_EVENT_BYTES as CARD_EVENT_MAX_BYTES,
+    STATE_EVENT_TYPE as CARD_STATE_EVENT_TYPE,
+};
 
 /// Wall clock in epoch milliseconds (the projection's fallback timestamp).
 fn now_ms() -> u64 {
@@ -1042,6 +1046,11 @@ struct SectionReg {
     gone: bool,
     /// Event id of the last writer, compared by room order.
     event_id: String,
+    /// Version counter of the typed section state (0 = legacy event): a higher
+    /// version is newer whatever the arrival order, a tie falls back to room
+    /// order. Persisted files from before the counter load as 0.
+    #[serde(default)]
+    version: u64,
 }
 
 fn section_state_path(state_dir: &Path) -> PathBuf {
@@ -1119,6 +1128,26 @@ fn assemble_card(
     out
 }
 
+// section_state_is_newer:start
+//   purpose: Whether one typed section state event still has to be applied
+//            over a register: a higher version always wins, an equal version
+//            is a no-op only for the exact event already recorded (same id,
+//            text and tombstone) - anything else at the same version is a
+//            concurrent write the room state already decided.
+//   input:  register (None = unknown), state event id, decoded event
+//   output: bool
+//   sideEffects: none
+// section_state_is_newer:end
+fn section_state_is_newer(old: Option<&SectionReg>, id: &str, h: &HubEventView) -> bool {
+    match old {
+        None => true,
+        Some(r) => {
+            !(r.version > h.version
+                || (r.version == h.version && r.event_id == id && r.body == h.body && r.gone == h.gone))
+        }
+    }
+}
+
 // card_section_merge_guard:start
 //   purpose: In-process deterministic guard for the card-section fold the
 //            two-node reverse-order mesh smoke test drives over the cluster
@@ -1166,6 +1195,7 @@ mod card_section_merge_guard {
                         order: i as u64,
                         gone: false,
                         event_id: String::new(),
+                        version: 0,
                     },
                 )
             })
@@ -1178,6 +1208,7 @@ mod card_section_merge_guard {
                     order,
                     gone: false,
                     event_id: event_id.to_string(),
+                    version: 1,
                 },
             );
         }
@@ -1278,6 +1309,104 @@ mod section_conflict_guard {
     }
 }
 
+// section_state_v3_guard:start
+//   purpose: In-process guard for the typed section state: the payload
+//            round-trips through the event decoder, the version counter is the
+//            first ordering key, and a section over the 64 KiB budget ships as
+//            an mxc pointer with the text's hash and byte count instead of the
+//            text.
+//   input:  none (payloads built in memory)
+//   output: assertions
+//   sideEffects: none
+// section_state_v3_guard:end
+#[cfg(test)]
+mod section_state_v3_guard {
+    use super::{
+        decode_hub_event, section_draft, section_state_is_newer, sha256_hex, HubEventView,
+        ProjectSection, SectionReg, CARD_EVENT_MAX_BYTES, HUB_CONTENT_KEY,
+    };
+    use serde_json::json;
+
+    fn event_of(payload: &ProjectSection) -> serde_json::Value {
+        json!({ HUB_CONTENT_KEY: payload, "event_id": "$typed" })
+    }
+
+    #[test]
+    fn typed_section_event_round_trips() {
+        let text = "## Digest\n\ndemo is green\n";
+        let d = section_draft("projects/demo.md", "## Digest", text, 1, false, "$prev", 4);
+        assert!(d.media.is_none());
+        assert_eq!(d.payload.body.as_deref(), Some(text));
+        assert_eq!(d.payload.hash, sha256_hex(text.as_bytes()));
+        let h = decode_hub_event(&event_of(&d.payload)).expect("typed event decodes");
+        assert_eq!(h.kind, "section");
+        assert_eq!(h.path, "projects/demo.md");
+        assert_eq!(h.section.as_deref(), Some("## Digest"));
+        assert_eq!(h.body, text);
+        assert_eq!(h.version, 4);
+        assert_eq!(h.order, 1);
+        assert!(!h.gone);
+        assert_eq!(h.base, "$prev");
+        assert!(h.pointer.is_none());
+        assert!(!h.fallback_text.is_empty());
+    }
+
+    #[test]
+    fn version_counter_orders_state() {
+        let h = |version: u64| HubEventView {
+            kind: "section".into(),
+            path: "projects/demo.md".into(),
+            node: String::new(),
+            hash: String::new(),
+            body: format!("v{version}"),
+            section: Some("## Digest".into()),
+            order: 0,
+            gone: false,
+            version,
+            base: String::new(),
+            fallback_text: String::new(),
+            pointer: None,
+        };
+        let reg = |version: u64, body: &str| SectionReg {
+            body: body.into(),
+            order: 0,
+            gone: false,
+            event_id: "$e".into(),
+            version,
+        };
+        assert!(section_state_is_newer(None, "$e", &h(1)), "no register: apply");
+        assert!(!section_state_is_newer(Some(&reg(1, "v1")), "$e", &h(1)), "same event: no-op");
+        assert!(section_state_is_newer(Some(&reg(1, "v1")), "$e", &h(2)), "higher version wins");
+        assert!(!section_state_is_newer(Some(&reg(3, "v3")), "$e", &h(2)), "lower version loses");
+        assert!(
+            section_state_is_newer(Some(&reg(1, "v1")), "$other", &h(1)),
+            "same version, another event: the room state decides"
+        );
+    }
+
+    #[test]
+    fn oversized_section_becomes_pointer() {
+        let text = "x".repeat(70_000);
+        let d = section_draft("projects/demo.md", "## Facts", &text, 2, false, "$prev", 5);
+        assert!(d.payload.body.is_none(), "text over the budget is not inlined");
+        let content = json!({ HUB_CONTENT_KEY: &d.payload });
+        assert!(serde_json::to_vec(&content).unwrap().len() <= CARD_EVENT_MAX_BYTES);
+        let p = d.payload.pointer.as_ref().expect("pointer instead of body");
+        assert_eq!(p.bytes, text.len() as u64);
+        assert_eq!(p.sha256, sha256_hex(text.as_bytes()));
+        assert_eq!(p.content_type, "text/markdown");
+        assert!(p.mxc_uri.starts_with("mxc://"));
+        let (id, bytes, ct) = d.media.expect("attachment bytes to store");
+        assert!(p.mxc_uri.ends_with(&id));
+        assert_eq!(bytes.as_slice(), text.as_bytes());
+        assert_eq!(ct, "text/markdown");
+        let h = decode_hub_event(&event_of(&d.payload)).expect("pointer event decodes");
+        assert!(h.pointer.is_some());
+        assert!(!h.fallback_text.is_empty());
+        assert_eq!(h.version, 5);
+    }
+}
+
 // publish_event:start
 //   purpose: Insert one m.room.message carrying the hub payload — the same
 //            insert_pdu path the queue bridge uses, so persistence, cluster
@@ -1325,16 +1454,176 @@ async fn publish_event(
     }
 }
 
+// section_fallback:start
+//   purpose: One-line text a client without rfw renders for a section state
+//            event: the heading plus the first non-empty line of the text,
+//            bounded; a tombstone says removed. Never empty.
+//   input:  heading, section text, gone
+//   output: one line
+//   sideEffects: none
+// section_fallback:end
+fn section_fallback(heading: &str, body: &str, gone: bool) -> String {
+    let head = heading.trim_start_matches('#').trim();
+    if gone {
+        return format!("{head}: removed");
+    }
+    let first = body.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+    let mut line = if first.is_empty() {
+        format!("{head}: (empty)")
+    } else {
+        format!("{head}: {first}")
+    };
+    if line.chars().count() > 160 {
+        line = line.chars().take(157).collect::<String>() + "...";
+    }
+    line
+}
+
+/// Media type of a section text attachment (the pointer's content_type).
+const SECTION_MEDIA_TYPE: &str = "text/markdown";
+
+// SectionDraft:start
+//   purpose: One section state payload plus the attachment bytes it needs when
+//            the text did not fit one event budget.
+//   input:  built by section_draft
+//   output: plain data
+//   sideEffects: none
+// SectionDraft:end
+struct SectionDraft {
+    payload: ProjectSection,
+    /// (media id, bytes, content type) to store before publishing.
+    media: Option<(String, Vec<u8>, &'static str)>,
+}
+
+// section_content_len:start
+//   purpose: Bytes of the event content the payload will be sent in (the bag
+//            under the hub content key) - the budget the 64 KiB rule is
+//            measured on.
+//   input:  payload
+//   output: byte length (usize::MAX when it cannot be encoded)
+//   sideEffects: none
+// section_content_len:end
+fn section_content_len(payload: &ProjectSection) -> usize {
+    serde_json::to_vec(&json!({ HUB_CONTENT_KEY: payload }))
+        .map(|v| v.len())
+        .unwrap_or(usize::MAX)
+}
+
+// section_draft:start
+//   purpose: Build the typed state payload of one section: hash of the full
+//            text, fallback line, version and order. When the content exceeds
+//            the 64 KiB event budget the text is not inlined: it goes to the
+//            media store under a content-addressed id and the payload carries
+//            a pointer with the hash and byte count instead (same shape as the
+//            room avatar mxc). A tombstone always stays inline.
+//   input:  path, heading, text, order, gone, base, version
+//   output: SectionDraft (payload + optional attachment)
+//   sideEffects: none (the caller stores the attachment)
+// section_draft:end
+fn section_draft(
+    path: &str,
+    heading: &str,
+    body: &str,
+    order: u64,
+    gone: bool,
+    base: &str,
+    version: u64,
+) -> SectionDraft {
+    let hash = sha256_hex(body.as_bytes());
+    let mut payload = ProjectSection {
+        kind: card_kind::SECTION.to_string(),
+        path: path.to_string(),
+        section: heading.to_string(),
+        version,
+        order,
+        gone,
+        base: base.to_string(),
+        hash: hash.clone(),
+        fallback_text: section_fallback(heading, body, gone),
+        body: Some(body.to_string()),
+        pointer: None,
+    };
+    if gone || section_content_len(&payload) <= CARD_EVENT_MAX_BYTES {
+        return SectionDraft { payload, media: None };
+    }
+    let media_id = format!("cardsec-{}", &hash[..16]);
+    payload.body = None;
+    payload.pointer = Some(SectionPointer {
+        mxc_uri: format!("mxc://{HUB_ROOM_DOMAIN}/{media_id}"),
+        sha256: hash,
+        bytes: body.len() as u64,
+        content_type: SECTION_MEDIA_TYPE.to_string(),
+    });
+    SectionDraft {
+        payload,
+        media: Some((media_id, body.as_bytes().to_vec(), SECTION_MEDIA_TYPE)),
+    }
+}
+
+// section_body_of:start
+//   purpose: The text of one section event: the inline body, or the attachment
+//            the pointer addresses, verified by byte count and sha256 before
+//            use. A missing or mismatching attachment falls back to the
+//            event's fallback text - never an empty screen.
+//   input:  host, decoded event
+//   output: section text (possibly the fallback)
+//   sideEffects: none (reads the media store)
+// section_body_of:end
+fn section_body_of(host: &dyn HubHost, h: &HubEventView) -> String {
+    let Some(p) = h.pointer.as_ref() else { return h.body.clone() };
+    match host.get_media(&p.mxc_uri) {
+        Some((_ct, bytes)) if bytes.len() as u64 == p.bytes && sha256_hex(&bytes) == p.sha256 => {
+            String::from_utf8_lossy(&bytes).into_owned()
+        }
+        _ => h.fallback_text.clone(),
+    }
+}
+
+// section_state_events:start
+//   purpose: The room's current typed section state, decoded: one (event id,
+//            view) per state key, the body already resolved from the inline
+//            text or the verified mxc attachment. The state is the authority
+//            for a section's latest version; the timeline is history.
+//   input:  host
+//   output: Vec<(event id, HubEventView)>
+//   sideEffects: none (reads room state and the media store)
+// section_state_events:end
+fn section_state_events(host: &dyn HubHost) -> Vec<(String, HubEventView)> {
+    let mut out = Vec::new();
+    for st in host.room_state(&hub_room_id()) {
+        if st.event_type != CARD_STATE_EVENT_TYPE {
+            continue;
+        }
+        let mut ev = st.content.clone();
+        if let Some(obj) = ev.as_object_mut() {
+            obj.insert("event_id".to_string(), Value::String(st.event_id.clone()));
+            obj.insert("sender".to_string(), Value::String(st.sender.clone()));
+        }
+        let Some(mut h) = decode_hub_event(&ev) else { continue };
+        if h.kind != "section" {
+            continue;
+        }
+        if h.section.as_deref() != Some(st.state_key.as_str()) {
+            continue; // state_key and payload disagree: not ours to apply
+        }
+        h.body = section_body_of(host, &h);
+        out.push((st.event_id, h));
+    }
+    out
+}
+
 // publish_section_event:start
-//   purpose: Insert one section event for (card, heading): the section text,
-//            its assembly order, a tombstone flag and the event id it was
-//            written against (`base`, the causal marker the conflict scan
-//            reads), signed like any hub timeline event. Returns the event id,
-//            so the sender's register can compare by room order later.
+//   purpose: Upsert ONE section state event for (card, heading): the typed
+//            ProjectSection payload (version, order, tombstone, base, hash,
+//            fallback text, body or mxc pointer) under net.hubd.card with
+//            state_key = heading. The attachment of an oversized section is
+//            stored first (idempotent, content-addressed). Byte-equal content
+//            is not re-inserted. Returns the event id, so the sender's
+//            register can compare by version and room order later.
 //   input:  host, room_id, card path, heading, section text, order, gone,
-//           base event id (empty = no known previous section event), node
+//           base event id (empty = no known previous section event), version
 //   output: Some(event id) on success
-//   sideEffects: inserts one PDU
+//   sideEffects: may insert one media entry and one state event
 // publish_section_event:end
 #[allow(clippy::too_many_arguments)]
 async fn publish_section_event(
@@ -1346,28 +1635,47 @@ async fn publish_section_event(
     order: u64,
     gone: bool,
     base: &str,
-    node: &str,
+    version: u64,
 ) -> Option<String> {
     // Secrets never reach the room: a section passes the same cut as a card.
     let body = redact_secrets(body);
-    let content = json!({
-        "msgtype": "m.text",
-        "body": body,
-        HUB_CONTENT_KEY: {
-            "kind": "section",
-            "path": path,
-            "node": node,
-            "hash": sha256_hex(body.as_bytes()),
-            "section": heading,
-            "order": order,
-            "gone": gone,
-            "base": base,
+    let draft = section_draft(path, heading, &body, order, gone, base, version);
+    if let Some((id, bytes, content_type)) = draft.media {
+        if host.get_media(&format!("mxc://{HUB_ROOM_DOMAIN}/{id}")).is_none() {
+            host.store_media(&id, bytes, content_type);
         }
-    });
-    let sender = format!("@hubd:{}", host.server_name());
-    let bytes = serde_json::to_vec(&content).ok()?;
-    match host.insert_event(room_id, &sender, "m.room.message", bytes, json!({}), None).await {
-        Ok(id) => Some(id),
+    }
+    let content = json!({ HUB_CONTENT_KEY: draft.payload });
+    let ty = CARD_STATE_EVENT_TYPE;
+    let cur = host
+        .room_state(room_id)
+        .into_iter()
+        .find(|e| e.event_type == ty && e.state_key == heading);
+    if let Some(e) = cur.as_ref() {
+        if e.content == content {
+            return Some(e.event_id.clone());
+        }
+    }
+    // Same id rule as every other host state write: the first write of a slot
+    // keeps the stable seed id, a content change is an update bound to the new
+    // content + ts so it supersedes instead of deduping.
+    let ts = host.hlc_now();
+    let event_id = if cur.is_some() {
+        hub_update_event_id(room_id, ty, heading, &content, ts)
+    } else {
+        hub_event_id(room_id, ty, heading)
+    };
+    let ev = StateEvent {
+        event_type: ty.to_string(),
+        state_key: heading.to_string(),
+        sender: HUB_USER.to_string(),
+        content,
+        event_id: event_id.clone(),
+        room_id: room_id.to_string(),
+        origin_server_ts: ts,
+    };
+    match host.apply_state_event(ev) {
+        Ok(_) => Some(event_id),
         Err(e) => {
             eprintln!("[matrix-hs] hub-replic: publish section {path} {heading:?}: {e}");
             None
@@ -1448,8 +1756,12 @@ async fn ingest_append_files(host: &dyn HubHost, room_id: &str, cfg: &HubReplicC
 //            concurrent edit of another section on a peer is never overwritten
 //            by a whole-file snapshot. First sight of a card adopts the file as
 //            the base (it was replicated as whole snapshots before) without
-//            shipping anything. The file hash is recorded as OURS
-//            (applied=false) once every needed event was published.
+//            shipping anything. Each event carries a per-section version
+//            counter and, when a section is over the event budget, an mxc
+//            pointer instead of the text: no whole-file snapshot is published
+//            here any more, so there is no file-size cap. The file hash is
+//            recorded as OURS (applied=false) once every needed event was
+//            published.
 //   input:  host, room_id, cfg, card memory, section memory (both persisted)
 //   output: none
 //   sideEffects: publishes events; updates card and section memory
@@ -1464,14 +1776,6 @@ async fn ingest_cards(
     let mut changed = false;
     for rel in card_targets(cfg) {
         let Ok(bytes) = std::fs::read(cfg.hub_dir.join(&rel)) else { continue };
-        if bytes.len() > MAX_EVENT_BODY_BYTES {
-            eprintln!(
-                "[matrix-hs] hub-replic: {rel} is {} bytes — over the {} snapshot cap, skipped",
-                bytes.len(),
-                MAX_EVENT_BODY_BYTES
-            );
-            continue;
-        }
         let hash = sha256_hex(&bytes);
         if mem.cards.get(&rel).is_some_and(|cs| cs.hash == hash) {
             // Unchanged since we last shipped/applied it.
@@ -1499,7 +1803,13 @@ async fn ingest_cards(
                 for (i, (h, text)) in split_card_sections(&base).into_iter().enumerate() {
                     regs.insert(
                         h,
-                        SectionReg { body: text, order: i as u64, gone: false, event_id: base_id.clone() },
+                        SectionReg {
+                            body: text,
+                            order: i as u64,
+                            gone: false,
+                            event_id: base_id.clone(),
+                            version: 0,
+                        },
                     );
                 }
             }
@@ -1515,11 +1825,18 @@ async fn ingest_cards(
                 continue;
             }
             let base = regs.get(h).map(|r| r.event_id.clone()).unwrap_or_default();
-            match publish_section_event(host, room_id, &rel, h, text, i as u64, false, &base, &cfg.node).await {
+            let version = regs.get(h).map(|r| r.version + 1).unwrap_or(1);
+            match publish_section_event(host, room_id, &rel, h, text, i as u64, false, &base, version).await {
                 Some(id) => {
                     regs.insert(
                         h.clone(),
-                        SectionReg { body: text.clone(), order: i as u64, gone: false, event_id: id },
+                        SectionReg {
+                            body: text.clone(),
+                            order: i as u64,
+                            gone: false,
+                            event_id: id,
+                            version,
+                        },
                     );
                     published = true;
                 }
@@ -1534,11 +1851,13 @@ async fn ingest_cards(
             .collect();
         for (h, order) in removed {
             let base = regs.get(&h).map(|r| r.event_id.clone()).unwrap_or_default();
-            match publish_section_event(host, room_id, &rel, &h, "", order, true, &base, &cfg.node).await {
+            let version = regs.get(&h).map(|r| r.version + 1).unwrap_or(1);
+            match publish_section_event(host, room_id, &rel, &h, "", order, true, &base, version).await {
                 Some(id) => {
                     if let Some(r) = regs.get_mut(&h) {
                         r.gone = true;
                         r.event_id = id;
+                        r.version = version;
                     }
                     published = true;
                 }
@@ -1647,6 +1966,10 @@ fn ingest_decisions(
                 section: None,
                 order: 0,
                 gone: false,
+                version: 0,
+                base: String::new(),
+                fallback_text: String::new(),
+                pointer: None,
             };
             if let Err(e) = apply_event_to_disk(&cfg.hub_dir, &view) {
                 eprintln!("[matrix-hs] hub-replic: decision append {room_id}: {e}");
@@ -1774,6 +2097,10 @@ fn ingest_replies(
                 section: None,
                 order: 0,
                 gone: false,
+                version: 0,
+                base: String::new(),
+                fallback_text: String::new(),
+                pointer: None,
             };
             if let Err(e) = apply_event_to_disk(&cfg.hub_dir, &view) {
                 eprintln!("[matrix-hs] hub-replic: reply append {room_id}: {e}");
@@ -5549,27 +5876,56 @@ pub struct HubEventView {
     pub order: u64,
     /// Tombstone: the section was removed.
     pub gone: bool,
+    /// Version of the typed section state (0 for a legacy timeline event).
+    pub version: u64,
+    /// Event id the writer knew as the previous section version.
+    pub base: String,
+    /// One-line text a client without rfw renders instead of the structure.
+    pub fallback_text: String,
+    /// Set when the full section text is an mxc attachment, not the body.
+    pub pointer: Option<SectionPointer>,
 }
 
 // decode_hub_event:start
 //   purpose: Parse a timeline event into a HubEventView (checks our content
 //            key; anything else — including human chat in the room — is not
-//            ours to apply).
+//            ours to apply). Both shapes decode: the legacy message event
+//            (body at the top level, no version) and the typed section state
+//            payload (version, fallback_text, body or mxc pointer inside the
+//            hub bag). A pointer event's body is its fallback text; the
+//            caller resolves the attachment.
 //   input:  event JSON
 //   output: Option<HubEventView>
 //   sideEffects: none
 // decode_hub_event:end
 pub fn decode_hub_event(ev: &Value) -> Option<HubEventView> {
     let meta = ev.get(HUB_CONTENT_KEY)?;
+    let fallback_text = meta
+        .get("fallback_text")
+        .and_then(|f| f.as_str())
+        .unwrap_or("")
+        .to_string();
+    let pointer = meta
+        .get("pointer")
+        .and_then(|p| serde_json::from_value::<SectionPointer>(p.clone()).ok());
     Some(HubEventView {
         kind: meta.get("kind")?.as_str()?.to_string(),
         path: meta.get("path")?.as_str()?.to_string(),
-        node: meta.get("node")?.as_str()?.to_string(),
+        node: meta.get("node").and_then(|n| n.as_str()).unwrap_or("").to_string(),
         hash: meta.get("hash").and_then(|h| h.as_str()).unwrap_or("").to_string(),
-        body: ev.get("body")?.as_str()?.to_string(),
+        body: meta
+            .get("body")
+            .and_then(|b| b.as_str())
+            .map(str::to_string)
+            .or_else(|| ev.get("body").and_then(|b| b.as_str()).map(str::to_string))
+            .or_else(|| Some(fallback_text.clone()).filter(|f| !f.is_empty()))?,
         section: meta.get("section").and_then(|s| s.as_str()).map(str::to_string),
         order: meta.get("order").and_then(|o| o.as_u64()).unwrap_or(0),
         gone: meta.get("gone").and_then(|g| g.as_bool()).unwrap_or(false),
+        version: meta.get("version").and_then(|v| v.as_u64()).unwrap_or(0),
+        base: meta.get("base").and_then(|b| b.as_str()).unwrap_or("").to_string(),
+        fallback_text,
+        pointer,
     })
 }
 
@@ -6011,6 +6367,11 @@ async fn materialise(
         };
         for ev in &events {
             let Some(h) = decode_hub_event(ev) else { continue };
+            if h.version > 0 {
+                // Typed section state: the state pass below is its authority,
+                // the timeline copy is history and must not regress it.
+                continue;
+            }
             if h.node == cfg.node {
                 // Our own events: the disk is their source, never their
                 // target. Applying them back would revert a local edit made
@@ -6033,14 +6394,14 @@ async fn materialise(
                             .map(|(i, (ph, text))| {
                                 (
                                     ph,
-                                    SectionReg { body: text, order: i as u64, gone: false, event_id: String::new() },
+                                    SectionReg { body: text, order: i as u64, gone: false, event_id: String::new(), version: 0 },
                                 )
                             })
                             .collect()
                     });
                     path_regs.insert(
                         heading,
-                        SectionReg { body: h.body.clone(), order: h.order, gone: h.gone, event_id: id },
+                        SectionReg { body: h.body.clone(), order: h.order, gone: h.gone, event_id: id, version: h.version },
                     );
                     let assembled = assemble_card(path_regs, &[]);
                     content.insert(rel.clone(), assembled);
@@ -6058,6 +6419,31 @@ async fn materialise(
                 _ => {}
             }
         }
+        // Typed section state is the authority over the timeline: overlay it
+        // last, so a legacy fold can never regress the current version.
+        for (id, h) in section_state_events(host) {
+            let Some(rel) = sanitize_rel_path(&h.path) else { continue };
+            let Some(heading) = h.section.clone() else { continue };
+            if !content.contains_key(&rel) {
+                content.insert(rel.clone(), std::fs::read_to_string(cfg.hub_dir.join(&rel)).unwrap_or_default());
+            }
+            let path_regs = regs.entry(rel.clone()).or_insert_with(|| {
+                split_card_sections(content.get(&rel).map(String::as_str).unwrap_or(""))
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (ph, text))| {
+                        (ph, SectionReg { body: text, order: i as u64, gone: false, event_id: String::new(), version: 0 })
+                    })
+                    .collect()
+            });
+            path_regs.insert(
+                heading,
+                SectionReg { body: h.body.clone(), order: h.order, gone: h.gone, event_id: id, version: h.version },
+            );
+            let assembled = assemble_card(path_regs, &[]);
+            content.insert(rel.clone(), assembled);
+            note(&mut order, &rel);
+        }
         for rel in order {
             let body = content.remove(&rel).unwrap_or_default();
             let view = HubEventView {
@@ -6069,6 +6455,10 @@ async fn materialise(
                 section: None,
                 order: 0,
                 gone: false,
+                version: 0,
+                base: String::new(),
+                fallback_text: String::new(),
+                pointer: None,
             };
             if apply_event_to_disk(&cfg.hub_dir, &view).is_ok() {
                 if let Some(path_regs) = regs.get(&rel) {
@@ -6102,6 +6492,10 @@ async fn materialise(
                 continue;
             }
             let Some(h) = decode_hub_event(ev) else { continue };
+            if h.version > 0 {
+                // Typed section state: the state pass below is its authority.
+                continue;
+            }
             if h.kind == "section" {
                 let Some(rel) = sanitize_rel_path(&h.path) else { continue };
                 let Some(heading) = h.section.clone() else { continue };
@@ -6113,7 +6507,7 @@ async fn materialise(
                         .map(|(i, (ph, text))| {
                             (
                                 ph,
-                                SectionReg { body: text, order: i as u64, gone: false, event_id: String::new() },
+                                SectionReg { body: text, order: i as u64, gone: false, event_id: String::new(), version: 0 },
                             )
                         })
                         .collect()
@@ -6148,7 +6542,7 @@ async fn materialise(
                 }
                 path_regs.insert(
                     heading,
-                    SectionReg { body: h.body.clone(), order: h.order, gone: h.gone, event_id: id },
+                    SectionReg { body: h.body.clone(), order: h.order, gone: h.gone, event_id: id, version: h.version },
                 );
                 smem.dirty = true;
                 continue;
@@ -6164,7 +6558,7 @@ async fn materialise(
                 for (i, (ph, text)) in split_card_sections(&h.body).into_iter().enumerate() {
                     m.insert(
                         ph,
-                        SectionReg { body: text, order: i as u64, gone: false, event_id: id.clone() },
+                        SectionReg { body: text, order: i as u64, gone: false, event_id: id.clone(), version: 0 },
                     );
                 }
                 smem.cards.insert(h.path.clone(), m);
@@ -6173,6 +6567,53 @@ async fn materialise(
                 smem.dirty = true;
                 mem.dirty = true;
             }
+        }
+        // Typed section state is the authority over the timeline: apply it
+        // after the fold. The state holds the latest version per heading; the
+        // register keeps the local-edit guard, so an unpublished local run is
+        // never overwritten by an older state event.
+        for (id, h) in section_state_events(host) {
+            let Some(rel) = sanitize_rel_path(&h.path) else { continue };
+            let Some(heading) = h.section.clone() else { continue };
+            let disk = std::fs::read_to_string(cfg.hub_dir.join(&rel)).unwrap_or_default();
+            let path_regs = smem.cards.entry(rel.clone()).or_insert_with(|| {
+                split_card_sections(&disk)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (ph, text))| {
+                        (ph, SectionReg { body: text, order: i as u64, gone: false, event_id: String::new(), version: 0 })
+                    })
+                    .collect()
+            });
+            let old = path_regs.get(&heading).cloned();
+            if !section_state_is_newer(old.as_ref(), &id, &h) {
+                continue; // already applied (or an older version)
+            }
+            let secs = file_secs
+                .entry(rel.clone())
+                .or_insert_with(|| split_card_sections(&disk).into_iter().collect());
+            let local = secs.get(&heading).cloned();
+            let synced = match old.as_ref() {
+                Some(r) => match &local {
+                    Some(l) => *l == r.body,
+                    None => r.gone,
+                },
+                None => local.is_none(),
+            };
+            if synced {
+                if h.gone {
+                    secs.remove(&heading);
+                } else {
+                    secs.insert(heading.clone(), h.body.clone());
+                }
+            } else {
+                kept_local.insert(rel.clone());
+            }
+            path_regs.insert(
+                heading,
+                SectionReg { body: h.body.clone(), order: h.order, gone: h.gone, event_id: id, version: h.version },
+            );
+            smem.dirty = true;
         }
         for (rel, secs) in file_secs {
             let path_regs = smem.cards.get(&rel).cloned().unwrap_or_default();
