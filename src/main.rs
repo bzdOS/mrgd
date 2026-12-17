@@ -333,9 +333,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     // Hub catalog peer sync: the node keeps its catalog in line with the mesh
     // peers named by the carrier table, and exposes only the three-value
-    // replication status (offline | synced | syncing). No-op unless
+    // replication status (offline | synced | syncing) through the client-facing
+    // /_mrgd/hub_sync surface (one handle shared by both). No-op unless
     // MATRIX_HS_HUBD_HUB_DIR is set.
-    spawn_hub_sync();
+    spawn_hub_sync(state.clone());
 
     // The drain-cap watcher below is a separate `Send` task (the serve future is
     // not `Send`); give it its own Arc clone so the force-exit line can report
@@ -450,26 +451,23 @@ fn shutdown_drain_secs() -> u64 {
 //   purpose: Start the background hub-catalog sync when the node has a hub
 //            directory (MATRIX_HS_HUBD_HUB_DIR). Peers are the mesh carrier
 //            table's node ids except this node: each gets a catalog remote
-//            (mrgd://<node>) once, then HubSync runs in a loop. The task prints
-//            only the three-value replication status (offline | synced |
-//            syncing); the catalog, its remotes and the transport stay inside
-//            the node.
-//   input:  env MATRIX_HS_HUBD_HUB_DIR (on-switch), MATRIX_HS_CARRIERS (peer
-//           node ids), MRGD_NODE_ID / MATRIX_HS_NODE_ID (self), and
-//           MATRIX_HS_HUB_SYNC_MS (period, default 30000). The git transport
-//           helper reads MRGD_GIT_* from this process's environment, inherited
-//           by the git child.
+//            (mrgd://<node>) once, then the shared HubSync handle runs in a
+//            loop. The task prints only the three-value replication status
+//            (offline | synced | syncing); the catalog, its remotes and the
+//            transport stay inside the node. The same handle answers the
+//            client-facing /_mrgd/hub_sync surface (AppState::hub_sync).
+//   input:  state (its hub directory), env MATRIX_HS_CARRIERS (peer node ids),
+//           MRGD_NODE_ID / MATRIX_HS_NODE_ID (self), and MATRIX_HS_HUB_SYNC_MS
+//           (period, default 30000). The git transport helper reads MRGD_GIT_*
+//           from this process's environment, inherited by the git child.
 //   output: bool (true = task started)
 //   sideEffects: spawns a tokio task; runs git in the hub catalog
 // spawn_hub_sync:end
-fn spawn_hub_sync() -> bool {
-    let Some(hub_dir) = std::env::var("MATRIX_HS_HUBD_HUB_DIR")
-        .ok()
-        .map(|dir| dir.trim().to_string())
-        .filter(|dir| !dir.is_empty())
-    else {
+fn spawn_hub_sync(state: std::sync::Arc<AppState>) -> bool {
+    let Some(sync) = state.hub_sync() else {
         return false;
     };
+    let hub_path = sync.hub_dir().to_path_buf();
     let self_node = std::env::var("MRGD_NODE_ID")
         .or_else(|_| std::env::var("MATRIX_HS_NODE_ID"))
         .unwrap_or_default();
@@ -481,7 +479,6 @@ fn spawn_hub_sync() -> bool {
             peers.push(entry.node_id);
         }
     }
-    let hub_path = std::path::PathBuf::from(hub_dir);
     if runtime::hub_git::reconcile_peer_remotes(&hub_path, &peers).is_err() {
         eprintln!("[matrix-hs] hub-sync: offline");
         return false;
@@ -491,7 +488,6 @@ fn spawn_hub_sync() -> bool {
         .and_then(|value| value.trim().parse::<u64>().ok())
         .filter(|&ms| ms > 0)
         .unwrap_or(30_000);
-    let sync = std::sync::Arc::new(runtime::hub_sync::HubSync::new(hub_path));
     tokio::spawn(async move {
         loop {
             eprintln!("[matrix-hs] hub-sync: syncing");

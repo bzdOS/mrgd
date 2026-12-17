@@ -345,12 +345,38 @@ impl AppState {
     //            discovered the directory after construction).
     //   input:  dir
     //   output: none
-    //   sideEffects: replaces the stored path
+    //   sideEffects: replaces the stored path and drops the cached sync handle
+    //                bound to the old one
     // AppState::set_hub_dir:end
     pub fn set_hub_dir(&self, dir: Option<PathBuf>) {
         if let Ok(mut slot) = self.hub_dir.lock() {
             *slot = dir;
         }
+        if let Ok(mut slot) = self.hub_sync.lock() {
+            *slot = None;
+        }
+    }
+
+    // AppState::hub_sync:start
+    //   purpose: The one replication handle for the configured hub directory:
+    //            created on first use and kept, so the background loop and the
+    //            HTTP surface share the in-flight flag and the last-success
+    //            time. A different directory gets a fresh handle.
+    //   input:  none
+    //   output: Option<Arc<HubSync>> (None without a hub directory)
+    //   sideEffects: may create the handle
+    // AppState::hub_sync:end
+    pub fn hub_sync(&self) -> Option<Arc<runtime::hub_sync::HubSync>> {
+        let dir = self.hub_dir()?;
+        let mut slot = self.hub_sync.lock().ok()?;
+        if let Some(sync) = slot.as_ref() {
+            if sync.hub_dir() == dir.as_path() {
+                return Some(sync.clone());
+            }
+        }
+        let sync = Arc::new(runtime::hub_sync::HubSync::new(dir));
+        *slot = Some(sync.clone());
+        Some(sync)
     }
 
     pub fn is_observer(&self, user: &str) -> bool {
@@ -2552,6 +2578,12 @@ pub struct AppState {
     /// with the empty state. Set explicitly by tests; default reads the env.
     pub hub_dir: Mutex<Option<PathBuf>>,
 
+    /// The one replication handle for `hub_dir`, shared by the node's
+    /// background sync loop and the client-facing /_mrgd/hub_sync surface:
+    /// an in-flight sync started by either is visible to both. Created on
+    /// first use (AppState::hub_sync), dropped when the directory changes.
+    pub hub_sync: Mutex<Option<Arc<runtime::hub_sync::HubSync>>>,
+
 }
 
 // timeline_max_events_from_env:start
@@ -2685,6 +2717,7 @@ impl Default for AppState {
             account_data: AccountData::default(),
             scripting: runtime::scripting::Scripting::default(),
             hub_dir: Mutex::new(hub_dir_from_env()),
+            hub_sync: Mutex::new(None),
             timeline_max_events: timeline_max_events_from_env(),
             roomlog_max_events: roomlog_max_events_from_env(),
             roomlog_ram_window: roomlog_ram_window_from_env(),
@@ -2795,6 +2828,7 @@ impl AppState {
             account_data: AccountData::default(),
             scripting: runtime::scripting::Scripting::default(),
             hub_dir: Mutex::new(None),
+            hub_sync: Mutex::new(None),
             timeline_max_events,
             roomlog_max_events,
             roomlog_ram_window,
@@ -2858,6 +2892,7 @@ impl AppState {
             account_data: AccountData::default(),
             scripting: runtime::scripting::Scripting::default(),
             hub_dir: Mutex::new(None),
+            hub_sync: Mutex::new(None),
             timeline_max_events: timeline_max_events_from_env(),
             roomlog_max_events: roomlog_max_events_from_env(),
             roomlog_ram_window: roomlog_ram_window_from_env(),
@@ -2947,6 +2982,7 @@ impl AppState {
             account_data: AccountData::default(),
             scripting: runtime::scripting::Scripting::default(),
             hub_dir: Mutex::new(None),
+            hub_sync: Mutex::new(None),
             timeline_max_events: timeline_max_events_from_env(),
             roomlog_max_events: roomlog_max_events_from_env(),
             roomlog_ram_window: roomlog_ram_window_from_env(),

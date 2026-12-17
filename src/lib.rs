@@ -418,6 +418,8 @@ mod hub_replic_test;
 mod hub_sync_loopback_test;
 mod hub_state_test;
 #[cfg(test)]
+mod hub_sync_test;
+#[cfg(test)]
 mod hub_project_rooms_test;
 #[cfg(test)]
 mod hub_project_reply_test;
@@ -608,6 +610,15 @@ pub fn router(state: Arc<AppState>) -> Router {
         //   The model lives in the hub-rooms crate; the handler only reads the
         //   hub mirror and renders it.
         .route("/_mrgd/hub_state", get(routes::hub_state::get_hub_state))
+        // ── Hub sync surface (Bearer) ────────────────────────────────────────
+        //   The client kernel's status read and "sync the hub" call. One
+        //   path for both: GET answers offline | synced(time) | syncing, POST
+        //   runs the call and answers the resulting status. No transport
+        //   vocabulary leaves the node.
+        .route(
+            "/_mrgd/hub_sync",
+            get(routes::hub_sync::get_hub_sync).post(routes::hub_sync::post_hub_sync),
+        )
         // ── CS-API mounted under BOTH prefixes ────────────────────────────────
         //   v3 = current spec name (Element, modern clients).
         //   r0 = legacy spec name, still emitted by matrix-nio / matrix-commander
