@@ -1076,6 +1076,14 @@ mod tests {
             );
         }
 
+        // Same discipline as the card-section scenario: let the mesh link come
+        // up before the blind writes below (what keeps them concurrent is the
+        // missing peer KEYS, not a missing link).
+        assert!(
+            wait_for_peer(&state_a).await && wait_for_peer(&state_b).await,
+            "both nodes must see a mesh peer before writes are issued"
+        );
+
         // The project room exists on ONE node; the other gets only its SECRET,
         // the way an invite carries it (hub_sync_loopback_test shares the hub
         // room's secret the same way). Both nodes are then in the room's

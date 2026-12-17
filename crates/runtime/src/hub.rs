@@ -158,8 +158,12 @@ pub trait HubHost: Send + Sync {
         Box::pin(async {})
     }
     /// Subscribe the hub room before the first tick, so nothing published in the
-    /// first seconds is lost (a no-op without a cluster).
-    fn subscribe_hub(&self) {}
+    /// first seconds is lost (a no-op without a cluster). Awaited by the driver:
+    /// a detached subscription races the first publish and loses it for good
+    /// (the state channel has no replay).
+    fn subscribe_hub<'a>(&'a self) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async {})
+    }
     /// Insert one room event the way the server's send path does (persist,
     /// timeline, replication); resolves to the minted event id.
     fn insert_event<'a>(
@@ -6961,7 +6965,7 @@ pub fn spawn_with(host: Arc<dyn HubHost>, cfg: HubReplicConfig) -> bool {
         // the integration test flaky and would make a freshly joined node
         // miss whatever shipped during its first seconds.
         #[cfg(feature = "cluster")]
-        host.subscribe_hub();
+        host.subscribe_hub().await;
         let mut mem = load_card_mem(&cfg.state_dir);
         let mut smem = load_section_mem(&cfg.state_dir);
         // The room→head-role map is read ONCE at startup (frontmatter of the hub's

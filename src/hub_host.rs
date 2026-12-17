@@ -335,13 +335,20 @@ impl HubHost for HubState {
         Box::pin(async move { crate::hubd_bridge::drain_cluster(&state).await })
     }
 
-    fn subscribe_hub(&self) {
+    fn subscribe_hub<'a>(
+        &'a self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        #[cfg(not(feature = "cluster"))]
+        {
+            Box::pin(async {})
+        }
         #[cfg(feature = "cluster")]
-        if let Some(cluster) = self.state.cluster.as_ref() {
-            let room = runtime::hub::hub_room_id();
-            let cluster = cluster.clone();
+        {
+            let cluster = self.state.cluster.clone();
             let node = self.state.server_name.clone();
-            tokio::spawn(async move {
+            Box::pin(async move {
+                let Some(cluster) = cluster else { return };
+                let room = runtime::hub::hub_room_id();
                 if std::env::var("MATRIX_HS_DBG").is_ok() {
                     eprintln!("[matrix-hs] DBG subscribe_hub node={} room={} start", node, room);
                 }
@@ -355,7 +362,7 @@ impl HubHost for HubState {
                         eprintln!("[matrix-hs] hub-host: subscribe failed: {e}");
                     }
                 }
-            });
+            })
         }
     }
 
