@@ -23,6 +23,7 @@
 // END_AI_HEADER
 
 pub mod card;
+pub mod cards_matrix;
 pub mod dressing;
 pub mod effects;
 pub mod identity;

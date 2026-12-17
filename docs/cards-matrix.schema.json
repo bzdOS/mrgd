@@ -1,0 +1,222 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mrgd.dev/schema/cards-matrix.schema.json",
+  "title": "hubd card data over Matrix",
+  "description": "Payloads of the hubd plugin's card data events (the net.hubd.hub bag): task state, project card section state, journal timeline entries and task edit history. State events carry the latest version; the timeline carries every edit. One event is at most 64 KiB of canonical JSON.",
+  "x-mrgd-constants": {
+    "CONTENT_KEY": "net.hubd.hub",
+    "STATE_EVENT_TYPE": "net.hubd.card",
+    "JOURNAL_EVENT_TYPE": "net.hubd.journal",
+    "MAX_EVENT_BYTES": 65536
+  },
+  "oneOf": [
+    { "$ref": "#/$defs/taskCard" },
+    { "$ref": "#/$defs/taskEdit" },
+    { "$ref": "#/$defs/projectSection" },
+    { "$ref": "#/$defs/journalEntry" }
+  ],
+  "$defs": {
+    "sectionPointer": {
+      "type": "object",
+      "description": "Pointer to a section body that does not fit one event: the text is an mxc attachment, the state event keeps the version, the hash and the byte count so a client can verify it before rendering.",
+      "required": ["mxc_uri", "sha256", "bytes", "content_type"],
+      "additionalProperties": false,
+      "properties": {
+        "mxc_uri": {
+          "type": "string",
+          "minLength": 1,
+          "description": "mxc:// URI of the section text attachment."
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "sha256 of the attachment bytes, lowercase hex."
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Attachment size in bytes."
+        },
+        "content_type": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Media type of the attachment, e.g. text/markdown."
+        }
+      },
+      "examples": [
+        {
+          "mxc_uri": "mxc://hub.example/section-0001",
+          "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+          "bytes": 98304,
+          "content_type": "text/markdown"
+        }
+      ]
+    },
+    "taskCard": {
+      "type": "object",
+      "description": "State event (state_key = task id): the latest version of one task card. Every edit is also a timeline taskEdit carrying the same version, so the room state is the winner and the timeline is the history.",
+      "required": ["kind", "project", "task", "version", "status", "title", "fallback_text"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": { "const": "task" },
+        "project": { "type": "string", "minLength": 1 },
+        "task": { "type": "string", "minLength": 1 },
+        "version": { "type": "integer", "minimum": 0 },
+        "status": { "enum": ["open", "done"] },
+        "root": {
+          "type": "string",
+          "description": "Event id of the task root event; absent on the root itself."
+        },
+        "title": { "type": "string" },
+        "fallback_text": {
+          "type": "string",
+          "description": "One-line text a client without rfw renders."
+        }
+      },
+      "examples": [
+        {
+          "kind": "task",
+          "project": "demo",
+          "task": "demo-7",
+          "version": 3,
+          "status": "open",
+          "root": "$root",
+          "title": "Card format",
+          "fallback_text": "demo-7 open: Card format"
+        }
+      ]
+    },
+    "taskEdit": {
+      "type": "object",
+      "description": "Timeline event (kind task-edit): one edit of a task card. The history lives in the timeline; the latest version lives in the room state.",
+      "required": ["kind", "project", "task", "version", "root", "status", "diff", "fallback_text"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": { "const": "task-edit" },
+        "project": { "type": "string", "minLength": 1 },
+        "task": { "type": "string", "minLength": 1 },
+        "version": { "type": "integer", "minimum": 0 },
+        "root": { "type": "string", "minLength": 1 },
+        "status": { "enum": ["open", "done"] },
+        "diff": { "type": "string" },
+        "fallback_text": { "type": "string" }
+      },
+      "examples": [
+        {
+          "kind": "task-edit",
+          "project": "demo",
+          "task": "demo-7",
+          "version": 3,
+          "root": "$root",
+          "status": "done",
+          "diff": "status: open -> done",
+          "fallback_text": "demo-7 v3 done"
+        }
+      ]
+    },
+    "projectSection": {
+      "type": "object",
+      "description": "State event (state_key = section heading): the latest version of one section of a project card. Exactly one of body (inline, fits the budget) or pointer (mxc attachment plus version) carries the text.",
+      "required": ["kind", "path", "section", "version", "order", "gone", "base", "hash", "fallback_text"],
+      "additionalProperties": false,
+      "oneOf": [{ "required": ["body"] }, { "required": ["pointer"] }],
+      "properties": {
+        "kind": { "const": "section" },
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Card path relative to the hub root."
+        },
+        "section": { "type": "string", "minLength": 1 },
+        "version": { "type": "integer", "minimum": 0 },
+        "order": { "type": "integer", "minimum": 0 },
+        "gone": {
+          "type": "boolean",
+          "description": "Tombstone: the section was removed from the card."
+        },
+        "base": {
+          "type": "string",
+          "description": "Event id this edit was written against; empty when no previous section event was known."
+        },
+        "hash": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "sha256 of the full section text."
+        },
+        "fallback_text": { "type": "string" },
+        "body": {
+          "type": "string",
+          "description": "The whole section text, when it fits one event."
+        },
+        "pointer": { "$ref": "#/$defs/sectionPointer" }
+      },
+      "examples": [
+        {
+          "kind": "section",
+          "path": "projects/demo.md",
+          "section": "## Digest",
+          "version": 4,
+          "order": 1,
+          "gone": false,
+          "base": "$prev",
+          "hash": "1111111111111111111111111111111111111111111111111111111111111111",
+          "fallback_text": "Digest: demo is green",
+          "body": "demo is green"
+        },
+        {
+          "kind": "section",
+          "path": "projects/demo.md",
+          "section": "## Facts",
+          "version": 5,
+          "order": 2,
+          "gone": false,
+          "base": "$prev",
+          "hash": "2222222222222222222222222222222222222222222222222222222222222222",
+          "fallback_text": "Facts: long section attached",
+          "pointer": {
+            "mxc_uri": "mxc://hub.example/section-0002",
+            "sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+            "bytes": 70000,
+            "content_type": "text/markdown"
+          }
+        }
+      ]
+    },
+    "journalEntry": {
+      "type": "object",
+      "description": "Timeline event (kind journal): one hub journal line with its structured fields in the net.hubd.hub bag and a plain text body fallback.",
+      "required": ["kind", "project", "entry_kind", "ts", "text", "fallback_text"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": { "const": "journal" },
+        "project": { "type": "string", "minLength": 1 },
+        "entry_kind": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Journal kind: note, task, done, decision, blocked, verdict, ..."
+        },
+        "ts": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Source stamp of the journal line, milliseconds since the epoch."
+        },
+        "task": { "type": "string" },
+        "agent": { "type": "string" },
+        "text": { "type": "string" },
+        "fallback_text": { "type": "string" }
+      },
+      "examples": [
+        {
+          "kind": "journal",
+          "project": "demo",
+          "entry_kind": "note",
+          "ts": 1766000000000,
+          "task": "demo-7",
+          "agent": "dev",
+          "text": "schema checked",
+          "fallback_text": "demo-7 note: schema checked"
+        }
+      ]
+    }
+  }
+}
