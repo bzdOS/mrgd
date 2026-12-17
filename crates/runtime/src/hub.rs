@@ -5813,10 +5813,12 @@ async fn notify_conflicts(host: &dyn HubHost, cfg: &HubReplicConfig, events: &[V
                 .and_then(|s| map.get(s))
                 .map(|h| journal_agent_localpart(Some(h.as_str())))
         };
-        let who = match (&head, &slug) {
-            (Some(h), Some(s)) => format!("@{h}:{} (глава проекта {s})", host.server_name()),
-            (None, Some(s)) => format!("владельцу проекта {s}"),
-            (None, None) => "владельцу хаба".to_string(),
+        let who = match &slug {
+            Some(s) => match &head {
+                Some(h) => format!("@{h}:{} (глава проекта {s})", host.server_name()),
+                None => format!("владельцу проекта {s}"),
+            },
+            None => "владельцу хаба".to_string(),
         };
         let body = format!(
             "Хаб: конфликт правок. Кому: {who}.\nРаздел «{heading}» карточки {path} правили одновременно узлы {wn} и {ln}; в комнате оставлено событие {w} (узел {wn}), не слито событие {l} (узел {ln}). Нужна ручная сверка раздела.",
