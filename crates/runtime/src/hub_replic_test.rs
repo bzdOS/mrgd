@@ -426,12 +426,20 @@ mod tests {
 
     // seed_section_state:start
     //   purpose: One typed section state event in the hub room, as a peer
-    //            would have published it (version 1, no pointer).
-    //   input:  hub, card path, heading, body, event id
+    //            would have published it, at the given version and origin ts.
+    //   input:  hub, card path, heading, body, event id, version, origin ts
     //   output: none
     //   sideEffects: applies one state event on the test host
     // seed_section_state:end
-    fn seed_section_state(hub: &TestHub, path: &str, heading: &str, body: &str, id: &str) {
+    fn seed_section_state(
+        hub: &TestHub,
+        path: &str,
+        heading: &str,
+        body: &str,
+        id: &str,
+        version: u64,
+        ts: u64,
+    ) {
         hub.apply_state_event(HubStateEvent {
             event_type: "net.hubd.card".to_string(),
             state_key: heading.to_string(),
@@ -441,7 +449,7 @@ mod tests {
                     "kind": "section",
                     "path": path,
                     "section": heading,
-                    "version": 1,
+                    "version": version,
                     "order": 0,
                     "gone": false,
                     "base": "",
@@ -452,15 +460,36 @@ mod tests {
             }),
             event_id: id.to_string(),
             room_id: hub_room_id(),
-            origin_server_ts: 1,
+            origin_server_ts: ts,
         })
         .expect("seed section state");
     }
 
+    // seed_timeline_event:start
+    //   purpose: One non-hub PDU in the hub room, so materialise has a room log
+    //            (and, with no cursor, takes the REBUILD branch instead of the
+    //            state-only shortcut).
+    //   input:  hub
+    //   output: none
+    //   sideEffects: inserts one PDU into the hub room log
+    // seed_timeline_event:end
+    async fn seed_timeline_event(hub: &TestHub) {
+        hub.insert_event(
+            &hub_room_id(),
+            "@hubd:hubtest",
+            "m.room.message",
+            b"{}".to_vec(),
+            json!({}),
+            None,
+        )
+        .await
+        .expect("seed timeline event");
+    }
+
     // test:rebuild_applies_state_to_a_fresh_card:start
-    //   purpose: A rebuild (no cursor) materialises typed section state onto a
-    //            card that does not exist locally yet.
-    //   input:  room state holds one section; disk has no card
+    //   purpose: A rebuild (no cursor, non-empty room log) materialises typed
+    //            section state onto a card that does not exist locally yet.
+    //   input:  room has one timeline event and one section state; disk has no card
     //   output: the card file carries the published body
     //   sideEffects: temp hub dir; one materialise call
     // test:rebuild_applies_state_to_a_fresh_card:end
@@ -469,12 +498,24 @@ mod tests {
         let dir = tmp("rebuild_apply");
         std::fs::create_dir_all(dir.join("projects")).unwrap();
         let hub = TestHub::new("hubtest");
-        seed_section_state(&hub, "projects/demo.md", "## Digest", "published text", "$s1");
+        seed_timeline_event(&hub).await;
+        seed_section_state(
+            &hub,
+            "projects/demo.md",
+            "## Digest",
+            "published text",
+            "$s1",
+            1,
+            1,
+        );
         let mut c = cfg(&dir, false, &[]);
         c.readonly = false;
         materialise_for_test(&hub, &c).await;
         let text = std::fs::read_to_string(dir.join("projects/demo.md")).unwrap();
-        assert!(text.contains("published text"), "state must materialise on a fresh card: {text:?}");
+        assert!(
+            text.contains("published text"),
+            "state must materialise on a fresh card: {text:?}"
+        );
     }
 
     // test:rebuild_keeps_unpublished_local_section:start
@@ -482,27 +523,62 @@ mod tests {
     //            register with the last published state: the state event
     //            updates the register (so the next ingest ships the edit as a
     //            newer version), the local text stays on disk.
-    //   input:  disk card with a local edit; room state holds another body
+    //   input:  synced card then a local edit; room state holds a newer body
     //   output: assertions on the card and the persisted registers
-    //   sideEffects: temp hub dir; one materialise call
+    //   sideEffects: temp hub dir; two materialise calls
     // test:rebuild_keeps_unpublished_local_section:end
     #[tokio::test]
     async fn rebuild_keeps_unpublished_local_section() {
         let dir = tmp("rebuild_guard");
         std::fs::create_dir_all(dir.join("projects")).unwrap();
-        std::fs::write(dir.join("projects/demo.md"), "## Digest\n\nlocal edit\n").unwrap();
         let hub = TestHub::new("hubtest");
-        seed_section_state(&hub, "projects/demo.md", "## Digest", "published text", "$s1");
         let mut c = cfg(&dir, false, &[]);
         c.readonly = false;
+        // First sync: the published run becomes the register.
+        seed_section_state(
+            &hub,
+            "projects/demo.md",
+            "## Digest",
+            "published text",
+            "$s1",
+            1,
+            1,
+        );
+        materialise_for_test(&hub, &c).await;
+        // An unpublished local edit on top of it, then a peer's newer state
+        // and a rebuild (cursor lost: the next pass folds the whole room).
+        std::fs::write(dir.join("projects/demo.md"), "## Digest\n\nlocal edit\n").unwrap();
+        seed_section_state(
+            &hub,
+            "projects/demo.md",
+            "## Digest",
+            "peer text",
+            "$s2",
+            2,
+            2,
+        );
+        std::fs::remove_file(dir.join(".mxstate/hubrep-cursor")).unwrap();
         materialise_for_test(&hub, &c).await;
         let text = std::fs::read_to_string(dir.join("projects/demo.md")).unwrap();
-        assert!(text.contains("local edit"), "local run must survive a rebuild: {text:?}");
-        assert!(!text.contains("published text"), "state must not overwrite the local run: {text:?}");
+        assert!(
+            text.contains("local edit"),
+            "local run must survive a rebuild: {text:?}"
+        );
+        assert!(
+            !text.contains("peer text"),
+            "state must not overwrite the local run: {text:?}"
+        );
         let regs: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(dir.join(".mxstate/sections.json")).unwrap(),
+            &std::fs::read_to_string(dir.join(".mxstate/hubrep-sections.json")).unwrap(),
         )
         .unwrap();
-        assert_eq!(regs["projects/demo.md"]["## Digest"]["version"].as_u64(), Some(1));
+        assert_eq!(
+            regs["projects/demo.md"]["## Digest"]["version"].as_u64(),
+            Some(2)
+        );
+        assert_eq!(
+            regs["projects/demo.md"]["## Digest"]["event_id"].as_str(),
+            Some("$s2")
+        );
     }
 }
