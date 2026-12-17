@@ -218,4 +218,172 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    // test:hub_git_loopback_concurrent_task_edits_converge:start
+    //   purpose: Two direct-git loopback hubs (bare-remote transport, no mesh
+    //            or zenoh) edit ONE task from their own per-node event logs.
+    //            Both update events survive, the combined sorted task-event
+    //            set is identical on the two dirs after the git remotes settle,
+    //            and the replicated hub manifests fingerprint equal. This is
+    //            the direct-git sibling of the mesh concurrent-task-edits
+    //            convergence test, same assertion form, over the proven
+    //            two-node linear git sync harness: each node writes a disjoint
+    //            tasks.<node>.events.jsonl, so same-task edits merge without a
+    //            content conflict and the union is arrival-order independent.
+    //   input:  none
+    //   output: assertions (both markers on both nodes, combined lines eq,
+    //           manifest sha256 eq)
+    //   sideEffects: two temp hub dirs and two local bare git remotes; local
+    //            git add/commit/pull/push through HubSync only; no network,
+    //            stand or prod touch
+    // test:hub_git_loopback_concurrent_task_edits_converge:end
+    #[test]
+    fn hub_git_loopback_concurrent_task_edits_converge() {
+        let root = tmp("concurrent");
+        let dir_a = root.join("hub-a");
+        let dir_b = root.join("hub-b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+
+        // Shared base task t-1 seeded on A before the clone, so B learns the
+        // task id from A's published log and both later edits target it.
+        role_card(&dir_a, "sample-agent");
+        project_card(&dir_a, "alpha");
+        task_event(&dir_a, "node-a", "t-1", "base task");
+
+        ensure_hub_git(&dir_a).unwrap();
+        let branch = run_git(&dir_a, &["symbolic-ref", "--short", "HEAD"]).unwrap();
+
+        let bare_a = root.join("a.git");
+        let bare_b = root.join("b.git");
+        let bare_a_s = bare_a.to_str().unwrap();
+        let bare_b_s = bare_b.to_str().unwrap();
+        run_git(&root, &["init", "--bare", "-q", "-b", &branch, bare_a_s]).unwrap();
+        run_git(&root, &["init", "--bare", "-q", "-b", &branch, bare_b_s]).unwrap();
+
+        run_git(&dir_a, &["remote", "add", "bare-a", bare_a_s]).unwrap();
+        run_git(&dir_a, &["remote", "add", "bare-b", bare_b_s]).unwrap();
+        let st = HubSync::new(&dir_a).sync().unwrap();
+        assert_eq!(st.state(), "synced", "A must publish the base task to fresh peers");
+
+        // B starts from A's published state so the shared history is linear.
+        let _ = std::fs::remove_dir_all(&dir_b);
+        run_git(&root, &["clone", "-q", bare_a_s, dir_b.to_str().unwrap()]).unwrap();
+        run_git(&dir_b, &["config", "user.name", "node-b"]).unwrap();
+        run_git(&dir_b, &["config", "user.email", "node-b@example.com"]).unwrap();
+        run_git(&dir_b, &["remote", "add", "bare-b", bare_b_s]).unwrap();
+        assert!(
+            file_has(&dir_b.join("tasks.node-a.events.jsonl"), "base task"),
+            "B must hold A's seeded task after clone"
+        );
+
+        fn append_update(dir: &Path, node: &str, id: &str, text: &str) {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(dir.join(format!("tasks.{node}.events.jsonl")))
+                .unwrap();
+            writeln!(
+                f,
+                "{}",
+                serde_json::json!({"ev": "update", "id": id, "text": text})
+            )
+            .unwrap();
+        }
+
+        fn combined(dir: &Path) -> Vec<String> {
+            let mut lines = Vec::new();
+            if let Ok(rd) = std::fs::read_dir(dir) {
+                for e in rd.flatten() {
+                    let name = e.file_name().to_string_lossy().to_string();
+                    if name.starts_with("tasks.") && name.ends_with(".events.jsonl") {
+                        if let Ok(s) = std::fs::read_to_string(e.path()) {
+                            for l in s.lines() {
+                                if !l.trim().is_empty() {
+                                    lines.push(l.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            lines.sort();
+            lines
+        }
+
+        let marker_a = "GIT-EDIT-A-fieldX";
+        let marker_b = "GIT-EDIT-B-fieldY";
+
+        // A edits first and publishes; B pulls that commit (fast-forward, B has
+        // no local edit yet) before writing its own, keeping history linear.
+        append_update(&dir_a, "node-a", "t-1", marker_a);
+        let _ = HubSync::new(&dir_a).sync();
+
+        let mut b_got_a = false;
+        for _ in 0..20 {
+            let _ = HubSync::new(&dir_b).sync();
+            if file_has(&dir_b.join("tasks.node-a.events.jsonl"), marker_a) {
+                b_got_a = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        assert!(b_got_a, "B must pull A's concurrent edit over direct git");
+
+        // B now edits the same task on its own log and publishes on top of the
+        // integrated head; A then pulls B's disjoint per-node log.
+        append_update(&dir_b, "node-b", "t-1", marker_b);
+        let st = HubSync::new(&dir_b).sync().unwrap();
+        assert_eq!(st.state(), "synced", "B must publish its concurrent edit");
+
+        let mut a_got_b = false;
+        for _ in 0..20 {
+            let _ = HubSync::new(&dir_a).sync();
+            if file_has(&dir_a.join("tasks.node-b.events.jsonl"), marker_b) {
+                a_got_b = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        assert!(a_got_b, "A must pull B's concurrent edit over direct git");
+
+        // Drive both remotes until the replicated manifests settle equal.
+        for _ in 0..20 {
+            let _ = HubSync::new(&dir_a).sync();
+            let _ = HubSync::new(&dir_b).sync();
+            if manifest(&dir_a) == manifest(&dir_b) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+
+        for d in [&dir_a, &dir_b] {
+            assert!(
+                file_has(&d.join("tasks.node-a.events.jsonl"), marker_a),
+                "A edit must survive on {d:?}"
+            );
+            assert!(
+                file_has(&d.join("tasks.node-b.events.jsonl"), marker_b),
+                "B edit must survive on {d:?}"
+            );
+        }
+
+        let (ca, cb) = (combined(&dir_a), combined(&dir_b));
+        assert_eq!(ca, cb, "combined task events must be identical on both git nodes");
+        let joined = ca.join("\n");
+        assert!(joined.contains(marker_a), "A's concurrent edit must survive");
+        assert!(joined.contains(marker_b), "B's concurrent edit must survive");
+
+        let (ma, mb) = (manifest(&dir_a), manifest(&dir_b));
+        assert_eq!(ma, mb, "the two git hub dirs must converge to one manifest");
+        let (sha_a, sha_b) = (manifest_sha(&ma), manifest_sha(&mb));
+        println!(
+            "GIT_CONCURRENT_MANIFEST_A_SHA256={sha_a} MANIFEST_B_SHA256={sha_b} EQUAL={}",
+            sha_a == sha_b
+        );
+        assert_eq!(sha_a, sha_b, "converged git hub manifests must fingerprint equal");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
