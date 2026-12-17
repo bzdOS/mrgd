@@ -5772,7 +5772,8 @@ fn conflict_project(path: &str, hub_dir: &Path) -> Option<String> {
 //   purpose: Turn each detected section conflict into ONE room message to the
 //            project's owner agent. Exactly one node sends per pair - the node
 //            whose edit lost the room-order race - so every node computes the
-//            same sender and the room holds one notice, not one per node. The
+//            same sender and the room holds one notice, not one per node. Every
+//            other node ensures the project room, so the notice reaches it. The
 //            pair is recorded in state_dir/hubrep-conflicts.seen only after the
 //            insert succeeded, so a restart or a rebuild never re-sends it. The
 //            notice is a plain room message (CONFLICT_CONTENT_KEY), not hub
@@ -5780,7 +5781,8 @@ fn conflict_project(path: &str, hub_dir: &Path) -> Option<String> {
 //            card events does not matter.
 //   input:  host, cfg, events in room order
 //   output: none
-//   sideEffects: inserts room messages; appends to the seen file
+//   sideEffects: inserts room messages; may seed the project room; appends to
+//            the seen file
 // notify_conflicts:end
 async fn notify_conflicts(host: &dyn HubHost, cfg: &HubReplicConfig, events: &[Value]) {
     let conflicts = section_conflicts(events);
@@ -5794,6 +5796,14 @@ async fn notify_conflicts(host: &dyn HubHost, cfg: &HubReplicConfig, events: &[V
     let mut heads: Option<HashMap<String, String>> = None;
     for c in conflicts {
         if c.loser_node != cfg.node {
+            // The other side of the pair sends nothing but must hold the room:
+            // a node drops wire events of rooms outside its own set, so without
+            // this the notice would exist only on the node that sent it.
+            if let Some(s) = conflict_project(&c.path, &cfg.hub_dir) {
+                if host.room_state(&project_room_id(&s)).is_empty() {
+                    ensure_project_room_with_hub(host, &s, Some(&cfg.hub_dir), &cfg.operators);
+                }
+            }
             continue;
         }
         let mut pair = [c.winner.clone(), c.loser.clone()];
