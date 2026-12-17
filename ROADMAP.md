@@ -193,6 +193,66 @@ sharper of the two, which is consistent with where the product is.
 
 ---
 
+## Progress review 2026-12-17
+
+This file was last edited 2026-09-28. Since then 536 non-merge commits have
+landed on main (`git rev-list --no-merges --count 6f4ea67..origin/main`, measured
+2026-12-17), and many of them belong to two lines this file did not describe: the
+M5 soak and the bus/runtime seam. Recorded here with their state, so the next
+stage is chosen rather than drifted into.
+
+### M5 soak
+
+- ✅ **Single-node soak: closed.** Six hours on the isolated single-node stand;
+  the verdict is [`docs/soak-verdict-2026-11-13.md`](docs/soak-verdict-2026-11-13.md).
+  RSS slopes over the analysed windows: +4.81 / +2.39 / +3.45 MiB/h. The
+  previously suspected ~15 MiB/h growth is not confirmed at RSS level; the
+  allocator view was unreadable in that run, so allocator-level growth is
+  neither confirmed nor refuted.
+- **Two-node soak: in progress** (opened 2026-12-16). No verdict published yet.
+  The watcher is `scripts/stand-soak-watch.sh`, whose two-node mode keeps a CSV
+  per node and ends with one combined verdict.
+
+### The bus/runtime seam ([`docs/adr-seam.md`](docs/adr-seam.md), §6 path)
+
+The ADR's §6 migration path is moving: its first three slices are in trunk, and
+the data package contract and the concurrent-edit tests the next steps lean on
+are settled too.
+
+- ✅ **1. Bus trait** (`crates/bus`). `Bus` with subscribe/send/state/media plus
+  the id and filter types that cross it; std-only (no dependencies), which is
+  what lets the bus build and test without the runtime. The "grep hub over the
+  bus is empty" half of gate (а), ordered after the hub-rooms move, is clean as
+  of 2026-12-17; the build-and-test half waits for the cargo slot.
+- ✅ **2. Runtime crate** (`crates/runtime`). The Lua scripting host moved out
+  of the server, the MCP plugin process host, the plugin manifest (TOML types
+  and validation) and the Lua sandbox (no io/os/network, bytecode refused).
+- ✅ **3. hub-rooms / hub_replic move.** The hub replication rules live in the
+  runtime crate behind a `HubHost` trait; the server keeps only an effects
+  adapter over its state. One implementation of the rules.
+- ✅ **Data package contract.** The hub view is a package
+  `{ data = { view, by_role }, widgets }` in both the normal and the fallback
+  path.
+- ✅ **Concurrent-edit tests.** One task edited concurrently from two nodes
+  converges in both arrival orders — on the hub mirror and on the git loopback
+  transport — with the same invariants each way (both markers alive, the
+  combined sorted task-event set equal, manifest sha256 equal), and the two
+  orders agreeing on the result.
+
+### Next stage
+
+1. **Close the two-node soak** and publish its verdict in the same shape as the
+   single-node one. That ends M5; whether matrix-hs is enabled on the owner's
+   line stays the owner's decision.
+2. **Finish the seam's gates and move up the ADR path.** The hub-grep half of
+   gate (а) is clean and its build-and-test half is one cargo run away; after
+   that come §6 step 4 (rfw renderer and widget dictionary, client track),
+   step 5 (the hubd plugin: data plus the "whole hub" view as rfw through the
+   runtime) and step 6 (catalog, witnesses, storefront). Step 5 is the next
+   slice on this repo's side.
+
+---
+
 ## Phase 1 — Make multi-master true
 
 Close the gap between "replicates between live nodes" and "converges, period."
