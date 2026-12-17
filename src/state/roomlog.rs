@@ -30,6 +30,26 @@ pub(crate) fn roomlog_max_events_from_env() -> usize {
         .unwrap_or(10_000)
 }
 
+// roomlog_ram_window_from_env:start
+//   purpose: Read the RoomLog RAM window from MATRIX_HS_ROOMLOG_RAM_WINDOW.
+//            0 (default) = as now (whole RoomLog resident in RAM, no trimming).
+//            When > 0, only the newest N PDUs of a room stay resident in RAM; older
+//            PDUs remain in the on-disk journal/pdumeta (the CRDT set is logically
+//            complete there) and are read back from disk when a client or peer
+//            requests history beyond the window. This is a REVERSIBLE RAM trim, NOT
+//            garbage collection: it does NOT raise collected_depth, does NOT delete
+//            anything on disk, and a restart restores the full set (then trims).
+//   input:  none
+//   output: usize
+//   sideEffects: reads an environment variable
+// roomlog_ram_window_from_env:end
+pub(crate) fn roomlog_ram_window_from_env() -> usize {
+    std::env::var("MATRIX_HS_ROOMLOG_RAM_WINDOW")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
+}
+
 // redactions_max_entries_from_env:start
 //   purpose: Read the redactions map GC cap from MATRIX_HS_REDACTIONS_MAX_ENTRIES.
 //            0 (default) = unlimited. When > 0, mark_redacted evicts excess
@@ -218,6 +238,16 @@ impl AppState {
         room_id: &str,
         stop_at_event_id: Option<&str>,
     ) -> Vec<serde_json::Value> {
+        // When a RAM window is active, older events may have been trimmed from the
+        // in-memory RoomLog but still live in the on-disk journal. Read them from
+        // disk (off the rooms mutex) so /messages can still serve full history.
+        if self.roomlog_ram_window > 0 {
+            if let Some(dir) = self.persist.data_dir.clone() {
+                return crate::persist::off_executor(|| {
+                    crate::persist::read_room_journal_messages_before(&dir, room_id, stop_at_event_id)
+                });
+            }
+        }
         let rooms = self.lock_rooms();
         let Some(log) = rooms.get(room_id) else {
             return Vec::new();
@@ -225,13 +255,49 @@ impl AppState {
         Self::dropped_head_events_from(log, stop_at_event_id)
     }
 
+    // AppState::dropped_head_count:start
+    //   purpose: How many message events the timeline cap has drained for a room
+    //            — the length of the dropped head that /messages prepends to the
+    //            projection. /sync's prev_batch is a position in that same list,
+    //            so it must use this count, not the RAM log's idea of it.
+    //
+    //            With a RAM window active the in-memory log no longer holds events
+    //            older than the window: walking it can undercount, and when the
+    //            projection's oldest event is still resident the walk stops at
+    //            once and reports ZERO dropped events for a trimmed timeline. The
+    //            on-disk journal still has the full history, so the count is read
+    //            from there via off_executor, WITHOUT the rooms mutex.
+    //   input:  room_id, stop_at_event_id — the projection's oldest event id (or
+    //            None when the projection is empty, i.e. everything is dropped)
+    //   output: number of message events before the stop id
+    //   sideEffects: reads disk when window > 0; otherwise locks rooms briefly
+    // AppState::dropped_head_count:end
+    pub fn dropped_head_count(&self, room_id: &str, stop_at_event_id: Option<&str>) -> usize {
+        if self.roomlog_ram_window > 0 {
+            if let Some(dir) = self.persist.data_dir.clone() {
+                return crate::persist::off_executor(|| {
+                    crate::persist::count_room_journal_messages_before(
+                        &dir,
+                        room_id,
+                        stop_at_event_id,
+                    )
+                });
+            }
+        }
+        let rooms = self.lock_rooms();
+        rooms
+            .get(room_id)
+            .map(|log| Self::dropped_head_events_from(log, stop_at_event_id).len())
+            .unwrap_or(0)
+    }
+
     // AppState::dropped_head_events_from:start
     //   purpose: The same walk, but over a RoomLog the caller ALREADY holds locked.
-    //            It exists because routes::sync::build_join_rooms keeps
-    //            `state.rooms` locked across the whole response: re-locking it
-    //            from there self-deadlocks (std::sync::Mutex is not reentrant),
-    //            and /sync then hangs forever instead of failing. So the locked
-    //            variant is for /messages, and this one for the sync path.
+    //            Re-locking state.rooms from a caller that holds it would self-deadlock
+    //            (std::sync::Mutex is not reentrant) and hang the request forever
+    //            instead of failing, so paths that already hold the guard use this
+    //            variant: /messages through dropped_head_events, and /sync through
+    //            dropped_head_count when no RAM window is active.
     //   input:  log — &RoomLog already under the caller's guard
     //            stop_at_event_id — walk stops at this event (the projection's oldest)
     //   output: Vec of client-event JSON values, chronological
@@ -277,7 +343,7 @@ mod tests {
     #[test]
     fn roomlog_cap_reached() {
         let room_id = "!roomlog-cap:localhost";
-        let state = AppState::with_server_name_and_caps("localhost".to_string(), 0, 5, 0);
+        let state = AppState::with_server_name_and_caps("localhost".to_string(), 0, 5, 0, 0);
         let mut prev: Vec<String> = Vec::new();
         for i in 0..7u64 {
             let pdu = Pdu::new(

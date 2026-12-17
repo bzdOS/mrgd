@@ -871,6 +871,11 @@ impl ZenohCrdtSink {
 
         // Background task: drain subscriber and route into inbox by key suffix.
         let task = tokio::spawn(async move {
+            // Coalescing accumulator for crdt.recv: crdt_key -> (bucket_sec, count, distinct_ids).
+            // Emits one OBSERV crdt.recv summary per (crdt_key, 1s) bucket instead of
+            // one line per delivery (recv fan-out ~2.9x under multiple key layouts).
+            let mut recv_acc: std::collections::HashMap<String, (u64, u64, Vec<String>)> =
+                std::collections::HashMap::new();
             while let Ok(sample) = subscriber.recv_async().await {
                 // key_expr looks like "<prefix>/<crdt_key>"; extract the suffix after the prefix.
                 let full_key = sample.key_expr().as_str();
@@ -883,13 +888,36 @@ impl ZenohCrdtSink {
 
                 let bytes = sample.payload().to_bytes().to_vec();
 
-                // Observability: emit crdt.recv with content hash for cross-node correlation.
-                if crate::substrate::observ::enabled() {
+                // Observability: coalesce crdt.recv per (crdt_key, 1s) bucket.
+                // Empty payloads carry no delta information; suppress to avoid log flood.
+                // recv is per-event (fan-out ~2.9x under multiple key layouts); emitting
+                // one line per delivery floods the node log without adding information.
+                if crate::substrate::observ::enabled() && !bytes.is_empty() {
                     let id = crate::substrate::observ::content_id(&bytes);
-                    crate::substrate::observ::emit(
-                        "crdt.recv",
-                        &[("key", full_key), ("id", &id), ("crdt_key", &crdt_key)],
-                    );
+                    let bucket = crate::substrate::observ::wall_unix_secs();
+                    // Flush entries from previous seconds.
+                    let stale: Vec<String> = recv_acc
+                        .iter()
+                        .filter(|(_, (b, _, _))| *b < bucket)
+                        .map(|(k, _)| k.clone())
+                        .collect();
+                    for k in stale {
+                        if let Some((_, n, ids)) = recv_acc.remove(&k) {
+                            let n_str = n.to_string();
+                            let ids_joined = ids.join(",");
+                            crate::substrate::observ::emit(
+                                "crdt.recv",
+                                &[("crdt_key", &k), ("n", &n_str), ("ids", &ids_joined)],
+                            );
+                        }
+                    }
+                    let entry = recv_acc
+                        .entry(crdt_key.clone())
+                        .or_insert_with(|| (bucket, 0, Vec::new()));
+                    entry.1 += 1;
+                    if !entry.2.contains(&id) {
+                        entry.2.push(id);
+                    }
                 }
 
                 if let Ok(mut guard) = inbox_bg.lock() {
@@ -897,6 +925,17 @@ impl ZenohCrdtSink {
                 }
                 // If lock is poisoned we silently drop — inbox will stop accumulating
                 // but the session stays alive; CrdtError::Poisoned surfaces on next drain.
+            }
+            // Flush any remaining coalesced crdt.recv buckets on subscriber close.
+            if crate::substrate::observ::enabled() {
+                for (k, (_, n, ids)) in recv_acc.drain() {
+                    let n_str = n.to_string();
+                    let ids_joined = ids.join(",");
+                    crate::substrate::observ::emit(
+                        "crdt.recv",
+                        &[("crdt_key", &k), ("n", &n_str), ("ids", &ids_joined)],
+                    );
+                }
             }
             // Subscriber closed (session dropped or undeclared) — task exits cleanly.
         });
@@ -991,7 +1030,9 @@ impl CrdtSink for ZenohCrdtSink {
         let blobs = guard.remove(key).unwrap_or_default();
 
         // Observability: emit crdt.drain with count and comma-joined content ids.
-        if crate::substrate::observ::enabled() {
+        // Empty drains (n=0) are suppressed: they fire on every idle poll tick and
+        // flood the node log without carrying information.
+        if crate::substrate::observ::enabled() && !blobs.is_empty() {
             let n_str = blobs.len().to_string();
             let ids: Vec<String> = blobs.iter().map(|b| crate::substrate::observ::content_id(b)).collect();
             let ids_joined = ids.join(",");

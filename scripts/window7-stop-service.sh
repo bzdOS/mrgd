@@ -25,11 +25,15 @@
 #   4 — порт занят после подтверждённой смерти процесса (или при протухшем
 #       pid): служба мертва, но порт держит кто-то другой
 #   5 — kill -TERM не удался отправить
-#   6 — процесс пережил TERM за отведённое время; -9 НЕ шлём никогда
+#   6 — процесс пережил TERM и последующий SIGKILL (или SIGKILL не удался)
 #
-# ПОЧЕМУ НИКОГДА НЕ -9: -TERM оставляет аллокатору дописать статистику
-# (stats_print) перед выходом, и без неё финальный снимок окна не появится.
-# Поэтому вместо эскалации сигнала код 6 и ожидание следующего окна.
+# ПОЛИТИКА ОКОННОГО TEARDOWN — ЖЁСТКИЙ ДЕДЛАЙН ВЫХОДА: после TERM ждём смерти
+# pid не дольше DEATH_TIMEOUT; если graceful drain завис на живых zenoh-парах
+# или длинных HTTP-соединениях и процесс не вышел, эскалируем до SIGKILL по тому
+# же строго проверенному pid и пишем строку с временем и pid в лог окна.
+# Прежнее «никогда не -9» берегло аллокатору stats_print, но ложный orphans=0
+# при ногах, живущих ещё ~17 минут, для автоматики окон хуже; чистый TERM-выход
+# по-прежнему предпочтителен и происходит в пределах таймаута.
 #
 # ИНСТРУМЕНТ НА ЭТОЙ НОДЕ: `sockstat -L` в FreeBSD НЕ СУЩЕСТВУЕТ (в usage
 # флага -L нет), поэтому порт меряется `sockstat -4 -l -p <порт>`. Совпадение
@@ -142,8 +146,20 @@ if alive "$PID"; then
 		sleep 1
 	done
 	if alive "$PID"; then
-		echo "stop-service: pid $PID пережил TERM за ${DEATH_TIMEOUT}s — -9 НЕ шлю." >&2
-		finish 6
+		_ts=$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date 2>/dev/null || echo unknown-time)
+		echo "stop-service: $_ts pid $PID пережил TERM за ${DEATH_TIMEOUT}s — жёсткий дедлайн окна: SIGKILL по pid." >&2
+		kill -KILL "$PID" 2>/dev/null || true
+		_k=0
+		while alive "$PID" && [ "$_k" -lt 5 ]; do
+			_k=$(( _k + 1 ))
+			sleep 1
+		done
+		if alive "$PID"; then
+			echo "stop-service: pid $PID жив после SIGKILL" >&2
+			finish 6
+		fi
+		echo "$_ts stop-service pid=$PID TERM-drain timeout ${DEATH_TIMEOUT}s -> SIGKILL sent, pid reaped" >> "$LOG" 2>/dev/null || :
+		echo "stop-service: pid $PID SIGKILL после ${DEATH_TIMEOUT}s TERM-drain, процесс остановлен."
 	fi
 else
 	# ── Протухший pid-файл: процесса нет, убивать нечего ─────────────────────

@@ -86,6 +86,11 @@ load_rc_config "$name"
 # Observability toggle: non-empty enables BSDOS_OBSERV
 : ${bsdos_matrix_observ:=""}
 
+# Пользователь процесса. Пусто — root (прежнее поведение). Для боевого узла —
+# отдельный пользователь без оболочки (слово владельца): data_dir
+# отдаётся ему ПОЛНОСТЬЮ до старта (частичный chown = Permission denied = простой).
+: ${bsdos_matrix_user:=""}
+
 pidfile="/var/run/${name}.pid"
 start_cmd="_start"
 stop_cmd="_stop"
@@ -112,6 +117,27 @@ _start() {
             echo "$name: cannot create data_dir: $bsdos_matrix_data_dir"
             return 1
         }
+    fi
+
+    _daemon_user=""
+    if [ -n "$bsdos_matrix_user" ]; then
+        if ! id "$bsdos_matrix_user" >/dev/null 2>&1; then
+            echo "$name: user not found: $bsdos_matrix_user"
+            return 1
+        fi
+        if [ -n "$bsdos_matrix_data_dir" ]; then
+            chown -R "$bsdos_matrix_user" "$bsdos_matrix_data_dir" || {
+                echo "$name: chown failed: $bsdos_matrix_data_dir"
+                return 1
+            }
+            _foreign=$(find "$bsdos_matrix_data_dir" ! -user "$bsdos_matrix_user" 2>/dev/null | head -1)
+            if [ -n "$_foreign" ]; then
+                echo "$name: file of another owner in data_dir: $_foreign"
+                return 1
+            fi
+        fi
+        [ -f "$bsdos_matrix_log" ] && chown "$bsdos_matrix_user" "$bsdos_matrix_log"
+        _daemon_user="-u $bsdos_matrix_user"
     fi
 
     echo "Starting $name."
@@ -144,7 +170,7 @@ _start() {
     # daemon(8) writes its own PID (the wrapper) to -p. Sending SIGTERM to that
     # PID causes daemon(8) to SIGTERM the child and wait; the process group is
     # cleanly reaped. No need to hunt the child PID separately.
-    /usr/sbin/daemon -f -o "$bsdos_matrix_log" -p "$pidfile" \
+    /usr/sbin/daemon ${_daemon_user} -f -o "$bsdos_matrix_log" -p "$pidfile" \
         ${_env_args} "$bsdos_matrix_bin"
 }
 

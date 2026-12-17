@@ -61,6 +61,24 @@ fn mono_millis() -> u64 {
     start.elapsed().as_millis() as u64
 }
 
+// ── Wall clock ───────────────────────────────────────────────────────────────
+
+// wall_unix_secs:start
+//   purpose: Return the current UTC unix epoch second as a u64.
+//            Emitted next to `mono` so a process-start-relative order can be tied to
+//            an absolute instant, and used as the bucket key when per-event lines
+//            are coalesced to one summary per (key, 1s).
+//   input:  none
+//   output: u64 seconds since the unix epoch
+//   sideEffects: reads the system clock (std::time::SystemTime); no caching
+// wall_unix_secs:end
+pub(crate) fn wall_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 // ── Node identity ─────────────────────────────────────────────────────────────
 
 // node_id:start
@@ -146,7 +164,8 @@ pub fn content_id(bytes: &[u8]) -> String {
         h = h.wrapping_mul(PRIME);
     }
     // Return the top 32 bits as 8 hex chars.
-    format!("{:08x}", (h >> 32) as u32)
+    let top32 = (h >> 32) as u32;
+    format!("{:08x}", top32)
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════

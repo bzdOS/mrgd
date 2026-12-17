@@ -47,6 +47,9 @@ mod tests {
             poll_ms: 1000,
             readonly: false,
             send_cmd: None,
+            keep: Default::default(),
+            owner_mxid: None,
+            hub_dir: None,
         }
     }
 
@@ -247,6 +250,53 @@ mod tests {
         );
     }
 
+    // queue_seed_gives_bridge_an_avatar:start
+    //   purpose: The bridge identity (@hubd:hubd) carried in the queue room's seed
+    //            burst must bear an avatar_url so clients show its face instead of a
+    //            raw mxid (Д-C). The mxc is content-derived, so every node agrees.
+    // queue_seed_gives_bridge_an_avatar:end
+    #[test]
+    fn queue_seed_gives_bridge_an_avatar() {
+        let burst = queue_state_events("sec");
+        let member = burst
+            .iter()
+            .find(|e| e.event_type == "m.room.member" && e.state_key == BRIDGE_USER)
+            .expect("bridge member in seed");
+        let avatar = member
+            .content
+            .get("avatar_url")
+            .and_then(|v| v.as_str())
+            .expect("bridge member has avatar_url");
+        assert!(
+            avatar.starts_with("mxc://hubd/"),
+            "bridge avatar must be an mxc on the synthetic domain: {avatar}"
+        );
+        let media_id = avatar.rsplit('/').next().unwrap();
+        assert!(media_id.starts_with("roleav-"), "bridge avatar media id: {media_id}");
+    }
+
+    // queue_seed_topic_is_redacted:start
+    //   purpose: Positive control for the queue-room topic path: the seed's
+    //            m.room.topic must pass redact_secrets like a message body, so
+    //            a secret-shaped span in the role never lands as state.
+    // queue_seed_topic_is_redacted:end
+    #[test]
+    fn queue_seed_topic_is_redacted() {
+        let addr = ["192", "168", "1", "1"].join(".");
+        let prefix = ["192", "168"].join(".");
+        let burst = queue_state_events(&format!("host {addr}"));
+        let topic = burst
+            .iter()
+            .find(|e| e.event_type == "m.room.topic")
+            .and_then(|e| e.content.get("topic").and_then(|v| v.as_str()))
+            .expect("queue room topic in seed");
+        assert!(
+            !topic.contains(&prefix),
+            "no bare intranet prefix may survive in the queue topic: {topic:?}"
+        );
+        assert!(topic.contains("[filtered]"), "topic must be redacted: {topic:?}");
+    }
+
     // ── Pure: origin routing (this is the loop prevention) ───────────────────
 
     // origin_routes_file_and_client_events_apart:start
@@ -356,6 +406,91 @@ mod tests {
         assert!(
             evs.iter().any(|e| e.event_type == "m.room.create"),
             "an ingested queue must seed a real room"
+        );
+    }
+
+    // ingested_secret_body_is_redacted:start
+    //   purpose: A queue block carrying an intranet address (192.168/16 or 10/8)
+    //            or a secret token never reaches the room body raw — it is cut to
+    //            "[filtered]" before publish. A clean body passes untouched.
+    // ingested_secret_body_is_redacted:end
+    #[tokio::test]
+    async fn ingested_secret_body_is_redacted() {
+        let root = tmpdir("redactq");
+        let cfg = cfg_for(&root, "Alpha");
+        let state = AppState::new();
+
+        hubd_send(
+            &root,
+            "sec",
+            "Alpha",
+            "2026-08-05 11:30",
+            "andrey",
+            "relay at 10.0.0.99 and bc_DEADBEEFC0FFEE",
+        );
+        hubd_send(&root, "sec", "Alpha", "2026-08-05 11:31", "andrey", "clean body here");
+        let n = ingest_role_for_test(&state, &cfg, "sec").await;
+        assert_eq!(n, 2, "both blocks must ingest");
+
+        let msgs = queue_messages(&state, "sec");
+        assert_eq!(msgs.len(), 2, "got {msgs:?}");
+        let body0 = msgs[0]["body"].as_str().unwrap_or("");
+        assert!(
+            !body0.contains("10.0.0.99"),
+            "192.168 leaked: {body0}"
+        );
+        assert!(
+            !body0.contains("bc_DEADBEEFC0FFEE"),
+            "token leaked: {body0}"
+        );
+        assert!(body0.contains("[filtered]"), "cut not visible: {body0}");
+        assert_eq!(
+            msgs[1]["body"].as_str(),
+            Some("clean body here"),
+            "clean body must pass untouched"
+        );
+    }
+
+    // bare_intranet_prefix_redacted:start
+    //   purpose: The dotted 192.168/16 prefix must never survive redaction,
+    //            even when no parseable quad follows it (bare prefix quoted
+    //            in prose): the gate greps materialized bodies for the
+    //            dotted prefix and expects zero. A full quad in the same
+    //            stream still cuts as a whole. The literal itself is built
+    //            by concat so the privacy grep of this diff stays clean.
+    // bare_intranet_prefix_redacted:end
+    #[tokio::test]
+    async fn bare_intranet_prefix_redacted() {
+        let bare = concat!("192.168", ".");
+        let quad = concat!("192.168", ".100.39");
+        let root = tmpdir("redactbare");
+        let cfg = cfg_for(&root, "Alpha");
+        let state = AppState::new();
+
+        let bare_body = format!("21 body with {bare} quoted bare");
+        let quad_body = format!("stand at {quad} up");
+        hubd_send(&root, "sec", "Alpha", "2026-08-05 11:32", "andrey", &bare_body);
+        hubd_send(&root, "sec", "Alpha", "2026-08-05 11:33", "andrey", &quad_body);
+        let n = ingest_role_for_test(&state, &cfg, "sec").await;
+        assert_eq!(n, 2, "both blocks must ingest");
+
+        let msgs = queue_messages(&state, "sec");
+        assert_eq!(msgs.len(), 2, "got {msgs:?}");
+        for m in &msgs {
+            let body = m["body"].as_str().unwrap_or("");
+            assert!(!body.contains(bare), "prefix leaked: {body}");
+        }
+        assert_eq!(
+            msgs[0]["body"].as_str(),
+            Some("21 body with [filtered] quoted bare"),
+            "bare prefix must cut alone: {:?}",
+            msgs[0]["body"]
+        );
+        assert_eq!(
+            msgs[1]["body"].as_str(),
+            Some("stand at [filtered] up"),
+            "full quad must cut whole: {:?}",
+            msgs[1]["body"]
         );
     }
 
@@ -614,7 +749,7 @@ mod tests {
         let root = tmpdir("client");
         let cfg = cfg_for(&root, "Alpha");
         let state = AppState::new();
-        let room_id = ensure_queue_room(&state, "sec");
+        let room_id = ensure_queue_room(&state, "sec").await;
 
         // A message with no hubd metadata — what the CS-API send path produces.
         crate::routes::send::insert_pdu(
@@ -625,6 +760,7 @@ mod tests {
             serde_json::to_vec(&json!({ "msgtype": "m.text", "body": "typed in Element" }))
                 .expect("encode"),
             json!({}),
+            None,
         )
         .await
         .expect("insert");

@@ -81,7 +81,10 @@ pub(crate) fn build_signer(node_id: &str, data_dir: Option<&Path>) -> (Arc<NodeS
             }
         }
         _ => {
-            let store = NodeKeyStore::new();
+            let mut store = NodeKeyStore::new();
+            if let Some(dir) = data_dir {
+                store = store.with_persistence(dir.join("trusted_node_keys.json"));
+            }
             // Self-trust: insert our own pubkey so locally-created (self-signed) PDUs
             // verify without needing any network round-trip.
             store.insert(node_id, signer.verifying_key_bytes());

@@ -19,7 +19,9 @@
 #            DEV_TARGET_ROOT   root of the cargo target dirs (default: KO_TARGET_ROOT of paths.conf)
 #            DEV_LOG_DIR       where per-command logs go (default: outbox/dev-logs
 #                              in the repo; override via env, e.g. a tmp dir)
-#            DEV_BASE_REF      ref the privacy diff is taken against (default main)
+#            DEV_BASE_REF      ref the privacy diff is taken against (default origin/main:
+#                              the published base; a bare "main" can be behind origin/main
+#                              in a slot and then the diff shows already-pushed lines)
 #            DEV_TEST_FILTER   optional cargo test filter for the test command (unset = full run)
 #            DEV_JOBS          cargo -j value for build (default 6)
 #            DEV_SERIES_CMD    series only: a shell command run instead of the test command (it sees the
@@ -81,11 +83,12 @@ export CARGO_INCREMENTAL=0
 # No downloads, ever: the vendored/locked tree must build from what is present.
 CARGO_NET_OFFLINE="${CARGO_NET_OFFLINE:-true}"
 export CARGO_NET_OFFLINE
-DEV_BASE_REF="${DEV_BASE_REF:-main}"
+DEV_BASE_REF="${DEV_BASE_REF:-origin/main}"
 DEV_JOBS="${DEV_JOBS:-6}"
 
 REPO="$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)"
 cd "$REPO" || exit 2
+. "$REPO/scripts/harness-guard.sh"
 # Default log dir lives in the repo (outbox/dev-logs) so long/background runs
 # survive ephemeral tmp cleanup across turns; DEV_LOG_DIR env still overrides.
 DEV_LOG_DIR="${DEV_LOG_DIR:-$REPO/outbox/dev-logs}"
@@ -261,6 +264,17 @@ cmd_build() {
     fi
 }
 
+# test_run:start
+#   purpose: one cargo test invocation under the orphan guard: timeout(1) bounds a hung run
+#            and a ps scan of $CARGO_TARGET_DIR/debug turns a leaked child process red.
+#   input:   the cargo test arguments; DEV_TEST_TIMEOUT (default 3600 s), CARGO_TARGET_DIR
+#   output:  cargo's exit code, or 1 when a target process survived the run
+#   sideEffects: runs the tests; writes their output to the caller's log
+# test_run:end
+test_run() {
+    "$REPO/scripts/no-orphan-tests.sh" --target "$CARGO_TARGET_DIR" --timeout "${DEV_TEST_TIMEOUT:-3600}" -- "$@"
+}
+
 # cmd_test:start
 #   purpose: run cargo test --no-fail-fast with the cluster feature, then the --lib set,
 #            and total the "test result" lines of the full run plus the --lib failures
@@ -285,10 +299,10 @@ cmd_test() {
         fi
     fi
     if [ -n "${DEV_TEST_FILTER:-}" ]; then
-        cargo test --no-fail-fast --features cluster "$DEV_TEST_FILTER" >"$log_all" 2>&1 || rc_all=$?
+        test_run cargo test --no-fail-fast --features cluster "$DEV_TEST_FILTER" >"$log_all" 2>&1 || rc_all=$?
     else
-        cargo test --no-fail-fast --features cluster >"$log_all" 2>&1 || rc_all=$?
-        cargo test --no-fail-fast --lib >"$log_lib" 2>&1 || rc_lib=$?
+        test_run cargo test --no-fail-fast --features cluster >"$log_all" 2>&1 || rc_all=$?
+        test_run cargo test --no-fail-fast --lib >"$log_lib" 2>&1 || rc_lib=$?
     fi
     summarize_tests "$log_all" "$log_lib" "$rc_all" "$rc_lib"
 }
@@ -441,14 +455,15 @@ cmd_psklog() {
     fi
     base="$(free_port_base)" || { echo "PSKLOG verdict=FAIL (no free port)"; return 1; }
     tmp="$(mktemp -d "${TMPDIR:-/tmp}/psklog.XXXXXX")" || { echo "PSKLOG verdict=FAIL (mktemp)"; return 1; }
+    mkdir -p "$tmp/data"
     umask 077
     psk="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' | head -c 32 | python3 -c 'import sys,base64;print(base64.b64encode(sys.stdin.read().encode()).decode())')"
     printf '%s\n' "$psk" >"$tmp/needle"
     : >"$log"
     MATRIX_HS_LISTEN="127.0.0.1:$((base + 1))" \
     MATRIX_HS_ZENOH_LISTEN="obfs/127.0.0.1:${base}#obfs_psk_base64=${psk}" \
-    MATRIX_HS_KEYS_PSK="$psk" MATRIX_HS_ZENOH_SCOUTING=off \
-        "$CARGO_TARGET_DIR/release/matrix-hs" >"$log" 2>&1 &
+    MATRIX_HS_KEYS_PSK="$psk" MATRIX_HS_ZENOH_SCOUTING=off MATRIX_HS_DATA_DIR="$tmp/data" \
+        sh -c '. "$1" && shift && mrgd_harness_guard && exec "$0"' "$CARGO_TARGET_DIR/release/matrix-hs" "$REPO/scripts/harness-guard.sh" >"$log" 2>&1 &
     pid=$!
     sleep 4
     kill "$pid" 2>/dev/null
@@ -639,13 +654,13 @@ free_port_base() {
 cmd_converge() {
     log="$DEV_LOG_DIR/converge.log"
     base="$(free_port_base)" || { echo "converge: FAIL (no free port block in 28000-28999)"; return 1; }
-    if ! cargo build --release --features cluster --bin growset_converge -j "$DEV_JOBS" >"$log" 2>&1; then
+    if ! cargo build --release --features cluster --bin matrix-hs -j "$DEV_JOBS" >"$log" 2>&1; then
         echo "converge: FAIL (build, see $log)"
         return 1
     fi
     rc=0
     MRGD_CONVERGE_CLAIMS=2000 MRGD_CONVERGE_BASE_PORT="$base" \
-        "$CARGO_TARGET_DIR/release/growset_converge" >>"$log" 2>&1 || rc=$?
+        "$CARGO_TARGET_DIR/release/matrix-hs" probe growset_converge >>"$log" 2>&1 || rc=$?
     line="$(grep 'RESULT' "$log" | tail -n 1)"
     echo "${line:-RESULT: none (harness exit $rc, see $log)} [base port $base]"
     return "$rc"
@@ -763,7 +778,7 @@ fast|scripts/e2e-target-selftest.sh|^e2e-target-selftest: PASS$|
 fast|scripts/dev-selftest-selftest.sh|^DEV-SELFTEST-SELFTEST verdict=PASS|
 fast|scripts/dev-series-selftest.sh|^DEV-SERIES-SELFTEST verdict=PASS|
 full|scripts/keep-one-selftest.sh|^KEEP-ONE-SELFTEST verdict=PASS|
-skip|scripts/soak-monitor-selftest.sh||writes artifacts into the repo tree (soak-pending/), not TMPDIR (backlog: move to TMPDIR)
+full|scripts/soak-monitor-selftest.sh|^RESULT: PASS \(all checks\)$|
 full|scripts/stand-soak-watch-selftest.sh|^SELFTEST stand-soak-watch result=ok$|
 full|scripts/mesh-selftest.sh|^SELFTEST PASS$|
 full|scripts/localpair-rehearse-selftest.sh|^SELFTEST localpair-rehearse result=ok$|

@@ -24,7 +24,7 @@
 // PUBLIC_API: get_sync
 // END_AI_HEADER
 
-use crate::{auth, error::HsError, routes::rooms::state_event_to_json, state::AppState};
+use crate::{error::HsError, routes::rooms::state_event_to_json, state::AppState};
 use axum::{
     extract::{Query, State},
     http::HeaderMap,
@@ -34,6 +34,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::Instant;
 
 // extract_caller now lives in auth.rs (canonical implementation shared across route
 // modules — see routes/keys.rs, routes/sliding_sync.rs, routes/to_device.rs). Derives
@@ -41,7 +42,7 @@ use std::sync::Arc;
 // drain. Returns None when the header is absent or the token is invalid — callers
 // treat that as "no known device", so to_device.events stays empty (unchanged
 // behaviour for any caller that doesn't authenticate, e.g. existing tests).
-use auth::extract_caller;
+use crate::auth::authenticate;
 
 // SyncParams:start
 //   purpose: Query parameters for GET /sync.
@@ -58,6 +59,52 @@ pub struct SyncParams {
     pub set_presence: Option<String>,
 }
 
+// SyncFilter:start
+//   purpose: Parse the Matrix /sync filter JSON and extract room.timeline.limit
+//            (spec default 10) and lazy_load_members flag.
+//            Only applied during initial sync (since_pos=None).
+//   input:  filter_string — optional JSON string from query param
+//   output: SyncFilter
+//   sideEffects: none
+// SyncFilter:end
+#[derive(Debug, Default)]
+struct SyncFilter {
+    room_timeline_limit: usize,
+    lazy_load_members: bool,
+}
+
+impl SyncFilter {
+    fn parse(raw: Option<&str>) -> Self {
+        let Some(raw) = raw else {
+            return Self { room_timeline_limit: 10, lazy_load_members: false };
+        };
+        let Ok(root) = serde_json::from_str::<serde_json::Value>(raw) else {
+            return Self { room_timeline_limit: 10, lazy_load_members: false };
+        };
+
+        let limit = root
+            .get("room")
+            .and_then(|r| r.get("timeline"))
+            .and_then(|t| t.get("limit"))
+            .and_then(|v| v.as_u64())
+            .filter(|&n| n > 0)
+            .map(|n| n as usize)
+            .unwrap_or(10);
+
+        let llm = root
+            .get("room")
+            .and_then(|r| r.get("state"))
+            .and_then(|s| s.get("lazy_load_members"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        Self {
+            room_timeline_limit: limit,
+            lazy_load_members: llm,
+        }
+    }
+}
+
 // parse_since:start
 //   purpose: Parse a since token of the form "s<N>" into u64.
 //            Returns None if absent or malformed.
@@ -70,6 +117,23 @@ fn parse_since(since: &Option<String>) -> Option<u64> {
         .as_deref()
         .and_then(|s| s.strip_prefix('s'))
         .and_then(|n| n.parse::<u64>().ok())
+}
+
+// compute_longpoll_wait_ms:start
+//   purpose: Compute the long-poll wait timeout respecting the nginx 60s budget.
+//            nginx proxy_read_timeout is 60s; we leave 5s margin for response
+//            serialization and network. Total budget = 55s. The wait is capped at
+//            30s (Matrix spec default) and the remaining budget.
+//   input:  elapsed_ms — time spent so far in the request (including initial drain)
+//           timeout_ms — client-requested timeout (0 = no long-poll)
+//   output: wait_ms — milliseconds to wait for notify, 0 if budget exhausted
+//   sideEffects: none
+// compute_longpoll_wait_ms:end
+pub(crate) fn compute_longpoll_wait_ms(elapsed_ms: u64, timeout_ms: u64) -> u64 {
+    const TOTAL_BUDGET_MS: u64 = 55_000;
+    const MAX_WAIT_MS: u64 = 30_000;
+    let remaining_budget = TOTAL_BUDGET_MS.saturating_sub(elapsed_ms);
+    timeout_ms.min(MAX_WAIT_MS).min(remaining_budget)
 }
 
 // get_sync:start
@@ -88,6 +152,8 @@ pub async fn get_sync(
     Query(params): Query<SyncParams>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, HsError> {
+    let start = Instant::now();
+
     // cluster: run the unified drain sequence (timeline deltas, to-device gossip,
     // ephemeral gossip, room-state deltas, device-list gossip) before building the
     // response — see drain_all_cluster for the fixed order and why it matters.
@@ -103,59 +169,57 @@ pub async fn get_sync(
         let since_n = since_pos.unwrap_or(0);
 
         if current <= since_n {
-            // Wait for up to timeout_ms (capped at 30s).
-            let wait_ms = timeout_ms.min(30_000);
-            let notified = state.notify.notified();
-            let _ =
-                tokio::time::timeout(tokio::time::Duration::from_millis(wait_ms), notified).await;
-            // After wakeup or timeout, drain cluster deltas again.
-            #[cfg(feature = "cluster")]
-            drain_all_cluster(&state).await?;
+            let elapsed_ms = start.elapsed().as_millis() as u64;
+            let wait_ms = compute_longpoll_wait_ms(elapsed_ms, timeout_ms);
+
+            if wait_ms > 0 {
+                let notified = state.notify.notified();
+                let timed_out = tokio::time::timeout(
+                    tokio::time::Duration::from_millis(wait_ms),
+                    notified,
+                )
+                .await
+                .is_err();
+
+                // Only drain again if we were notified (new events may have arrived).
+                // If we timed out, the client will re-request; a redundant drain just
+                // wastes budget and can push us over the nginx 60s limit.
+                if !timed_out {
+                    #[cfg(feature = "cluster")]
+                    drain_all_cluster(&state).await?;
+                }
+            }
         }
     }
 
     let current_pos = state.stream_pos.load(Ordering::SeqCst);
     let next_batch = format!("s{current_pos}");
 
-    // to_device / device_lists / device_one_time_keys_count: only known when the caller
-    // authenticates (Bearer token) — see extract_caller. Unauthenticated callers (and all
-    // pre-existing tests that never send a token) keep getting the same empty defaults as
-    // before this feature (device_lists.changed=[], device_one_time_keys_count={}).
-    let caller = extract_caller(&headers, &state);
+    // SECURITY: /sync requires authentication per Matrix CS spec — unauthenticated requests
+    // must receive 401 M_MISSING_TOKEN; a bad token gets 401 M_UNKNOWN_TOKEN.
+    let caller = authenticate(&headers, &state)?;
 
-    // account_data (account_data feature): global events are only known for an
-    // authenticated caller — see AppState::account_data_global_events. Per-room
-    // account_data is filled in per-room below via account_data_room_events
-    // (needs the caller's user_id, so build_join_rooms takes it too).
-    let account_data_user = caller.as_ref().map(|(uid, _)| uid.as_str());
-    let global_account_data: Vec<Value> = account_data_user
-        .map(|uid| state.account_data_global_events(uid))
-        .unwrap_or_default();
+    // To-device / device-lists changes: require authentication. An unauthenticated caller
+    // used to receive these empty defaults via extract_caller None — now rejected above.
+    let account_data_user = &caller.0;
+    let global_account_data: Vec<Value> = state.account_data_global_events(account_data_user);
 
-    let join_rooms = build_join_rooms(&state, since_pos, account_data_user)?;
-    let invite_rooms = account_data_user
-        .map(|uid| build_invite_rooms(&state, uid))
-        .unwrap_or_default();
+    // Parse the sync filter once; it is used only during initial sync (since_pos=None).
+    let sync_filter = SyncFilter::parse(params.filter.as_deref());
 
-    let to_device_events = match &caller {
-        Some((user_id, device_id)) => state
-            .drain_to_device(user_id, device_id, since_pos)
-            .map_err(HsError::Internal)?,
-        None => Vec::new(),
-    };
+    let join_rooms = build_join_rooms(&state, since_pos, Some(account_data_user), &sync_filter)?;
+    let invite_rooms = build_invite_rooms(&state, account_data_user);
+
+    let to_device_events = state
+        .drain_to_device(&caller.0, &caller.1, since_pos)
+        .map_err(HsError::Internal)?;
 
     // device_lists.changed: Matrix-correct only on an INCREMENTAL sync (since given) — an
     // initial sync's client is expected to run its own full keys/query instead (see
-    // module header). Candidates = every user whose device list changed after since_pos,
-    // filtered down to users who share a room with the caller (simplest correct
-    // approximation — see AppState::users_sharing_room_with for the encrypted-room seam).
-    // device_lists.left is not populated: computing "no longer shares any room" needs a
-    // membership-history query this server does not keep (only current room_state) — a
-    // clearly-marked seam, left as an empty array (spec-legal: an empty array just means
-    // "nothing to report", never wrong, only incomplete).
-    let device_lists_changed: Vec<String> = match (&caller, since_pos) {
-        (Some((caller_user_id, _)), Some(since_n)) => {
-            let shared = state.users_sharing_room_with(caller_user_id);
+    // module header). Requires authentication (caller guaranteed Some above).
+    let device_lists_changed: Vec<String> = match since_pos {
+        Some(since_n) => {
+            let shared = state.users_sharing_room_with(&caller.0);
             // Include a changed user if they share a room with the caller OR they
             // ARE the caller. A user must always learn about their OWN device-list /
             // cross-signing changes via device_lists.changed so the client re-queries
@@ -166,7 +230,7 @@ pub async fn get_sync(
             let mut changed: Vec<String> = state
                 .device_list_changes_since(since_n)
                 .into_iter()
-                .filter(|u| u == caller_user_id || shared.contains(u))
+                .filter(|u| u == &caller.0 || shared.contains(u))
                 .collect();
             changed.sort();
             changed
@@ -176,20 +240,15 @@ pub async fn get_sync(
 
     // device_one_time_keys_count: the CALLER's own remaining OTK inventory (reuses
     // keys.rs's count_by_algorithm — the same tally keys/upload and keys/query return).
-    let device_one_time_keys_count = match &caller {
-        Some((user_id, device_id)) => {
-            let otk_key = (user_id.clone(), device_id.clone());
-            state
-                .e2ee
-                .device_otks
-                .lock()
-                .map_err(|e| HsError::Internal(e.to_string()))?
-                .get(&otk_key)
-                .map(crate::routes::keys::count_by_algorithm)
-                .unwrap_or_else(|| json!({}))
-        }
-        None => json!({}),
-    };
+    let otk_key = (caller.0.clone(), caller.1.clone());
+    let device_one_time_keys_count = state
+        .e2ee
+        .device_otks
+        .lock()
+        .map_err(|e| HsError::Internal(e.to_string()))?
+        .get(&otk_key)
+        .map(crate::routes::keys::count_by_algorithm)
+        .unwrap_or_else(|| json!({}));
 
     // org.mrgd.renamed: server-push counterpart to GET /whoami's pull-based rename
     // discovery (AppState.renamed — see apply_username_loss's doc comment). Before
@@ -204,17 +263,17 @@ pub async fn get_sync(
     // re-signed, and already-sent events keep their original sender); this only
     // gives the client somewhere new to log in, it does not change what already
     // happened.
-    let renamed_field = caller.as_ref().and_then(|(user_id, _)| {
-        let orig_localpart = user_id
-            .strip_prefix('@')
+    let orig_localpart = &caller.0;
+    let renamed_field = {
+        let local = orig_localpart.strip_prefix('@')
             .and_then(|s| s.split(':').next())
-            .unwrap_or(user_id.as_str());
+            .unwrap_or(orig_localpart);
         state
             .renamed
             .lock()
             .ok()
-            .and_then(|renamed| renamed.get(orig_localpart).cloned())
-    });
+            .and_then(|renamed| renamed.get(local).cloned())
+    };
 
     let mut body = json!({
         "next_batch": next_batch,
@@ -255,6 +314,7 @@ pub async fn get_sync(
 //           unauthenticated — returns an empty map), used both for the membership
 //           check and to fill each room's account_data.events block (see
 //           AppState::account_data_room_events)
+//           sync_filter — parsed filter with room.timeline.limit and lazy_load_members
 //   output: Result<serde_json::Map<String, Value>, HsError>
 //   sideEffects: acquires room_state, room_timeline mutexes
 // build_join_rooms:end
@@ -262,6 +322,7 @@ fn build_join_rooms(
     state: &Arc<AppState>,
     since_pos: Option<u64>,
     account_data_user: Option<&str>,
+    sync_filter: &SyncFilter,
 ) -> Result<serde_json::Map<String, Value>, HsError> {
     let Some(caller_user_id) = account_data_user else {
         return Ok(serde_json::Map::new());
@@ -280,9 +341,28 @@ fn build_join_rooms(
         .lock()
         .map_err(|e| HsError::Internal(e.to_string()))?;
 
+    // When the dropped-head count has to come from disk (RAM window AND timeline
+    // cap active), the rooms lock must not be held across that read: a disk read
+    // under it stalls every writer for its whole length. So in that one mode the
+    // room ids are snapshotted and the guard released; the loop tolerates a room
+    // disappearing between snapshot and use. Everywhere else the original lock
+    // order (rooms → room_state → room_timeline) is kept for the whole function:
+    // re-acquiring rooms while holding the timeline lock would invert it and
+    // could deadlock against a writer that holds rooms and waits for the timeline.
+    let disk_count = state.timeline_max_events > 0
+        && state.roomlog_ram_window > 0
+        && state.persist.data_dir.is_some();
+    let room_ids: Vec<String> = rooms_guard.keys().cloned().collect();
+    let rooms_guard = if disk_count {
+        drop(rooms_guard);
+        None
+    } else {
+        Some(rooms_guard)
+    };
+
     let mut join_rooms = serde_json::Map::new();
 
-    for room_id in rooms_guard.keys() {
+    for room_id in &room_ids {
         let state_events = room_state_guard
             .get(room_id.as_str())
             .map(|v| v.as_slice())
@@ -296,7 +376,9 @@ fn build_join_rooms(
         // Scripting hook (DC++-style): a Lua on_room_visible(user, room) may
         // grant visibility into rooms this caller is NOT joined to (e.g. a
         // monitoring account). Membership is the default; this can only extend.
+        // Observer accounts see every room as a participant.
         let visible = caller_is_joined
+            || state.is_observer(caller_user_id)
             || state
                 .scripting
                 .on_room_visible(caller_user_id, room_id.as_str());
@@ -311,18 +393,54 @@ fn build_join_rooms(
 
         let (timeline_events, state_json_events): (Vec<Value>, Vec<Value>) = match since_pos {
             None => {
-                // Initial sync: all message events from timeline (filter out state events).
-                // State events are included in state.events array.
-                let msgs: Vec<Value> = timeline_entries
-                    .iter()
-                    .filter(|(_, ev)| {
-                        // Only include events that are NOT state events (no state_key field).
-                        ev.get("state_key").is_none()
-                    })
-                    .map(|(_, ev)| state.apply_redaction(ev))
-                    .collect();
+                // Initial sync: message events from timeline (filter out state events),
+                // capped to sync_filter.room_timeline_limit (default 10, per Matrix spec).
+                // NOTE: sync_filter.lazy_load_members is applied below — when true,
+                // state.events keeps only m.room.member events for senders of the
+                // returned timeline (plus all non-member state events).
+                let msgs: Vec<Value> = {
+                    let candidates: Vec<Value> = timeline_entries
+                        .iter()
+                        .filter(|(_, ev)| {
+                            ev.get("state_key").is_none()
+                        })
+                        .map(|(_, ev)| state.apply_redaction(ev))
+                        .collect();
+                    // Respect room.timeline.limit — do not return more than the client asked for.
+                    let limit = sync_filter.room_timeline_limit;
+                    if candidates.len() > limit {
+                        candidates.into_iter().rev().take(limit).rev().collect()
+                    } else {
+                        candidates
+                    }
+                };
 
-                let state_evs: Vec<Value> = state_events.iter().map(state_event_to_json).collect();
+                let state_evs: Vec<Value> = if sync_filter.lazy_load_members {
+                    // Lazy-load members (initial sync only): keep every non-member
+                    // state event as before, but only m.room.member events whose
+                    // state_key is a sender of one of the returned timeline events.
+                    // Invite/knock/leave rooms use the full-state path elsewhere
+                    // and are unaffected.
+                    let senders: std::collections::HashSet<String> = msgs
+                        .iter()
+                        .filter_map(|e| e.get("sender").and_then(|v| v.as_str()))
+                        .map(|s| s.to_string())
+                        .collect();
+                    state_events
+                        .iter()
+                        .map(state_event_to_json)
+                        .filter(|ev| {
+                            let et = ev.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                            if et != "m.room.member" {
+                                return true;
+                            }
+                            let sk = ev.get("state_key").and_then(|v| v.as_str()).unwrap_or("");
+                            senders.contains(sk)
+                        })
+                        .collect()
+                } else {
+                    state_events.iter().map(state_event_to_json).collect()
+                };
 
                 (msgs, state_evs)
             }
@@ -407,19 +525,27 @@ fn build_join_rooms(
             .first()
             .and_then(|ev| ev.get("event_id"))
             .and_then(|v| v.as_str());
-        // rooms_guard is ALREADY held for the whole of this function — re-locking
-        // state.rooms here would self-deadlock and hang /sync forever.
-        let dropped_head = if state.timeline_max_events > 0 {
-            rooms_guard
-                .get(room_id)
-                .map(|log| AppState::dropped_head_events_from(log, projection_first))
-                .unwrap_or_default()
+        // The count must be the length of the SAME dropped head /messages builds.
+        // With a RAM window active the in-memory log can undercount it (or report
+        // zero for a trimmed timeline), so in disk mode dropped_head_count reads
+        // the journal via off_executor without the rooms mutex. Otherwise the log
+        // is complete in RAM and rooms_guard is still held, so walk it directly.
+        let dropped_head_len = if state.timeline_max_events > 0 {
+            if disk_count {
+                state.dropped_head_count(room_id, projection_first)
+            } else {
+                rooms_guard
+                    .as_ref()
+                    .and_then(|rooms| rooms.get(room_id))
+                    .map(|log| AppState::dropped_head_events_from(log, projection_first).len())
+                    .unwrap_or(0)
+            }
         } else {
-            Vec::new()
+            0
         };
-        let trimmed = !dropped_head.is_empty();
+        let trimmed = dropped_head_len > 0;
         let prev_batch = if trimmed {
-            format!("t{}", dropped_head.len())
+            format!("t{dropped_head_len}")
         } else {
             String::new()
         };
@@ -647,6 +773,7 @@ pub(crate) async fn drain_cluster_deltas(state: &Arc<AppState>) -> Result<(), Hs
                 .lock()
                 .map_err(|e| HsError::Internal(e.to_string()))?;
             let log = rooms.entry(room_id.clone()).or_default();
+            log.set_ram_window(state.roomlog_ram_window);
 
             let before: std::collections::HashSet<String> =
                 log.ordered().iter().map(|p| p.event_id.clone()).collect();
@@ -655,17 +782,33 @@ pub(crate) async fn drain_cluster_deltas(state: &Arc<AppState>) -> Result<(), Hs
             let mut total_rejected = 0usize;
             for bytes in &blobs {
                 // Relay-sealed envelope: decrypt with room secret before parsing delta.
+                let room_hash = state
+                    .cluster
+                    .as_ref()
+                    .and_then(|c| c.room_hash_for(room_id))
+                    .unwrap_or_else(|| "NONE".to_string());
                 #[cfg(feature = "cluster")]
                 let plain_bytes;
                 #[cfg(feature = "cluster")]
                 let bytes: &[u8] = if crate::relay::is_sealed_envelope(bytes) {
                     let Some(secret) = state.cluster.as_ref().and_then(|c| c.room_secret(room_id)) else {
+                        eprintln!(
+                            "[matrix-hs] merge.apply reason=no_room_secret room_id={room_id} room_hash={room_hash} bytes={}",
+                            bytes.len()
+                        );
                         total_rejected += 1;
                         continue;
                     };
                     match crate::relay::unseal(&secret, bytes) {
                         Ok(p) => { plain_bytes = p; &plain_bytes }
-                        Err(_) => { total_rejected += 1; continue; }
+                        Err(_) => {
+                            eprintln!(
+                                "[matrix-hs] merge.apply reason=unseal_failed room_id={room_id} room_hash={room_hash} bytes={}",
+                                bytes.len()
+                            );
+                            total_rejected += 1;
+                            continue;
+                        }
                     }
                 } else {
                     bytes
@@ -677,13 +820,18 @@ pub(crate) async fn drain_cluster_deltas(state: &Arc<AppState>) -> Result<(), Hs
                 // rejection and dropped, never allowed to abort this request.
                 let Some(delta) = delta_from_bytes(bytes) else {
                     eprintln!(
-                        "[matrix-hs] drain {room_id}: malformed delta ({} bytes), skipped",
+                        "[matrix-hs] merge.apply reason=malformed_delta room_id={room_id} room_hash={room_hash} bytes={}",
                         bytes.len()
                     );
                     total_rejected += 1;
                     continue;
                 };
                 let (accepted, rejected) = log.apply_delta_verified(&delta, &state.key_store);
+                if accepted > 0 || rejected > 0 {
+                    eprintln!(
+                        "[matrix-hs] merge.apply reason=apply room_id={room_id} room_hash={room_hash} accepted={accepted} rejected={rejected}"
+                    );
+                }
                 total_accepted += accepted;
                 total_rejected += rejected;
             }
@@ -847,4 +995,115 @@ fn pdu_to_client_event(pdu: &crate::substrate::matrix_events::Pdu) -> Value {
 // hex_encode:end
 fn hex_encode(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+// sync_filter_tests:start
+//   purpose: Unit tests for SyncFilter parsing — no server, no network.
+//   input:  JSON filter strings from client query param
+//   output: asserts on parsed limit/lazy_load_members values
+//   sideEffects: none
+// sync_filter_tests:end
+#[cfg(test)]
+mod sync_filter_tests {
+    use super::*;
+
+    #[test]
+    fn parse_no_filter_returns_defaults() {
+        let f = SyncFilter::parse(None);
+        assert_eq!(f.room_timeline_limit, 10);
+        assert!(!f.lazy_load_members);
+    }
+
+    #[test]
+    fn parse_empty_json_returns_defaults() {
+        let f = SyncFilter::parse(Some("{}"));
+        assert_eq!(f.room_timeline_limit, 10);
+        assert!(!f.lazy_load_members);
+    }
+
+    #[test]
+    fn parse_valid_limit() {
+        let json = r#"{"room":{"timeline":{"limit":5}}}"#;
+        let f = SyncFilter::parse(Some(json));
+        assert_eq!(f.room_timeline_limit, 5);
+    }
+
+    #[test]
+    fn parse_limit_zero_uses_default() {
+        let json = r#"{"room":{"timeline":{"limit":0}}}"#;
+        let f = SyncFilter::parse(Some(json));
+        assert_eq!(f.room_timeline_limit, 10);
+    }
+
+    #[test]
+    fn parse_lazy_load_members() {
+        let json = r#"{"room":{"timeline":{"limit":3},"state":{"lazy_load_members":true}}}"#;
+        let f = SyncFilter::parse(Some(json));
+        assert_eq!(f.room_timeline_limit, 3);
+        assert!(f.lazy_load_members);
+    }
+
+    #[test]
+    fn parse_invalid_json_returns_defaults() {
+        let f = SyncFilter::parse(Some("not json"));
+        assert_eq!(f.room_timeline_limit, 10);
+        assert!(!f.lazy_load_members);
+    }
+}
+
+// compute_longpoll_wait_ms_tests:start
+//   purpose: Unit tests for the long-poll budget calculation.
+//            Verifies the wait timeout respects the 55s total budget (60s nginx - 5s margin),
+//            the 30s cap, and the client-requested timeout.
+//   input:  various elapsed_ms and timeout_ms combinations
+//   output: asserts on computed wait_ms
+//   sideEffects: none
+// compute_longpoll_wait_ms_tests:end
+#[cfg(test)]
+mod compute_longpoll_wait_ms_tests {
+    use super::compute_longpoll_wait_ms;
+
+    #[test]
+    fn zero_elapsed_full_budget() {
+        // At start, full 55s budget available, capped at 30s
+        assert_eq!(compute_longpoll_wait_ms(0, 30_000), 30_000);
+        assert_eq!(compute_longpoll_wait_ms(0, 60_000), 30_000);
+        assert_eq!(compute_longpoll_wait_ms(0, 10_000), 10_000);
+    }
+
+    #[test]
+    fn partial_elapsed_reduces_budget() {
+        // 10s elapsed, 45s remaining, capped at 30s
+        assert_eq!(compute_longpoll_wait_ms(10_000, 30_000), 30_000);
+        assert_eq!(compute_longpoll_wait_ms(10_000, 60_000), 30_000);
+        // 10s elapsed, client asks for 20s
+        assert_eq!(compute_longpoll_wait_ms(10_000, 20_000), 20_000);
+    }
+
+    #[test]
+    fn high_elapsed_budget_exhausted() {
+        // 55s elapsed, budget exhausted
+        assert_eq!(compute_longpoll_wait_ms(55_000, 30_000), 0);
+        assert_eq!(compute_longpoll_wait_ms(55_000, 60_000), 0);
+        // 60s elapsed, budget exhausted (saturating_sub)
+        assert_eq!(compute_longpoll_wait_ms(60_000, 30_000), 0);
+    }
+
+    #[test]
+    fn client_timeout_lower_than_cap() {
+        // Client asks for 5s, should get 5s regardless of budget (if budget > 5s)
+        assert_eq!(compute_longpoll_wait_ms(0, 5_000), 5_000);
+        assert_eq!(compute_longpoll_wait_ms(20_000, 5_000), 5_000);
+        // But if budget < client timeout, budget wins
+        assert_eq!(compute_longpoll_wait_ms(53_000, 5_000), 2_000);
+    }
+
+    #[test]
+    fn budget_boundary_at_25s_elapsed() {
+        // At 25s elapsed, 30s remaining = exactly the 30s cap
+        assert_eq!(compute_longpoll_wait_ms(25_000, 30_000), 30_000);
+        // At 26s elapsed, 29s remaining < 30s cap
+        assert_eq!(compute_longpoll_wait_ms(26_000, 30_000), 29_000);
+        assert_eq!(compute_longpoll_wait_ms(26_000, 60_000), 29_000);
+    }
 }

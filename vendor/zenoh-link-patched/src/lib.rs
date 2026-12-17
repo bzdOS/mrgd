@@ -68,6 +68,20 @@ use zenoh_link_tls::{
 // has nothing to contribute to `LinkConfigurator::configurations`.
 pub use zenoh_link_obfs as obfs;
 use zenoh_link_obfs::{LinkManagerUnicastObfs, ObfsLocatorInspector, OBFS_LOCATOR_PREFIX};
+// bsdOS: outbound SOCKS5/.onion link. Wired in UNCONDITIONALLY (no `transport_tor`
+// feature gate) so the `tor/` locator prefix is always routed by the dispatcher.
+// `TorConfigurator` is intentionally NOT imported: the tor link projects no
+// fields from the global config, same as obfs/scout.
+pub use zenoh_link_tor as tor;
+use zenoh_link_tor::{LinkManagerUnicastTor, TorLocatorInspector, TOR_LOCATOR_PREFIX};
+// bsdOS: LAN-multicast AEAD link. Wired in UNCONDITIONALLY (no `transport_scout`
+// feature gate) so the `scout/` locator prefix is always routed by the dispatcher.
+// `ScoutConfigurator` is intentionally NOT imported: scout projects no fields from
+// the global zenoh `Config` (PSK/iface/bind travel in the endpoint config string).
+pub use zenoh_link_scout as scout;
+use zenoh_link_scout::{
+    LinkManagerMulticastScout, ScoutLocatorInspector, SCOUT_LOCATOR_PREFIX,
+};
 #[cfg(feature = "transport_udp")]
 pub use zenoh_link_udp as udp;
 #[cfg(feature = "transport_udp")]
@@ -112,6 +126,10 @@ pub enum LinkKind {
     Ws,
     // bsdOS: DPI-resistant AEAD link (always available, no feature gate).
     Obfs,
+    // bsdOS: LAN-multicast AEAD link (always available, no feature gate).
+    Scout,
+    // bsdOS: outbound SOCKS5/.onion link (always available, no feature gate).
+    Tor,
 }
 
 impl LinkKind {
@@ -147,6 +165,10 @@ impl LinkKind {
                 VSOCK_LOCATOR_PREFIX => supported_links.push(LinkKind::Vscock),
                 // bsdOS: route the `obfs/` prefix unconditionally.
                 OBFS_LOCATOR_PREFIX => supported_links.push(LinkKind::Obfs),
+                // bsdOS: route the `scout/` prefix unconditionally.
+                SCOUT_LOCATOR_PREFIX => supported_links.push(LinkKind::Scout),
+                // bsdOS: route the `tor/` prefix unconditionally.
+                TOR_LOCATOR_PREFIX => supported_links.push(LinkKind::Tor),
                 _ => {}
             }
         }
@@ -208,6 +230,10 @@ impl TryFrom<&Locator> for LinkKind {
             VSOCK_LOCATOR_PREFIX => Ok(LinkKind::Vscock),
             // bsdOS: `obfs/` locators are always dispatchable.
             OBFS_LOCATOR_PREFIX => Ok(LinkKind::Obfs),
+            // bsdOS: `scout/` locators are always dispatchable (multicast side).
+            SCOUT_LOCATOR_PREFIX => Ok(LinkKind::Scout),
+            // bsdOS: `tor/` locators are always dispatchable (outbound side).
+            TOR_LOCATOR_PREFIX => Ok(LinkKind::Tor),
             _ => bail!(
                 "Unicast not supported for {} protocol",
                 locator.protocol().as_str()
@@ -254,6 +280,10 @@ pub const ALL_SUPPORTED_LINKS: &[LinkKind] = &[
     LinkKind::Vscock,
     // bsdOS: obfs link is always supported (no feature gate).
     LinkKind::Obfs,
+    // bsdOS: scout link is always supported (no feature gate).
+    LinkKind::Scout,
+    // bsdOS: tor link is always supported (no feature gate).
+    LinkKind::Tor,
 ];
 
 #[derive(Default, Clone)]
@@ -280,6 +310,10 @@ pub struct LocatorInspector {
     vsock_inspector: VsockLocatorInspector,
     // bsdOS: obfs inspector is always present (no feature gate).
     obfs_inspector: ObfsLocatorInspector,
+    // bsdOS: scout inspector is always present (no feature gate).
+    scout_inspector: ScoutLocatorInspector,
+    // bsdOS: tor inspector is always present (no feature gate).
+    tor_inspector: TorLocatorInspector,
 }
 impl LocatorInspector {
     // is_reliable:start
@@ -313,6 +347,10 @@ impl LocatorInspector {
             LinkKind::Vscock => self.vsock_inspector.is_reliable(locator),
             // bsdOS: obfs reliability (defaults to reliable; runs over TCP).
             LinkKind::Obfs => self.obfs_inspector.is_reliable(locator),
+            // bsdOS: scout is a datagram transport, never reliable.
+            LinkKind::Scout => self.scout_inspector.is_reliable(locator),
+            // bsdOS: tor reliability (defaults to reliable; runs over TCP via SOCKS5).
+            LinkKind::Tor => self.tor_inspector.is_reliable(locator),
             #[allow(unreachable_patterns)]
             _ => unreachable!(),
         }
@@ -350,6 +388,10 @@ impl LocatorInspector {
             LinkKind::Vscock => self.vsock_inspector.is_multicast(locator).await,
             // bsdOS: obfs is unicast-only (always returns false).
             LinkKind::Obfs => self.obfs_inspector.is_multicast(locator).await,
+            // bsdOS: scout is multicast by construction.
+            LinkKind::Scout => self.scout_inspector.is_multicast(locator).await,
+            // bsdOS: tor is unicast-only (always returns false).
+            LinkKind::Tor => self.tor_inspector.is_multicast(locator).await,
             #[allow(unreachable_patterns)]
             _ => unreachable!(),
         }
@@ -470,6 +512,8 @@ impl LinkManagerBuilderUnicast {
             LinkKind::Vscock => Ok(std::sync::Arc::new(LinkManagerUnicastVsock::new(_manager))),
             // bsdOS: construct the obfs link manager (always wired, no feature gate).
             LinkKind::Obfs => Ok(std::sync::Arc::new(LinkManagerUnicastObfs::new(_manager))),
+            // bsdOS: construct the tor link manager (always wired, no feature gate).
+            LinkKind::Tor => Ok(std::sync::Arc::new(LinkManagerUnicastTor::new(_manager))),
             #[allow(unreachable_patterns)]
             _ => unreachable!(),
         }
@@ -493,6 +537,8 @@ impl LinkManagerBuilderMulticast {
         match link_kind {
             #[cfg(feature = "transport_udp")]
             LinkKind::Udp => Ok(std::sync::Arc::new(LinkManagerMulticastUdp)),
+            // bsdOS: construct the scout multicast link manager (always wired).
+            LinkKind::Scout => Ok(std::sync::Arc::new(LinkManagerMulticastScout)),
             _ => bail!("Multicast not supported for link {link_kind:?}"),
         }
     }

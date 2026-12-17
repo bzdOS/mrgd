@@ -140,6 +140,13 @@ mod tests {
         let server_a = TestServer::new(router(state_a.clone()));
         let server_b = TestServer::new(router(state_b.clone()));
 
+        // A serves the cluster queryables: node-b's acquisition of the room (below) is
+        // answered by a targeted state pull, not by wire arrival ordering.
+        assert!(
+            state_a.cluster_serve().await.is_none(),
+            "node-a must serve its queryables for node-b's targeted catch-up"
+        );
+
         // ── Step 4: register + signed token on each node ───────────────────────
         // createRoom/send now require a signed mxt_ token (unauth 401s since 9788942).
         let (auth_a_name, auth_a_val) = register_and_bearer(&server_a, "alice").await;
@@ -659,6 +666,69 @@ mod tests {
         );
     }
 
+    // cluster:history_catchup_ram_window:start
+    //   purpose: (b) Two-node anti-entropy loopback with RAM window: node A holds
+    //            5 events but RAM window keeps only newest 3 resident; node B (empty)
+    //            pulls A's delta and applies it. B converges on the 3 newest events
+    //            A serves (windowed delta) — no older events resurrected/fabricated.
+    //            Second apply is idempotent. Pins window-vs-catchup convergence.
+    //   input:  none
+    //   output: node B has exactly the 3 newest events from A; no older resurrected
+    //   sideEffects: in-process RoomLog delta exchange (loopback)
+    // cluster:history_catchup_ram_window:end
+    #[test]
+    fn history_catchup_ram_window_converges() {
+        use crate::substrate::matrix_events::{delta_from_bytes, delta_to_bytes, Pdu};
+
+        let room_id = "!catchup-win-room:localhost";
+
+        // Node A: 5 events, RAM window=3 => only newest 3 resident.
+        let mut log_a = crate::substrate::matrix_events::RoomLog::new();
+        log_a.set_ram_window(3);
+        let mut prev: Vec<String> = Vec::new();
+        for i in 0..5u64 {
+            let pdu = Pdu {
+                event_id: format!("$wev{i}"),
+                room_id: room_id.to_string(),
+                sender: "@alice:localhost".to_string(),
+                kind: "m.room.message".to_string(),
+                content: format!("\"m{i}\"").into_bytes(),
+                prev_events: prev.clone(),
+                depth: i,
+                ts: 1000 + i,
+                sig: Vec::new(),
+                signer_node: String::new(),
+            };
+            prev = vec![pdu.event_id.clone()];
+            log_a.add(pdu);
+        }
+        assert_eq!(log_a.len(), 3, "A window keeps only newest 3 resident");
+
+        // Anti-entropy exchange: A serves delta, B applies it.
+        let d = log_a.delta();
+        assert_eq!(d.pdus.len(), 3, "A delta must contain windowed set");
+        let bytes = delta_to_bytes(&d);
+        let delta = delta_from_bytes(&bytes).expect("delta decodes");
+        let mut log_b = crate::substrate::matrix_events::RoomLog::new();
+        log_b.apply_delta(&delta);
+
+        // Convergence by CRDT set membership (the delta content), not by ordered()
+        // traversal: ordered() defers events whose prev_events point behind the
+        // window because the window trim does not raise collected_depth (by design,
+        // reversible trim). The set itself must converge with no resurrection.
+        let mut ids: Vec<String> = log_b.delta().pdus.iter().map(|p| p.event_id.clone()).collect();
+        ids.sort();
+        assert_eq!(ids, vec!["$wev2", "$wev3", "$wev4"], "B converges on A's windowed (newest 3) events");
+        let has_old = ids.iter().any(|id| id == "$wev0" || id == "$wev1");
+        assert!(!has_old, "events behind window not resurrected/fabricated");
+        assert_eq!(log_b.len(), 3, "converged set size == window");
+
+        // Second round: re-applying same delta is idempotent (no divergence).
+        let delta2 = delta_from_bytes(&delta_to_bytes(&log_a.delta())).expect("delta decodes");
+        log_b.apply_delta(&delta2);
+        assert_eq!(log_b.len(), 3, "idempotent re-apply keeps converged size");
+    }
+
     // cluster:to_device_cross_node:start
     //   purpose: Prove the real sendToDevice relay (routes/to_device.rs) works CROSS-NODE:
     //            alice on node-a PUTs a to-device message targeting bob's device on
@@ -723,6 +793,16 @@ mod tests {
         // ── register alice on node-a, bob on node-b ────────────────────────────
         let (auth_a_name, auth_a_val) = register_and_bearer(&server_a, "alice").await;
         let (auth_b_name, auth_b_val) = register_and_bearer(&server_b, "bob").await;
+        // The sendToDevice body below targets bob's device by id: a deviceless
+        // register mints a fresh unique id, so read the registered one from node-b.
+        let bob_device = state_b
+            .users
+            .lock()
+            .expect("users lock")
+            .get("bob")
+            .expect("bob registered")
+            .device_id
+            .clone();
 
         // ── Warm up both "__to_device__" gossip sinks BEFORE publishing ────────
         // Mirrors the multimaster test's "dummy sync on each" warm-up: a subscriber
@@ -744,7 +824,7 @@ mod tests {
             .json(&json!({
                 "messages": {
                     "@bob:td-node-b": {
-                        "DEVICE1": {
+                        bob_device.clone(): {
                             "algorithm":   "m.megolm.v1.aes-sha2",
                             "room_id":     "!somewhere:td-node-a",
                             "session_id":  "sess-xyz",
@@ -1018,6 +1098,13 @@ mod tests {
         let server_b = TestServer::new(router(state_b.clone()));
         let server_c = TestServer::new(router(state_c.clone()));
 
+        // A serves the cluster queryables: node-b's and node-c's acquisitions (below)
+        // are answered by a targeted state pull, not by wire arrival ordering.
+        assert!(
+            state_a.cluster_serve().await.is_none(),
+            "node-a must serve its queryables for node-b's targeted catch-up"
+        );
+
         // ── Register alice, bob, charlie (each on their own node) ────────────────
         let (auth_a_name, auth_a_val) = register_and_bearer(&server_a, "alice").await;
         let (auth_b_name, auth_b_val) = register_and_bearer(&server_b, "bob").await;
@@ -1186,50 +1273,55 @@ mod tests {
         );
     }
 
-    // cluster:room_discovery_fresh_node:start
-    //   purpose: Prove ROADMAP Phase 1 room discovery — a node that has NEVER heard of a
-    //            room picks it up from Zenoh traffic alone, with no room-list gossip and
-    //            no local bootstrap.
+    // cluster:fresh_node_isolation_then_invite:start
+    //   purpose: The two halves of room acquisition for a node told NOTHING about a room.
     //
-    //            This is the case every other cluster test skips: they all call
-    //            `ensure_room_state` / `/join` on the second node first, so that node
-    //            already knows the room_id before any delta arrives. Here node-b does
-    //            neither — its only path to the room is
-    //            `ClusterState::start_discovery`'s wildcard subscriber, which sees a
-    //            sample on `<prefix>/<room_id>/<crdt_key>` for an unknown room, lazily
-    //            creates the per-room sink, and `inject`s the payload the sink's own
-    //            (too-late) subscriber never saw.
+    //            ISOLATION (the 942f471 regression guard): node-b's wildcard subscriber
+    //            sees every sample node-a publishes on <prefix>/**, but the selective
+    //            discovery gate drops out-of-set rooms before any sink or state entry
+    //            could exist — so node-b holds NOTHING (no sink in list_room_ids, no
+    //            room log, no state) no matter how often it drains. Wire discovery
+    //            teaches a stranger nothing.
     //
-    //            Regression value: without `inject` the first sample for an unknown room
-    //            is silently dropped, and without `list_room_ids` in the sync drain the
-    //            discovered sink is never drained. Either omission reverts node-b to
-    //            permanently blind, which is exactly the pre-port behaviour.
+    //            ACQUISITION: alice invites bob, the signed envelope rides node-b's
+    //            per-node invite key, handle_invite_sample verifies it, records the
+    //            room secret, subscribes and runs ONE targeted catch-up (GET
+    //            <prefix>/r/<hash>/catchup) — and only then does node-b hold the room,
+    //            timeline included. Discovery of a room a node should hold happens via
+    //            targeted catch-up on invite / 404, never by blanket promotion.
     //   input:  none (all resources constructed in-test)
-    //   output: node-b's `rooms` map contains the room_id created on node-a, carrying
-    //           node-a's event — despite node-b never being told the room exists
+    //   output: node-b holds nothing across the isolation window; holds node-a's event
+    //           after the invite receipt
     //   sideEffects: opens two real Zenoh sessions; background tokio tasks; loopback only
-    // cluster:room_discovery_fresh_node:end
+    // cluster:fresh_node_isolation_then_invite:end
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn room_discovery_fresh_node_learns_unknown_room() {
+    async fn fresh_node_holds_nothing_until_invited_then_catches_up() {
         let _zg = crate::test_util::ZENOH_TEST_LOCK.acquire().await.unwrap();
 
         let [sess_a, sess_b] = crate::test_util::open_mesh().await;
 
         let prefix = crate::test_util::unique_prefix("mrgd/matrix/room/discovery-test-0");
 
-        let state_a = AppState::with_cluster(ClusterConfig::new(
-            sess_a,
-            prefix.to_string(),
-            "node-a".to_string(),
-        ));
-        let state_b = AppState::with_cluster(ClusterConfig::new(
-            sess_b,
-            prefix.to_string(),
-            "node-b".to_string(),
-        ));
+        // node-a must serve the catch-up queryable the invite receipt's targeted pull
+        // asks; node-b must be fully started so its per-node invite subscriber
+        // (declared in phase 1) is up before the invite is sent.
+        let psk = Some("mrgd-test-psk-discovery-0".to_string());
+        let state_a = AppState::with_cluster(
+            ClusterConfig::new(sess_a, prefix.to_string(), "node-a".to_string())
+                .with_cluster_psk(psk.clone()),
+        );
+        assert!(
+            state_a.cluster_serve().await.is_none(),
+            "node-a must serve its queryables for node-b's targeted catch-up"
+        );
+        let state_b = AppState::with_cluster_started(
+            ClusterConfig::new(sess_b, prefix.to_string(), "node-b".to_string())
+                .with_cluster_psk(psk.clone()),
+        )
+        .await;
 
-        // TOFU: node-b must trust node-a's signing key, or apply_delta_verified rejects
-        // every discovered PDU and the test would pass/fail for the wrong reason.
+        // TOFU both ways: the invite envelope is verified against the inviter's key,
+        // and the caught-up PDUs against the same one.
         state_b
             .key_store
             .insert("node-a", state_a.signer.verifying_key_bytes());
@@ -1241,13 +1333,11 @@ mod tests {
         let server_b = TestServer::new(router(state_b.clone()));
 
         let (auth_a_name, auth_a_val) = register_and_bearer(&server_a, "alice").await;
+        let (auth_b_name, auth_b_val) = register_and_bearer(&server_b, "bob").await;
+        let _ = (auth_b_name, auth_b_val);
 
-        // Let both discovery subscribers reach the Zenoh gossip layer before any publish.
-        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-
-        // ── node-a creates a room. node-b is told NOTHING. ────────────────────────
-        // No ensure_room_state, no /join, no room_id handed over — node-b's only
-        // possible source is the wildcard discovery subscriber.
+        // ── node-a creates a room and sends into it. node-b is told NOTHING. ──────
+        // No ensure_room_state, no /join, no invite, no room_id handed over.
         let create: Value = server_a
             .post("/_matrix/client/v3/createRoom")
             .add_header(auth_a_name.clone(), auth_a_val.clone())
@@ -1259,21 +1349,10 @@ mod tests {
             .expect("room_id from createRoom")
             .to_string();
 
-        // Sanity-check the ported unique-id format while we are here: a bare
-        // "!room_0:node-a" would be the collision-prone pre-port shape.
+        // Sanity-check the globally-unique room id format while we are here.
         assert!(
             room_id.starts_with("!room_0_") && room_id.ends_with(":node-a"),
             "expected globally-unique room id !room_<seq>_<rnd>_<node>:<server>; got {room_id}"
-        );
-
-        // Confirm the premise: node-b genuinely does not know this room yet.
-        assert!(
-            !state_b
-                .rooms
-                .lock()
-                .expect("rooms lock")
-                .contains_key(&room_id),
-            "precondition violated: node-b already knows {room_id} before any Zenoh traffic"
         );
 
         let send_path =
@@ -1289,78 +1368,560 @@ mod tests {
             .json();
         let event_id = sent["event_id"].as_str().expect("event_id").to_string();
 
-        // ── node-b: discover, then drain ──────────────────────────────────────────
-        // GET /sync drives drain_cluster_deltas, which unions locally-known rooms with
-        // list_room_ids() — the discovered sink is only reachable through the latter.
-        //
-        // Scope note (measured, not assumed): this asserts on the *timeline* event, which
-        // is the room's SECOND publication — createRoom already published state on
-        // `<prefix>/<room_id>/state`, and it is that earlier sample which causes node-b
-        // to create the sink. So this test covers the discovery subscriber and the
-        // list_room_ids() union, but NOT `ZenohCrdtSink::inject` — stubbing inject out
-        // leaves this test green. The first-publication path inject exists for is covered
-        // by `room_discovery_state_only_room` below (verified: no-oping inject makes that
-        // one fail). No separate unit test for inject — it would need its own Zenoh
-        // session, and every such test serialises on ZENOH_TEST_LOCK.
-        let mut found = false;
-        for _ in 0..40 {
-            tokio::time::sleep(tokio::time::Duration::from_millis(25)).await;
+        // ── ISOLATION: the samples crossed the mesh, node-b still holds nothing ──
+        // Let the publications arrive at node-b's wildcard subscriber, then drain the
+        // way /sync does: the discovery gate must drop every out-of-set sample.
+        tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+        for _ in 0..20 {
             let _ = server_b.get("/_matrix/client/v3/sync").await;
-            let rooms_b = state_b.rooms.lock().expect("rooms lock");
-            if let Some(log) = rooms_b.get(&room_id) {
-                if log.ordered().iter().any(|p| p.event_id == event_id) {
-                    found = true;
-                    break;
-                }
-            }
+            tokio::time::sleep(tokio::time::Duration::from_millis(25)).await;
         }
+        assert!(
+            !state_b
+                .rooms
+                .lock()
+                .expect("rooms lock")
+                .contains_key(&room_id),
+            "wire discovery taught the uninvited node a timeline: the selective \
+             discovery gate did not drop the out-of-set samples (942f471)"
+        );
+        assert!(
+            !state_b
+                .room_state
+                .lock()
+                .expect("room_state lock")
+                .contains_key(&room_id),
+            "wire discovery taught the uninvited node room state (942f471)"
+        );
+        assert!(
+            !state_b
+                .cluster
+                .as_ref()
+                .expect("node-b has a cluster")
+                .list_room_ids()
+                .iter()
+                .any(|r| r == &room_id),
+            "wire discovery opened a sink for an out-of-set room: the discovery gate \
+             must not create subscriptions for rooms the node does not hold"
+        );
 
+        // ── ACQUISITION: alice invites bob ─────────────────────────────────────────
+        // The invite rides node-b's per-node key; handle_invite_sample records it,
+        // subscribes and pulls the room with ONE targeted catch-up.
+        let invite = server_a
+            .post(&format!("/_matrix/client/v3/rooms/{room_id}/invite"))
+            .add_header(auth_a_name.clone(), auth_a_val.clone())
+            .json(&json!({ "user_id": "@bob:node-b" }))
+            .await;
+        invite.assert_status_ok();
+
+        let mut found = false;
+        for _ in 0..200 {
+            let _ = server_b.get("/_matrix/client/v3/sync").await;
+            if state_b
+                .rooms
+                .lock()
+                .expect("rooms lock")
+                .get(&room_id)
+                .is_some_and(|log| log.ordered().iter().any(|p| p.event_id == event_id))
+            {
+                found = true;
+                break;
+            }
+            tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+        }
         assert!(
             found,
-            "node-b never discovered {room_id} / event {event_id} — the wildcard \
-             discovery subscriber or the list_room_ids() union in drain_cluster_deltas \
+            "node-b never acquired {room_id} / event {event_id} through the invite: \
+             the invite-key delivery, the invite receipt or the targeted catch-up \
              is not wired up"
         );
     }
 
-    // cluster:room_discovery_state_only:start
-    //   purpose: Cover the case the timeline test above cannot: a room whose ONLY Zenoh
-    //            traffic is its very first publication. node-a creates a room and sends
-    //            nothing, so the single sample for that room is the createRoom state
-    //            delta on `<prefix>/<room_id>/state`.
-    //
-    //            That sample arrives at node-b's wildcard discovery subscriber at a
-    //            moment when no per-room sink exists. The sink is created while handling
-    //            it — too late for its own subscriber to have seen it — so the payload
-    //            survives only if `ZenohCrdtSink::inject` hands it over. Nothing
-    //            re-publishes it: with no message ever sent, a dropped first sample means
-    //            node-b never learns the room exists.
-    //
-    //            Also covers the matching union in `drain_cluster_state`, which the
-    //            original patch omitted (only the sync drain had it): without it a
-    //            discovered room is drained for timeline but never for state.
-    //   input:  none
-    //   output: node-b's room_state contains the room, with m.room.create from node-a
-    //   sideEffects: two real Zenoh sessions; loopback only
-    // cluster:room_discovery_state_only:end
+    // cluster:invite_before_register_redelivery:start
+    //   purpose: The class the 751i gate hit: an invite published while the invitee
+    //            user does not exist yet on its node. The receiver drops the sample
+    //            (is_local_user=false) instead of refusing it to the publisher, so
+    //            the only recovery is the publisher's bounded republish schedule
+    //            outliving the registration gate. This guard invites FIRST, lets the
+    //            short attempts go by, registers the invitee, and requires the invite
+    //            to land with no second invite and no restart.
+    //   input:  none (all resources constructed in-test)
+    //   output: node-b holds node-a's room and event after bob registers
+    //   sideEffects: opens two real Zenoh sessions; background tokio tasks; loopback only
+    // cluster:invite_before_register_redelivery:end
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn room_discovery_state_only_room() {
+    async fn invite_published_before_register_is_delivered_after() {
+        let _zg = crate::test_util::ZENOH_TEST_LOCK.acquire().await.unwrap();
+
+        let [sess_a, sess_b] = crate::test_util::open_mesh().await;
+
+        let prefix = crate::test_util::unique_prefix("mrgd/matrix/room/invite-pre-register-0");
+
+        // node-a serves the catch-up queryable the invite receipt asks; node-b is
+        // fully started so its per-node invite subscriber is up before the invite.
+        let psk = Some("mrgd-test-psk-invite-pre-register-0".to_string());
+        let state_a = AppState::with_cluster(
+            ClusterConfig::new(sess_a, prefix.to_string(), "node-a".to_string())
+                .with_cluster_psk(psk.clone()),
+        );
+        assert!(
+            state_a.cluster_serve().await.is_none(),
+            "node-a must serve its queryables for node-b's targeted catch-up"
+        );
+        let state_b = AppState::with_cluster_started(
+            ClusterConfig::new(sess_b, prefix.to_string(), "node-b".to_string())
+                .with_cluster_psk(psk.clone()),
+        )
+        .await;
+
+        // TOFU both ways: the invite envelope is verified against the inviter's key,
+        // and the caught-up PDUs against the same one.
+        state_b
+            .key_store
+            .insert("node-a", state_a.signer.verifying_key_bytes());
+        state_a
+            .key_store
+            .insert("node-b", state_b.signer.verifying_key_bytes());
+
+        let server_a = TestServer::new(router(state_a.clone()));
+        let server_b = TestServer::new(router(state_b.clone()));
+
+        // Only alice exists: bob is registered LATER, after the invite went out.
+        let (auth_a_name, auth_a_val) = register_and_bearer(&server_a, "alice").await;
+
+        let create: Value = server_a
+            .post("/_matrix/client/v3/createRoom")
+            .add_header(auth_a_name.clone(), auth_a_val.clone())
+            .json(&json!({ "name": "invite-before-register-room" }))
+            .await
+            .json();
+        let room_id = create["room_id"]
+            .as_str()
+            .expect("room_id from createRoom")
+            .to_string();
+
+        let sent: Value = server_a
+            .put(&format!(
+                "/_matrix/client/v3/rooms/{room_id}/send/m.room.message/txn-pre-register-0"
+            ))
+            .add_header(auth_a_name.clone(), auth_a_val.clone())
+            .json(&json!({ "msgtype": "m.text", "body": "held for a user not yet registered" }))
+            .await
+            .json();
+        let event_id = sent["event_id"].as_str().expect("event_id").to_string();
+
+        // ── INVITE FIRST: @bob:node-b exists nowhere yet ─────────────────────────
+        let invite = server_a
+            .post(&format!("/_matrix/client/v3/rooms/{room_id}/invite"))
+            .add_header(auth_a_name.clone(), auth_a_val.clone())
+            .json(&json!({ "user_id": "@bob:node-b" }))
+            .await;
+        invite.assert_status_ok();
+
+        // Let the first short republish attempts go by while bob still does not
+        // exist: a schedule that stops early is exactly the regression this guards.
+        tokio::time::sleep(tokio::time::Duration::from_secs(3)).await;
+
+        // ── REGISTER AFTER: the user appears; the publisher's later attempts land ─
+        let _ = register_and_bearer(&server_b, "bob").await;
+
+        let mut found = false;
+        for _ in 0..300 {
+            let _ = server_b.get("/_matrix/client/v3/sync").await;
+            let holds = state_b
+                .rooms
+                .lock()
+                .expect("rooms lock")
+                .get(&room_id)
+                .is_some_and(|log| log.ordered().iter().any(|p| p.event_id == event_id));
+            if holds {
+                found = true;
+                break;
+            }
+            tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+        }
+        assert!(
+            found,
+            "node-b never acquired {room_id} / event {event_id} after bob registered: \
+             the invite publisher's republish schedule does not outlive the \
+             registration gate (invite published before the user existed)"
+        );
+    }
+
+    // cluster:invite_carriers_pull_delta_over_mapped_ends:start
+    //   purpose: An invite that CARRIES the inviter's carrier table is enough for the
+    //            invitee to reach the inviter: the table names the inviter's loopback
+    //            stub, the invitee maps it with its OWN node id (connect, since it is a
+    //            foreign id), opens that one session and pulls the room over it. The
+    //            invitee's master session is deliberately NOT linked to the inviter, so a
+    //            delta that arrives can only have come over the invite-carried carrier.
+    //   input:  none — two real Zenoh sessions on loopback (A listening on a stub, B with
+    //           no endpoints), one room/event on A, a hand-built signed invite
+    //   output: handle_invite_sample accepts the invite and the event lands in B's RoomLog
+    //   sideEffects: opens a second session on B (the mapped carrier ends), one catch-up
+    //                query, background sink tasks; loopback only
+    // cluster:invite_carriers_pull_delta_over_mapped_ends:end
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn invite_carriers_pull_delta_over_mapped_ends() {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+
+        let _zg = crate::test_util::ZENOH_TEST_LOCK.acquire().await.unwrap();
+
+        // A listens on a plain tcp/ stub; retry the bind because "free at the probe" is
+        // not "free at the bind".
+        let mut listener = None;
+        for _ in 0..5 {
+            let port = crate::test_util::free_loopback_port();
+            let mut cfg = zenoh::Config::default();
+            cfg.insert_json5("listen/endpoints", &format!("[\"tcp/127.0.0.1:{port}\"]"))
+                .unwrap();
+            cfg.insert_json5("scouting/multicast/enabled", "false").unwrap();
+            cfg.insert_json5("scouting/gossip/enabled", "false").unwrap();
+            match zenoh::open(cfg).await {
+                Ok(session) => {
+                    listener = Some((port, session));
+                    break;
+                }
+                Err(e) => eprintln!("stub listener: port {port} taken between probe and bind ({e})"),
+            }
+        }
+        let (stub_port, sess_a) = listener.expect("stub listener must open on some free port");
+
+        // B's master session has no endpoints at all: it cannot reach A.
+        let mut cfg_b = zenoh::Config::default();
+        cfg_b.insert_json5("listen/endpoints", "[]").unwrap();
+        cfg_b.insert_json5("scouting/multicast/enabled", "false").unwrap();
+        cfg_b.insert_json5("scouting/gossip/enabled", "false").unwrap();
+        let sess_b = zenoh::open(cfg_b).await.expect("isolated session opens");
+
+        let prefix = crate::test_util::unique_prefix("mrgd/matrix/room/invite-carriers-0");
+        let psk = Some("mrgd-test-psk-invite-carriers-0".to_string());
+
+        let state_a = AppState::with_cluster(
+            ClusterConfig::new(sess_a, prefix.to_string(), "node-a".to_string())
+                .with_node_id("node-a".to_string())
+                .with_cluster_psk(psk.clone()),
+        );
+        assert!(
+            state_a.cluster_serve().await.is_none(),
+            "node-a must serve the catch-up queryable the invite receipt asks"
+        );
+        let state_b = AppState::with_cluster(
+            ClusterConfig::new(sess_b, prefix.to_string(), "node-b".to_string())
+                .with_node_id("node-b".to_string())
+                .with_cluster_psk(psk.clone()),
+        );
+        state_a
+            .key_store
+            .insert("node-b", state_b.signer.verifying_key_bytes());
+        state_b
+            .key_store
+            .insert("node-a", state_a.signer.verifying_key_bytes());
+
+        let server_a = TestServer::new(router(state_a.clone()));
+        let server_b = TestServer::new(router(state_b.clone()));
+        let (auth_a_name, auth_a_val) = register_and_bearer(&server_a, "alice").await;
+        let _ = register_and_bearer(&server_b, "bob").await;
+
+        let create: Value = server_a
+            .post("/_matrix/client/v3/createRoom")
+            .add_header(auth_a_name.clone(), auth_a_val.clone())
+            .json(&json!({ "name": "invite-carriers-room" }))
+            .await
+            .json();
+        let room_id = create["room_id"]
+            .as_str()
+            .expect("room_id from createRoom")
+            .to_string();
+        let sent: Value = server_a
+            .put(&format!(
+                "/_matrix/client/v3/rooms/{room_id}/send/m.room.message/txn-invite-carriers-0"
+            ))
+            .add_header(auth_a_name.clone(), auth_a_val.clone())
+            .json(&json!({ "msgtype": "m.text", "body": "over the invite carrier" }))
+            .await
+            .json();
+        let event_id = sent["event_id"].as_str().expect("event_id").to_string();
+
+        let secret = state_a
+            .cluster
+            .as_ref()
+            .expect("node-a is clustered")
+            .room_secret(&room_id)
+            .expect("node-a holds the room secret");
+
+        // The inviter's carrier table: its stub listener, keyed by its own node id. The
+        // invitee (node-b) maps it and, since node-a is foreign, dials it.
+        let carriers = crate::carriers::parse_carriers(&format!(
+            r#"[{{"kind":"stub","addr":"127.0.0.1:{stub_port}","node_id":"node-a","pub":"AAA"}}]"#
+        ))
+        .expect("carrier table parses");
+        let body = crate::node_invite::InviteBody {
+            v: 1,
+            room_id: room_id.clone(),
+            relays: Vec::new(),
+            carriers,
+            room_secret: URL_SAFE_NO_PAD.encode(&secret),
+            invited_user: "@bob:node-b".to_string(),
+            inviter: "node-a".to_string(),
+            ts: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0),
+        };
+        let sig = URL_SAFE_NO_PAD.encode(
+            &state_a
+                .signer
+                .sign(&serde_json::to_vec(&body).expect("body serialises")),
+        );
+        let wire = serde_json::to_vec(&crate::node_invite::InviteEnvelope { body, sig })
+            .expect("envelope serialises");
+
+        let accepted = crate::node_invite::handle_invite_sample(
+            &state_b,
+            &prefix,
+            "test/invite-key",
+            wire,
+        )
+        .await;
+        assert!(
+            accepted,
+            "the invitee refused an invite carrying a usable carrier table"
+        );
+
+        let mut found = false;
+        for _ in 0..200 {
+            if state_b
+                .rooms
+                .lock()
+                .expect("rooms lock")
+                .get(&room_id)
+                .is_some_and(|log| log.ordered().iter().any(|p| p.event_id == event_id))
+            {
+                found = true;
+                break;
+            }
+            tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+        }
+        assert!(
+            found,
+            "the invite-carried carrier did not deliver the delta: the mapped ends were \
+             not used for the targeted catch-up"
+        );
+    }
+
+    // cluster:catchup_reregister_dropped_hash:start
+    //   purpose: A targeted "<prefix>/r/<hash>/catchup" query is answered while the hash
+    //            is registered; after the substrate drops the ClusterState secret/hash
+    //            mapping (drop_if_unreferenced) while the AppState secret map retains it,
+    //            the queryable re-registers the hash and still answers instead of
+    //            returning only the empty 4-byte sentinel (querier counts replies=0).
+    //   input:  none — two real Zenoh sessions on loopback; one room/event over HTTP on A
+    //   output: baseline GET gets a non-empty delta; after the drop the GET still does
+    //           and hash_to_room is repopulated
+    //   sideEffects: two Zenoh sessions and queryable tasks; one room/event on node A
+    // cluster:catchup_reregister_dropped_hash:end
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn catchup_queryable_re_registers_dropped_hash() {
+        let _zg = crate::test_util::ZENOH_TEST_LOCK.acquire().await.unwrap();
+
+        let [sess_a, sess_b] = crate::test_util::open_mesh().await;
+        let prefix = crate::test_util::unique_prefix("mrgd/matrix/room/catchup-rereg-0");
+        let psk = Some("mrgd-test-psk-catchup-rereg-0".to_string());
+
+        let state_a = AppState::with_cluster(
+            ClusterConfig::new(sess_a, prefix.to_string(), "node-a".to_string())
+                .with_cluster_psk(psk.clone()),
+        );
+        assert!(
+            state_a.cluster_serve().await.is_none(),
+            "node-a must serve its catch-up queryables"
+        );
+        let state_b = AppState::with_cluster_started(
+            ClusterConfig::new(sess_b, prefix.to_string(), "node-b".to_string())
+                .with_cluster_psk(psk),
+        )
+        .await;
+
+        // TOFU both ways, as the invite catch-up harness does: caught-up PDUs are
+        // verified against the peer signing key.
+        state_b
+            .key_store
+            .insert("node-a", state_a.signer.verifying_key_bytes());
+        state_a
+            .key_store
+            .insert("node-b", state_b.signer.verifying_key_bytes());
+
+        let server_a = TestServer::new(router(state_a.clone()));
+        let (auth_name, auth_val) = register_and_bearer(&server_a, "alice").await;
+
+        let create: Value = server_a
+            .post("/_matrix/client/v3/createRoom")
+            .add_header(auth_name.clone(), auth_val.clone())
+            .json(&json!({ "name": "catchup-rereg-room" }))
+            .await
+            .json();
+        let room_id = create["room_id"]
+            .as_str()
+            .expect("room_id from createRoom")
+            .to_string();
+
+        let send_path =
+            format!("/_matrix/client/v3/rooms/{room_id}/send/m.room.message/txn-rereg-0");
+        let sent: Value = server_a
+            .put(&send_path)
+            .add_header(auth_name, auth_val)
+            .json(&json!({ "msgtype": "m.text", "body": "catchup rereg guard" }))
+            .await
+            .json();
+        sent["event_id"].as_str().expect("event_id from send");
+
+        let cluster_a = state_a.cluster.as_ref().expect("cluster on node-a");
+        let secret = state_a
+            .room_secrets
+            .lock()
+            .expect("app secrets")
+            .get(&room_id)
+            .cloned()
+            .or_else(|| cluster_a.room_secret(&room_id))
+            .expect("room secret registered on node-a");
+        let hash = crate::substrate::keyexpr::room_hash(&secret, &room_id);
+        let catchup_key = format!("{prefix}/r/{hash}/catchup");
+
+        // Baseline: a registered hash makes the queryable answer with a usable delta.
+        let querier_b = state_b
+            .cluster
+            .as_ref()
+            .expect("cluster on node-b")
+            .session();
+        assert!(
+            catchup_delta_reply(&querier_b, &catchup_key).await,
+            "registered room hash must yield a usable catch-up reply (replies>0)"
+        );
+
+        // The substrate cleanup drops the ClusterState mapping while the AppState
+        // secret (create/invite/persist) survives — the split-brain the live probe hit.
+        assert!(
+            cluster_a.drop_if_unreferenced(&room_id, false, false),
+            "drop_if_unreferenced reports the unreferenced room was dropped"
+        );
+        assert!(
+            cluster_a.room_id_for_hash(&hash).is_none(),
+            "precondition: hash_to_room lost the mapping after the drop"
+        );
+        assert!(
+            state_a
+                .room_secrets
+                .lock()
+                .expect("app secrets")
+                .contains_key(&room_id),
+            "AppState secret map retains the secret the queryable re-registers from"
+        );
+
+        // The serve path re-registers from the retained secret and answers again.
+        assert!(
+            catchup_delta_reply(&querier_b, &catchup_key).await,
+            "after the substrate drop the queryable must re-register the room hash and \
+             answer the targeted catch-up instead of only the empty sentinel"
+        );
+        assert!(
+            cluster_a.room_id_for_hash(&hash).is_some(),
+            "the serving path repopulated hash_to_room"
+        );
+    }
+
+    // catchup_delta_reply:start
+    //   purpose: GET one concrete catch-up key from a remote session and report whether
+    //            any reply carried a usable catch-up payload: a non-empty history delta
+    //            or a state JSON reply. The empty 4-byte sentinel and an unreachable
+    //            queryable both count as no usable reply.
+    //   input:  session — the querier Zenoh session; key — "<prefix>/r/<hash>/catchup"
+    //   output: true when at least one reply is a delta with PDUs or a state JSON body
+    //   sideEffects: none beyond the Zenoh GET; bounded retries for queryable warm-up
+    // catchup_delta_reply:end
+    async fn catchup_delta_reply(session: &zenoh::Session, key: &str) -> bool {
+        let timeout = std::time::Duration::from_secs(2);
+        for attempt in 0..8u32 {
+            eprintln!("REREG_GUARD attempt {attempt} GET {key}");
+            let Ok(replies) = session.get(key).timeout(timeout).await else {
+                eprintln!("REREG_GUARD get error/timeout");
+                tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                continue;
+            };
+            let mut usable = false;
+            let mut count = 0usize;
+            while let Ok(Ok(reply)) =
+                tokio::time::timeout(timeout, replies.recv_async()).await
+            {
+                let Ok(sample) = reply.result() else {
+                    eprintln!("REREG_GUARD reply result error");
+                    continue;
+                };
+                let bytes = sample.payload().to_bytes();
+                count += 1;
+                let is_delta = crate::substrate::matrix_events::delta_from_bytes(&bytes)
+                    .map(|d| !d.pdus.is_empty())
+                    .unwrap_or(false);
+                let is_state =
+                    serde_json::from_slice::<serde_json::Value>(&bytes).is_ok();
+                eprintln!(
+                    "REREG_GUARD reply #{count} len={} delta={is_delta} json={is_state}",
+                    bytes.len()
+                );
+                if is_delta || is_state {
+                    usable = true;
+                }
+            }
+            eprintln!("REREG_GUARD attempt {attempt}: replies={count} usable={usable}");
+            if usable {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        }
+        false
+    }
+
+    // cluster:state_only_room_isolation_then_invite:start
+    //   purpose: The state-only twin of the fresh-node test: a room whose ONLY Zenoh
+    //            traffic while uninvited is its very first publication (createRoom's
+    //            state delta on the room's selective prefix). node-b sees that sample on
+    //            its wildcard subscriber and must still hold NOTHING — no sink, no
+    //            state — because the discovery gate drops out-of-set rooms before any
+    //            entry could exist. Acquisition is the invite path: the envelope is
+    //            recorded, node-b subscribes, and ONE targeted catch-up brings the
+    //            room's STATE (m.room.create included) through the state reply of the
+    //            <prefix>/r/<hash>/catchup channel — the room never had a timeline
+    //            event at all.
+    //   input:  none
+    //   output: node-b holds nothing across the isolation window; m.room.create present
+    //           in node-b's room_state after the invite receipt
+    //   sideEffects: two real Zenoh sessions; loopback only
+    // cluster:state_only_room_isolation_then_invite:end
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn state_only_room_holds_nothing_until_invited_then_catches_up_state() {
         let _zg = crate::test_util::ZENOH_TEST_LOCK.acquire().await.unwrap();
 
         let [sess_a, sess_b] = crate::test_util::open_mesh().await;
 
         let prefix = crate::test_util::unique_prefix("mrgd/matrix/room/discovery-test-1");
 
-        let state_a = AppState::with_cluster(ClusterConfig::new(
-            sess_a,
-            prefix.to_string(),
-            "node-a".to_string(),
-        ));
-        let state_b = AppState::with_cluster(ClusterConfig::new(
-            sess_b,
-            prefix.to_string(),
-            "node-b".to_string(),
-        ));
+        // node-a serves the catch-up queryable the invite receipt asks; node-b is
+        // fully started so its invite subscriber is up before the invite is sent.
+        let psk = Some("mrgd-test-psk-discovery-1".to_string());
+        let state_a = AppState::with_cluster(
+            ClusterConfig::new(sess_a, prefix.to_string(), "node-a".to_string())
+                .with_cluster_psk(psk.clone()),
+        );
+        assert!(
+            state_a.cluster_serve().await.is_none(),
+            "node-a must serve its queryables for node-b's targeted catch-up"
+        );
+        let state_b = AppState::with_cluster_started(
+            ClusterConfig::new(sess_b, prefix.to_string(), "node-b".to_string())
+                .with_cluster_psk(psk.clone()),
+        )
+        .await;
 
         state_b
             .key_store
@@ -1373,8 +1934,8 @@ mod tests {
         let server_b = TestServer::new(router(state_b.clone()));
 
         let (auth_a_name, auth_a_val) = register_and_bearer(&server_a, "alice").await;
-
-        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+        let (auth_b_name, auth_b_val) = register_and_bearer(&server_b, "bob").await;
+        let _ = (auth_b_name, auth_b_val);
 
         // node-a creates a room and sends NOTHING. One publication, on the state channel.
         let create: Value = server_a
@@ -1388,34 +1949,76 @@ mod tests {
             .expect("room_id from createRoom")
             .to_string();
 
+        // ISOLATION: the single state sample crossed the mesh; the discovery gate must
+        // have dropped it and nothing else may have created the room on node-b.
+        tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+        for _ in 0..20 {
+            let _ = server_b.get("/_matrix/client/v3/sync").await;
+            tokio::time::sleep(tokio::time::Duration::from_millis(25)).await;
+        }
+        assert!(
+            !state_b
+                .rooms
+                .lock()
+                .expect("rooms lock")
+                .contains_key(&room_id),
+            "wire discovery taught the uninvited node a room log (942f471)"
+        );
         assert!(
             !state_b
                 .room_state
                 .lock()
                 .expect("room_state lock")
                 .contains_key(&room_id),
-            "precondition violated: node-b already knows {room_id}"
+            "the state-only first publication was stored on the uninvited node: \
+             the selective discovery gate did not drop it (942f471)"
+        );
+        assert!(
+            !state_b
+                .cluster
+                .as_ref()
+                .expect("node-b has a cluster")
+                .list_room_ids()
+                .iter()
+                .any(|r| r == &room_id),
+            "wire discovery opened a sink for an out-of-set state-only room"
         );
 
-        let mut found = false;
-        for _ in 0..40 {
-            tokio::time::sleep(tokio::time::Duration::from_millis(25)).await;
-            let _ = server_b.get("/_matrix/client/v3/sync").await;
-            let rs_b = state_b.room_state.lock().expect("room_state lock");
-            if let Some(events) = rs_b.get(&room_id) {
-                if events.iter().any(|e| e.event_type == "m.room.create") {
-                    found = true;
-                    break;
-                }
-            }
-        }
+        // ACQUISITION: the invite receipt's targeted catch-up is what brings the state,
+        // through the state reply of the catch-up channel — the room has no timeline.
+        let invite = server_a
+            .post(&format!("/_matrix/client/v3/rooms/{room_id}/invite"))
+            .add_header(auth_a_name.clone(), auth_a_val.clone())
+            .json(&json!({ "user_id": "@bob:node-b" }))
+            .await;
+        invite.assert_status_ok();
 
+        let mut found = false;
+        for _ in 0..200 {
+            let _ = server_b.get("/_matrix/client/v3/sync").await;
+            // The guard must not live across the sleep below: this runtime has 2
+            // workers, and the invite receipt (catchup_pass::room_fingerprints) and
+            // the wildcard sample handler (selective_in_set) block on this same
+            // std Mutex. With the guard held across the await, both workers block
+            // synchronously, the timer driver never gets parked, the sleep never
+            // fires, and the mutex is never released — a permanent deadlock.
+            let learned = {
+                let rs_b = state_b.room_state.lock().expect("room_state lock");
+                rs_b.get(&room_id).is_some_and(|events| {
+                    events.iter().any(|e| e.event_type == "m.room.create")
+                })
+            };
+            if learned {
+                found = true;
+                break;
+            }
+            tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+        }
         assert!(
             found,
-            "node-b never learned state-only room {room_id}. Its single Zenoh sample \
-             arrived before any per-room sink existed, so this fails if \
-             ZenohCrdtSink::inject drops it, or if drain_cluster_state does not union \
-             cluster.list_room_ids() into the rooms it drains."
+            "node-b never learned the state of {room_id} through the invite: the state \
+             reply of the targeted catch-up (merge_state_catchup gate) is not wired up, \
+             or the invite receipt did not run it"
         );
     }
 
@@ -2012,6 +2615,14 @@ mod tests {
 
         let server_a = TestServer::new(router(state_a.clone()));
         let server_b = TestServer::new(router(state_b.clone()));
+
+        // A serves the cluster queryables: node-b's acquisition of the room (below) is
+        // answered by a targeted state pull, not by wire arrival ordering.
+        assert!(
+            state_a.cluster_serve().await.is_none(),
+            "node-a must serve its queryables for node-b's targeted catch-up"
+        );
+
         let (an, av) = register_and_bearer(&server_a, "alice").await;
         let (bn, bv) = register_and_bearer(&server_b, "bob").await;
 
@@ -2143,6 +2754,14 @@ mod tests {
             prefix.to_string(),
             "node-a".to_string(),
         ));
+        // Serve node-a's queryables: without them node-b has nothing to pull from, and
+        // acquisition below rides the live-sample race alone — a sample published before
+        // node-b entered the set is dropped (selective drop) and join_rules is then
+        // unobtainable, which failed this test exactly when delivery won that race.
+        assert!(
+            state_a.cluster_serve().await.is_none(),
+            "node-a must serve its queryables for node-b's targeted catch-up"
+        );
         let state_b = AppState::with_cluster(ClusterConfig::new(
             sess_b,
             prefix.to_string(),
@@ -2169,6 +2788,28 @@ mod tests {
             .assert_status_ok();
         let room_id = format!("!{alias}:node-a");
         state_b.ensure_room_state(&room_id);
+        // Deliberate set-entry acquires the room: one targeted catch-up, the same
+        // primitive the join-404 path uses (src/routes/room_state.rs). Without it the
+        // room is in the set but nothing asks for its state — the node runs no pass
+        // loop, and any live sample published before the entry above was already
+        // dropped by the selective gate, leaving join_rules unobtainable.
+        {
+            let cluster = state_b.cluster.as_ref().expect("node-b has a cluster");
+            let session = cluster.session();
+            let prefix = cluster.key_prefix().to_string();
+            let data_dir = state_b.persist.data_dir.clone();
+            let _converged = crate::catchup::catchup_room(
+                &state_b,
+                &session,
+                &prefix,
+                data_dir.as_deref(),
+                &room_id,
+                cluster.catchup_config().timeout,
+                "gc set-entry catch-up",
+                cluster.catchup_config().max_response_bytes,
+            )
+            .await;
+        }
         crate::test_util::wait_for_join_rules(&state_b, &room_id).await;
         server_b
             .post(&format!("/_matrix/client/v3/rooms/{room_id}/join"))
@@ -2392,20 +3033,23 @@ mod tests {
     }
 
     // cluster:join_peer_known_room_is_200:start
-    //   purpose: The other half of the 404-join fix (src/join_not_found_test.rs and the
-    //            guard in src/routes/room_state.rs). The fix added a 404 for rooms this
-    //            node has never heard of; the failure mode that would replace the old bug
-    //            is the opposite one — refusing a room that really exists but is known
-    //            only from a peer. Nothing covered that: the 404 tests use a bare AppState
-    //            with no cluster, so the `cluster.list_room_ids()` branch of
-    //            room_is_known was the one line of the fix with no test behind it. A typo
-    //            there would ship as "join refuses every federated room" and surface only
-    //            on the stand, mid-regression.
-    //   input:  two clustered nodes on one mesh prefix; alice creates a room on node-a and
-    //            node-b is told nothing; bob joins that room by room_id on node-b
-    //   output: () — asserts 200 and the room_id echoed, with the premise asserted first
+    //   purpose: The cluster branch of room_is_known (src/routes/room_state.rs): a room
+    //            this node holds a subscription for but has no local state for yet is
+    //            KNOWN — a 404 here would refuse every mid-acquisition join — and
+    //            joining it must still wait for the room's join_rules to arrive: a rule
+    //            the node cannot see is not a licence, so the first join is 403 and
+    //            only after the state has been pulled does the join succeed. The
+    //            subscription is opened the way the invite path opens it (secret
+    //            recorded, then ensure_subscribed, no pull); the state arrives through
+    //            the node's own catch-up passes over <prefix>/r/<hash>/catchup, served
+    //            by node-a's queryable. A typo in the cluster branch would ship as
+    //            "join refuses every room the node subscribed to but has not caught
+    //            up yet", surfacing only on the stand, mid-regression.
+    //   input:  two clustered nodes; alice creates a public room on node-a; node-b
+    //            records the invite (secret + subscription) without catching up
+    //   output: () — asserts known-not-404, first join 403, join 200 after replication
     //   sideEffects: two real Zenoh sessions on loopback, background sink tasks;
-    //                serialised on ZENOTH_TEST_LOCK like every other mesh test
+    //                serialised on ZENOH_TEST_LOCK like every other mesh test
     // cluster:join_peer_known_room_is_200:end
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn join_peer_known_room_is_200() {
@@ -2413,19 +3057,32 @@ mod tests {
         let [sess_a, sess_b] = crate::test_util::open_mesh().await;
         let prefix = crate::test_util::unique_prefix("mrgd/matrix/room/join-peer-known");
 
+        // node-a serves the catch-up queryable node-b's passes ask.
         let state_a = AppState::with_cluster(ClusterConfig::new(
             sess_a,
             prefix.to_string(),
             "node-a".to_string(),
         ));
-        let state_b = AppState::with_cluster(ClusterConfig::new(
-            sess_b,
-            prefix.to_string(),
-            "node-b".to_string(),
-        ));
+        assert!(
+            state_a.cluster_serve().await.is_none(),
+            "node-a must serve its queryables for node-b's targeted catch-up"
+        );
 
-        // TOFU both ways: without this, apply_delta_verified rejects every discovered
-        // sample and this test would measure the wrong thing.
+        // node-b: started, with a safety-net pass every second — the state pull below
+        // rides it. The requery loop sleeps POLL between checks and the planner gates a
+        // Full pass on INTERVAL, so both must be short: with poll at an hour the safety
+        // net never fires inside the test budget and acquisition rides a startup-pass
+        // race instead (same shape as line-2933's config).
+        let mut cc = fast_catchup();
+        cc.interval = std::time::Duration::from_secs(1);
+        cc.poll = std::time::Duration::from_millis(200);
+        let state_b = AppState::with_cluster_started(
+            ClusterConfig::new(sess_b, prefix.to_string(), "node-b".to_string()).with_catchup(cc),
+        )
+        .await;
+
+        // TOFU both ways: without this, the pulled PDUs would be rejected and the
+        // state would never arrive.
         state_b
             .key_store
             .insert("node-a", state_a.signer.verifying_key_bytes());
@@ -2439,9 +3096,6 @@ mod tests {
         let (auth_a_name, auth_a_val) = register_and_bearer(&server_a, "alice").await;
         let (auth_b_name, auth_b_val) = register_and_bearer(&server_b, "bob").await;
 
-        // Let both discovery subscribers reach the gossip layer before any publish.
-        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-
         let create: Value = server_a
             .post("/_matrix/client/v3/createRoom")
             .add_header(auth_a_name.clone(), auth_a_val.clone())
@@ -2453,33 +3107,7 @@ mod tests {
             .expect("room_id from createRoom")
             .to_string();
 
-        // Wait for node-b's DISCOVERY to create the per-room sink. Polling the sink list
-        // is the point: /sync would drive drain_cluster_deltas, which would add the local
-        // room entry and quietly turn this into a duplicate of the local-state tests.
-        let mut discovered = false;
-        for _ in 0..80 {
-            if state_b
-                .cluster
-                .as_ref()
-                .expect("node-b has a cluster")
-                .list_room_ids()
-                .iter()
-                .any(|r| r == &room_id)
-            {
-                discovered = true;
-                break;
-            }
-            tokio::time::sleep(tokio::time::Duration::from_millis(25)).await;
-        }
-        assert!(
-            discovered,
-            "node-b never discovered {room_id} — the cluster branch of room_is_known \
-             would stay untested"
-        );
-
-        // The premise. start_discovery() only calls sink_for(); it inserts nothing local,
-        // and nothing has drained on node-b. If either assertion below fails, this test
-        // would pass WITHOUT the cluster branch and would be measuring nothing.
+        // The premise, before any acquisition: node-b holds nothing local for the room.
         assert!(
             !state_b.rooms.lock().expect("rooms lock").contains_key(&room_id),
             "premise broken: node-b already has a room log for {room_id}, so this test \
@@ -2495,9 +3123,33 @@ mod tests {
              would pass without the cluster branch"
         );
 
+        // The invite is recorded the way the invite receipt records it — secret, then
+        // subscription, WITHOUT the immediate targeted catch-up: this is exactly the
+        // mid-acquisition window the cluster branch of room_is_known exists for.
+        record_invite(&state_b, &state_a, &room_id, "@bob:node-b").await;
+
+        assert!(
+            state_b
+                .cluster
+                .as_ref()
+                .expect("node-b has a cluster")
+                .list_room_ids()
+                .iter()
+                .any(|r| r == &room_id),
+            "premise broken: the recorded invite did not open the room's sink, so the \
+             cluster branch would stay untested"
+        );
+        // Known-but-stateless: the cluster branch must answer TRUE here — a 404 on the
+        // join below would be the regression this test exists to catch.
+        assert!(
+            crate::routes::room_state::room_is_known(&state_b, &room_id),
+            "a room the node holds a subscription for must be known without local state: \
+             the cluster branch of room_is_known"
+        );
+
         // Joining needs the room's join_rules, and this node has none for it yet: a rule
         // it cannot see is not a licence, so the join is refused (not 404 — the room IS
-        // known) until the state has replicated.
+        // known) until the state has been pulled.
         let early = server_b
             .post(&format!("/_matrix/client/v3/rooms/{room_id}/join"))
             .add_header(auth_b_name.clone(), auth_b_val.clone())
@@ -2508,7 +3160,9 @@ mod tests {
             "no join_rules known locally: must not be treated as open: {:?}",
             early.text()
         );
-        // Once the (public_chat) state has replicated, the cluster-known room is joinable.
+
+        // The node's own passes pull the room over the catch-up channel; once the
+        // (public_chat) state is here, the room is joinable.
         crate::test_util::wait_for_join_rules(&state_b, &room_id).await;
         let resp = server_b
             .post(&format!("/_matrix/client/v3/rooms/{room_id}/join"))
@@ -2517,7 +3171,7 @@ mod tests {
         assert_eq!(
             resp.status_code(),
             200,
-            "a room this node knows from the cluster must be joinable once its state arrived: {:?}",
+            "a room this node subscribes to must be joinable once its state arrived: {:?}",
             resp.text()
         );
         let joined: Value = resp.json();
@@ -2544,6 +3198,50 @@ mod tests {
 
     fn started_cfg(sess: zenoh::Session, prefix: &str, name: &str) -> ClusterConfig {
         ClusterConfig::new(sess, prefix.to_string(), name.to_string()).with_catchup(fast_catchup())
+    }
+
+    // test:record_invite:start
+    //   purpose: Record on `state` the invite exactly as handle_invite_sample records
+    //            one — room secret via selective_note_invite, then ensure_subscribed —
+    //            but WITHOUT the immediate targeted catch-up the receipt also runs.
+    //            This is the restart-replay boundary (restore_pending_invites +
+    //            build_startup_set): an invite recorded while the node was away puts
+    //            the room in the selective set and opens the subscription, and only a
+    //            later pass pulls the room. Tests that isolate ONE pass trigger use
+    //            this as their acquisition step, because the deliberate acquisitions
+    //            are creator, ensure_room_state, join/invite and targeted catch-up —
+    //            wire discovery is gated (docs/selective-replication.md section 4).
+    //   input:  state — the acquiring node; inviter — the clustered node holding the
+    //           room secret (the creator, or the node whose HTTP invite was accepted);
+    //           room_id; user_id — a LOCAL user of state
+    //   output: () — panics when the secret is missing, the user is not local, or the
+    //           subscription fails
+    //   sideEffects: writes the room secret + hash maps on state; opens the room's
+    //                selective sink (one Zenoh subscriber + task)
+    // test:record_invite:end
+    async fn record_invite(
+        state: &std::sync::Arc<AppState>,
+        inviter: &AppState,
+        room_id: &str,
+        user_id: &str,
+    ) {
+        let secret = inviter
+            .cluster
+            .as_ref()
+            .expect("inviter is clustered")
+            .room_secret(room_id)
+            .unwrap_or_else(|| panic!("inviter holds no room secret for {room_id}"));
+        assert!(
+            crate::routes::room_state::selective_note_invite(state, room_id, &secret, user_id),
+            "invite must be recorded for the local user {user_id}"
+        );
+        state
+            .cluster
+            .as_ref()
+            .expect("state is clustered")
+            .ensure_subscribed(room_id)
+            .await
+            .expect("invite subscription opens");
     }
 
     fn alive_tasks() -> usize {
@@ -2751,10 +3449,12 @@ mod tests {
 
     // cluster:mixed_pair:start
     //   purpose: Mixed pair. Node L plays an older build: it declares no presence token.
-    //            Node N is new and subscribes late. L holds a room N never saw live; N has
-    //            no key of L at its startup pass, so it cannot take the events then. Once
-    //            the key is there N converges through its own periodic passes (poll and
-    //            safety-net interval), not through any token of L.
+    //            Node N is new and starts after the room was written. N holds the room
+    //            through a RECORDED INVITE (secret + subscription, the restart-replay
+    //            boundary) but has no key of L, so nothing L-signed can be applied yet
+    //            and the live samples were all missed. Once the key is there N converges
+    //            through its own periodic passes (poll and safety-net interval), not
+    //            through any token of L.
     // cluster:mixed_pair:end
     #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
     async fn mixed_pair_tokenless_node_converges_through_poll_and_safety_net() {
@@ -2763,6 +3463,7 @@ mod tests {
         let [sl, sn] = crate::test_util::open_mesh().await;
         let prefix = crate::test_util::unique_prefix("mrgd/matrix/room/mixed-pair");
 
+        // L: the older node, no token; it writes the room before N exists.
         let l = AppState::with_cluster_started(
             started_cfg(sl, &prefix, "node-l").with_skip_presence_token(true),
         )
@@ -2785,7 +3486,9 @@ mod tests {
         let want = l.lock_rooms().get(&room_id).map(|r| r.len()).unwrap();
         assert!(want >= 1);
 
-        // N: new, late subscription, fast periodic passes. No key of L yet.
+        // N: new, started after the write. A recorded invite puts the room in its set
+        // and opens the subscription, but N has no key of L yet — every L-signed event
+        // would fail verification, so its passes must come back empty for now.
         let mut cc = fast_catchup();
         cc.interval = Duration::from_secs(1);
         cc.poll = Duration::from_millis(200);
@@ -2795,6 +3498,9 @@ mod tests {
                 .with_discovery_delay_ms(1500),
         )
         .await;
+        let server_n = TestServer::new(router(n.clone()));
+        let _bob = register_and_bearer(&server_n, "bob").await;
+        record_invite(&n, &l, &room_id, "@bob:node-n").await;
         let have = n.lock_rooms().get(&room_id).map(|r| r.len()).unwrap_or(0);
         assert!(have < want, "N must not have L's events before it trusts L's key");
 
@@ -2825,14 +3531,17 @@ mod tests {
 
 
     // cluster:late_subscriber_startup_pass:start
-    //   purpose: The late-subscriber hole, first half. A room event is written on node A
-    //            while node B's discovery subscription is not yet declared (test hook
-    //            delay), so no live sample can ever reach B for it. With the safety-net
-    //            timer off (interval 0) B converges only because its startup pass asked A.
-    //            The mechanism is asserted, not just the result: a test tap on B's session
-    //            saw the live put before B's subscription was ready and none after; A's
-    //            history queryable saw a wildcard query during B's join (A runs no pass of
-    //            its own, so the query is B's); B holds the event right after join returns.
+    //   purpose: The late-subscriber hole, first half, under the acquisition contract:
+    //            node B holds the room through a RECORDED INVITE (secret + subscription,
+    //            no pull) while a room event is written on node A — B's wildcard
+    //            subscription is not yet declared (test hook delay), so no live sample
+    //            can ever reach B's sink for it. With the safety-net timer off
+    //            (interval 0) B converges only because its startup pass asked A's
+    //            catch-up queryable. The mechanism is asserted, not just the result: a
+    //            test tap on B's session saw the live put before B's subscription was
+    //            ready and none after; A's catch-up queryable saw a query during B's
+    //            join (A runs no pass of its own, so the query is B's); B holds the
+    //            event right after join returns.
     // cluster:late_subscriber_startup_pass:end
     #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
     async fn late_subscriber_event_arrives_through_the_startup_pass() {
@@ -2844,19 +3553,21 @@ mod tests {
         let prefix = crate::test_util::unique_prefix("mrgd/matrix/room/late-sub-startup");
 
         // A: serves its queryables only (no join, so it starts no pass of its own).
+        // The room carries a secret, so B's pass asks the catch-up channel.
         let a = AppState::with_cluster(started_cfg(sa.clone(), &prefix, "node-a"));
         assert!(a.cluster_serve().await.is_none());
-        let hist_queries = Arc::new(AtomicUsize::new(0));
-        let hq = hist_queries.clone();
+        let cu_queries = Arc::new(AtomicUsize::new(0));
+        let hq = cu_queries.clone();
         let _spy = sa
-            .declare_queryable(format!("{prefix}/*/history"))
+            .declare_queryable(format!("{prefix}/r/*/catchup"))
             .callback(move |_q| {
                 hq.fetch_add(1, Ordering::SeqCst);
             })
             .await
             .unwrap();
 
-        // B: interval 0 (no clock), subscription delayed by the hook; trusts A's key.
+        // B: interval 0 (no clock), wildcard subscription delayed by the hook; trusts
+        // A's key.
         let b = AppState::with_cluster(
             started_cfg(sb.clone(), &prefix, "node-b").with_discovery_delay_ms(5000),
         );
@@ -2903,7 +3614,24 @@ mod tests {
         assert!(live_before.load(Ordering::SeqCst) >= 1, "A's live put never reached B's session");
         assert!(!ready.is_ready(), "the event must be written before B's subscription is up");
         assert_eq!(b.lock_rooms().get(&room_id).map_or(0, |r| r.len()), 0, "B must not have it yet");
-        assert_eq!(hist_queries.load(Ordering::SeqCst), 0, "no catch-up query before B's join");
+        assert_eq!(cu_queries.load(Ordering::SeqCst), 0, "no catch-up query before B's acquisition");
+
+        // B acquires the room the restart-replay way: the invite is recorded (secret +
+        // subscription) but nothing pulls — interval 0 and no join yet, so the room is
+        // held and still empty.
+        let server_b = TestServer::new(router(b.clone()));
+        let _bn = register_and_bearer(&server_b, "bob").await;
+        record_invite(&b, &a, &room_id, "@bob:node-b").await;
+        assert_eq!(
+            b.lock_rooms().get(&room_id).map_or(0, |r| r.len()),
+            0,
+            "recording an invite must not pull the room; the pass trigger does"
+        );
+        assert_eq!(
+            cu_queries.load(Ordering::SeqCst),
+            0,
+            "no catch-up query between the acquisition and B's join"
+        );
 
         // B joins: its startup pass is the only way left.
         tokio::time::timeout(Duration::from_secs(40), b.cluster_join())
@@ -2912,8 +3640,8 @@ mod tests {
         let got = b.lock_rooms().get(&room_id).map_or(0, |r| r.len());
         assert_eq!(got, want, "B's startup pass must have fetched A's events");
         assert!(
-            hist_queries.load(Ordering::SeqCst) >= 1,
-            "A's history queryable must have been asked by B's startup pass"
+            cu_queries.load(Ordering::SeqCst) >= 1,
+            "A's catch-up queryable must have been asked by B's startup pass"
         );
         assert_eq!(
             live_after.load(Ordering::SeqCst),
@@ -2923,14 +3651,18 @@ mod tests {
     }
 
     // cluster:late_subscriber_front:start
-    //   purpose: The late-subscriber hole, mirror half. B holds an event A lacks (written in
-    //            an earlier, unlinked life of B and replayed from its journal) and B's
-    //            session reaches A only after A's re-query loop took its peer baseline;
-    //            nothing was published to A live, whatever the timing of the link. A's poll is set so long it never fires
-    //            and its interval is 0, so the only trigger left is B's presence token
-    //            (the front). A pulls B's event: B's history queryable saw a wildcard query
-    //            (B runs no pass: A declares no token, B's poll is off), a tap on A's
-    //            session saw no live sample, and A's session peer set is still exactly B.
+    //   purpose: The late-subscriber hole, mirror half, under the acquisition contract.
+    //            B holds an event A lacks (written in an earlier, unlinked life of B and
+    //            replayed from its journal) and B's session reaches A only after A's
+    //            re-query loop took its peer baseline; nothing was published to A live,
+    //            whatever the timing of the link. A HOLDS THE ROOM through a recorded
+    //            invite taken in B's first life (secret + subscription, no pull), so
+    //            the room is in A's selective set and its passes may ask for it — the
+    //            trigger is the point. A's poll is set so long it never fires and its
+    //            interval is 0, so the only trigger left is B's presence token (the
+    //            front). A pulls B's event: B's catch-up queryable saw a query from
+    //            B's own startup pass and one from A's front pass, a tap on A's session
+    //            saw no live sample, and A's session peer set is still exactly B.
     // cluster:late_subscriber_front:end
     #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
     async fn late_peer_event_arrives_through_the_token_front() {
@@ -2961,10 +3693,19 @@ mod tests {
         assert_eq!(sa.info().peers_zid().await.count(), 0, "A starts without any peer");
         let live = Arc::new(AtomicUsize::new(0));
         let lv = live.clone();
+        // The wildcard subscriber {prefix}/** also sees control/metadata plane keys that
+        // A legitimately holds (peer presence token <prefix>/_peer/<zid>, device-list
+        // changes <prefix>/__device_list__/changes). None is room event data, so count
+        // only samples under the room-data namespace <prefix>/r/<hash>/ as "live".
+        // Real room data arriving live (without a catch-up pass) would be an isolation
+        // hole; this test must observe none.
+        let prefix_r = format!("{prefix}/r/");
         let _tap = sa
             .declare_subscriber(format!("{prefix}/**"))
-            .callback(move |_s| {
-                lv.fetch_add(1, Ordering::SeqCst);
+            .callback(move |s| {
+                if s.key_expr().as_str().starts_with(&prefix_r) {
+                    lv.fetch_add(1, Ordering::SeqCst);
+                }
             })
             .await
             .unwrap();
@@ -2995,6 +3736,14 @@ mod tests {
         let want = b1.lock_rooms().get(&room_id).map(|r| r.len()).unwrap();
         assert!(want >= 1);
         assert_eq!(sa.info().peers_zid().await.count(), 0, "A must still be alone: the write was not live");
+
+        // A acquires the room while B is away: alice is invited, the secret is recorded
+        // and A subscribes — but nothing pulls (A's poll never fires, its interval is 0),
+        // so A holds an empty room and the pull must wait for a trigger.
+        let server_a = TestServer::new(router(a.clone()));
+        let _an = register_and_bearer(&server_a, "alice").await;
+        record_invite(&a, &b1, &room_id, "@alice:node-a").await;
+
         drop(server_b1);
         drop(b1);
         sb1.close().await.unwrap();
@@ -3024,12 +3773,12 @@ mod tests {
         }
         assert_eq!(sa.info().peers_zid().await.count(), 1, "B's session must be linked to A");
 
-        // B's queryable count: declared before B's own startup pass, which asks it once
-        // (as in the cold-start twin), so a second query can only be A's front pass.
-        let hist_queries = Arc::new(AtomicUsize::new(0));
-        let hq = hist_queries.clone();
+        // B's catch-up queryable count: declared before B's own startup pass, which asks
+        // it once (as in the cold-start twin), so a second query can only be A's front.
+        let cu_queries = Arc::new(AtomicUsize::new(0));
+        let hq = cu_queries.clone();
         let _spy = sb
-            .declare_queryable(format!("{prefix}/*/history"))
+            .declare_queryable(format!("{prefix}/r/*/catchup"))
             .callback(move |_q| {
                 hq.fetch_add(1, Ordering::SeqCst);
             })
@@ -3052,7 +3801,7 @@ mod tests {
         }
         assert_eq!(got, want, "A must pull B's event on B's token front");
         assert!(
-            hist_queries.load(Ordering::SeqCst) >= 2,
+            cu_queries.load(Ordering::SeqCst) >= 2,
             "B's queryable must be asked by B's own startup pass and by A's front pass"
         );
         assert_eq!(live.load(Ordering::SeqCst), 0, "no live sample may reach A: the event came from the pass");
@@ -3068,12 +3817,15 @@ mod tests {
     //            no queryable until A's startup pass is over, so that pass misses it.
     //            A's re-query loop then starts with B already in the session peer set and
     //            without any token of B; A's poll is too long to ever fire and the
-    //            interval is 0. B then joins and declares its token. Contract: the first
-    //            token of a zid is a front even for a zid A already saw on the transport,
-    //            so A passes and takes the event. Asserted: A's tap saw the put only before
-    //            its subscription was ready and none after, A lacked the event after its
-    //            startup pass, B's history queryable was asked more than B's own startup
-    //            query (one history query), and A holds the event.
+    //            interval is 0. B then joins and declares its token. A HOLDS THE ROOM
+    //            through a recorded invite (secret + subscription, taken after A's own
+    //            startup pass), so the room is in A's selective set and only the trigger
+    //            is under test. Contract: the first token of a zid is a front even for a
+    //            zid A already saw on the transport, so A passes and takes the event.
+    //            Asserted: A's tap saw the put only before its subscription was ready
+    //            and none after, A lacked the event after its startup pass, B's
+    //            catch-up queryable was asked more than B's own startup query (one
+    //            catch-up query), and A holds the event.
     // cluster:cold_start_token_after_poll_sighting:end
     #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
     async fn token_of_a_peer_seen_on_the_transport_still_fronts_a_pass() {
@@ -3098,10 +3850,24 @@ mod tests {
         assert!(!ready.is_ready());
         let (live_before, live_after) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
         let (lb, la, rd) = (live_before.clone(), live_after.clone(), ready.clone());
+        // The wildcard subscriber {prefix}/** also sees control/metadata plane keys that
+        // A legitimately holds (peer presence token <prefix>/_peer/<zid>, device-list
+        // changes <prefix>/__device_list__/changes). None is room event data, so count
+        // only samples under the room-data namespace <prefix>/r/<hash>/ as "live".
+        // Real room data arriving live (without a catch-up pass) would be an isolation
+        // hole; this test must observe none. Same contract as the tap of
+        // late_peer_event_arrives_through_the_token_front.
+        let prefix_r = format!("{prefix}/r/");
         let _tap = sa
             .declare_subscriber(format!("{prefix}/**"))
-            .callback(move |_s| {
-                if rd.is_ready() { la.fetch_add(1, Ordering::SeqCst) } else { lb.fetch_add(1, Ordering::SeqCst) };
+            .callback(move |s| {
+                if rd.is_ready() {
+                    if s.key_expr().as_str().starts_with(&prefix_r) {
+                        la.fetch_add(1, Ordering::SeqCst);
+                    }
+                } else {
+                    lb.fetch_add(1, Ordering::SeqCst);
+                }
             })
             .await
             .unwrap();
@@ -3138,11 +3904,18 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(40), a_join).await.expect("A's join").unwrap();
         assert_eq!(a.lock_rooms().get(&room_id).map_or(0, |r| r.len()), 0, "A's startup pass must miss it");
 
+        // A acquires the room AFTER its startup pass: alice is invited, the secret is
+        // recorded and A subscribes — nothing pulls (poll too long, interval 0), so the
+        // room sits in A's set, empty, waiting for a trigger.
+        let server_a = TestServer::new(router(a.clone()));
+        let _an = register_and_bearer(&server_a, "alice").await;
+        record_invite(&a, &b, &room_id, "@alice:node-a").await;
+
         // B comes up: queryables, then token.
-        let hist = Arc::new(AtomicUsize::new(0));
-        let h = hist.clone();
+        let cu_queries = Arc::new(AtomicUsize::new(0));
+        let h = cu_queries.clone();
         let _spy = sb
-            .declare_queryable(format!("{prefix}/*/history"))
+            .declare_queryable(format!("{prefix}/r/*/catchup"))
             .callback(move |_q| {
                 h.fetch_add(1, Ordering::SeqCst);
             })
@@ -3162,7 +3935,7 @@ mod tests {
         }
         assert_eq!(got, want, "A must pull B's event on B's first token");
         assert!(
-            hist.load(Ordering::SeqCst) >= 2,
+            cu_queries.load(Ordering::SeqCst) >= 2,
             "B's queryable must be asked by B's own startup pass and by A's front pass"
         );
         assert_eq!(live_after.load(Ordering::SeqCst), 0, "no live sample may reach A after its subscription");

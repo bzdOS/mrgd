@@ -1,0 +1,64 @@
+#
+# bsdOS — zenoh-link-tor
+#
+# Outbound-only Zenoh unicast transport over SOCKS5 to a remote .onion
+# service (arti or a classic tor daemon's SOCKS listener). The client half
+# of the onion-carrier contract: a node dials a mailbox/relay .onion that
+# is always on. Publishing an onion service (the server half) is NOT
+# implemented here; `new_listener` refuses.
+#
+# Structurally modelled on vendor/zenoh-link-obfs (LocatorInspector /
+# Configurator / LinkManagerUnicast shape of zenoh-link-tls).
+#
+# SPDX-License-Identifier: EPL-2.0 OR Apache-2.0
+#
+[package]
+name = "zenoh-link-tor"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75.0"
+description = "bsdOS outbound SOCKS5/.onion link for Zenoh (internal crate)."
+license = "EPL-2.0 OR Apache-2.0"
+repository = "https://github.com/eclipse-zenoh/zenoh"
+# Keep the crate self-contained; no build script, no autodiscovery.
+build = false
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+
+# Standalone workspace root: this vendored crate is tested from its own
+# directory (the repo root has no [workspace]; see the scout link precedent).
+[workspace]
+
+[lib]
+name = "zenoh_link_tor"
+path = "src/lib.rs"
+
+[dependencies]
+async-trait = { version = "0.1.89" }
+tracing = { version = "0.1.41" }
+
+# --- Async runtime / sockets (same surface the obfs link uses) ---
+tokio = { version = "1.47.1", default-features = false, features = ["io-util", "net", "sync", "time"] }
+
+# --- Zenoh internals (patched, path-pinned via workspace [patch.crates-io]) ---
+zenoh-config = { version = "=1.9.0" }
+zenoh-core = { version = "=1.9.0" }
+zenoh-link-commons = { version = "=1.9.0", path = "../zenoh-link-commons-patched" }
+zenoh-protocol = { version = "=1.9.0", default-features = false }
+zenoh-result = { version = "=1.9.0", default-features = false }
+zenoh-runtime = { version = "=1.9.0" }
+
+# --- Test-only: the new-link channel type is a flume sender ---
+[dev-dependencies]
+flume = { version = "0.11.1" }
+
+# Standalone-test patches: the patched link-commons needs the bzdOS zenoh-util
+# fork (resolve_bind_addr_for_interface). Ignored when this crate is built as a
+# path dependency inside the app workspace (the app root carries its own).
+[patch.crates-io]
+zenoh-util         = { git = "https://github.com/bzdOS/zenoh-freebsd" }
+zenoh-link         = { path = "../zenoh-link-patched" }
+zenoh-link-commons = { path = "../zenoh-link-commons-patched" }

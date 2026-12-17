@@ -10,7 +10,7 @@
 //                aki's /sync returns a room aki is NOT a member of; a control
 //                user (carol) still does NOT see it. This guards the hook wiring
 //                in routes/sync.rs::build_join_rooms.
-// DEPENDENCIES: axum-test, serde_json, matrix_hs::{router, AppState, scripting}
+// DEPENDENCIES: axum-test, serde_json, matrix_hs::{router, AppState}, runtime::scripting
 // END_AI_HEADER
 
 #[cfg(test)]
@@ -19,7 +19,7 @@ mod tests {
     use serde_json::{json, Value};
     use std::fs;
 
-    use crate::scripting::Scripting;
+    use runtime::scripting::Scripting;
     use crate::{router, AppState};
 
     // ---- unit: the Scripting engine itself ----

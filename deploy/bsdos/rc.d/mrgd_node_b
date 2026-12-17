@@ -1,0 +1,67 @@
+#!/bin/sh
+# START_AI_HEADER
+# MODULE: deploy/bsdos/rc.d/mrgd_node_b
+# VERSION: 1
+# PURPOSE: rc(8) boot wrapper for the named instance "b" of the mrgd_node service.
+#          One rc script serves one service: at boot the unnamed mrgd_node wins over
+#          instance discovery, so an instance enabled beside it needs this wrapper.
+# INTENT: The wrapper carries no node paths and no logic: the enable switch and the
+#         conf path live in rc.conf (mrgd_node_inst_b_enable,
+#         mrgd_node_inst_b_conf); it gates and execs the main script with the
+#         instance environment. All checks stay in rc.d/mrgd_node.
+#
+# START_INVARIANTS
+# - no path of any node or conf file is written in this file; everything instance-
+#   related comes from rc.conf through load_rc_config
+# - a not-enabled instance: every action exits 0 without touching anything
+# - no logic of its own: gates, pid pair and conf parsing belong to rc.d/mrgd_node
+# - rcorder runs mrgd_node before this script (REQUIRE below)
+# END_INVARIANTS
+#
+# START_DEPENDENCIES
+# - /etc/rc.subr, /usr/local/etc/rc.d/mrgd_node
+# - rc.conf: mrgd_node_inst_b_enable, mrgd_node_inst_b_conf
+# END_DEPENDENCIES
+#
+# START_PUBLIC_API
+# - same rc.d actions as mrgd_node (start, stop, restart, status, onestatus): they
+#   are served by the main script for instance b
+# END_PUBLIC_API
+# END_AI_HEADER
+#
+# PROVIDE: mrgd_node_b
+# REQUIRE: mrgd_node
+# KEYWORD: shutdown
+
+. /etc/rc.subr
+
+name="mrgd_node_b"
+rcvar="mrgd_node_inst_b_enable"
+load_rc_config "${name}"
+
+# mrgd_node_b_main:start
+#   purpose: Gate on the instance enable switch, then exec the main mrgd_node script
+#     for instance b: MRGD_NODE_INSTANCE names the instance and
+#     MRGD_NODE_INSTANCE_CONF carries the conf path from rc.conf; every argument
+#     ($1 = the rc.d action) is handed over unchanged.
+#   input:
+#     mrgd_node_inst_b_enable, mrgd_node_inst_b_conf: from rc.conf (load_rc_config)
+#     $*: the rc.d action arguments
+#   output: does not return when the instance is enabled (exec); rc 0 when not enabled
+#   sideEffects: none of its own; the exec'd script acts on the instance
+#   usedBy:
+#     script body
+mrgd_node_b_main()
+{
+	case "${mrgd_node_inst_b_enable}" in
+	[Yy][Ee][Ss]|[Tt][Rr][Uu][Ee]|[Oo][Nn]|1) ;;
+	*) exit 0 ;;
+	esac
+	MRGD_NODE_INSTANCE=b
+	eval MRGD_NODE_INSTANCE_CONF=\${mrgd_node_inst_b_conf:-}
+	export MRGD_NODE_INSTANCE MRGD_NODE_INSTANCE_CONF
+	exec /usr/local/etc/rc.d/mrgd_node "$@"
+}
+# mrgd_node_b_main:end
+
+mrgd_node_b_main "$@"

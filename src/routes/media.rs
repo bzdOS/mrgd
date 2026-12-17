@@ -80,7 +80,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-use crate::{error::HsError, routes::keys::extract_caller, state::AppState};
+use crate::{auth::authenticate, error::HsError, state::AppState};
 
 // DEFAULT_CONTENT_TYPE:start
 //   purpose: Content-Type applied to an upload when the client sends none.
@@ -109,8 +109,7 @@ pub async fn post_upload(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<Json<Value>, HsError> {
-    extract_caller(&headers, &state)
-        .ok_or_else(|| HsError::UnknownToken("missing or invalid token".to_string()))?;
+    authenticate(&headers, &state)?;
 
     let max = state.max_media_upload_bytes();
     if (body.len() as u64) > max {

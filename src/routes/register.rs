@@ -5,8 +5,11 @@
 //
 //          UIA handshake (two-step):
 //            Step 1 (no auth field): return HTTP 401 with UIA challenge
-//                   {"flows":[{"stages":["m.login.dummy"]}],"params":{},"session":"uia_<N>"}
-//            Step 2 (auth.type="m.login.dummy"): validate + insert user → 200
+//                   {"flows":[{"stages":[...]}],"params":{},"session":"uia_<N>"} —
+//                   the stage list comes from AppState.registration_gate:
+//                   m.login.dummy (legacy Open), m.login.registration_token
+//                   (one-time token file), or no challenge at all (Closed → 403).
+//            Step 2 (auth.type=<stage>): validate + insert user → 200
 //
 //          Username charset: [a-z0-9._=\-/]+ (lowercase; see is_valid_username).
 //          Guest registration (?kind=guest): always 403 M_FORBIDDEN.
@@ -104,6 +107,10 @@ pub struct AuthBlock {
     #[serde(rename = "type")]
     pub auth_type: Option<String>,
     pub session: Option<String>,
+    /// One-time registration token (UIA stage m.login.registration_token): compared
+    /// against the trimmed content of the configured token file — see
+    /// AppState.registration_gate = RegistrationGate::TokenFile.
+    pub token: Option<String>,
 }
 
 // ── Username validation ───────────────────────────────────────────────────────
@@ -130,18 +137,21 @@ fn is_valid_username(s: &str) -> bool {
 // uia_challenge:start
 //   purpose: Build the HTTP 401 UIA challenge response for POST /register.
 //            The body is NOT an HsError shape — it is the Matrix UIA document
-//            {"flows":[{"stages":["m.login.dummy"]}],"params":{},"session":"<id>"}.
+//            {"flows":[{"stages":[...]}],"params":{},"session":"<id>"}.
 //            This is built as an explicit (StatusCode, Json<Value>) pair so the
 //            Content-Type stays application/json and the 401 body is correct.
-//   input:  session_id — string ID to embed in the challenge
+//            stages comes from the registration gate: ["m.login.dummy"] for the
+//            legacy open gate, ["m.login.registration_token"] for the token gate.
+//   input:  session_id — string ID to embed in the challenge;
+//           stages — the UIA stage list the client must complete
 //   output: Response (axum IntoResponse)
 //   sideEffects: none
 // uia_challenge:end
-fn uia_challenge(session_id: String) -> Response {
+fn uia_challenge(session_id: String, stages: &[&str]) -> Response {
     (
         StatusCode::UNAUTHORIZED,
         Json(json!({
-            "flows":   [{ "stages": ["m.login.dummy"] }],
+            "flows":   [{ "stages": stages }],
             "params":  {},
             "session": session_id,
         })),
@@ -160,6 +170,12 @@ fn uia_challenge(session_id: String) -> Response {
 //                  must match (constant-time compare) → else 403 M_FORBIDDEN, before any
 //                  UIA session is issued (internal-task invite/shared-secret gate). None configured
 //                  → skipped entirely (open registration, pre-existing behaviour).
+//              1c. Registration gate (AppState.registration_gate): Closed → every
+//                  non-AS call is 403 M_FORBIDDEN before any UIA session is issued;
+//                  TokenFile → the UIA stage is m.login.registration_token, the
+//                  presented auth.token is compared with the token file (trimmed,
+//                  read at request time) and the file is truncated once the account
+//                  exists, so a replayed token gets 403; Open → legacy behaviour.
 //              2. No auth field → issue UIA session, return 401 challenge.
 //              3. auth.type="m.login.dummy" + known session:
 //                   a. Validate username charset → 400 M_INVALID_USERNAME.
@@ -203,7 +219,7 @@ pub async fn post_register(
     // under the AS namespace (the token IS the authorisation). Invalid → 403,
     // never a UIA challenge — an AS client cannot answer one. No AS configured
     // → the header is ignored and everything below is byte-for-byte as before.
-    let as_authorized = match state.appservice.as_ref() {
+    let as_authorized = match state.appservice_config() {
         Some(cfg) => {
             match crate::auth::bearer_token(&headers) {
                 Some(bearer) => {
@@ -252,16 +268,45 @@ pub async fn post_register(
         }
     }
 
+    // ── 1c. Registration gate (Closed / TokenFile) ─────────────────────────
+    // Production default is Closed: main.rs applies apply_server_registration_default,
+    // so a server without MATRIX_HS_REGISTRATION_TOKEN_FILE answers every
+    // self-registration attempt with 403 before any UIA session is issued. With a
+    // token file configured the UIA stage is m.login.registration_token (one-time
+    // token, consumed on success) and the legacy m.login.dummy stage is gone.
+    // AS-authorised calls keep their UIA-free path (the AS token is a strictly
+    // stronger authorisation — same reasoning as the 1b gate below).
+    let registration_stage: Option<&'static str> = if as_authorized {
+        None
+    } else {
+        match state.registration_gate {
+            crate::state::RegistrationGate::Closed => {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({
+                        "errcode": "M_FORBIDDEN",
+                        "error":   "registration is disabled on this server",
+                    })),
+                )
+                    .into_response();
+            }
+            crate::state::RegistrationGate::TokenFile(_) => Some("m.login.registration_token"),
+            crate::state::RegistrationGate::Open => Some("m.login.dummy"),
+        }
+    };
+
     // ── 2. No auth block → issue UIA challenge (never for an AS call) ───────
     let auth = if as_authorized {
         // The AS path carries no UIA session; skip challenge + validation.
         AuthBlock {
             auth_type: Some("m.login.application.service".to_string()),
             session: None,
+            token: None,
         }
     } else {
         match body.auth {
             None => {
+                let stage = registration_stage.expect("non-AS registration implies a gate stage");
                 let session_id = match state.issue_uia_session() {
                     Ok(id) => id,
                     Err(e) => {
@@ -272,7 +317,7 @@ pub async fn post_register(
                             .into_response();
                     }
                 };
-                return uia_challenge(session_id);
+                return uia_challenge(session_id, &[stage]);
             }
             Some(a) => a,
         }
@@ -283,19 +328,34 @@ pub async fn post_register(
     let session_id = auth.session.as_deref().unwrap_or("");
 
     if !as_authorized {
-        if auth_type != "m.login.dummy" {
-            // Unknown stage — re-challenge with a fresh session.
-            let sid = match state.issue_uia_session() {
-                Ok(id) => id,
-                Err(e) => {
-                    return (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(json!({ "errcode": "M_UNKNOWN", "error": e })),
-                    )
-                        .into_response();
-                }
-            };
-            return uia_challenge(sid);
+        let stage = registration_stage.expect("non-AS registration implies a gate stage");
+        if auth_type != stage {
+            if stage == "m.login.dummy" {
+                // Legacy open gate: unknown stage — re-challenge with a fresh
+                // session (pre-existing behaviour, unchanged).
+                let sid = match state.issue_uia_session() {
+                    Ok(id) => id,
+                    Err(e) => {
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(json!({ "errcode": "M_UNKNOWN", "error": e })),
+                        )
+                            .into_response();
+                    }
+                };
+                return uia_challenge(sid, &[stage]);
+            }
+            // Token gate: any stage other than m.login.registration_token fails
+            // closed — a dummy-flow client must restart against the token
+            // challenge, not get a fresh dummy session.
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "errcode": "M_FORBIDDEN",
+                    "error":   "UIA stage m.login.registration_token is required for registration on this server",
+                })),
+            )
+                .into_response();
         }
 
         // Verify the session was issued by us.
@@ -311,7 +371,7 @@ pub async fn post_register(
         };
 
         if !session_valid {
-            // Session unknown — re-challenge.
+            // Session unknown — re-challenge with the gate's stage.
             let sid = match state.issue_uia_session() {
                 Ok(id) => id,
                 Err(e) => {
@@ -322,7 +382,35 @@ pub async fn post_register(
                         .into_response();
                 }
             };
-            return uia_challenge(sid);
+            return uia_challenge(sid, &[stage]);
+        }
+
+        // Token gate: after the session, compare the presented one-time token
+        // with the token file (read at request time, trimmed; fail closed on an
+        // absent or empty file). Consumption happens only after the account
+        // below was created, so a malformed request never burns the token.
+        if stage == "m.login.registration_token" {
+            let presented = auth.token.as_deref().unwrap_or("");
+            match state.verify_registration_token(presented) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(json!({
+                            "errcode": "M_FORBIDDEN",
+                            "error":   "invalid registration token",
+                        })),
+                    )
+                        .into_response();
+                }
+                Err(e) => {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({ "errcode": "M_UNKNOWN", "error": e })),
+                    )
+                        .into_response();
+                }
+            }
         }
     }
 
@@ -355,7 +443,7 @@ pub async fn post_register(
     // AS namespace: the service may ONLY create localparts under its prefix —
     // a valid AS token must not be a shortcut to arbitrary usernames.
     if as_authorized {
-        let cfg = state.appservice.as_ref().expect("as_authorized implies configured");
+        let cfg = state.appservice_config().expect("as_authorized implies configured");
         if !cfg.owns_localpart(username) {
             return (
                 StatusCode::FORBIDDEN,
@@ -382,6 +470,19 @@ pub async fn post_register(
         crate::auth::unusable_password_hash()
     } else {
         let password_raw = body.password.as_deref().unwrap_or("");
+        // Token gate: the owner sets the account password in the same registration
+        // request — no password means no account, and the token stays unconsumed
+        // (the burn happens only after the account below exists).
+        if registration_stage == Some("m.login.registration_token") && password_raw.is_empty() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "errcode": "M_MISSING_PARAM",
+                    "error":   "password is required",
+                })),
+            )
+                .into_response();
+        }
         match crate::auth::hash_password(password_raw) {
             Ok(h) => h,
             Err(e) => {
@@ -395,7 +496,23 @@ pub async fn post_register(
             }
         }
     };
-    let device_id = body.device_id.as_deref().unwrap_or("DEVICE1").to_string();
+    // registration_device_id:start
+    //   purpose: Pick the device id of a new account: an explicit non-empty
+    //            body.device_id is honoured; absent → a fresh unique id
+    //            ("DEV" + 6 hex), same rule as the login password path
+    //            (session_device_id). A shared literal default would make every
+    //            deviceless account one device, so a later deviceless login
+    //            could reissue its keys (SigningKeyChanged at clients).
+    //   input:  body.device_id
+    //   output: device id string
+    //   sideEffects: reads OsRng when generating
+    // registration_device_id:end
+    let device_id = body
+        .device_id
+        .as_deref()
+        .filter(|d| !d.trim().is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("DEV{}", crate::auth::random_device_suffix()));
 
     // ── 5. Barrier claim + register ───────────────────────────────────────────
     //
@@ -479,20 +596,48 @@ pub async fn post_register(
         .register_user(username, &password_hash, &device_id, provisional)
         .is_err()
     {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "errcode": "M_USER_IN_USE",
-                "error":   format!("username '{}' is already registered on this server", username),
-            })),
-        )
-            .into_response();
+        // ── Synthetic-account claim ──────────────────────────
+        // ensure_agent_user (hub_replic.rs) materialises a passwordless account
+        // for every agent name seen in a journal line, marking it with
+        // device_id == "". When such a placeholder occupies the name and the
+        // caller presents a one-time registration token, the registration CLAIMS
+        // the placeholder in place instead of failing M_USER_IN_USE: same MXID
+        // (event history stays coherent), password rehashed, device_id set
+        // non-empty so a restart no longer classifies the account as synthetic.
+        // A real account (non-empty device_id) is never claimable.
+        let claimed_synthetic = registration_stage == Some("m.login.registration_token")
+            && state.claim_synthetic_account(username, &password_hash, &device_id, provisional);
+        if !claimed_synthetic {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "errcode": "M_USER_IN_USE",
+                    "error":   format!("username '{}' is already registered on this server", username),
+                })),
+            )
+                .into_response();
+        }
     }
     // Persist the new user registration (best-effort — after successful uniqueness check).
     state.persist_user(username, &password_hash, &device_id);
 
+    // One-time token consumption (token gate): truncate the token file AFTER the
+    // account exists, so a replayed token reads as empty and fails closed. An fs
+    // fault here leaves the account created but the token replayable — a 500 to
+    // the caller surfaces it instead of hiding it.
+    if registration_stage == Some("m.login.registration_token") {
+        if let Err(e) = state.consume_registration_token() {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "errcode": "M_UNKNOWN", "error": e })),
+            )
+                .into_response();
+        }
+    }
+
     // ── 6. Build success response ─────────────────────────────────────────────
     let user_id = format!("@{}:{}", username, state.server_name);
+    state.add_device(&user_id, &device_id);
     let server_name = &state.server_name;
 
     // Device-list change tracking (E2EE device-lists feature): a new account means a
@@ -535,6 +680,21 @@ pub async fn get_register_available(
     State(state): State<Arc<AppState>>,
     Query(query): Query<AvailableQuery>,
 ) -> Response {
+    // Registration gate: Closed and TokenFile servers keep /register/available
+    // closed too — username probing is part of self-registration, and the
+    // acceptance for the token-gated server expects 403 here before any
+    // registration happens. Only the legacy Open gate answers as before.
+    if state.registration_gate != crate::state::RegistrationGate::Open {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "errcode": "M_FORBIDDEN",
+                "error":   "registration is disabled on this server",
+            })),
+        )
+            .into_response();
+    }
+
     let username = match query.username.as_deref() {
         Some(u) => u,
         None => {

@@ -241,4 +241,77 @@ mod tests {
             "pre-claimed alias must return M_ROOM_IN_USE; got {body}"
         );
     }
+
+    // CONTRACT: Percent-encode a room_id for one URL path segment ('!' stays,
+    // ':' becomes %3A) — see encryption_test::urlencoding_path.
+    fn urlencoding_path(s: &str) -> String {
+        s.chars()
+            .map(|c| if c == ':' { "%3A".to_string() } else { c.to_string() })
+            .collect()
+    }
+
+    // test:create_room_passes_creation_content:start
+    //   purpose: The spec's creation_content merges its extra keys into the
+    //            room's m.room.create event — a client creating a space gets
+    //            "type": "m.space" there; a request without creation_content
+    //            keeps the plain create content.
+    //   input:  no-barrier TestServer; two createRoom calls, one with
+    //           creation_content {"type":"m.space"}
+    //   output: m.room.create content assertions per room
+    //   sideEffects: two rooms + aliases registered
+    // test:create_room_passes_creation_content:end
+    #[tokio::test]
+    async fn create_room_passes_creation_content() {
+        let server = no_barrier_test_server();
+        let (hn, hv) = register_and_bearer(&server, "space_maker").await;
+
+        let resp = server
+            .post("/_matrix/client/v3/createRoom")
+            .add_header(hn.clone(), hv.clone())
+            .json(&json!({
+                "room_alias_name": "flota",
+                "creation_content": { "type": "m.space" }
+            }))
+            .await;
+        resp.assert_status_ok();
+        let created: Value = resp.json();
+        let space_room = created["room_id"].as_str().expect("room_id").to_string();
+
+        let state_ev: Value = server
+            .get(&format!(
+                "/_matrix/client/v3/rooms/{}/state/m.room.create",
+                urlencoding_path(&space_room)
+            ))
+            .add_header(hn.clone(), hv.clone())
+            .await
+            .json();
+        assert_eq!(
+            state_ev.get("type").and_then(|v| v.as_str()),
+            Some("m.space"),
+            "creation_content must land on m.room.create; got {state_ev}"
+        );
+        assert_eq!(state_ev["room_version"], "10");
+
+        // Plain create is unchanged.
+        let resp = server
+            .post("/_matrix/client/v3/createRoom")
+            .add_header(hn.clone(), hv.clone())
+            .json(&json!({ "room_alias_name": "plainroom" }))
+            .await;
+        resp.assert_status_ok();
+        let created: Value = resp.json();
+        let plain_room = created["room_id"].as_str().expect("room_id").to_string();
+        let state_ev: Value = server
+            .get(&format!(
+                "/_matrix/client/v3/rooms/{}/state/m.room.create",
+                urlencoding_path(&plain_room)
+            ))
+            .add_header(hn, hv)
+            .await
+            .json();
+        assert!(
+            state_ev.get("type").is_none(),
+            "plain create must carry no type; got {state_ev}"
+        );
+    }
 }

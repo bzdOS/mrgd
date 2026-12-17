@@ -81,7 +81,7 @@ mod tests {
             .json(&json!({ "search_term": "x" }))
             .await
             .json();
-        assert_eq!(resp["errcode"].as_str(), Some("M_UNKNOWN_TOKEN"));
+        assert_eq!(resp["errcode"].as_str(), Some("M_MISSING_TOKEN"));
     }
 
     #[tokio::test]

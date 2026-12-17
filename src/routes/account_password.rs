@@ -30,7 +30,7 @@
 // PUBLIC_API: post_change_password
 // END_AI_HEADER
 
-use crate::{routes::account::resolve_user_id_from_token, state::AppState};
+use crate::{auth::authenticate, error::HsError, state::AppState};
 use axum::{
     extract::State,
     http::{HeaderMap, StatusCode},
@@ -129,20 +129,27 @@ pub async fn post_change_password(
     headers: HeaderMap,
     body: Option<Json<PasswordChangeBody>>,
 ) -> Response {
-    let token = headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer "));
-
-    let user_id = match token
-        .and_then(|t| resolve_user_id_from_token(t, &state.token_secret, &state.server_name))
-    {
-        Some(uid) => uid,
-        None => {
+    let (user_id, _device_id) = match authenticate(&headers, &state) {
+        Ok(caller) => caller,
+        Err(HsError::MissingToken(_)) => {
+            return error_response(
+                StatusCode::UNAUTHORIZED,
+                "M_MISSING_TOKEN",
+                "missing access token",
+            )
+        }
+        Err(HsError::UnknownToken(_)) => {
             return error_response(
                 StatusCode::UNAUTHORIZED,
                 "M_UNKNOWN_TOKEN",
-                "missing or invalid token",
+                "invalid or revoked token",
+            )
+        }
+        Err(_) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "M_UNKNOWN",
+                "internal error",
             )
         }
     };

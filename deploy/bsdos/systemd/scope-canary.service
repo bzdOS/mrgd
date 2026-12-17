@@ -11,7 +11,7 @@ After=network-online.target
 Type=simple
 Environment=CANARY_WATCH=home/**
 Environment=CANARY_CONNECT=tcp/127.0.0.1:7449
-ExecStart=/usr/local/bin/scope-canary
+ExecStart=/usr/local/bin/matrix-hs probe scope-canary
 Restart=always
 RestartSec=10
 

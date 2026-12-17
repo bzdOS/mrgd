@@ -33,7 +33,7 @@ use axum::{
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-use crate::{auth::extract_caller, error::HsError, state::AppState};
+use crate::{auth::authenticate, error::HsError, state::AppState};
 
 // require_caller_is_user:start
 //   purpose: Verify the Bearer token authenticates as exactly `user_id` (the
@@ -51,8 +51,7 @@ fn require_caller_is_user(
     state: &Arc<AppState>,
     user_id: &str,
 ) -> Result<(), HsError> {
-    let (caller_user_id, _device_id) = extract_caller(headers, state)
-        .ok_or_else(|| HsError::UnknownToken("missing or invalid token".to_string()))?;
+    let (caller_user_id, _device_id) = authenticate(headers, state)?;
     if caller_user_id != user_id {
         return Err(HsError::Forbidden(
             "cannot access another user's account data".to_string(),

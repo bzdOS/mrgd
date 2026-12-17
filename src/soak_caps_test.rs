@@ -83,6 +83,7 @@ mod tests {
                 timeline_cap,
                 roomlog_cap,
                 0,
+                0,
             );
             let app = router(state.clone());
             let server = TestServer::new(app);

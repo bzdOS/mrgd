@@ -40,7 +40,7 @@ use axum::{
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-use crate::{error::HsError, routes::keys::extract_caller, routes::room_state::require_joined_room, state::AppState};
+use crate::{auth::authenticate, error::HsError, routes::room_state::require_joined_room, state::AppState};
 
 // ── Request body shapes ───────────────────────────────────────────────────────
 
@@ -96,8 +96,7 @@ pub async fn put_typing(
     headers: HeaderMap,
     body: Option<Json<Value>>,
 ) -> Result<Json<Value>, HsError> {
-    let (caller_user_id, _device_id) = extract_caller(&headers, &state)
-        .ok_or_else(|| HsError::UnknownToken("missing or invalid token".to_string()))?;
+    let (caller_user_id, _device_id) = authenticate(&headers, &state)?;
 
     // The same one gate every room-scoped write now asks — known room, joined sender —
     // and NOT a private copy of it. A typing notification is a write into a room: it shows
@@ -154,8 +153,7 @@ pub async fn post_receipt(
     headers: HeaderMap,
     _body: Option<Json<Value>>,
 ) -> Result<Json<Value>, HsError> {
-    let (user_id, _device_id) = extract_caller(&headers, &state)
-        .ok_or_else(|| HsError::UnknownToken("missing or invalid token".to_string()))?;
+    let (user_id, _device_id) = authenticate(&headers, &state)?;
 
     // Same gate as put_typing and as every room write: known room + joined sender.
     // See put_typing for why require_room was replaced rather than kept alongside.
@@ -196,8 +194,7 @@ pub async fn post_read_markers(
     headers: HeaderMap,
     body: Option<Json<Value>>,
 ) -> Result<Json<Value>, HsError> {
-    let (user_id, _device_id) = extract_caller(&headers, &state)
-        .ok_or_else(|| HsError::UnknownToken("missing or invalid token".to_string()))?;
+    let (user_id, _device_id) = authenticate(&headers, &state)?;
 
     // Same gate as put_typing and post_receipt: known room + joined sender. One call for
     // all five client write routes that put something into a room.

@@ -376,6 +376,87 @@ struct AntiEntropyPolicy {
     known_peers: std::collections::HashSet<String>,
 }
 
+// ── HelloBackoffPolicy ────────────────────────────────────────────────────────
+
+// HelloBackoffPolicy:start
+//   purpose: Pure decision state for quiescent hello publishes.  The old
+//            driver published HELLO_KEY every tick while the startup gate was
+//            armed but unsynced; with no peers (zenoh.peers=(none)) that floods
+//            the network and the log.  The policy grants a bounded burst of
+//            hello publishes after startup or after any peer activity (ack
+//            received), then applies exponential backoff up to a maximum.
+//              - startup → initial burst (initial_burst_ticks, every tick);
+//              - ack received from peer → fresh burst (peer is alive);
+//              - no peer activity → backoff: 1, 2, 4, 8... up to max_interval_ticks.
+//            When a peer finally connects, its ack resets the backoff.
+//   input:  note_startup() once at construction; note_ack_received() on ack;
+//           should_hello(tick_count) on each tick; did_hello() after publishing
+//   output: bool — publish hello or stay silent
+//   sideEffects: none (pure counters)
+// HelloBackoffPolicy:end
+struct HelloBackoffPolicy {
+    /// Initial burst: publish hello every tick for this many ticks at startup.
+    initial_burst_ticks: u64,
+    /// Maximum interval between hello publishes (ticks).
+    max_interval_ticks: u64,
+    /// Current interval between hello publishes (ticks).
+    current_interval_ticks: u64,
+    /// Tick count of the last hello publish.
+    last_hello_tick: u64,
+    /// Ticks remaining in the initial burst.
+    burst_left: u64,
+    /// Whether we've ever received an ack from a peer.
+    peer_acknowledged: bool,
+}
+
+impl HelloBackoffPolicy {
+    fn new() -> Self {
+        HelloBackoffPolicy {
+            initial_burst_ticks: 10,   // ~10s initial burst
+            max_interval_ticks: 300,   // ~5 min max interval
+            current_interval_ticks: 1,
+            last_hello_tick: 0,
+            burst_left: 10,
+            peer_acknowledged: false,
+        }
+    }
+
+    /// Call once at startup to arm the initial burst.
+    fn note_startup(&mut self) {
+        self.burst_left = self.initial_burst_ticks;
+        self.current_interval_ticks = 1;
+        self.last_hello_tick = 0;
+    }
+
+    /// Call when an ack is received from a peer — reset to burst mode.
+    fn note_ack_received(&mut self) {
+        self.peer_acknowledged = true;
+        self.burst_left = self.initial_burst_ticks;
+        self.current_interval_ticks = 1;
+    }
+
+    /// Call on each tick to decide whether to publish hello.
+    fn should_hello(&self, tick_count: u64) -> bool {
+        // During initial burst: publish every tick.
+        if self.burst_left > 0 {
+            return true;
+        }
+        // After burst: publish at current interval.
+        tick_count >= self.last_hello_tick + self.current_interval_ticks
+    }
+
+    /// Call after publishing hello to update backoff state.
+    fn did_hello(&mut self, tick_count: u64) {
+        self.last_hello_tick = tick_count;
+        if self.burst_left > 0 {
+            self.burst_left = self.burst_left.saturating_sub(1);
+        } else {
+            // Exponential backoff up to max.
+            self.current_interval_ticks = (self.current_interval_ticks * 2).min(self.max_interval_ticks);
+        }
+    }
+}
+
 impl AntiEntropyPolicy {
     fn new(own_node_id: &str) -> Self {
         let mut known_peers = std::collections::HashSet::new();
@@ -465,6 +546,9 @@ pub struct ReconcileDriver {
     /// Behind a Mutex because tick() runs on &self (spawn loop + sync tests).
     /// A poisoned mutex degrades to always-republish (liveness over silence).
     policy: Mutex<AntiEntropyPolicy>,
+    /// Hello backoff policy: bounded burst at startup/after peer ack, then
+    /// exponential backoff. Prevents hello flood when no peers respond.
+    hello_policy: Mutex<HelloBackoffPolicy>,
     /// Startup gate (cluster node with a configured peer). While the peer's
     /// claims have not been received, every tick sends a hello; the first ack
     /// from another node marks them synced. None -> no hello is sent.
@@ -496,6 +580,10 @@ impl ReconcileDriver {
         tick: std::time::Duration,
     ) -> Self {
         let policy = Mutex::new(AntiEntropyPolicy::new(&node_id));
+        let hello_policy = Mutex::new(HelloBackoffPolicy::new());
+        let mut hp = hello_policy.lock().unwrap();
+        hp.note_startup();
+        drop(hp);
         ReconcileDriver {
             sink,
             synced,
@@ -504,6 +592,7 @@ impl ReconcileDriver {
             tick,
             claims_key: "claims",
             policy,
+            hello_policy,
             sync_gate: None,
         }
     }
@@ -526,6 +615,7 @@ impl ReconcileDriver {
     //            acks addressed to the whole mesh. An ack from another node means the
     //            claims it re-published are already in the inbox (same session, same
     //            ordering), so drain them once more and then mark the gate synced.
+    //            Also resets the hello backoff policy when a peer ack is received.
     // handle_sync_msgs:end
     fn handle_sync_msgs(&self, notified_losers: &mut std::collections::HashSet<(String, String)>) {
         let own = self.node_id.as_bytes();
@@ -545,6 +635,10 @@ impl ReconcileDriver {
                         eprintln!("[barrier_growset] peer claims received (ack)");
                     }
                     g.note_claims_synced();
+                }
+                // Peer ack received → reset hello backoff to burst mode.
+                if let Ok(mut p) = self.hello_policy.lock() {
+                    p.note_ack_received();
                 }
             }
         }
@@ -594,16 +688,22 @@ impl ReconcileDriver {
         tick_count: u64,
         notified_losers: &mut std::collections::HashSet<(String, String)>,
     ) {
-        // Anti-entropy, QUIESCENT (fixed 2026-09-23, incident 2026-09-07..11):
-        // re-publish only while the policy grants a burst — i.e. shortly after
-        // our own set changed or a peer showed activity.  With unchanged state
-        // the burst runs out and this tick publishes nothing at all.
-        // Zenoh pub/sub has no replay; the bounded burst (not an endless
-        // flood) is what lets late-starting peers catch up.
+        // Hello backoff: publish hello with bounded burst
+        // at startup/after peer ack, then exponential backoff. Prevents hello
+        // flood when no peers respond (zenoh.peers=(none)).
         if let Some(g) = &self.sync_gate {
             if !g.claims_synced() {
-                if let Err(e) = self.sink.publish(HELLO_KEY, self.node_id.clone().into_bytes()) {
-                    eprintln!("[barrier_growset] hello publish warning: {e}");
+                let should_hello = match self.hello_policy.lock() {
+                    Ok(p) => p.should_hello(tick_count),
+                    Err(_) => true, // poisoned — fail open
+                };
+                if should_hello {
+                    if let Err(e) = self.sink.publish(HELLO_KEY, self.node_id.clone().into_bytes()) {
+                        eprintln!("[barrier_growset] hello publish warning: {e}");
+                    }
+                    if let Ok(mut p) = self.hello_policy.lock() {
+                        p.did_hello(tick_count);
+                    }
                 }
             }
         }

@@ -54,7 +54,7 @@ mod tests {
     //    tests.
     async fn setup() -> (Arc<AppState>, TestServer, String) {
         let state = AppState::new();
-        let room = ensure_queue_room(&state, "sec");
+        let room = ensure_queue_room(&state, "sec").await;
         let server = TestServer::new(router(state.clone()));
         crate::routes::send::insert_pdu(
             &state,
@@ -63,6 +63,7 @@ mod tests {
             "m.room.message".to_string(),
             serde_json::to_vec(&json!({ "msgtype": "m.text", "body": "fleet secret" })).unwrap(),
             json!({}),
+            None,
         )
         .await
         .expect("insert");
@@ -84,8 +85,8 @@ mod tests {
     #[tokio::test]
     async fn seed_is_invite_and_joined_for_queue_and_hub_rooms() {
         let state = AppState::new();
-        let room = ensure_queue_room(&state, "sec");
-        let hub = crate::hub_replic::ensure_hub_room(&state);
+        let room = ensure_queue_room(&state, "sec").await;
+        let hub = runtime::hub::ensure_hub_room(&crate::hub_host::HubState::new(state.clone()), &[]);
         for r in [&room, &hub] {
             assert_eq!(
                 content(&state, r, "m.room.join_rules"),
@@ -134,7 +135,7 @@ mod tests {
     #[tokio::test]
     async fn stranger_cannot_join_hub_room() {
         let state = AppState::new();
-        let hub = crate::hub_replic::ensure_hub_room(&state);
+        let hub = runtime::hub::ensure_hub_room(&crate::hub_host::HubState::new(state.clone()), &[]);
         let server = TestServer::new(router(state));
         let mallory = register(&server, "mallory").await;
         let r = server
@@ -205,7 +206,7 @@ mod tests {
         let (state, server, room) = setup().await;
         let op = register(&server, "op").await;
         let op_id = format!("@op:{}", state.server_name);
-        invite_operators(&state, &room, &[op_id.clone()]);
+        invite_operators(&state, &room, &[op_id.clone()], "invite");
 
         let r = server
             .post(&format!("/_matrix/client/v3/rooms/{room}/join"))
@@ -238,7 +239,7 @@ mod tests {
             .add_header(op.0.clone(), op.1.clone())
             .json(&json!({}))
             .await;
-        invite_operators(&state, &room, &[op_id]);
+        invite_operators(&state, &room, &[op_id], "invite");
         let r = server
             .post(&format!("/_matrix/client/v3/rooms/{room}/join"))
             .add_header(op.0.clone(), op.1.clone())
@@ -259,6 +260,78 @@ mod tests {
             .filter(|s| s.starts_with('@') && s.contains(':'))
             .collect();
         assert_eq!(v, vec!["@a:x".to_string(), "@b:y".to_string()]);
+    }
+
+    // project_room_seed_writes_operator_join:start
+    //   purpose: The project-room operator write with membership="join" lands as
+    //            membership=join (a fresh operator holds the room with no manual
+    //            /join), and a held join is never downgraded by a later invite pass.
+    // project_room_seed_writes_operator_join:end
+    #[tokio::test]
+    async fn project_room_seed_writes_operator_join() {
+        let (state, _server, room) = setup().await;
+        let op_id = format!("@op:{}", state.server_name);
+        invite_operators(&state, &room, &[op_id.clone()], "join");
+        let membership = |u: &str| {
+            state
+                .room_state
+                .lock()
+                .unwrap()
+                .get(&room)
+                .and_then(|v| {
+                    v.iter()
+                        .find(|e| e.event_type == "m.room.member" && e.state_key == u)
+                        .map(|e| e.content["membership"].as_str().unwrap_or("").to_string())
+                })
+        };
+        assert_eq!(membership(&op_id).as_deref(), Some("join"));
+
+        invite_operators(&state, &room, &[op_id.clone()], "invite");
+        assert_eq!(
+            membership(&op_id).as_deref(),
+            Some("join"),
+            "a held join is never downgraded to invite"
+        );
+    }
+
+    // operator_login_accepts_accumulated_invites:start
+    //   purpose: accept_operator_invites turns every accumulated invite of an operator into a
+    //            self-join; a non-operator's invite stays an invite (epic-1223 semantics).
+    // operator_login_accepts_accumulated_invites:end
+    #[tokio::test]
+    async fn operator_login_accepts_accumulated_invites() {
+        let (state, _server, room) = setup().await;
+        let op_id = format!("@op:{}", state.server_name);
+        let stranger = format!("@stranger:{}", state.server_name);
+        invite_operators(&state, &room, &[op_id.clone(), stranger.clone()], "invite");
+
+        accept_operator_invites(&state, &op_id, &[op_id.clone()]);
+        let membership = |u: &str| {
+            state
+                .room_state
+                .lock()
+                .unwrap()
+                .get(&room)
+                .and_then(|v| {
+                    v.iter()
+                        .find(|e| e.event_type == "m.room.member" && e.state_key == u)
+                        .map(|e| e.content["membership"].as_str().unwrap_or("").to_string())
+                })
+        };
+        assert_eq!(
+            membership(&op_id).as_deref(),
+            Some("join"),
+            "an operator login must accept the invite"
+        );
+        assert_eq!(
+            membership(&stranger).as_deref(),
+            Some("invite"),
+            "a non-operator's invite must stay an invite"
+        );
+
+        // Second login: nothing left to accept, still joined, no duplicate event.
+        accept_operator_invites(&state, &op_id, &[op_id.clone()]);
+        assert_eq!(membership(&op_id).as_deref(), Some("join"));
     }
 
     // The room as an older build left it: ts-0 seed burst with public/shared.
@@ -289,7 +362,7 @@ mod tests {
             Some(json!({ "join_rule": "public" }))
         );
         // What the bridge loop calls on every pass.
-        ensure_queue_room(&state, "sec");
+        ensure_queue_room(&state, "sec").await;
         assert_eq!(
             content(&state, &room, "m.room.join_rules"),
             Some(json!({ "join_rule": "invite" }))

@@ -45,7 +45,7 @@
 // END_AI_HEADER
 
 use crate::{
-    auth,
+    auth::{self, authenticate},
     error::HsError,
     routes::room_state::require_joined_room,
     state::AppState,
@@ -86,8 +86,7 @@ pub async fn put_send_event(
     // room keyed by the alias string.
     let room_id = state.resolve_room_id(&room_id);
     // Resolve sender from Authorization header — signed token required.
-    let sender = resolve_sender(&headers, &state.token_secret, &state.server_name)
-        .ok_or_else(|| HsError::UnknownToken("missing or invalid token".to_string()))?;
+    let sender = authenticate(&headers, &state)?.0;
 
     // A request must not bring a room into existence. This is the same defect class the
     // join routes were fixed for, and here it was worse: the PDU went into the room this
@@ -106,6 +105,13 @@ pub async fn put_send_event(
     // now for a sender already joined in it.
     state.ensure_room(&room_id);
 
+    // Dress the sender: a barechat/CS-API client that posts directly (not via the
+    // journal bridge) still gets an m.room.member(join) with displayname=localpart
+    // before its first message, idempotent per (user, room). One shared helper —
+    // no copy (see runtime::hub::ensure_member_localpart).
+    let hub = crate::hub_host::HubState::new(state.clone());
+    runtime::hub::ensure_member_localpart(&hub, &room_id, &sender);
+
     // Insert PDU into local RoomLog; return event_id and (cluster) serialised delta.
     let (event_id, _client_event) = insert_pdu(
         &state,
@@ -114,6 +120,7 @@ pub async fn put_send_event(
         event_type,
         body.to_vec(),
         json!({}),
+        None,
     )
     .await?;
 
@@ -141,13 +148,16 @@ pub async fn put_send_event(
 //   sideEffects: mutates AppState.rooms; appends to room_timeline; persists client event +
 //                pdumeta; notifies; (cluster) publishes
 // insert_pdu:end
-pub(crate) async fn insert_pdu(
+// `pub` so the scenario probe bins (src/bin/*_probe.rs) can create signed local
+// events the way the CS-API send route does — same primitive, same guarantees.
+pub async fn insert_pdu(
     state: &Arc<AppState>,
     room_id: &str,
     sender: String,
     event_type: String,
     content: Vec<u8>,
     extra_fields: Value,
+    origin_server_ts: Option<u64>,
 ) -> Result<(String, Value), HsError> {
     // Scope the mutex guard to before any await points.
     let event_id;
@@ -179,10 +189,10 @@ pub(crate) async fn insert_pdu(
             Some((id, d)) => (vec![id], d + 1),
         };
 
-        // Real wall-clock ts so clients (Element) date and order the timeline
-        // correctly.  event_id stays distinct via depth + prev_events (see
-        // Pdu::compute_id), so this does not collide even for identical bodies.
-        let ts = crate::state::now_ms();
+        // Replayed journal lines carry the source ts from the hub journal so the
+        // timeline keeps the original clock (the §9 slice by ts stays sound).
+        // Live events (client sends) have no source ts and use the wall clock.
+        let ts = origin_server_ts.unwrap_or_else(|| crate::state::now_ms());
 
         // Sign every locally-created PDU (P1.1 internal-task) — closes the self-asserted-sender
         // forgery gap.  sender's domain (part after the first ':') MUST equal
@@ -300,7 +310,8 @@ pub(crate) async fn insert_pdu(
 //            does not contend with the rooms lock.
 //   input:  state, room_id, bytes — serialised delta from delta_to_bytes
 //   output: Result<(), HsError>
-//   sideEffects: opens Zenoh sinks lazily (first call per room); publishes to both layouts
+//   sideEffects: opens Zenoh sinks lazily (first call per room); publishes to both layouts;
+//            best-effort sealed deposit to the relay mailbox key <prefix>/r/<hash>/pdu
 // publish_delta:end
 #[cfg(feature = "cluster")]
 async fn publish_delta(
@@ -317,30 +328,70 @@ async fn publish_delta(
     // dual_publish writes the old prefix (what an N-1 peer reads) and, behind the
     // default-on release-N flag, the new per-room key too; block_in_place lives inside it.
     cluster
-        .dual_publish(room_id, key, bytes)
+        .dual_publish(room_id, key, bytes.clone())
         .await
         .map_err(HsError::Internal)?;
+
+    // Relay deposit: the same delta, sealed under the room secret, put to
+    // <prefix>/r/<hash>/pdu so a star relay can hold it for members it cannot
+    // route to (docs/relay-mailbox.md): the relay stores it ACL-gated and replays
+    // it to a member's catch-up GET. Best-effort by design — no relay, no route,
+    // or an unsealable write must never turn a stored send into a failed one.
+    if let Some(secret) = cluster.room_secret(room_id) {
+        deposit_to_relay(cluster, room_id, &secret, &bytes).await;
+    }
 
     Ok(())
 }
 
-// resolve_sender:start
-//   purpose: Extract the sender user_id from the Authorization header.
-//            ONLY signed "mxt_..." tokens (auth::verify_token) authenticate — no legacy
-//            "tok_<username>" acceptance, no anonymous "@anon:" fallback.
-//            Returns None when the header is absent, malformed, or the MAC is invalid;
-//            the caller converts None to 401 M_UNKNOWN_TOKEN.
-//   input:  HeaderMap from the request; secret — HMAC key; _server_name (unused; symmetry)
-//   output: Option<String> — verified sender user_id, or None
-//   sideEffects: none
-// resolve_sender:end
-fn resolve_sender(headers: &HeaderMap, secret: &[u8], _server_name: &str) -> Option<String> {
-    let token = headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer "))?;
-    // Only signed mxt_ tokens authenticate.
-    // Note: epoch is NOT checked here — this is a low-level token verify.
-    // Full auth (with revocation gate) is via auth::extract_caller.
-    auth::verify_token(secret, token).map(|(uid, _, _)| uid)
+// deposit_to_relay:start
+//   purpose: Put one sealed envelope to the relay mailbox key <prefix>/r/<hash>/pdu, for
+//            both the timeline delta (key "pdu") and the room STATE delta (key "state"):
+//            a state PDU (m.room.member, m.room.name, ...) that never reaches the relay
+//            store leaves a member who catches up from the relay with an incomplete
+//            room (the join membership PDU missing, exactly the DISC mismatch
+//            measured in the win500 window). Sealing is per payload; the envelope
+//            carries no room_id and the relay cannot read it. Best-effort: every
+//            failure is logged and never turns a stored send into a failed one.
+//   input:  cluster, room_id, secret (room secret = sealing key source), payload bytes
+//   output: none
+//   sideEffects: one Zenoh put per call; appends to the relay store if a relay is up
+// deposit_to_relay:end
+#[cfg(feature = "cluster")]
+pub(crate) async fn deposit_to_relay(
+    cluster: &std::sync::Arc<crate::state::ClusterState>,
+    room_id: &str,
+    secret: &[u8],
+    bytes: &[u8],
+) {
+    let Some(pdu_key) = cluster.selective_pdu_key(room_id) else {
+        return;
+    };
+    static RELAY_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = RELAY_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    match crate::relay::seal(secret, room_id, seq, ts, ts, bytes) {
+        Ok(envelope) => {
+            let session = cluster.session();
+            let si = zenoh::sample::SourceInfo::new(session.id(), seq as u32);
+            let put = tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(async move {
+                    session
+                        .put(&pdu_key, envelope)
+                        .source_info(si)
+                        .congestion_control(zenoh::qos::CongestionControl::Block)
+                        .await
+                })
+            });
+            if let Err(e) = put {
+                eprintln!("[matrix-hs] relay deposit put for {room_id}: {e}");
+            }
+        }
+        Err(e) => eprintln!("[matrix-hs] relay deposit seal for {room_id}: {e}"),
+    }
 }
+
+

@@ -27,6 +27,12 @@ pub struct CatchupStats {
     pub applied: usize,
     /// PDUs refused by signature/sender-binding verification.
     pub rejected: usize,
+    /// State events merged into room_state by the catch-up state channel.
+    pub state_applied: usize,
+    /// State events the LWW applier declined (older or duplicate).
+    pub state_skipped: usize,
+    /// State events the applier could not use (parse or store error).
+    pub state_denied: usize,
 }
 
 impl CatchupStats {
@@ -259,10 +265,16 @@ impl PassPlanner {
 /// migration, docs/selective-replication.md sections 7, 8). `Targeted` names rooms and
 /// therefore asks only those; `Skip` asks nothing.
 ///
-/// `rooms` is `(room_id, room_hash)`; an empty hash marks a room without a secret. The
-/// room id is one key segment; a `#`/`?`/`*`/`/` inside it is forbidden by the router,
-/// and an unescaped `/` would forge a deeper path. Encoded here and decoded by the
-/// serving side (room_from_key).
+/// `rooms` is `(room_id, room_hash)`; an empty hash marks a room without a secret. A room
+/// with a hash is asked for history on `<prefix>/r/<hash>/catchup`, where the selective
+/// catch-up queryable serves the signed delta. State is always asked on the room-id key
+/// `<prefix>/<room_id>/state`: that is where the state queryable serves the current
+/// projection, including a peer's membership written after our restart. Leaving those
+/// leaves unqueried for hashed rooms made both a peer's message and a peer's membership
+/// PDU unreachable after a restart gap. The room id is one key segment; a `#`/`?`/`*`/`/`
+/// inside it is
+/// forbidden by the router, and an unescaped `/` would forge a deeper path. Encoded here
+/// and decoded by the serving side (room_from_key).
 pub fn query_keys(
     prefix: &str,
     leaf: &str,
@@ -279,11 +291,24 @@ pub fn query_keys(
     };
     let mut out = Vec::with_capacity(picked.len());
     for (room_id, hash) in picked {
-        if leaf == "catchup" {
+        if leaf == "state" {
+            // Both keys for a hashed room: the legacy room-id key is answered from a
+            // peer's live room_state projection, and the hash key is answered even when
+            // the peer lost its hash->room mapping (it recovers the hash from its own
+            // secrets). After a warm restart either side may be the only one carrying
+            // a peer's membership PDU, so neither key may be skipped.
+            out.push(format!(
+                "{prefix}/{}/{leaf}",
+                crate::substrate::keyexpr::encode_segment(room_id)
+            ));
             if hash.len() == 26 {
-                out.push(format!("{prefix}/r/{hash}/catchup"));
+                out.push(format!("{prefix}/r/{hash}/{leaf}"));
             }
-        } else if hash.len() != 26 {
+        } else if hash.len() == 26 {
+            // The selective catch-up queryable serves the signed history delta here.
+            out.push(format!("{prefix}/r/{hash}/catchup"));
+        } else if leaf != "catchup" {
+            // A room without a secret keeps only the legacy history/state leaves.
             out.push(format!(
                 "{prefix}/{}/{leaf}",
                 crate::substrate::keyexpr::encode_segment(room_id)
@@ -328,6 +353,27 @@ impl DirtyTracker {
     pub fn tracked(&self) -> usize {
         self.seen.len()
     }
+}
+
+// merge_dirty_hints:start
+//   purpose: Merge externally announced rooms into the fingerprint-dirty set. A hint
+//            names a room the relay just stored a deposit for; it is dirty even when no
+//            local fingerprint moved. The result is sorted and deduplicated, the shape
+//            the planner's Targeted scope expects.
+//   input:  dirty — rooms whose fingerprint moved; hints — announced room ids
+//   output: one sorted list, each room once
+//   sideEffects: none
+// merge_dirty_hints:end
+pub fn merge_dirty_hints(dirty: Vec<String>, hints: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut out = dirty;
+    for room in hints {
+        if !out.contains(&room) {
+            out.push(room);
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// Ceiling for the backoff, as a multiple of the configured base interval.
@@ -752,7 +798,7 @@ mod tests {
     }
 
     fn reject_pass() -> CatchupStats {
-        CatchupStats { applied: 0, rejected: 3 }
+        CatchupStats { applied: 0, rejected: 3, ..Default::default() }
     }
 
     #[test]
@@ -777,16 +823,16 @@ mod tests {
         b.note_pass(reject_pass());
         b.note_pass(reject_pass());
         assert_eq!(b.delay_secs(), 1200);
-        b.note_pass(CatchupStats { applied: 7, rejected: 3 });
+        b.note_pass(CatchupStats { applied: 7, rejected: 3, ..Default::default() });
         assert_eq!(b.delay_secs(), 300, "any applied progress resets the delay");
     }
 
     #[test]
     fn a_quiet_pass_does_not_back_off() {
         let mut b = RequeryBackoff::new(300);
-        b.note_pass(CatchupStats { applied: 0, rejected: 0 });
+        b.note_pass(CatchupStats { applied: 0, rejected: 0, ..Default::default() });
         assert_eq!(b.delay_secs(), 300, "no rejects is not a systematic reject");
-        assert!(!CatchupStats { applied: 0, rejected: 0 }.is_systematic_reject());
+        assert!(!CatchupStats { applied: 0, rejected: 0, ..Default::default() }.is_systematic_reject());
     }
 
     #[test]
@@ -909,8 +955,25 @@ mod tests {
         let full = query_keys("p", "catchup", &PassScope::Full, &set);
         assert_eq!(full, vec!["p/r/abcdefghijklmnopqrstuvwxyz/catchup"]);
         let legacy = query_keys("p", "history", &PassScope::Full, &set);
-        assert_eq!(legacy, vec!["p/%21plain%3Alocalhost/history"]);
-        for key in full.iter().chain(legacy.iter()) {
+        assert_eq!(
+            legacy,
+            vec![
+                "p/r/abcdefghijklmnopqrstuvwxyz/catchup",
+                "p/%21plain%3Alocalhost/history",
+            ],
+            "a selective room's history must be asked on its hash, not silently skipped"
+        );
+        let state = query_keys("p", "state", &PassScope::Full, &set);
+        assert_eq!(
+            state,
+            vec![
+                "p/%21hashed%3Alocalhost/state",
+                "p/r/abcdefghijklmnopqrstuvwxyz/state",
+                "p/%21plain%3Alocalhost/state",
+            ],
+            "a selective room's state PDU must have a catch-up key after a restart gap"
+        );
+        for key in full.iter().chain(legacy.iter()).chain(state.iter()) {
             assert!(!key.contains('*'), "no pass may sweep a wildcard any more: {key}");
         }
     }
@@ -1140,6 +1203,36 @@ mod tests {
         assert_eq!(t.tracked(), 2);
         t.forget("!b:localhost");
         assert_eq!(t.tracked(), 1);
+    }
+
+    // merge_dirty_hints_dedups_and_sorts:start
+    //   purpose: An announced room joins the fingerprint-dirty set exactly once, and the
+    //            merged list stays sorted whatever order the two sources produced.
+    //   input:  none
+    //   output: ()
+    //   sideEffects: none
+    // merge_dirty_hints_dedups_and_sorts:end
+    #[test]
+    fn merge_dirty_hints_dedups_and_sorts() {
+        let merged = merge_dirty_hints(
+            vec!["!b:localhost".to_string(), "!d:localhost".to_string()],
+            vec!["!c:localhost".to_string(), "!b:localhost".to_string(), "!c:localhost".to_string()],
+        );
+        assert_eq!(
+            merged,
+            vec![
+                "!b:localhost".to_string(),
+                "!c:localhost".to_string(),
+                "!d:localhost".to_string()
+            ],
+            "announced rooms join once, sorted with the fingerprint-dirty ones"
+        );
+        assert_eq!(
+            merge_dirty_hints(Vec::new(), vec!["!a:localhost".to_string()]),
+            vec!["!a:localhost".to_string()],
+            "a hint alone is dirty even with no fingerprint movement"
+        );
+        assert!(merge_dirty_hints(Vec::new(), Vec::<String>::new()).is_empty());
     }
 
     // startup_waits_for_configured_peer_past_peer_wait:start

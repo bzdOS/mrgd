@@ -197,6 +197,40 @@ pub fn node_invite_key(prefix: &str, cluster_key: &[u8], node_id: &str) -> Strin
     format!("{prefix}/n/{}/invite", node_id_hash(cluster_key, node_id))
 }
 
+// node_invite_publish_key:start
+//   purpose: Per-invite unique publication key (decision per-invite unique key +
+//            wildcard subscription): the base per-node invite key plus a unique invite id
+//            segment, so no two invites share a Zenoh key. The receiver subscribes to the
+//            wildcard form (node_invite_wildcard) and catches every one of them.
+//   input:  prefix, cluster_key, node_id, invite_id — opaque, slash-free unique token
+//   output: key expression string
+//   sideEffects: none
+// node_invite_publish_key:end
+pub fn node_invite_publish_key(
+    prefix: &str,
+    cluster_key: &[u8],
+    node_id: &str,
+    invite_id: &str,
+) -> String {
+    format!(
+        "{}/{}",
+        node_invite_key(prefix, cluster_key, node_id),
+        invite_id
+    )
+}
+
+// node_invite_wildcard:start
+//   purpose: Wildcard subscription key for one node's invites: catches every per-invite
+//            unique key published for that node, including ones that land after this
+//            subscriber was declared.
+//   input:  prefix, cluster_key, node_id
+//   output: key expression string
+//   sideEffects: none
+// node_invite_wildcard:end
+pub fn node_invite_wildcard(prefix: &str, cluster_key: &[u8], node_id: &str) -> String {
+    format!("{}/{}", node_invite_key(prefix, cluster_key, node_id), "*")
+}
+
 // node_invite_from_key:start
 //   purpose: Pull the node hash out of an invite key "<prefix>/n/<hash>/invite".
 //   input:  key, prefix
@@ -206,7 +240,14 @@ pub fn node_invite_key(prefix: &str, cluster_key: &[u8], node_id: &str) -> Strin
 pub fn node_invite_from_key<'a>(key: &'a str, prefix: &str) -> Option<&'a str> {
     let rest = key.strip_prefix(prefix)?.strip_prefix('/')?;
     let rest = rest.strip_prefix("n/")?;
-    let hash = rest.strip_suffix("/invite")?;
+    // Per-invite keys append an extra segment after "/invite" (per-invite unique key +
+    // wildcard subscription): accept both the base key and any "<base>/<invite_id>".
+    let invite_pos = rest.find("/invite")?;
+    let hash = &rest[..invite_pos];
+    let after = &rest[invite_pos + "/invite".len()..];
+    if !after.is_empty() && !after.starts_with('/') {
+        return None;
+    }
     if hash.is_empty() || hash.contains('/') {
         return None;
     }

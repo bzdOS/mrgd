@@ -45,6 +45,8 @@ fi
 CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${DEV_TARGET_ROOT}/hrc}"
 export CARGO_TARGET_DIR
 BIN="${CARGO_TARGET_DIR}/debug/matrix-hs"
+# Guard source: the launcher refuses root / missing / foreign-owned data dir.
+. "$(dirname "$0")/harness-guard.sh"
 
 # All requests target loopback — never route them through an ambient HTTP proxy.
 # `--noproxy '*'` is more reliable than exporting no_proxy for every curl.
@@ -68,7 +70,7 @@ MATRIX_HS_LISTEN="127.0.0.1:${PORT}" \
 MATRIX_HS_DATA_DIR="$DATA_DIR" \
 MATRIX_HS_ZENOH_PREFIX="mrgd/e2e/room" \
 MATRIX_HS_BARRIER_KEY="mrgd/e2e/barrier" \
-  "$BIN" &
+  sh -c '. "$1" && shift && mrgd_harness_guard && exec "$0"' "$BIN" "$(dirname "$0")/harness-guard.sh" &
 SERVER_PID=$!
 trap 'kill "${SERVER_PID:-}" 2>/dev/null || true; rm -rf -- "$DATA_DIR"' EXIT
 

@@ -1,7 +1,7 @@
 #!/bin/sh
 # START_AI_HEADER
 # MODULE: deploy/bsdos/scripts/mrgd_node-gate-selftest.sh
-# VERSION: 1
+# VERSION: 3
 # PURPOSE: Rootless selftest of the gates in rc.d/mrgd_node (hubd bridge, Zenoh
 #          allow-list, MATRIX_HS_LISTEN, rotation wiring).
 # INTENT: Prove every refusal and every allowed case without installing or starting
@@ -11,7 +11,8 @@
 # - only tmp dirs are touched; /etc, /usr/local/etc and services are never used
 # - exit 0 only when every case gave the expected rc; the last line is
 #   "OK: all gate cases as expected"
-# - the cut range is mrgd_node_envval up to (not including) mrgd_node_precheck in the rc script
+# - the cut range is mrgd_node_envval up to (not including) mrgd_node_precheck in the rc script;
+#   mrgd_node_precheck itself is cut and sourced separately for the live-state cases
 # END_INVARIANTS
 #
 # START_DEPENDENCIES
@@ -56,9 +57,23 @@
 #     name, a conf without a name or a name without a conf, no user; at start a listener host:port that
 #     sockstat (a stub) shows taken, a wildcard listener on the same port, sockstat failing; an obfs key
 #     file that is missing, a symlink, not 0600, foreign-owned or empty (no knob passes); accepted: name
-#     + conf -> its own derived or configured paths; neither variable -> the historical paths,
+#     + conf -> its own derived or configured paths; the enable switch keeps the rc.conf-style value
+#     already in the shell (what load_rc_config leaves) and only falls back to the conf; neither
+#     variable -> the historical paths,
 #     unchanged; the env file of the unnamed service is never read; stop of an instance ends only its
 #     own pair and removes only its own pid files
+#   boot of one enabled instance with neither env variable set (the rc(8) boot
+#     call): exactly one mrgd_node_inst_<name>_enable=YES in rc.conf enters that
+#     instance via its mrgd_node_inst_<name>_conf; none enabled stays the unnamed
+#     service; several enabled refuse with one line; the unnamed service enabled wins
+#   precheck live-state resolution (the daemon(8) wedge): the start wrapper counts
+#     as our child; sup + child binary is already running (exit 0, daemon not
+#     reached); sup + empty or still-wrapper child is unwedged (only the pids from
+#     our pid files, both files removed, start proceeds, one recovery warn line);
+#     a foreign pid stays refused; a dead sup pid file with a live child is already
+#     running with a warning
+#   user gate (top of precheck): root or an empty account refused with one warning;
+#     an unprivileged account passes without a warning
 set -eu
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 RC=${1:-$HERE/../rc.d/mrgd_node}
@@ -551,7 +566,9 @@ icase() {
 	      if [ "$_tn" != UNSET ]; then MRGD_NODE_INSTANCE=$_tn; export MRGD_NODE_INSTANCE; fi
 	      if [ "$_tc" != UNSET ]; then MRGD_NODE_INSTANCE_CONF=$_tc; export MRGD_NODE_INSTANCE_CONF; fi
 	      mrgd_node_instance_init || exit 1
-	      echo "${pidfile}|${sup_pidfile}|${mrgd_node_log}|${mrgd_node_memprobe}|${mrgd_node_config}|${mrgd_node_user}|${rcvar-}" ) 2> "$T/err" )
+	      _rv=
+	      if [ -n "${rcvar-}" ]; then _rv="${rcvar}=$(eval "printf %s \"\${${rcvar}-}\"")"; fi
+	      echo "${pidfile}|${sup_pidfile}|${mrgd_node_log}|${mrgd_node_memprobe}|${mrgd_node_config}|${mrgd_node_user}|${_rv}" ) 2> "$T/err" )
 	_rc=$?
 	set -e
 	echo "(instance $1) rc=$_rc ${_o:-$(tail -n 1 "$T/err")}"
@@ -565,12 +582,14 @@ icase() {
 }
 # icase:end
 # accepted
-icase named-derived    0 '' '' "/var/run/mrgd-node-b.pid|/var/run/mrgd-node-b.sup.pid|/var/log/mrgd_node_b.log|$IH/memprobe-b.csv|$T/i.conf|$_me|mrgd_node_inst_b_enable"
+icase named-derived    0 '' '' "/var/run/mrgd-node-b.pid|/var/run/mrgd-node-b.sup.pid|/var/log/mrgd_node_b.log|$IH/memprobe-b.csv|$T/i.conf|$_me|mrgd_node_inst_b_enable=YES"
 icase named-own-paths  0 "mrgd_node_inst_b_pidfile=$T/o.pid
 mrgd_node_inst_b_sup_pidfile=$T/o.sup
 mrgd_node_inst_b_log=$T/o.log
-mrgd_node_inst_b_memprobe=$T/o.csv" '' "$T/o.pid|$T/o.sup|$T/o.log|$T/o.csv|$T/i.conf|$_me|mrgd_node_inst_b_enable"
-icase named-ignores-rcconf 0 '' 'mrgd_node_pidfile=/p/x.pid; mrgd_node_log=/p/x.log; mrgd_node_psk_file=/p/x.psk' "/var/run/mrgd-node-b.pid|/var/run/mrgd-node-b.sup.pid|/var/log/mrgd_node_b.log|$IH/memprobe-b.csv|$T/i.conf|$_me|mrgd_node_inst_b_enable"
+mrgd_node_inst_b_memprobe=$T/o.csv" '' "$T/o.pid|$T/o.sup|$T/o.log|$T/o.csv|$T/i.conf|$_me|mrgd_node_inst_b_enable=YES"
+icase named-ignores-rcconf 0 '' 'mrgd_node_pidfile=/p/x.pid; mrgd_node_log=/p/x.log; mrgd_node_psk_file=/p/x.psk' "/var/run/mrgd-node-b.pid|/var/run/mrgd-node-b.sup.pid|/var/log/mrgd_node_b.log|$IH/memprobe-b.csv|$T/i.conf|$_me|mrgd_node_inst_b_enable=YES"
+# the enable switch is rc.conf's (what load_rc_config leaves in the shell): it wins over the conf
+icase enable-rcconf-wins 0 'mrgd_node_inst_b_enable=NO' 'mrgd_node_inst_b_enable=YES' "/var/run/mrgd-node-b.pid|/var/run/mrgd-node-b.sup.pid|/var/log/mrgd_node_b.log|$IH/memprobe-b.csv|$T/i.conf|$_me|mrgd_node_inst_b_enable=YES"
 icase unnamed-unchanged 0 '' '' "/var/run/mrgd-node.pid|/var/run/mrgd-node.sup.pid|/var/log/mrgd_node.log|/h/memprobe.csv|$SENV|$_me|" UNSET UNSET
 icase unnamed-rcconf   0 '' 'mrgd_node_pidfile=/p/x.pid; mrgd_node_log=/p/x.log' "/p/x.pid|/var/run/mrgd-node.sup.pid|/p/x.log|/h/memprobe.csv|$SENV|$_me|" UNSET UNSET
 # refused: paths of the unnamed service
@@ -588,7 +607,7 @@ icase data-same-home   1 "MATRIX_HS_DATA_DIR=$T/shome" "SYSRC_HOME=$T/shome" 'da
 icase data-in-home     1 "MATRIX_HS_DATA_DIR=$T/shome/d" "SYSRC_HOME=$T/shome" 'data dir'
 icase data-parent      1 "MATRIX_HS_DATA_DIR=$T" "SYSRC_HOME=$T/shome" 'data dir'
 icase data-fallback    1 'MATRIX_HS_DATA_DIR=/h/data' '' 'data dir'
-icase data-ok-sysrc    0 '' "SYSRC_HOME=$T/shome" "/var/run/mrgd-node-b.pid|/var/run/mrgd-node-b.sup.pid|/var/log/mrgd_node_b.log|$IH/memprobe-b.csv|$T/i.conf|$_me|mrgd_node_inst_b_enable"
+icase data-ok-sysrc    0 '' "SYSRC_HOME=$T/shome" "/var/run/mrgd-node-b.pid|/var/run/mrgd-node-b.sup.pid|/var/log/mrgd_node_b.log|$IH/memprobe-b.csv|$T/i.conf|$_me|mrgd_node_inst_b_enable=YES"
 icase data-unset       1 'MATRIX_HS_DATA_DIR=' '' 'MATRIX_HS_DATA_DIR'
 # refused: name, conf, user
 icase no-conf-file     1 '' '' 'not a readable regular file' b "$T/none.conf"
@@ -718,38 +737,285 @@ done
 # the call is wired in the rc script before run_rc_command
 grep -qxF 'mrgd_node_instance_init || exit 1' "$RC" \
 	|| { echo "  FAIL: rc script does not call mrgd_node_instance_init" >&2; fail=1; }
-# stop of an instance: only its own pair, only its own pid files; the unnamed service's pid files stay
+# stop of an instance: full roundtrip — onestart -> both pidfiles non-empty
+# -> onestop -> instance LISTEN gone (sockstat) and pidfiles clean
+# -> onestart again raises the instance. Unnamed service pid files stay.
 mkdir "$T/ist"
 cp "$(command -v sleep)" "$T/ist/matrix-hs"
 { printf '%s\n' "$IBASE"; printf '%s\n' "mrgd_node_inst_b_bin=$T/ist/matrix-hs" "mrgd_node_inst_b_pidfile=$T/ist/node.pid" "mrgd_node_inst_b_sup_pidfile=$T/ist/sup.pid"; } > "$T/i.conf"
 sleep 300 & BY=$!
 echo "$BY" > "$T/st.pid"; echo 999999 > "$T/st.sup.pid"
-set +e
-( unset rcvar mrgd_node_bin mrgd_node_psk_file mrgd_node_live_hub_paths mrgd_node_forbidden_listen_hosts
-  mrgd_node_pidfile="$T/st.pid"; mrgd_node_sup_pidfile="$T/st.sup.pid"; mrgd_node_config=$SENV; mrgd_node_home=/h; mrgd_node_user=$_me
-  . "$T/cfg.sh"
-  MRGD_NODE_INSTANCE=b; MRGD_NODE_INSTANCE_CONF=$T/i.conf; export MRGD_NODE_INSTANCE MRGD_NODE_INSTANCE_CONF
-  mrgd_node_instance_init || exit 3
-  /usr/sbin/daemon -r -R 5 -H -P "$sup_pidfile" -p "$pidfile" "$mrgd_node_bin" 300 >/dev/null 2>&1 </dev/null
-  sleep 1
-  { cat "$sup_pidfile"; echo; cat "$pidfile"; echo; } > "$T/ist/pids"
-  mrgd_node_stop ) 2> "$T/err"
-_rc=$?
-set -e
+# ist_round:start
+#   purpose: Run one named-instance start/stop roundtrip phase inside a subshell with rc config sourced.
+#   input:
+#     $1: phase (start|stop)
+#     $2: sockstat stub output (SS_OUT) for the phase
+#   output: stdout phase rc and pids/status; sets globals via files in $T/ist
+#   sideEffects: starts/stops daemon(8) pair in $T/ist; writes $T/ist/pids and $T/err
+ist_round() {
+	_iph=$1; _iss=$2
+	set +e
+	( unset rcvar mrgd_node_bin mrgd_node_psk_file mrgd_node_live_hub_paths mrgd_node_forbidden_listen_hosts SS_FAIL
+	  mrgd_node_pidfile="$T/st.pid"; mrgd_node_sup_pidfile="$T/st.sup.pid"; mrgd_node_config=$SENV; mrgd_node_home=/h; mrgd_node_user=$_me
+	  SS_OUT=$_iss
+	  . "$T/cfg.sh"
+	  MRGD_NODE_INSTANCE=b; MRGD_NODE_INSTANCE_CONF=$T/i.conf; export MRGD_NODE_INSTANCE MRGD_NODE_INSTANCE_CONF
+	  mrgd_node_instance_init || exit 3
+	  case "$_iph" in
+	  start)
+	  	/usr/sbin/daemon -r -R 5 -H -P "$sup_pidfile" -p "$pidfile" "$mrgd_node_bin" 300 >/dev/null 2>&1 </dev/null
+	  	sleep 1
+	  	{ cat "$sup_pidfile"; echo; cat "$pidfile"; echo; } > "$T/ist/pids"
+	  	;;
+	  stop)
+	  	mrgd_node_stop
+	  	;;
+	  esac ) 2> "$T/err"
+	echo $?
+}
+# ist_round:end
+# first onestart: both pidfiles must be non-empty
+_rc=$(ist_round start "$SSH")
 IS1=$(sed -n 1p "$T/ist/pids" 2>/dev/null || true); IS2=$(sed -n 2p "$T/ist/pids" 2>/dev/null || true)
-echo "(instance stop) rc=$_rc warn=[$(tail -n 1 "$T/err")]"
-[ "$_rc" -eq 0 ] || { echo "  FAIL: instance stop rc not 0" >&2; fail=1; }
-[ -n "$IS1" ] && [ -n "$IS2" ] || { echo "  FAIL: instance did not write both pid files (dir: $(ls "$T/ist" | tr '\n' ' ') pids: $(cat "$T/ist/pids" 2>&1 | tr '\n' ' '))" >&2; fail=1; }
-if kill -0 "${IS1:-999999}" 2>/dev/null || kill -0 "${IS2:-999999}" 2>/dev/null; then echo "  FAIL: instance stop left a process" >&2; fail=1; fi
-{ [ ! -e "$T/ist/sup.pid" ] && [ ! -e "$T/ist/node.pid" ]; } || { echo "  FAIL: instance stop left a pid file" >&2; fail=1; }
-kill -0 "$BY" 2>/dev/null || { echo "  FAIL: instance stop touched the unnamed service's process" >&2; fail=1; }
-{ [ -e "$T/st.pid" ] && [ -e "$T/st.sup.pid" ]; } || { echo "  FAIL: instance stop removed the unnamed service's pid files" >&2; fail=1; }
-kill "${IS1:-999999}" 2>/dev/null || true
-kill "${IS2:-999999}" 2>/dev/null || true
+echo "(instance start 1) rc=$_rc sup=${IS1:-} node=${IS2:-}"
+[ "$_rc" -eq 0 ] || { echo "  FAIL: instance start 1 rc not 0" >&2; fail=1; }
+[ -n "$IS1" ] && [ -s "$T/ist/sup.pid" ] || { echo "  FAIL: instance start 1 sup pidfile empty/missing" >&2; fail=1; }
+[ -n "$IS2" ] && [ -s "$T/ist/node.pid" ] || { echo "  FAIL: instance start 1 node pidfile empty/missing" >&2; fail=1; }
+# onestop: LISTEN gone (sockstat reports free) and pidfiles clean
+_rc=$(ist_round stop "$SSH")
+echo "(instance stop 1) rc=$_rc warn=[$(tail -n 1 "$T/err")]"
+[ "$_rc" -eq 0 ] || { echo "  FAIL: instance stop 1 rc not 0" >&2; fail=1; }
+if kill -0 "${IS1:-999999}" 2>/dev/null || kill -0 "${IS2:-999999}" 2>/dev/null; then echo "  FAIL: instance stop 1 left a process" >&2; fail=1; fi
+{ [ ! -e "$T/ist/sup.pid" ] && [ ! -e "$T/ist/node.pid" ]; } || { echo "  FAIL: instance stop 1 left a pid file" >&2; fail=1; }
+SS_OUT=$SSH
+if mrgd_node_busy 127.0.0.1 8010; then _b1=0; else _b1=$?; fi
+if mrgd_node_busy 203.0.113.8 7448; then _b2=0; else _b2=$?; fi
+echo "(instance stop listen) http=$_b1 zenoh=$_b2"
+[ "$_b1" -eq 1 ] || { echo "  FAIL: instance LISTEN 127.0.0.1:8010 still taken after stop" >&2; fail=1; }
+[ "$_b2" -eq 1 ] || { echo "  FAIL: instance LISTEN 203.0.113.8:7448 still taken after stop" >&2; fail=1; }
+# unnamed service pid files untouched by instance roundtrip
+kill -0 "$BY" 2>/dev/null || { echo "  FAIL: instance roundtrip touched the unnamed service's process" >&2; fail=1; }
+{ [ -e "$T/st.pid" ] && [ -e "$T/st.sup.pid" ]; } || { echo "  FAIL: instance roundtrip removed the unnamed service's pid files" >&2; fail=1; }
+# repeated onestart raises the instance again
+_rc=$(ist_round start "$SSH")
+IS3=$(sed -n 1p "$T/ist/pids" 2>/dev/null || true); IS4=$(sed -n 2p "$T/ist/pids" 2>/dev/null || true)
+echo "(instance start 2) rc=$_rc sup=${IS3:-} node=${IS4:-}"
+[ "$_rc" -eq 0 ] || { echo "  FAIL: instance start 2 rc not 0" >&2; fail=1; }
+[ -n "$IS3" ] && [ -s "$T/ist/sup.pid" ] || { echo "  FAIL: instance start 2 sup pidfile empty/missing" >&2; fail=1; }
+[ -n "$IS4" ] && [ -s "$T/ist/node.pid" ] || { echo "  FAIL: instance start 2 node pidfile empty/missing" >&2; fail=1; }
+# cleanup second start
+_rc=$(ist_round stop "$SSH")
+echo "(instance stop 2) rc=$_rc warn=[$(tail -n 1 "$T/err")]"
+[ "$_rc" -eq 0 ] || { echo "  FAIL: instance stop 2 rc not 0" >&2; fail=1; }
+kill -0 "$BY" 2>/dev/null || { echo "  FAIL: instance stop 2 touched the unnamed service's process" >&2; fail=1; }
+{ [ -e "$T/st.pid" ] && [ -e "$T/st.sup.pid" ]; } || { echo "  FAIL: instance stop 2 removed the unnamed service's pid files" >&2; fail=1; }
+kill "${IS1:-999999}" "${IS2:-999999}" "${IS3:-999999}" "${IS4:-999999}" 2>/dev/null || true
 kill "$BY" 2>/dev/null || true
 rm -f "$T/ist/matrix-hs"
 wait 2>/dev/null || true
 # END_NAMED_INSTANCE
+
+# START_BOOT_INSTANCE
+# Boot discovery: with neither MRGD_NODE_INSTANCE nor MRGD_NODE_INSTANCE_CONF set
+# (the rc(8) boot call), one mrgd_node_inst_<name>_enable=YES in rc.conf enters
+# that instance via its mrgd_node_inst_<name>_conf — no env of the caller needed.
+# bcase-style helper on the config block + instance_init in a subshell.
+# bcase2:start
+#   purpose: Boot discovery of one enabled instance: the unnamed service disabled,
+#     rc.conf-style enables given as assignments, no env of the instance set.
+#   input:
+#     $1: case name
+#     $2: expected rc (0 accepted, 1 refused)
+#     $3: shell assignments for enables (rc.conf-style), run before the config block
+#     $4: rc 0: expected "name|conf"; rc 1: a substring of the warning
+#   output: stdout case line; sets fail=1 on mismatch
+#   sideEffects: writes $T/err; prints FAIL to stderr
+bcase2() {
+	set +e
+	_o=$( ( unset pidfile sup_pidfile rcvar mrgd_node_pidfile mrgd_node_sup_pidfile mrgd_node_log mrgd_node_bin mrgd_node_config \
+	        mrgd_node_memprobe mrgd_node_user mrgd_node_home mrgd_node_psk_file mrgd_node_live_hub_paths \
+	        mrgd_node_forbidden_listen_hosts mrgd_node_enable mrgd_node_inst_b_enable mrgd_node_inst_b_conf \
+	        mrgd_node_inst_c_enable mrgd_node_inst_c_conf MRGD_NODE_INSTANCE MRGD_NODE_INSTANCE_CONF
+	      mrgd_node_home=/h; mrgd_node_user=$_me; mrgd_node_enable=NO; mrgd_node_config=$SENV
+	      eval "$3"
+	      . "$T/cfg.sh"
+	      mrgd_node_instance_init || exit 1
+	      echo "${MRGD_NODE_INSTANCE-}|${MRGD_NODE_INSTANCE_CONF:-$mrgd_node_config}|${pidfile}|${mrgd_node_log}" ) 2> "$T/err" )
+	_rc=$?
+	set -e
+	echo "(boot $1) rc=$_rc ${_o:-$(tail -n 1 "$T/err")}"
+	[ "$_rc" -eq "$2" ] || { echo "  FAIL: expected rc=$2" >&2; fail=1; }
+	if [ "$2" -eq 0 ]; then
+		[ "$_o" = "$4" ] || { echo "  FAIL: want $4" >&2; fail=1; }
+	else
+		grep -qF -- "$4" "$T/err" || { echo "  FAIL: no '$4' in warning" >&2; fail=1; }
+		[ "$(wc -l < "$T/err" | tr -d ' ')" -eq 1 ] || { echo "  FAIL: refusal is not one line" >&2; fail=1; }
+	fi
+}
+# bcase2:end
+printf '%s\n' "$IBASE" "mrgd_node_inst_b_user=$_me" "mrgd_node_inst_b_home=$IH" "mrgd_node_inst_b_conf=$T/i.conf" "MATRIX_HS_DATA_DIR=$T/idata" > "$T/i.conf"
+bcase2 boot-one-enable 0 'mrgd_node_inst_b_enable=YES; mrgd_node_inst_b_conf=$T/i.conf' "b|$T/i.conf|/var/run/mrgd-node-b.pid|/var/log/mrgd_node_b.log"
+bcase2 boot-none-enable 0 '' "|$SENV|/var/run/mrgd-node.pid|/var/log/mrgd_node.log"
+bcase2 boot-several-refuse 1 'mrgd_node_inst_b_enable=YES; mrgd_node_inst_c_enable=YES' 'several named instances'
+bcase2 boot-unnamed-wins 0 'mrgd_node_enable=YES; mrgd_node_inst_b_enable=YES; mrgd_node_inst_b_conf=$T/i.conf' "|$SENV|/var/run/mrgd-node.pid|/var/log/mrgd_node.log"
+# END_BOOT_INSTANCE
+
+# START_PRECHECK_STATE
+# Live-state resolution in mrgd_node_precheck (rc(8) wedge, VERSION 2 of the rc
+# script): the daemon(8) start wrapper (/bin/sh -c <body> mrgd_node <conf> <bin>
+# <memprobe>) counts as our own child; live supervisor + live child binary is
+# "already running" and exits 0 before daemon(8) is reached; live supervisor
+# without a live child (empty or still-wrapper child pid file) is unwedged by
+# signalling only the pids named by our own pid files, both files are removed
+# and start proceeds; a foreign pid stays refused; a dead supervisor pid file
+# with a live child is "already running" with a warning. All processes are real
+# (a copy of sleep named matrix-hs, daemon(8) pairs); pid files live in tmp.
+awk '/^mrgd_node_precheck\(\)/{p=1} /^# mrgd_node_precheck:end/{p=0} p' "$RC" > "$T/pc.sh"
+grep -q mrgd_node_precheck "$T/pc.sh" || { echo "selftest: mrgd_node_precheck not found in $RC" >&2; exit 2; }
+# shellcheck disable=SC1090
+. "$T/pc.sh"
+mkdir -p "$T/ss2"
+cp "$(command -v sleep)" "$T/ss2/matrix-hs"
+printf '%s\n' 'MATRIX_HS_LISTEN=127.0.0.1:8123' > "$T/pc.env"
+name=mrgd_node
+mrgd_node_user=$(id -un)
+mrgd_node_bin="$T/ss2/matrix-hs"
+mrgd_node_config="$T/pc.env"
+mrgd_node_memprobe="$T/mem.csv"
+wcheck() { # name expected-rc user cmdline
+	set +e; mrgd_node_ours child "$3" "$4"; _r=$?; set -e
+	echo "(ours $1) rc=$_r"
+	[ "$_r" -eq "$2" ] || { echo "  FAIL: expected $2" >&2; fail=1; }
+}
+_WR='/bin/sh -c set -a; . "$1"; set +a
+			exec "$2"'
+wcheck wrapper-is-ours 0 "$(id -un)" "$_WR mrgd_node $T/pc.env $T/ss2/matrix-hs $T/mem.csv"
+wcheck wrapper-other-conf 1 "$(id -un)" "$_WR mrgd_node $T/other.env $T/ss2/matrix-hs $T/mem.csv"
+wcheck wrapper-other-bin 1 "$(id -un)" "$_WR mrgd_node $T/pc.env /elsewhere/matrix-hs $T/mem.csv"
+wcheck wrapper-wrong-user 1 root "$_WR mrgd_node $T/pc.env $T/ss2/matrix-hs $T/mem.csv"
+wcheck plain-sh-not-ours 1 "$(id -un)" '/bin/sh -c sleep 300'
+wcheck binary-is-ours 0 "$(id -un)" "$T/ss2/matrix-hs 300"
+
+pstate() { # name: run precheck in a subshell, capture rc/stdout/stderr
+	set +e
+	_po=$( ( mrgd_node_precheck || exit 1; echo REACHED ) 2> "$T/perr" )
+	_pr=$?
+	set -e
+	echo "(state $1) rc=$_pr out[$_po] warn[$(tr '\n' '|' < "$T/perr")]"
+}
+gone() { # pid... : 0 when all are dead (up to ~3 s grace)
+	_gn=0
+	while [ "${_gn}" -lt 15 ]; do
+		_gl=0
+		for _gp in "$@"; do
+			kill -0 "${_gp}" 2>/dev/null && _gl=1
+		done
+		[ "${_gl}" = 1 ] || return 0
+		sleep 0.2
+		_gn=$((_gn + 1))
+	done
+	return 1
+}
+
+# a real pair whose child is still the pre-exec wrapper: ours, and a wedge to clear
+WSP="$T/wr-sup.pid"; WCH="$T/wr-node.pid"
+/usr/sbin/daemon -r -R 5 -H -P "$WSP" -p "$WCH" /bin/sh -c 'sleep 8; exec "$2" 300' \
+	mrgd_node "$T/pc.env" "$T/ss2/matrix-hs" "$T/mem.csv" >/dev/null 2>&1 </dev/null
+sleep 1
+_wp_sup=$(cat "$WSP" 2>/dev/null || true); _wp_ch=$(cat "$WCH" 2>/dev/null || true)
+set +e; mrgd_node_pidfile_live child "$WCH"; _r=$?; set -e
+_wrp=1; mrgd_node_our_wrapper "${_lc:-}" || _wrp=0
+echo "(live wrapper) ours-rc=$_r wrapper=$_wrp"
+[ "$_r" -eq 0 ] && [ "$_wrp" -eq 1 ] || { echo "  FAIL: live wrapper not ours" >&2; fail=1; }
+sup_pidfile="$WSP"; pidfile="$WCH"
+pstate sup-alive-child-wrapper
+[ "$_pr" -eq 0 ] || { echo "  FAIL: wrapper wedge must continue start" >&2; fail=1; }
+case "$_po" in *REACHED*) ;; *) echo "  FAIL: wrapper wedge did not reach the gates" >&2; fail=1;; esac
+[ "$(grep -c 'recovery' "$T/perr")" -eq 1 ] || { echo "  FAIL: recovery must warn exactly once" >&2; fail=1; }
+{ [ ! -e "$WSP" ] && [ ! -e "$WCH" ]; } || { echo "  FAIL: wedge recovery left a pid file" >&2; fail=1; }
+gone "${_wp_sup:-0}" "${_wp_ch:-0}" || { echo "  FAIL: wedge recovery left a process" >&2; fail=1; }
+
+# a healthy pair truncated to an empty child pid file — the observed boot wedge
+ESP="$T/e-sup.pid"; ECH="$T/e-node.pid"
+/usr/sbin/daemon -r -R 5 -H -P "$ESP" -p "$ECH" "$mrgd_node_bin" 300 >/dev/null 2>&1 </dev/null
+sleep 1
+_es_sup=$(cat "$ESP" 2>/dev/null || true); _es_ch=$(cat "$ECH" 2>/dev/null || true)
+: > "$ECH"
+sup_pidfile="$ESP"; pidfile="$ECH"
+pstate sup-alive-child-empty
+[ "$_pr" -eq 0 ] || { echo "  FAIL: empty child file must continue start" >&2; fail=1; }
+case "$_po" in *REACHED*) ;; *) echo "  FAIL: empty-child wedge did not reach the gates" >&2; fail=1;; esac
+[ "$(grep -c 'recovery' "$T/perr")" -eq 1 ] || { echo "  FAIL: empty-child recovery warn" >&2; fail=1; }
+{ [ ! -e "$ESP" ] && [ ! -e "$ECH" ]; } || { echo "  FAIL: empty-child wedge left a pid file" >&2; fail=1; }
+gone "${_es_sup:-0}" "${_es_ch:-0}" || { echo "  FAIL: empty-child wedge left a process" >&2; fail=1; }
+
+# a fully healthy pair: already running, daemon(8) never reached
+ASP="$T/a-sup.pid"; ACH="$T/a-node.pid"
+/usr/sbin/daemon -r -R 5 -H -P "$ASP" -p "$ACH" "$mrgd_node_bin" 300 >/dev/null 2>&1 </dev/null
+sleep 1
+_as_sup=$(cat "$ASP" 2>/dev/null || true); _as_ch=$(cat "$ACH" 2>/dev/null || true)
+sup_pidfile="$ASP"; pidfile="$ACH"
+pstate already-running-sup-child
+[ "$_pr" -eq 0 ] || { echo "  FAIL: already-running must exit 0" >&2; fail=1; }
+case "$_po" in *REACHED*) echo "  FAIL: already-running reached daemon" >&2; fail=1;; esac
+case "$_po" in *"supervisor pid ${_as_sup}"*) ;; *) echo "  FAIL: already-running line" >&2; fail=1;; esac
+[ ! -s "$T/perr" ] || { echo "  FAIL: already-running warned" >&2; fail=1; }
+kill -0 "${_as_sup:-0}" 2>/dev/null || { echo "  FAIL: already-running killed the node" >&2; fail=1; }
+{ [ -e "$ASP" ] && [ -e "$ACH" ]; } || { echo "  FAIL: already-running removed pid files" >&2; fail=1; }
+kill "${_as_sup:-0}" "${_as_ch:-0}" 2>/dev/null || true
+gone "${_as_sup:-0}" "${_as_ch:-0}" || { echo "  FAIL: already-running cleanup" >&2; fail=1; }
+rm -f "$ASP" "$ACH"
+
+# foreign stays refused, nothing is signalled
+sleep 300 & FX=$!
+echo "$FX" > "$T/fx.pid"
+sup_pidfile="$T/fx.pid"; pidfile="$T/fx-node.pid"
+pstate foreign-refuse
+[ "$_pr" -eq 1 ] || { echo "  FAIL: foreign pid must refuse" >&2; fail=1; }
+grep -q 'is not mrgd_node — refusing' "$T/perr" || { echo "  FAIL: foreign refuse line" >&2; fail=1; }
+kill -0 "$FX" 2>/dev/null || { echo "  FAIL: foreign pid was signalled" >&2; fail=1; }
+kill "$FX" 2>/dev/null || true
+
+# dead supervisor pid file with a live child: already running, with a warning
+$mrgd_node_bin 300 & CS=$!
+echo 999999 > "$T/dsup.pid"; echo "$CS" > "$T/dchild.pid"
+sup_pidfile="$T/dsup.pid"; pidfile="$T/dchild.pid"
+pstate sup-dead-child-alive
+[ "$_pr" -eq 0 ] || { echo "  FAIL: dead sup + live child must exit 0" >&2; fail=1; }
+case "$_po" in *REACHED*) echo "  FAIL: dead sup reached daemon" >&2; fail=1;; esac
+grep -q 'dead or stale' "$T/perr" || { echo "  FAIL: dead sup pid file not warned" >&2; fail=1; }
+kill -0 "$CS" 2>/dev/null || { echo "  FAIL: dead sup case killed the child" >&2; fail=1; }
+kill "$CS" 2>/dev/null || true
+wait 2>/dev/null || true
+rm -f "$T/ss2/matrix-hs"
+# END_PRECHECK_STATE
+
+# START_USER_GATE
+# The root guard at the top of mrgd_node_precheck: a root-run stand once wrote
+# root-owned files into its own data dir and the node could not persist on later
+# starts. The gate block is cut by its sema markers and sourced in a subshell:
+# root or an empty account refuses (rc 1, one warning), an unprivileged account
+# passes (rc 0, no warning).
+awk '/# mrgd_node_user_gate:start/{p=1} p{print} /# mrgd_node_user_gate:end/{exit}' "$RC" > "$T/ug.sh"
+grep -q mrgd_node_user_gate "$T/ug.sh" || { echo "selftest: mrgd_node_user_gate not found in $RC" >&2; exit 2; }
+ucase() { # name expected-rc user: run the gate with one account, compare rc and the warning
+	set +e
+	( mrgd_node_user=$3; . "$T/ug.sh" ) 2> "$T/uerr"
+	_ur=$?
+	set -e
+	echo "(user $1) rc=$_ur warn[$(tr '\n' '|' < "$T/uerr")]"
+	[ "$_ur" -eq "$2" ] || { echo "  FAIL: expected rc=$2" >&2; fail=1; }
+	if [ "$_ur" -eq 0 ]; then
+		[ ! -s "$T/uerr" ] || { echo "  FAIL: pass case warned" >&2; fail=1; }
+	else
+		grep -qF 'must run as an unprivileged account' "$T/uerr" || { echo "  FAIL: no refusal warning" >&2; fail=1; }
+		[ "$(wc -l < "$T/uerr" | tr -d ' ')" -eq 1 ] || { echo "  FAIL: refusal is not one line" >&2; fail=1; }
+	fi
+}
+ucase root-refuse 1 root
+ucase empty-refuse 1 ''
+ucase mrgd-pass 0 mrgd
+# END_USER_GATE
 
 # START_VERDICT
 if [ "$fail" -eq 0 ]; then echo "OK: all gate cases as expected"; else echo "FAIL" >&2; fi

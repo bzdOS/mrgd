@@ -396,9 +396,9 @@ mod tests {
     #[test]
     fn refusal_line_formats_expected_shape() {
         let addr: std::net::SocketAddr = "127.0.0.1:9999".parse().unwrap();
-        let l = refusal_line("accept", addr, "auth", "bad psk");
+        let l = refusal_line("accept", addr, "auth", &"bad psk");
         assert!(l.starts_with("[obfs-accept] Handshake FAILED from 127.0.0.1:9999: reason=auth"), "{l}");
-        let d = refusal_line("dial", addr, "tcp", "refused");
+        let d = refusal_line("dial", addr, "tcp", &"refused");
         assert!(d.starts_with("[obfs-dial] Handshake FAILED from 127.0.0.1:9999: reason=tcp"), "{d}");
     }
 }

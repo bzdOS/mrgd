@@ -14,11 +14,7 @@ use axum::{extract::State, http::HeaderMap, Json};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-use super::keys::extract_caller;
-use crate::{
-    error::HsError,
-    state::{AppState, PusherRecord},
-};
+use crate::{auth::authenticate, error::HsError, state::{AppState, PusherRecord}};
 
 // post_pushers_set:start
 //   purpose: POST /_matrix/client/v3/pushers/set — register, update, or delete a
@@ -42,8 +38,7 @@ pub async fn post_pushers_set(
     headers: HeaderMap,
     body: Option<Json<Value>>,
 ) -> Result<Json<Value>, HsError> {
-    let (user_id, _device_id) = extract_caller(&headers, &state)
-        .ok_or_else(|| HsError::UnknownToken("missing or invalid token".to_string()))?;
+    let (user_id, _device_id) = authenticate(&headers, &state)?;
 
     let body = body.map(|b| b.0).unwrap_or_else(|| json!({}));
 
@@ -129,8 +124,7 @@ pub async fn get_pushers(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, HsError> {
-    let (user_id, _device_id) = extract_caller(&headers, &state)
-        .ok_or_else(|| HsError::UnknownToken("missing or invalid token".to_string()))?;
+    let (user_id, _device_id) = authenticate(&headers, &state)?;
 
     let pushers: Vec<Value> = state
         .pushers_for_user(&user_id)

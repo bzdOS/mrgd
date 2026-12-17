@@ -32,7 +32,9 @@ def norm(text):
     return c
 def new(p):
     return open(p).read()
-old_all = norm(old("src/state.rs")) + norm(old("src/main.rs"))
+old_all = (norm(old("src/state/mod.rs")) + norm(old("src/main.rs"))
+           + norm(old("src/state/roomlog.rs")) + norm(old("src/state/node_keys.rs"))
+           + norm(old("src/state/replication.rs")) + norm(old("src/zenoh_session.rs")))
 kept = norm(new("src/state/mod.rs")) + norm(new("src/main.rs"))
 removed = old_all - kept
 extra_kept = kept - old_all  # kept-side lines that did not exist before

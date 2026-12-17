@@ -17,10 +17,15 @@
 #[cfg(test)]
 #[allow(clippy::module_inception)]
 mod tests {
-    use crate::{router, AppState};
-    use axum::http::{HeaderName, HeaderValue};
-    use axum_test::TestServer;
-    use serde_json::{json, Value};
+use crate::{router, AppState};
+use crate::hubd_bridge::{BridgeConfig, process_owner_reactions};
+use crate::substrate::matrix_events::{Pdu, RoomLog};
+use axum::http::{HeaderName, HeaderValue};
+use axum_test::TestServer;
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
 
     // test_helper:start
     //   purpose: Build a fresh TestServer backed by a new in-memory AppState.
@@ -378,5 +383,625 @@ mod tests {
             2,
             "exactly two events (no phantom dedup at HTTP layer)"
         );
+    }
+
+    fn react_tmp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("mrgd-react-test-{name}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create react test dir");
+        dir
+    }
+
+    // test:react_owner_checkmark:start
+    //   purpose: owner ✅ on a task-root event appends one completion block to the
+    //            head's role spool.
+    //   output: exactly one block in <head>.owner.react.queue.md, body names the task
+    // test:react_owner_checkmark:end
+    #[tokio::test]
+    async fn react_owner_checkmark_appends_block() {
+        let spool = react_tmp_dir("owner-checkmark");
+        let room_id = "!hub-testproj:localhost";
+        let root_id = "$root-event-1";
+        let state = Arc::new(AppState::new());
+        {
+            let mut rooms = state.lock_rooms();
+            let mut log = RoomLog::new();
+            let root_content = json!({
+                "body": "root task body",
+                "net.hubd.hub": { "kind": "task-root", "task": "root-a" }
+            });
+            log.add(Pdu {
+                event_id: root_id.to_string(),
+                room_id: room_id.to_string(),
+                sender: "@alice:localhost".to_string(),
+                kind: "m.room.message".to_string(),
+                content: serde_json::to_vec(&root_content).unwrap(),
+                prev_events: vec![],
+                depth: 1,
+                ts: 0,
+                sig: vec![],
+                signer_node: String::new(),
+            });
+            rooms.insert(room_id.to_string(), log);
+        }
+        state.room_state.lock().unwrap().insert(room_id.to_string(), Vec::new());
+
+        let mut heads = HashMap::new();
+        heads.insert("testproj".to_string(), "head-role".to_string());
+
+        let cfg = BridgeConfig {
+            queues_dir: spool.join("queues"),
+            state_dir: spool.join("state"),
+            node: "node".to_string(),
+            poll_ms: 1000,
+            readonly: true,
+            send_cmd: None,
+            keep: HashSet::new(),
+            owner_mxid: Some("@owner:localhost".to_string()),
+            hub_dir: None,
+        };
+
+        let mut react_sent: HashMap<String, HashSet<String>> = HashMap::new();
+
+        let reaction_content = json!({
+            "m.relates_to": {
+                "rel_type": "m.reference",
+                "event_id": root_id,
+                "key": "✅"
+            }
+        });
+        {
+            let mut rooms = state.lock_rooms();
+            let log = rooms.get_mut(room_id).unwrap();
+            log.add(Pdu {
+                event_id: "$react-1".to_string(),
+                room_id: room_id.to_string(),
+                sender: "@owner:localhost".to_string(),
+                kind: "m.reaction".to_string(),
+                content: serde_json::to_vec(&reaction_content).unwrap(),
+                prev_events: vec![],
+                depth: 2,
+                ts: 0,
+                sig: vec![],
+                signer_node: String::new(),
+            });
+        }
+
+        let n = process_owner_reactions(
+            &state,
+            &cfg,
+            &heads,
+            Some("@owner:localhost"),
+            "owner",
+            &spool,
+            &mut react_sent,
+        )
+        .await;
+
+        assert_eq!(n, 1, "exactly one block appended");
+
+        let spool_file = spool.join("head-role.owner.react.queue.md");
+        let text = std::fs::read_to_string(&spool_file).expect("spool file exists");
+        assert!(
+            text.contains("root-a"),
+            "spool block contains task id: {text}"
+        );
+        assert!(
+            text.contains("reaction owner approved"),
+            "spool block has reason: {text}"
+        );
+        assert!(text.contains(" · from owner"), "spool block from owner: {text}");
+    }
+
+    // test:react_non_checkmark_ignored:start
+    //   purpose: a reaction with an emoji other than ✅ is ignored.
+    //   output: zero blocks appended
+    // test:react_non_checkmark_ignored:end
+    #[tokio::test]
+    async fn react_non_checkmark_ignored() {
+        let spool = react_tmp_dir("non-checkmark");
+        let room_id = "!hub-testproj:localhost";
+        let root_id = "$root-event-2";
+        let state = Arc::new(AppState::new());
+        {
+            let mut rooms = state.lock_rooms();
+            let mut log = RoomLog::new();
+            let root_content = json!({
+                "body": "root task body",
+                "net.hubd.hub": { "kind": "task-root", "task": "root-b" }
+            });
+            log.add(Pdu {
+                event_id: root_id.to_string(),
+                room_id: room_id.to_string(),
+                sender: "@alice:localhost".to_string(),
+                kind: "m.room.message".to_string(),
+                content: serde_json::to_vec(&root_content).unwrap(),
+                prev_events: vec![],
+                depth: 1,
+                ts: 0,
+                sig: vec![],
+                signer_node: String::new(),
+            });
+            rooms.insert(room_id.to_string(), log);
+        }
+        state.room_state.lock().unwrap().insert(room_id.to_string(), Vec::new());
+
+        let mut heads = HashMap::new();
+        heads.insert("testproj".to_string(), "head-role".to_string());
+
+        let cfg = BridgeConfig {
+            queues_dir: spool.join("queues"),
+            state_dir: spool.join("state"),
+            node: "node".to_string(),
+            poll_ms: 1000,
+            readonly: true,
+            send_cmd: None,
+            keep: HashSet::new(),
+            owner_mxid: Some("@owner:localhost".to_string()),
+            hub_dir: None,
+        };
+
+        let mut react_sent: HashMap<String, HashSet<String>> = HashMap::new();
+
+        let reaction_content = json!({
+            "m.relates_to": {
+                "rel_type": "m.reference",
+                "event_id": root_id,
+                "key": "❌"
+            }
+        });
+        {
+            let mut rooms = state.lock_rooms();
+            let log = rooms.get_mut(room_id).unwrap();
+            log.add(Pdu {
+                event_id: "$react-2".to_string(),
+                room_id: room_id.to_string(),
+                sender: "@owner:localhost".to_string(),
+                kind: "m.reaction".to_string(),
+                content: serde_json::to_vec(&reaction_content).unwrap(),
+                prev_events: vec![],
+                depth: 2,
+                ts: 0,
+                sig: vec![],
+                signer_node: String::new(),
+            });
+        }
+
+        let n = process_owner_reactions(
+            &state,
+            &cfg,
+            &heads,
+            Some("@owner:localhost"),
+            "owner",
+            &spool,
+            &mut react_sent,
+        )
+        .await;
+
+        assert_eq!(n, 0, "non-checkmark reaction is ignored");
+        assert!(
+            !spool.join("head-role.owner.react.queue.md").exists(),
+            "no spool file created"
+        );
+    }
+
+    // test:react_foreign_sender_ignored:start
+    //   purpose: a reaction from a sender that is not the owner is ignored.
+    //   output: zero blocks appended
+    // test:react_foreign_sender_ignored:end
+    #[tokio::test]
+    async fn react_foreign_sender_ignored() {
+        let spool = react_tmp_dir("foreign-sender");
+        let room_id = "!hub-testproj:localhost";
+        let root_id = "$root-event-3";
+        let state = Arc::new(AppState::new());
+        {
+            let mut rooms = state.lock_rooms();
+            let mut log = RoomLog::new();
+            let root_content = json!({
+                "body": "root task body",
+                "net.hubd.hub": { "kind": "task-root", "task": "root-c" }
+            });
+            log.add(Pdu {
+                event_id: root_id.to_string(),
+                room_id: room_id.to_string(),
+                sender: "@alice:localhost".to_string(),
+                kind: "m.room.message".to_string(),
+                content: serde_json::to_vec(&root_content).unwrap(),
+                prev_events: vec![],
+                depth: 1,
+                ts: 0,
+                sig: vec![],
+                signer_node: String::new(),
+            });
+            rooms.insert(room_id.to_string(), log);
+        }
+        state.room_state.lock().unwrap().insert(room_id.to_string(), Vec::new());
+
+        let mut heads = HashMap::new();
+        heads.insert("testproj".to_string(), "head-role".to_string());
+
+        let cfg = BridgeConfig {
+            queues_dir: spool.join("queues"),
+            state_dir: spool.join("state"),
+            node: "node".to_string(),
+            poll_ms: 1000,
+            readonly: true,
+            send_cmd: None,
+            keep: HashSet::new(),
+            owner_mxid: Some("@owner:localhost".to_string()),
+            hub_dir: None,
+        };
+
+        let mut react_sent: HashMap<String, HashSet<String>> = HashMap::new();
+
+        let reaction_content = json!({
+            "m.relates_to": {
+                "rel_type": "m.reference",
+                "event_id": root_id,
+                "key": "✅"
+            }
+        });
+        {
+            let mut rooms = state.lock_rooms();
+            let log = rooms.get_mut(room_id).unwrap();
+            log.add(Pdu {
+                event_id: "$react-3".to_string(),
+                room_id: room_id.to_string(),
+                sender: "@mallory:localhost".to_string(),
+                kind: "m.reaction".to_string(),
+                content: serde_json::to_vec(&reaction_content).unwrap(),
+                prev_events: vec![],
+                depth: 2,
+                ts: 0,
+                sig: vec![],
+                signer_node: String::new(),
+            });
+        }
+
+        let n = process_owner_reactions(
+            &state,
+            &cfg,
+            &heads,
+            Some("@owner:localhost"),
+            "owner",
+            &spool,
+            &mut react_sent,
+        )
+        .await;
+
+        assert_eq!(n, 0, "foreign sender reaction is ignored");
+    }
+
+    // test:react_not_on_root_ignored:start
+    //   purpose: a reaction targeting a non-root event is ignored.
+    //   output: zero blocks appended
+    // test:react_not_on_root_ignored:end
+    #[tokio::test]
+    async fn react_not_on_root_ignored() {
+        let spool = react_tmp_dir("not-on-root");
+        let room_id = "!hub-testproj:localhost";
+        let root_id = "$root-event-4";
+        let other_id = "$other-event-4";
+        let state = Arc::new(AppState::new());
+        {
+            let mut rooms = state.lock_rooms();
+            let mut log = RoomLog::new();
+            let root_content = json!({
+                "body": "root task body",
+                "net.hubd.hub": { "kind": "task-root", "task": "root-d" }
+            });
+            log.add(Pdu {
+                event_id: root_id.to_string(),
+                room_id: room_id.to_string(),
+                sender: "@alice:localhost".to_string(),
+                kind: "m.room.message".to_string(),
+                content: serde_json::to_vec(&root_content).unwrap(),
+                prev_events: vec![],
+                depth: 1,
+                ts: 0,
+                sig: vec![],
+                signer_node: String::new(),
+            });
+            let other_content = json!({ "body": "just a comment" });
+            log.add(Pdu {
+                event_id: other_id.to_string(),
+                room_id: room_id.to_string(),
+                sender: "@bob:localhost".to_string(),
+                kind: "m.room.message".to_string(),
+                content: serde_json::to_vec(&other_content).unwrap(),
+                prev_events: vec![],
+                depth: 2,
+                ts: 0,
+                sig: vec![],
+                signer_node: String::new(),
+            });
+            rooms.insert(room_id.to_string(), log);
+        }
+        state.room_state.lock().unwrap().insert(room_id.to_string(), Vec::new());
+
+        let mut heads = HashMap::new();
+        heads.insert("testproj".to_string(), "head-role".to_string());
+
+        let cfg = BridgeConfig {
+            queues_dir: spool.join("queues"),
+            state_dir: spool.join("state"),
+            node: "node".to_string(),
+            poll_ms: 1000,
+            readonly: true,
+            send_cmd: None,
+            keep: HashSet::new(),
+            owner_mxid: Some("@owner:localhost".to_string()),
+            hub_dir: None,
+        };
+
+        let mut react_sent: HashMap<String, HashSet<String>> = HashMap::new();
+
+        let reaction_content = json!({
+            "m.relates_to": {
+                "rel_type": "m.reference",
+                "event_id": other_id,
+                "key": "✅"
+            }
+        });
+        {
+            let mut rooms = state.lock_rooms();
+            let log = rooms.get_mut(room_id).unwrap();
+            log.add(Pdu {
+                event_id: "$react-4".to_string(),
+                room_id: room_id.to_string(),
+                sender: "@owner:localhost".to_string(),
+                kind: "m.reaction".to_string(),
+                content: serde_json::to_vec(&reaction_content).unwrap(),
+                prev_events: vec![],
+                depth: 3,
+                ts: 0,
+                sig: vec![],
+                signer_node: String::new(),
+            });
+        }
+
+        let n = process_owner_reactions(
+            &state,
+            &cfg,
+            &heads,
+            Some("@owner:localhost"),
+            "owner",
+            &spool,
+            &mut react_sent,
+        )
+        .await;
+
+        assert_eq!(n, 0, "reaction on non-root is ignored");
+    }
+
+    // test:react_restart_no_duplicate:start
+    //   purpose: re-running processing with the same sent cursor does not duplicate
+    //            the block (idempotent across restarts via react_sent + byte offset).
+    //   output: first pass appends 1 block, second pass appends 0
+    // test:react_restart_no_duplicate:end
+    #[tokio::test]
+    async fn react_restart_no_duplicate() {
+        let spool = react_tmp_dir("restart-no-dup");
+        let room_id = "!hub-testproj:localhost";
+        let root_id = "$root-event-5";
+        let state = Arc::new(AppState::new());
+        {
+            let mut rooms = state.lock_rooms();
+            let mut log = RoomLog::new();
+            let root_content = json!({
+                "body": "root task body",
+                "net.hubd.hub": { "kind": "task-root", "task": "root-e" }
+            });
+            log.add(Pdu {
+                event_id: root_id.to_string(),
+                room_id: room_id.to_string(),
+                sender: "@alice:localhost".to_string(),
+                kind: "m.room.message".to_string(),
+                content: serde_json::to_vec(&root_content).unwrap(),
+                prev_events: vec![],
+                depth: 1,
+                ts: 0,
+                sig: vec![],
+                signer_node: String::new(),
+            });
+            rooms.insert(room_id.to_string(), log);
+        }
+        state.room_state.lock().unwrap().insert(room_id.to_string(), Vec::new());
+
+        let mut heads = HashMap::new();
+        heads.insert("testproj".to_string(), "head-role".to_string());
+
+        let cfg = BridgeConfig {
+            queues_dir: spool.join("queues"),
+            state_dir: spool.join("state"),
+            node: "node".to_string(),
+            poll_ms: 1000,
+            readonly: true,
+            send_cmd: None,
+            keep: HashSet::new(),
+            owner_mxid: Some("@owner:localhost".to_string()),
+            hub_dir: None,
+        };
+
+        let reaction_content = json!({
+            "m.relates_to": {
+                "rel_type": "m.reference",
+                "event_id": root_id,
+                "key": "✅"
+            }
+        });
+        {
+            let mut rooms = state.lock_rooms();
+            let log = rooms.get_mut(room_id).unwrap();
+            log.add(Pdu {
+                event_id: "$react-5".to_string(),
+                room_id: room_id.to_string(),
+                sender: "@owner:localhost".to_string(),
+                kind: "m.reaction".to_string(),
+                content: serde_json::to_vec(&reaction_content).unwrap(),
+                prev_events: vec![],
+                depth: 2,
+                ts: 0,
+                sig: vec![],
+                signer_node: String::new(),
+            });
+        }
+
+        // First pass: appends the block.
+        let mut react_sent: HashMap<String, HashSet<String>> = HashMap::new();
+        let n1 = process_owner_reactions(
+            &state,
+            &cfg,
+            &heads,
+            Some("@owner:localhost"),
+            "owner",
+            &spool,
+            &mut react_sent,
+        )
+        .await;
+        assert_eq!(n1, 1, "first pass appends one block");
+
+        // Second pass with same react_sent: no new block (event already seen).
+        let n2 = process_owner_reactions(
+            &state,
+            &cfg,
+            &heads,
+            Some("@owner:localhost"),
+            "owner",
+            &spool,
+            &mut react_sent,
+        )
+        .await;
+        assert_eq!(n2, 0, "second pass appends nothing (sent cursor dedup)");
+
+        // Simulate a restart: fresh react_sent but offset file marks the spool as
+        // fully consumed, so no duplicate block is appended.
+        let spool_file = spool.join("head-role.owner.react.queue.md");
+        let size = std::fs::metadata(&spool_file).unwrap().len();
+        let offset_file = cfg
+            .state_dir
+            .join("head-role.owner.react.queue.md.react.offset");
+        std::fs::write(&offset_file, size.to_string()).unwrap();
+
+        let mut react_sent2: HashMap<String, HashSet<String>> = HashMap::new();
+        let n3 = process_owner_reactions(
+            &state,
+            &cfg,
+            &heads,
+            Some("@owner:localhost"),
+            "owner",
+            &spool,
+            &mut react_sent2,
+        )
+        .await;
+        assert_eq!(n3, 0, "restart with consumed offset appends nothing");
+
+        // The spool file still holds exactly one block.
+        let text = std::fs::read_to_string(&spool_file).unwrap();
+        let block_count = text.lines().filter(|l| l.starts_with("## ")).count();
+        assert_eq!(block_count, 1, "spool holds exactly one block");
+    }
+
+    // test:react_owner_checkmark_appends_block_hubd:start
+    //   purpose: owner ✅ on a task-root event in a per-project room
+    //            (!hub-<slug>:hubd — the real room-id form) appends one
+    //            completion block; the :hubd suffix is not excluded from the scan.
+    //   output: exactly one block in <head>.owner.react.queue.md, body names the task
+    // test:react_owner_checkmark_appends_block_hubd:end
+    #[tokio::test]
+    async fn react_owner_checkmark_appends_block_hubd() {
+        let spool = react_tmp_dir("owner-checkmark-hubd");
+        let room_id = "!hub-testproj:hubd";
+        let root_id = "$root-event-hubd-1";
+        let state = Arc::new(AppState::new());
+        {
+            let mut rooms = state.lock_rooms();
+            let mut log = RoomLog::new();
+            let root_content = json!({
+                "body": "root task body",
+                "net.hubd.hub": { "kind": "task-root", "task": "root-hubd" }
+            });
+            log.add(Pdu {
+                event_id: root_id.to_string(),
+                room_id: room_id.to_string(),
+                sender: "@alice:hubd".to_string(),
+                kind: "m.room.message".to_string(),
+                content: serde_json::to_vec(&root_content).unwrap(),
+                prev_events: vec![],
+                depth: 1,
+                ts: 0,
+                sig: vec![],
+                signer_node: String::new(),
+            });
+            rooms.insert(room_id.to_string(), log);
+        }
+        state.room_state.lock().unwrap().insert(room_id.to_string(), Vec::new());
+
+        let mut heads = HashMap::new();
+        heads.insert("testproj".to_string(), "head-role".to_string());
+
+        let cfg = BridgeConfig {
+            queues_dir: spool.join("queues"),
+            state_dir: spool.join("state"),
+            node: "node".to_string(),
+            poll_ms: 1000,
+            readonly: true,
+            send_cmd: None,
+            keep: HashSet::new(),
+            owner_mxid: Some("@owner:hubd".to_string()),
+            hub_dir: None,
+        };
+
+        let mut react_sent: HashMap<String, HashSet<String>> = HashMap::new();
+
+        let reaction_content = json!({
+            "m.relates_to": {
+                "rel_type": "m.reference",
+                "event_id": root_id,
+                "key": "✅"
+            }
+        });
+        {
+            let mut rooms = state.lock_rooms();
+            let log = rooms.get_mut(room_id).unwrap();
+            log.add(Pdu {
+                event_id: "$react-hubd-1".to_string(),
+                room_id: room_id.to_string(),
+                sender: "@owner:hubd".to_string(),
+                kind: "m.reaction".to_string(),
+                content: serde_json::to_vec(&reaction_content).unwrap(),
+                prev_events: vec![],
+                depth: 2,
+                ts: 0,
+                sig: vec![],
+                signer_node: String::new(),
+            });
+        }
+
+        let n = process_owner_reactions(
+            &state,
+            &cfg,
+            &heads,
+            Some("@owner:hubd"),
+            "owner",
+            &spool,
+            &mut react_sent,
+        )
+        .await;
+
+        assert_eq!(n, 1, "exactly one block appended");
+
+        let spool_file = spool.join("head-role.owner.react.queue.md");
+        let text = std::fs::read_to_string(&spool_file).expect("spool file exists");
+        assert!(
+            text.contains("root-hubd"),
+            "spool block contains task id: {text}"
+        );
+        assert!(
+            text.contains("reaction owner approved"),
+            "spool block has reason: {text}"
+        );
+        assert!(text.contains(" · from owner"), "spool block from owner: {text}");
     }
 }

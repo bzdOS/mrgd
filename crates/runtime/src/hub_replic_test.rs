@@ -1,0 +1,425 @@
+// START_AI_HEADER
+// MODULE: crates/runtime/src/hub_replic_test.rs
+// PURPOSE: Operator-decision append (own switch MATRIX_HS_HUB_DECISIONS,
+//          default off — NOT materialise, NOT behind MATRIX_HS_HUBD_READONLY):
+//          an operator's ✅/❌ reaction on a hub card/task record of a project
+//          room files one `decision: yes|no ref=… from=…` line into this node's
+//          journal.<node>.jsonl on an ingest tick; a non-operator's reaction
+//          and an unset switch file nothing. Single-node harness over TestHub
+//          (style after the concurrent-edits loopback test: tmp dir, wait_for
+//          polling, spawn_with with an explicit config).
+// DEPENDENCIES: runtime::hub::{spawn_with, HubReplicConfig, TestHub, HubHost,
+//               hub_room_id, project_room_id}, tokio, serde_json
+// END_AI_HEADER
+
+#[cfg(test)]
+mod tests {
+    use crate::hub::{
+        hub_room_id, project_room_id, spawn_with, HubHost, HubReplicConfig, TestHub,
+    };
+    use serde_json::json;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    // tmp:start
+    //   purpose: Fresh temp hub dir with an empty .mxstate beside it, one per
+    //            test tag so the three cases never share a directory.
+    //   input:  test tag
+    //   output: the directory path
+    //   sideEffects: removes any previous dir with the same name
+    // tmp:end
+    fn tmp(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("mhs_hubdec_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join(".mxstate")).unwrap();
+        d
+    }
+
+    // wait_for:start
+    //   purpose: Poll a closure until true or ~16 s elapse (the same retry
+    //            discipline the loopback tests use for mesh convergence).
+    //   input:  predicate
+    //   output: bool — final predicate value
+    //   sideEffects: none beyond sleeping
+    // wait_for:end
+    async fn wait_for(mut pred: impl FnMut() -> bool) -> bool {
+        for _ in 0..80 {
+            if pred() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        pred()
+    }
+
+    // file_has:start
+    //   purpose: Does the file exist and contain the marker?
+    //   input:  path, marker
+    //   output: bool
+    //   sideEffects: none
+    // file_has:end
+    fn file_has(p: &Path, marker: &str) -> bool {
+        std::fs::read_to_string(p)
+            .map(|s| s.contains(marker))
+            .unwrap_or(false)
+    }
+
+    // room_has_body:start
+    //   purpose: Does any timeline event of the room carry the marker in its
+    //            message body? Used as the liveness control: the control line
+    //            is shipped by the journal ingest, which runs AFTER the
+    //            decision scan in the same tick, so its arrival proves the
+    //            scan already saw the room.
+    //   input:  hub, room id, marker
+    //   output: bool
+    //   sideEffects: none
+    // room_has_body:end
+    fn room_has_body(hub: &TestHub, room: &str, marker: &str) -> bool {
+        hub.room_events(room).iter().any(|ev| {
+            ev.get("content")
+                .and_then(|c| c.get("body"))
+                .and_then(|b| b.as_str())
+                .is_some_and(|b| b.contains(marker))
+        })
+    }
+
+    // cfg:start
+    //   purpose: Driver config over the temp dir. `decisions` is the feature
+    //            switch under test; `readonly: true` on every case proves the
+    //            decision path runs behind its OWN flag and not behind
+    //            MATRIX_HS_HUBD_READONLY (materialise is the readonly-gated
+    //            half, this path deliberately is not).
+    //   input:  hub dir, decisions switch, operator mxids
+    //   output: HubReplicConfig
+    //   sideEffects: none
+    // cfg:end
+    fn cfg(dir: &Path, decisions: bool, operators: &[&str]) -> HubReplicConfig {
+        HubReplicConfig {
+            hub_dir: dir.to_path_buf(),
+            node: "hubtest".to_string(),
+            poll_ms: 50,
+            state_dir: dir.join(".mxstate"),
+            readonly: true,
+            per_project: false,
+            send_cmd: None,
+            owner_mxid: None,
+            owner_name: None,
+            notice_gap_ms: 60_000,
+            operators: operators.iter().map(|s| s.to_string()).collect(),
+            keep: Default::default(),
+            decisions,
+        }
+    }
+
+    // seed_task:start
+    //   purpose: One project room holding one hub task record — an
+    //            m.room.message carrying the hub content key, i.e. a card/task
+    //            event rather than plain chat.
+    //   input:  hub
+    //   output: (room id, the record's event id)
+    //   sideEffects: inserts one PDU into the hub's room log
+    // seed_task:end
+    async fn seed_task(hub: &TestHub) -> (String, String) {
+        let room = project_room_id("alpha");
+        let target = hub
+            .insert_event(
+                &room,
+                "@agent:hubtest",
+                "m.room.message",
+                serde_json::to_vec(&json!({
+                    "msgtype": "m.text",
+                    "body": "task one",
+                    "net.hubd.hub": {
+                        "kind": "task-root",
+                        "project": "alpha",
+                        "task": "t-1",
+                        "version": 0,
+                    },
+                }))
+                .unwrap(),
+                json!({}),
+                None,
+            )
+            .await
+            .expect("insert task record");
+        (room, target)
+    }
+
+    // react:start
+    //   purpose: One m.reaction from `sender` on `target` with the emoji `key`.
+    //   input:  hub, room id, sender mxid, target event id, emoji
+    //   output: none
+    //   sideEffects: inserts one PDU into the hub's room log
+    // react:end
+    async fn react(hub: &TestHub, room: &str, sender: &str, target: &str, key: &str) {
+        hub.insert_event(
+            room,
+            sender,
+            "m.reaction",
+            serde_json::to_vec(&json!({
+                "m.relates_to": {
+                    "rel_type": "m.reference",
+                    "event_id": target,
+                    "key": key,
+                },
+            }))
+            .unwrap(),
+            json!({}),
+            None,
+        )
+        .await
+        .expect("insert reaction");
+    }
+
+    // reply:start
+    //   purpose: One plain agent m.text reply in a project room — chat, not a
+    //            hub record (no net.hubd.hub / net.hubd.queue bag), locally
+    //            signed by the test node exactly like the CS-API send path.
+    //   input:  hub, room id, sender mxid, body text
+    //   output: the inserted event id
+    //   sideEffects: inserts one PDU into the hub's room log
+    // reply:end
+    async fn reply(hub: &TestHub, room: &str, sender: &str, body: &str) -> String {
+        hub.insert_event(
+            room,
+            sender,
+            "m.room.message",
+            serde_json::to_vec(&json!({
+                "msgtype": "m.text",
+                "body": body,
+            }))
+            .unwrap(),
+            json!({}),
+            None,
+        )
+        .await
+        .expect("insert reply")
+    }
+
+    // write_control:start
+    //   purpose: A journal line the driver ships on its next tick. Its arrival
+    //            in the hub room proves a full tick ran past the decision
+    //            scan — the negative cases need that liveness proof.
+    //   input:  hub dir
+    //   output: none
+    //   sideEffects: creates journal.hubtest.jsonl
+    // write_control:end
+    fn write_control(dir: &Path) {
+        std::fs::write(
+            dir.join("journal.hubtest.jsonl"),
+            "{\"ts\":\"2026-08-26 12:00\",\"kind\":\"note\",\"text\":\"tick-ctl\"}\n",
+        )
+        .unwrap();
+    }
+
+    // test:hub_replic_operator_decision_appended:start
+    //   purpose: An operator's ✅ on a hub task record of a project room files
+    //            `decision: yes ref=<target> from=<operator>` into this node's
+    //            journal on an ingest tick. Runs with readonly on, so it also
+    //            pins that the path sits behind MATRIX_HS_HUB_DECISIONS alone.
+    //   input:  one project room: a task record + an operator ✅ on it
+    //   output: journal.hubtest.jsonl holds the decision line
+    //   sideEffects: temp hub dir; one spawned driver
+    // test:hub_replic_operator_decision_appended:end
+    #[tokio::test]
+    async fn hub_replic_operator_decision_appended() {
+        let dir = tmp("yes");
+        let hub = TestHub::new("hubtest");
+        let (room, target) = seed_task(&hub).await;
+        react(&hub, &room, "@op:hubtest", &target, "✅").await;
+
+        spawn_with(Arc::new(hub.clone()), cfg(&dir, true, &["@op:hubtest"]));
+
+        let journal = dir.join("journal.hubtest.jsonl");
+        assert!(
+            wait_for(|| {
+                file_has(&journal, &format!("decision: yes ref={target} from=@op:hubtest"))
+            })
+            .await,
+            "operator ✅ on a task record must file `decision: yes ref={target} from=@op:hubtest` into journal.hubtest.jsonl"
+        );
+    }
+
+    // test:hub_replic_operator_decision_no_verdict:start
+    //   purpose: An operator's ❌ on the same shape of target files the `no`
+    //            verdict — the emoji maps to the verdict half of the format.
+    //   input:  one project room: a task record + an operator ❌ on it
+    //   output: journal.hubtest.jsonl holds the decision: no line
+    //   sideEffects: temp hub dir; one spawned driver
+    // test:hub_replic_operator_decision_no_verdict:end
+    #[tokio::test]
+    async fn hub_replic_operator_decision_no_verdict() {
+        let dir = tmp("no");
+        let hub = TestHub::new("hubtest");
+        let (room, target) = seed_task(&hub).await;
+        react(&hub, &room, "@op:hubtest", &target, "❌").await;
+
+        spawn_with(Arc::new(hub.clone()), cfg(&dir, true, &["@op:hubtest"]));
+
+        let journal = dir.join("journal.hubtest.jsonl");
+        assert!(
+            wait_for(|| {
+                file_has(&journal, &format!("decision: no ref={target} from=@op:hubtest"))
+            })
+            .await,
+            "operator ❌ on a task record must file `decision: no ref={target} from=@op:hubtest` into journal.hubtest.jsonl"
+        );
+    }
+
+    // test:hub_replic_non_operator_decision_ignored:start
+    //   purpose: A reaction from a sender outside the operator list files
+    //            nothing — the ACL is the operator list. Liveness: the control
+    //            journal line reaches the hub room only after the decision
+    //            scan ran in the same tick, so the scan did see the reaction.
+    //   input:  one project room: a task record + a stranger's ✅ on it
+    //   output: no `decision:` line anywhere in the journal
+    //   sideEffects: temp hub dir; one spawned driver
+    // test:hub_replic_non_operator_decision_ignored:end
+    #[tokio::test]
+    async fn hub_replic_non_operator_decision_ignored() {
+        let dir = tmp("stranger");
+        let hub = TestHub::new("hubtest");
+        let (room, target) = seed_task(&hub).await;
+        react(&hub, &room, "@stranger:hubtest", &target, "✅").await;
+        write_control(&dir);
+
+        spawn_with(Arc::new(hub.clone()), cfg(&dir, true, &["@op:hubtest"]));
+
+        assert!(
+            wait_for(|| room_has_body(&hub, &hub_room_id(), "tick-ctl")).await,
+            "driver must tick: the control journal line has to reach the hub room"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let journal = dir.join("journal.hubtest.jsonl");
+        assert!(
+            !file_has(&journal, "decision:"),
+            "a reaction from a non-operator must not file a decision line"
+        );
+    }
+
+    // test:hub_replic_decision_switch_off_ignored:start
+    //   purpose: With MATRIX_HS_HUB_DECISIONS unset (decisions: false) even an
+    //            operator's ✅ files nothing — the default is off. Same control
+    //            line as the ACL case for the liveness proof.
+    //   input:  one project room: a task record + an operator ✅ on it, switch off
+    //   output: no `decision:` line anywhere in the journal
+    //   sideEffects: temp hub dir; one spawned driver
+    // test:hub_replic_decision_switch_off_ignored:end
+    #[tokio::test]
+    async fn hub_replic_decision_switch_off_ignored() {
+        let dir = tmp("off");
+        let hub = TestHub::new("hubtest");
+        let (room, target) = seed_task(&hub).await;
+        react(&hub, &room, "@op:hubtest", &target, "✅").await;
+        write_control(&dir);
+
+        spawn_with(Arc::new(hub.clone()), cfg(&dir, false, &["@op:hubtest"]));
+
+        assert!(
+            wait_for(|| room_has_body(&hub, &hub_room_id(), "tick-ctl")).await,
+            "driver must tick: the control journal line has to reach the hub room"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let journal = dir.join("journal.hubtest.jsonl");
+        assert!(
+            !file_has(&journal, "decision:"),
+            "with the decision switch off an operator reaction must not file a decision line"
+        );
+    }
+
+    // test:hub_replic_agent_reply_filed_with_signature:start
+    //   purpose: A role agent's signed m.text answer in a project room is filed
+    //            into this node's journal on an ingest tick as one
+    //            `reply: from=<mxid> sig=<origin> room=<room> text=<body>` line
+    //            carrying the sender's verified signature (the locally signed
+    //            mx- origin), behind the same C2 write switch as decisions.
+    //   input:  one project room with an operator agent's plain text reply
+    //   output: journal.hubtest.jsonl holds exactly the one signed reply line
+    //   sideEffects: temp hub dir; one spawned driver
+    // test:hub_replic_agent_reply_filed_with_signature:end
+    #[tokio::test]
+    async fn hub_replic_agent_reply_filed_with_signature() {
+        let dir = tmp("reply");
+        let hub = TestHub::new("hubtest");
+        let room = project_room_id("alpha");
+        reply(&hub, &room, "@agent:hubtest", "role answer one").await;
+
+        spawn_with(Arc::new(hub.clone()), cfg(&dir, true, &["@agent:hubtest"]));
+
+        let journal = dir.join("journal.hubtest.jsonl");
+        let marker = "reply: from=@agent:hubtest sig=mx-hubtest";
+        assert!(
+            wait_for(|| file_has(&journal, marker)).await,
+            "a signed agent reply must file a journal line carrying {marker:?} and its body"
+        );
+        let text = std::fs::read_to_string(&journal).unwrap_or_default();
+        let reply_lines = text.lines().filter(|l| l.starts_with("reply:")).count();
+        assert_eq!(reply_lines, 1, "exactly one reply line, journal:\n{text}");
+        assert!(text.contains("text=role answer one"), "reply keeps the body: {text}");
+        assert!(
+            text.contains("room=!hub-alpha:hubd"),
+            "reply names the project room: {text}"
+        );
+    }
+
+    // test:hub_replic_reply_and_decision_counts:start
+    //   purpose: The C2 room→journal mapping in one pass over a task root: an
+    //            operator ✅ files exactly one decision line and the agent's
+    //            signed reply files exactly one reply line — the task root and
+    //            the reaction decision together, counts by name (1 decision,
+    //            1 reply), and the two seen cursors each record the one filed
+    //            event id. The hub-keyed task root is chat-echo guard material
+    //            and is never re-filed as a reply.
+    //   input:  one project room: a task record, an operator ✅ on it, an agent reply
+    //   output: journal has one decision: yes and one reply: line; seen files 1 id each
+    //   sideEffects: temp hub dir; one spawned driver
+    // test:hub_replic_reply_and_decision_counts:end
+    #[tokio::test]
+    async fn hub_replic_reply_and_decision_counts() {
+        let dir = tmp("counts");
+        let hub = TestHub::new("hubtest");
+        let (room, target) = seed_task(&hub).await;
+        react(&hub, &room, "@op:hubtest", &target, "✅").await;
+        reply(&hub, &room, "@agent:hubtest", "done in room").await;
+
+        spawn_with(
+            Arc::new(hub.clone()),
+            cfg(&dir, true, &["@op:hubtest", "@agent:hubtest"]),
+        );
+
+        let journal = dir.join("journal.hubtest.jsonl");
+        assert!(
+            wait_for(|| {
+                file_has(&journal, &format!("decision: yes ref={target}"))
+                    && file_has(&journal, "reply: from=@agent:hubtest")
+            })
+            .await,
+            "both the reaction decision on the task root and the agent reply must reach the journal"
+        );
+
+        let text = std::fs::read_to_string(&journal).unwrap_or_default();
+        let decisions = text.lines().filter(|l| l.starts_with("decision:")).count();
+        let replies = text.lines().filter(|l| l.starts_with("reply:")).count();
+        assert_eq!(decisions, 1, "one decision line, journal:\n{text}");
+        assert_eq!(
+            replies, 1,
+            "one reply line (hub-keyed task root echo not re-filed), journal:\n{text}"
+        );
+        assert!(text.contains("from=@op:hubtest"), "decision names the reactor: {text}");
+        assert!(text.contains("sig=mx-hubtest"), "reply carries the signature: {text}");
+
+        let seen_ok = wait_for(|| {
+            let d = std::fs::read_to_string(dir.join(".mxstate/hubrep-decisions.seen"))
+                .unwrap_or_default();
+            let r = std::fs::read_to_string(dir.join(".mxstate/hubrep-replies.seen"))
+                .unwrap_or_default();
+            d.lines().filter(|l| !l.trim().is_empty()).count() == 1
+                && r.lines().filter(|l| !l.trim().is_empty()).count() == 1
+        })
+        .await;
+        assert!(seen_ok, "each seen cursor must record exactly one filed event id");
+    }
+}

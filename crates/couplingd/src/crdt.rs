@@ -773,6 +773,98 @@ impl CrdtSink for MemCrdtSink {
 
 // ── ZenohCrdtSink (cluster feature only — real implementation) ────────────────
 
+// ObservCoalesce:start
+//   purpose: Fold per-event OBSERV lines into one summary per (crdt_key, 1s) bucket.
+//            crdt.recv and crdt.publish fire once per sample/delta; under fan-out
+//            that floods the node log without adding information. The accumulator
+//            keeps crdt_key -> (bucket_sec, count, distinct_ids) and hands back the
+//            lines whose bucket is over, so the caller decides when to emit them.
+//   input:  `record(key, bucket, id)` per event; `flush()` on close
+//   output: Vec<(crdt_key, count, ids joined by ',')> ready to emit
+//   sideEffects: mutates the internal bucket map
+// ObservCoalesce:end
+
+/// One coalesced OBSERV summary: (crdt_key, event count, distinct content ids).
+#[cfg(feature = "cluster")]
+type CoalescedLine = (String, u64, String);
+
+/// Per-(crdt_key, 1s) accumulator for crdt.recv / crdt.publish OBSERV lines.
+#[cfg(feature = "cluster")]
+#[derive(Default)]
+struct ObservCoalesce {
+    acc: HashMap<String, (u64, u64, Vec<String>)>,
+}
+
+#[cfg(feature = "cluster")]
+impl ObservCoalesce {
+    // ObservCoalesce::record:start
+    //   purpose: Fold one event into its (key, bucket) slot and return the summary
+    //            lines whose bucket is now over (a newer wall second arrived).
+    //   input:  key — CRDT routing key; bucket — wall unix second;
+    //           id — content id of the delta blob
+    //   output: completed summary lines to emit (possibly empty)
+    //   sideEffects: mutates the accumulator
+    // ObservCoalesce::record:end
+    fn record(&mut self, key: &str, bucket: u64, id: &str) -> Vec<CoalescedLine> {
+        let stale: Vec<String> = self
+            .acc
+            .iter()
+            .filter(|(_, (b, _, _))| *b < bucket)
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut out = Vec::with_capacity(stale.len());
+        for k in stale {
+            if let Some((_, n, ids)) = self.acc.remove(&k) {
+                out.push((k, n, ids.join(",")));
+            }
+        }
+        let entry = self
+            .acc
+            .entry(key.to_string())
+            .or_insert_with(|| (bucket, 0, Vec::new()));
+        entry.1 += 1;
+        if !entry.2.iter().any(|i| i == id) {
+            entry.2.push(id.to_string());
+        }
+        out
+    }
+
+    // ObservCoalesce::flush:start
+    //   purpose: Close every open bucket and return its summary line.
+    //            Called when the subscriber or the sink goes away, so the tail of
+    //            the last second is not lost.
+    //   input:  none
+    //   output: remaining summary lines, sorted by crdt_key for a stable log order
+    //   sideEffects: clears the accumulator
+    // ObservCoalesce::flush:end
+    fn flush(&mut self) -> Vec<CoalescedLine> {
+        let mut out: Vec<CoalescedLine> = self
+            .acc
+            .drain()
+            .map(|(k, (_, n, ids))| (k, n, ids.join(",")))
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+}
+
+// emit_coalesced:start
+//   purpose: Write the summary lines of one OBSERV event through observ::emit.
+//   input:  event — "crdt.recv" or "crdt.publish"; lines — summaries from record/flush
+//   output: none
+//   sideEffects: writes one OBSERV line per summary when observability is enabled
+// emit_coalesced:end
+#[cfg(feature = "cluster")]
+fn emit_coalesced(event: &str, lines: &[CoalescedLine]) {
+    for (key, n, ids) in lines {
+        let n_str = n.to_string();
+        crate::observ::emit(
+            event,
+            &[("crdt_key", key), ("n", &n_str), ("ids", ids)],
+        );
+    }
+}
+
 // ZenohCrdtSink:start
 //   purpose: Zenoh-backed CrdtSink for multi-master delta-CRDT convergence across nodes.
 //            Publishes delta blobs to `bsdos/crdt/<key>` Zenoh keyexpr; receives deltas
@@ -801,6 +893,9 @@ pub struct ZenohCrdtSink {
     inbox:      Inbox,
     /// Key prefix prepended to every CRDT key when publishing.
     key_prefix: String,
+    /// Coalescing accumulator for crdt.publish: crdt_key -> (bucket_sec, count, distinct_ids).
+    /// Shared behind a Mutex because publish() takes &self.
+    publish_acc: Mutex<ObservCoalesce>,
 }
 
 #[cfg(feature = "cluster")]
@@ -835,6 +930,10 @@ impl ZenohCrdtSink {
 
         // Background task: drain subscriber and route into inbox by key suffix.
         tokio::spawn(async move {
+            // Coalescing accumulator for crdt.recv: crdt_key -> (bucket_sec, count, distinct_ids).
+            // Emits one OBSERV crdt.recv summary per (crdt_key, 1s) bucket instead of
+            // one line per delivery (recv fan-out floods the node log otherwise).
+            let mut recv_acc = ObservCoalesce::default();
             while let Ok(sample) = subscriber.recv_async().await {
                 // key_expr looks like "<prefix>/<crdt_key>"; extract the suffix after the prefix.
                 let full_key = sample.key_expr().as_str();
@@ -847,14 +946,13 @@ impl ZenohCrdtSink {
 
                 let bytes = sample.payload().to_bytes().to_vec();
 
-                // Observability: emit crdt.recv with content hash for cross-node correlation.
-                if crate::observ::enabled() {
+                // Observability: coalesce crdt.recv per (crdt_key, 1s) bucket.
+                // Empty payloads carry no delta information; suppress to avoid log flood.
+                if crate::observ::enabled() && !bytes.is_empty() {
                     let id = crate::observ::content_id(&bytes);
-                    crate::observ::emit("crdt.recv", &[
-                        ("key",      full_key),
-                        ("id",       &id),
-                        ("crdt_key", &crdt_key),
-                    ]);
+                    let lines =
+                        recv_acc.record(&crdt_key, crate::observ::wall_unix_secs(), &id);
+                    emit_coalesced("crdt.recv", &lines);
                 }
 
                 if let Ok(mut guard) = inbox_bg.lock() {
@@ -866,6 +964,10 @@ impl ZenohCrdtSink {
                 // If lock is poisoned we silently drop — inbox will stop accumulating
                 // but the session stays alive; CrdtError::Poisoned surfaces on next drain.
             }
+            // Flush the last open recv buckets on subscriber close.
+            if crate::observ::enabled() {
+                emit_coalesced("crdt.recv", &recv_acc.flush());
+            }
             // Subscriber closed (session dropped or undeclared) — task exits cleanly.
         });
 
@@ -873,7 +975,26 @@ impl ZenohCrdtSink {
             session,
             inbox,
             key_prefix: key_prefix.to_string(),
+            publish_acc: Mutex::new(ObservCoalesce::default()),
         })
+    }
+}
+
+// ZenohCrdtSink::drop:start
+//   purpose: Flush the last open crdt.publish buckets when the sink goes away,
+//            so the tail of the final second is not lost.
+//   input:  none
+//   output: none
+//   sideEffects: emits the remaining OBSERV crdt.publish summary lines
+// ZenohCrdtSink::drop:end
+#[cfg(feature = "cluster")]
+impl Drop for ZenohCrdtSink {
+    fn drop(&mut self) {
+        if crate::observ::enabled() {
+            if let Ok(mut acc) = self.publish_acc.lock() {
+                emit_coalesced("crdt.publish", &acc.flush());
+            }
+        }
     }
 }
 
@@ -883,23 +1004,25 @@ impl CrdtSink for ZenohCrdtSink {
     //   purpose: Publish a CRDT delta blob to `<key_prefix>/<key>` via Zenoh put.
     //            Blocks the calling (sync) thread by driving the async put to completion
     //            using the current tokio runtime handle.
-    //            Emits crdt.publish to observability (gated by BSDOS_OBSERV).
+    //            Emits coalesced crdt.publish summaries to observability
+    //            (one line per (crdt_key, 1s); gated by BSDOS_OBSERV).
     //   input:  key — CRDT routing key (appended to key_prefix); bytes — serialised delta
     //   output: Result<(), CrdtError>
-    //   sideEffects: enqueues a Zenoh publication on the network; emits observ line
+    //   sideEffects: enqueues a Zenoh publication on the network; emits observ lines
     // CrdtSink::publish (ZenohCrdtSink impl):end
     fn publish(&self, key: &str, bytes: Vec<u8>) -> Result<(), CrdtError> {
         let zenoh_key = format!("{}/{}", self.key_prefix, key);
 
-        // Observability: emit crdt.publish with content hash before the network put.
+        // Observability: coalesce crdt.publish per (crdt_key, 1s) bucket.
         // Guarded so content_id() is not called on the hot path when disabled.
         if crate::observ::enabled() {
             let id = crate::observ::content_id(&bytes);
-            crate::observ::emit("crdt.publish", &[
-                ("key",      &zenoh_key),
-                ("id",       &id),
-                ("crdt_key", key),
-            ]);
+            let bucket = crate::observ::wall_unix_secs();
+            if let Ok(mut acc) = self.publish_acc.lock() {
+                let lines = acc.record(key, bucket, &id);
+                drop(acc);
+                emit_coalesced("crdt.publish", &lines);
+            }
         }
 
         let session = self.session.clone();
@@ -931,7 +1054,9 @@ impl CrdtSink for ZenohCrdtSink {
         let blobs = guard.remove(key).unwrap_or_default();
 
         // Observability: emit crdt.drain with count and comma-joined content ids.
-        if crate::observ::enabled() {
+        // Empty drains (n=0) are suppressed: they fire on every idle poll tick and
+        // flood the node log without carrying information.
+        if crate::observ::enabled() && !blobs.is_empty() {
             let n_str = blobs.len().to_string();
             let ids: Vec<String> = blobs.iter().map(|b| crate::observ::content_id(b)).collect();
             let ids_joined = ids.join(",");
@@ -1683,5 +1808,85 @@ mod tests {
         // e0 first (depth 0), then e1 (ts=200) before e2 (ts=300) at depth 1 — deterministic.
         assert_eq!(ids_a, vec!["$e0", "$e1", "$e2"],
             "topological order must be [$e0, $e1, $e2]");
+    }
+
+    // ── ObservCoalesce tests ────────────────────────────────────────────────
+
+    // observ_coalesce:one_key_per_second:start
+    //   purpose: N events of one key inside one second collapse to ONE summary
+    //            line with the event count and the distinct content ids.
+    //   input:  5x id "aaaa1111" + 3x id "bbbb2222" on one key, same bucket
+    //   output: no line while the bucket is open; on bucket change one line (8, "aaaa1111,bbbb2222")
+    //   sideEffects: none
+    // observ_coalesce:one_key_per_second:end
+    #[cfg(feature = "cluster")]
+    #[test]
+    fn observ_coalesce_one_key_per_second_is_one_line() {
+        let mut acc = ObservCoalesce::default();
+        let mut lines = Vec::new();
+        for _ in 0..5 {
+            lines.extend(acc.record("room/a", 100, "aaaa1111"));
+        }
+        for _ in 0..3 {
+            lines.extend(acc.record("room/a", 100, "bbbb2222"));
+        }
+        assert!(lines.is_empty(), "open bucket must not emit yet: {lines:?}");
+        lines.extend(acc.record("room/a", 101, "cccc3333"));
+        assert_eq!(
+            lines,
+            vec![("room/a".to_string(), 8, "aaaa1111,bbbb2222".to_string())],
+            "one key in one second must be one line: count + distinct ids"
+        );
+    }
+
+    // observ_coalesce:distinct_keys:start
+    //   purpose: Different keys are counted separately: N keys → N summary lines.
+    //   input:  one event for each of 3 keys in the same bucket
+    //   output: flush returns 3 lines, one per key, each with n=1
+    //   sideEffects: none
+    // observ_coalesce:distinct_keys:end
+    #[cfg(feature = "cluster")]
+    #[test]
+    fn observ_coalesce_distinct_keys_are_n_lines() {
+        let mut acc = ObservCoalesce::default();
+        assert!(acc.record("k1", 100, "id1").is_empty());
+        assert!(acc.record("k2", 100, "id2").is_empty());
+        assert!(acc.record("k3", 100, "id3").is_empty());
+        let lines = acc.flush();
+        assert_eq!(lines.len(), 3, "three keys must give three lines: {lines:?}");
+        assert_eq!(
+            lines,
+            vec![
+                ("k1".to_string(), 1, "id1".to_string()),
+                ("k2".to_string(), 1, "id2".to_string()),
+                ("k3".to_string(), 1, "id3".to_string()),
+            ],
+            "each key keeps its own count and id"
+        );
+    }
+
+    // observ_coalesce:flush_on_close:start
+    //   purpose: flush() on close yields the tail of the last second for every key.
+    //   input:  2 events of "k1" and 1 of "k2" in the same open bucket, then flush
+    //   output: two lines ("k1", 2, "x,y") and ("k2", 1, "z"); accumulator empty after
+    //   sideEffects: none
+    // observ_coalesce:flush_on_close:end
+    #[cfg(feature = "cluster")]
+    #[test]
+    fn observ_coalesce_flush_on_close_gives_tail() {
+        let mut acc = ObservCoalesce::default();
+        assert!(acc.record("k1", 100, "x").is_empty());
+        assert!(acc.record("k1", 100, "y").is_empty());
+        assert!(acc.record("k2", 100, "z").is_empty());
+        let tail = acc.flush();
+        assert_eq!(
+            tail,
+            vec![
+                ("k1".to_string(), 2, "x,y".to_string()),
+                ("k2".to_string(), 1, "z".to_string()),
+            ],
+            "close must flush every open bucket"
+        );
+        assert!(acc.flush().is_empty(), "nothing left after the flush");
     }
 }

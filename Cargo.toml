@@ -1,7 +1,20 @@
+[workspace]
+# hub-rooms is the one home for hub-room dressing policy; the server tree and a
+# client core both consume it. The sibling crates under crates/ keep their own
+# standalone workspaces and stay out of this one.
+members = ["crates/hub-rooms", "crates/bus", "crates/runtime"]
+exclude = ["crates/couplingd", "crates/hubd-queue-repl"]
+
 [package]
 name = "mrgd"
 version = "0.1.0"
 edition = "2021"
+
+# ONE program (matrix-hs) instead of 21: no auto-discovered bins/tests/examples/benches.
+autobins = false
+autoexamples = false
+autobenches = false
+autotests = false
 
 [[bin]]
 name = "matrix-hs"
@@ -12,32 +25,9 @@ name = "mrgd"
 path = "src/lib.rs"
 crate-type = ["lib", "cdylib", "staticlib"]
 
-# the scope-separation record (kept private) §10: makes scope separation observable instead of merely
-# intended. required-features keeps it out of non-cluster builds entirely.
-[[bin]]
-name = "scope-canary"
-path = "src/bin/scope_canary.rs"
-required-features = ["cluster"]
-
-[[bin]]
-name = "catchup-probe"
-path = "src/bin/catchup_probe.rs"
-required-features = ["cluster"]
-
-[[bin]]
-name = "relay-e0"
-path = "src/bin/relay_e0.rs"
-required-features = ["cluster"]
-
-# the process-level PSK tests spawn the node binary and assert cluster-mode refusal,
-# which only exists in a cluster build; without the feature the refused node would
-# simply start and never exit (same required-features pattern as scope-canary above).
-[[test]]
-name = "psk_required"
-path = "tests/psk_required.rs"
-required-features = ["cluster"]
-
 [dependencies]
+hub-rooms     = { path = "crates/hub-rooms" }
+runtime       = { path = "crates/runtime" }
 thiserror     = "1"
 serde         = { version = "1", features = ["derive"] }
 serde_json    = "1"
@@ -45,18 +35,15 @@ tokio         = { version = "1", features = ["rt-multi-thread", "macros", "net",
 axum          = "0.8"
 tower         = "0.5"
 tower-http    = { version = "0.6", features = ["trace"] }
-zenoh         = { version = "1", default-features = false, features = ["transport_tcp"], optional = true }
+zenoh         = { version = "1", default-features = false, features = ["transport_tcp", "unstable"], optional = true }
 libc          = "0.2"
 sha2          = "0.10"
 base64        = "0.22"
+tracing       = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 rand          = "0.8"
 chacha20poly1305 = "0.10"
-
-# Scripting: DC++-hub-style Lua hooks (on_room_visible, on_message, ...)
-# `send` makes mlua types Send+Sync (AppState is held in an Arc across axum).
-# `vendored` builds Lua5.4 from source so no system liblua dev package is needed.
-mlua        = { version = "0.10", features = ["lua54", "vendored", "send"], optional = true }
 
 # Auth: password hashing + signed tokens
 argon2      = "0.5"
@@ -67,23 +54,29 @@ image       = { version = "0.25.10", default-features = false, features = ["jpeg
 # Push Gateway API client (outbound POST to a pusher's data.url — see routes/push.rs).
 reqwest     = { version = "0.12", default-features = false, features = ["json", "rustls-tls"], optional = true }
 
+# APNs gateway ES256 JWT (src/apns_gateway.rs): the .p8 in config is a PKCS#8 PEM
+# P-256 key; "pem" rides in p256's default features, "pkcs8" is named explicitly.
+p256        = { version = "0.13", features = ["ecdsa", "pkcs8"] }
+
 [dev-dependencies]
 axum-test   = "21"
 tokio       = { version = "1", features = ["test-util"] }
+walkdir     = "2"
 
 [features]
 default  = ["scripting", "http-client"]
-cluster  = ["dep:zenoh"]
-scripting   = ["dep:mlua"]
+cluster  = ["dep:zenoh", "runtime/cluster"]
+scripting   = ["runtime/scripting"]
 http-client = ["dep:reqwest"]
 
 # ── DPI-resistant Zenoh transport (the scope-separation record (kept private) §5) ─────────────────────────
 # Zenoh 1.x has no runtime link-type registry: a new transport must be compiled
 # into the `zenoh-link` dispatcher. These two entries swap in the bsdOS fork that
 # routes the `obfs/` locator prefix to zenoh-link-obfs — ChaCha20-Poly1305 over
-# raw TCP with an X25519+PSK handshake and no TLS ClientHello, so a relay can
-# forward the bytes without being able to read them and a DPI box has no
-# handshake to fingerprint.
+# raw TCP after a cosmetic but structurally valid TLS 1.3 ClientHello/ServerHello
+# with a fixed SNI (the X25519+PSK handshake rides its Elligator2 representatives
+# in the hello random fields; no TLS session is established), so a relay can
+# forward the bytes without being able to read them.
 #
 # Both entries are required together: zenoh-link-obfs depends on the patched
 # zenoh-link-commons by path, so without the second entry the tree would contain

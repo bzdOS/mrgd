@@ -103,6 +103,16 @@ mod tests {
 
         let (auth_a_name, auth_a_val) = register_and_bearer(&server_a, "alice").await;
         let (auth_b_name, auth_b_val) = register_and_bearer(&server_b, "bob").await;
+        // Claim targets a device by id and a deviceless register mints a fresh
+        // unique id per account, so read alice's registered device from node-a.
+        let alice_device = state_a
+            .users
+            .lock()
+            .expect("users lock")
+            .get("alice")
+            .expect("alice registered")
+            .device_id
+            .clone();
 
         server_a
             .post("/_matrix/client/v3/keys/upload")
@@ -119,12 +129,12 @@ mod tests {
             .post("/_matrix/client/v3/keys/claim")
             .add_header(auth_b_name.clone(), auth_b_val.clone())
             .json(&json!({
-                "one_time_keys": { "@alice:node-a": { "DEVICE1": "signed_curve25519" } }
+                "one_time_keys": { "@alice:node-a": { (alice_device.clone()): "signed_curve25519" } }
             }))
             .await
             .json();
 
-        let device_keys = &claim["one_time_keys"]["@alice:node-a"]["DEVICE1"];
+        let device_keys = &claim["one_time_keys"]["@alice:node-a"][&alice_device];
         assert_eq!(
             device_keys.get("signed_curve25519:AAAAAA"),
             Some(&json!({ "key": "ALICEOTK1" })),
@@ -138,7 +148,7 @@ mod tests {
             .post("/_matrix/client/v3/keys/claim")
             .add_header(auth_b_name, auth_b_val)
             .json(&json!({
-                "one_time_keys": { "@alice:node-a": { "DEVICE1": "signed_curve25519" } }
+                "one_time_keys": { "@alice:node-a": { (alice_device.clone()): "signed_curve25519" } }
             }))
             .await
             .json();

@@ -10,28 +10,16 @@
 //             post_user_directory_search
 // END_AI_HEADER
 
-use crate::{auth, error::HsError, state::AppState};
+use crate::{auth::{self, authenticate}, error::HsError, state::AppState};
 use axum::{
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::Arc;
-
-// extract_token:start
-//   purpose: Extract the Bearer token from an Authorization header.
-//   input:  headers — HeaderMap
-//   output: Option<&str> — token string without "Bearer " prefix
-//   sideEffects: none
-// extract_token:end
-fn extract_token(headers: &HeaderMap) -> Option<&str> {
-    headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer "))
-}
 
 // resolve_user_id_from_token:start
 //   purpose: Verify a Bearer token and return the user_id it encodes.
@@ -72,19 +60,13 @@ pub async fn get_whoami(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, HsError> {
-    let token = extract_token(&headers)
-        .ok_or_else(|| HsError::UnknownToken("missing Authorization header".to_string()))?;
-
-    // Verify the signed token.
-    let verified_user_id =
-        resolve_user_id_from_token(token, &state.token_secret, &state.server_name)
-            .ok_or_else(|| HsError::UnknownToken("invalid or expired token".to_string()))?;
+    let (user_id, _device_id) = authenticate(&headers, &state)?;
 
     // Extract the localpart from the verified user_id.
-    let orig_localpart = verified_user_id
+    let orig_localpart = user_id
         .strip_prefix('@')
         .and_then(|s| s.split(':').next())
-        .unwrap_or(&verified_user_id);
+        .unwrap_or(&user_id);
 
     // Check if this localpart was renamed (lost a grow-set conflict).
     let (user_id, device_id) = {
@@ -106,13 +88,7 @@ pub async fn get_whoami(
                 .unwrap_or_else(|| "DEVICE1".to_string());
             (new_user_id.clone(), device_id)
         } else {
-            let device_id = state
-                .users
-                .lock()
-                .ok()
-                .and_then(|u| u.get(orig_localpart).map(|r| r.device_id.clone()))
-                .unwrap_or_else(|| "DEVICE1".to_string());
-            (verified_user_id.clone(), device_id)
+            (user_id.clone(), _device_id)
         }
     };
 
@@ -195,10 +171,7 @@ pub async fn get_joined_rooms(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, HsError> {
-    let token = extract_token(&headers)
-        .ok_or_else(|| HsError::UnknownToken("missing Authorization header".to_string()))?;
-    let user_id = resolve_user_id_from_token(token, &state.token_secret, &state.server_name)
-        .ok_or_else(|| HsError::UnknownToken("invalid or expired token".to_string()))?;
+    let (user_id, _device_id) = authenticate(&headers, &state)?;
 
     let rs = state
         .room_state
@@ -246,26 +219,60 @@ fn displayname_of(user_id: &str) -> Option<String> {
     }
 }
 
+// profile_lookup:start
+//   purpose: The profile store half of the profile routes: (displayname,
+//            avatar_url) of a user id from the users map, Some only when the
+//            record exists AND carries a profile (synthetic role accounts, see
+//            set_agent_profile). Everything else — unknown user, real
+//            registration, empty localpart — falls back to the routes' historic
+//            localpart behaviour, so existing clients see no change.
+//   input:  state, user_id — Matrix user id ("@localpart:server") or a bare name
+//   output: Option<(displayname, avatar_url)>
+//   sideEffects: none
+// profile_lookup:end
+fn profile_lookup(state: &crate::AppState, user_id: &str) -> Option<(String, String)> {
+    let localpart = displayname_of(user_id)?;
+    let users = state.users.lock().ok()?;
+    let rec = users.get(&localpart)?;
+    Some((
+        rec.displayname.clone()?,
+        rec.avatar_url.clone()?,
+    ))
+}
+
 // get_profile:start
-//   purpose: Return profile information for a user.
-//   input:  userId path param
-//   output: JSON {"displayname":"<localpart>"}; an id with no localpart is
+//   purpose: Return profile information for a user. A synthetic role account's
+//            profile (displayname + avatar_url, see set_agent_profile) is
+//            answered as stored; every other user keeps the historic behaviour:
+//           JSON {"displayname":"<localpart>"}; an id with no localpart is
 //           echoed back as the displayname rather than answered with an empty
 //           string, which is what this route has always done for such an id.
 //   sideEffects: none
 // get_profile:end
-pub async fn get_profile(Path(user_id): Path<String>) -> Json<Value> {
-    let displayname = displayname_of(&user_id).unwrap_or(user_id);
-
-    Json(json!({ "displayname": displayname }))
+pub async fn get_profile(
+    State(state): State<Arc<crate::AppState>>,
+    Path(user_id): Path<String>,
+) -> Json<Value> {
+    let mut body = serde_json::Map::new();
+    match profile_lookup(&state, &user_id) {
+        Some((displayname, avatar_url)) => {
+            body.insert("displayname".to_string(), json!(displayname));
+            body.insert("avatar_url".to_string(), json!(avatar_url));
+        }
+        None => {
+            let displayname = displayname_of(&user_id).unwrap_or_else(|| user_id.clone());
+            body.insert("displayname".to_string(), json!(displayname));
+        }
+    }
+    Json(Value::Object(body))
 }
 
 // get_displayname:start
 //   purpose: GET /_matrix/client/{v3,r0}/profile/{userId}/displayname — the
 //            displayname sub-resource clients call instead of parsing the full
 //            profile.  Same source of truth as get_profile, so for every user the
-//            two agree on the name; the only difference is the body: a user with
-//            a displayname gets {"displayname": …}, a user without one gets {}
+//            two agree on the name; the only difference is the body: a user with a
+//            displayname gets {"displayname": …}, a user without one gets {}
 //            (the field is absent, not null and not an empty string).  An unknown
 //            user is NOT an error here: it answers exactly what the full profile
 //            answers for it today, because a client that gets 404 from the
@@ -275,25 +282,263 @@ pub async fn get_profile(Path(user_id): Path<String>) -> Json<Value> {
 //   output: JSON {"displayname": "<name>"} or {}
 //   sideEffects: none
 // get_displayname:end
-pub async fn get_displayname(Path(user_id): Path<String>) -> Json<Value> {
-    match displayname_of(&user_id) {
+pub async fn get_displayname(
+    State(state): State<Arc<crate::AppState>>,
+    Path(user_id): Path<String>,
+) -> Json<Value> {
+    match profile_lookup(&state, &user_id)
+        .map(|(displayname, _)| displayname)
+        .or_else(|| displayname_of(&user_id))
+    {
         Some(name) => Json(json!({ "displayname": name })),
         None => Json(json!({})),
     }
 }
 
 // get_devices:start
-//   purpose: Return the list of devices for the authenticated user (stub).
-//   input:  headers
-//   output: JSON {"devices":[{"device_id":"DEVICE1"}]}
-//   sideEffects: none
+//   purpose: Return the list of devices for the authenticated user.
+//   input:  State(AppState), headers with Authorization: Bearer <token>
+//   output: JSON {"devices":[{"device_id":"<id>","last_seen_ts":<unix ms, 0 if unknown>}]}
+//   sideEffects: authenticate best-effort updates the caller last-seen cache; the list itself is read-only
 // get_devices:end
-pub async fn get_devices() -> Json<Value> {
-    Json(json!({
-        "devices": [
-            { "device_id": "DEVICE1" }
-        ]
-    }))
+pub async fn get_devices(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, HsError> {
+    let (user_id, _) = authenticate(&headers, &state)?;
+    let devices = state.listed_devices(&user_id);
+    let devices_json: Vec<Value> = devices
+        .iter()
+        .map(|d| {
+            let last_seen_ts = state.device_seen_ts(&user_id, d).unwrap_or(0);
+            json!({ "device_id": d, "last_seen_ts": last_seen_ts })
+        })
+        .collect();
+    Ok(Json(json!({ "devices": devices_json })))
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct DeviceDeleteAuth {
+    #[serde(rename = "type")]
+    auth_type: Option<String>,
+    session: Option<String>,
+    user: Option<String>,
+    password: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct DeleteDevicesBody {
+    auth: Option<DeviceDeleteAuth>,
+    devices: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct DeleteDeviceBody {
+    auth: Option<DeviceDeleteAuth>,
+}
+
+fn device_delete_uia_challenge(state: &Arc<AppState>) -> Response {
+    match state.issue_uia_session() {
+        Ok(id) => (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({
+                "flows": [{ "stages": ["m.login.password"] }],
+                "params": {},
+                "session": id,
+            })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "errcode": "M_UNKNOWN", "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+fn verify_device_delete_password(
+    state: &Arc<AppState>,
+    user_id: &str,
+    auth: &DeviceDeleteAuth,
+) -> Result<(), Response> {
+    if let Some(auth_user) = &auth.user {
+        if auth_user != user_id {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(json!({ "errcode": "M_FORBIDDEN", "error": "device does not belong to this user" })),
+            )
+                .into_response());
+        }
+    }
+    let session_id = auth.session.as_deref().unwrap_or("");
+    let session_valid = match state.consume_uia_session(session_id) {
+        Ok(v) => v,
+        Err(e) => {
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "errcode": "M_UNKNOWN", "error": e })),
+            )
+                .into_response())
+        }
+    };
+    if !session_valid {
+        return Err(device_delete_uia_challenge(state));
+    }
+    let password = auth.password.as_deref().unwrap_or("");
+    let localpart = user_id
+        .strip_prefix('@')
+        .and_then(|s| s.split(':').next())
+        .unwrap_or(user_id);
+    let password_hash = {
+        let users = state.users.lock().map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "errcode": "M_UNKNOWN", "error": e.to_string() })),
+            )
+                .into_response()
+        })?;
+        match users.get(localpart) {
+            Some(rec) => rec.password_hash.clone(),
+            None => {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    Json(json!({ "errcode": "M_FORBIDDEN", "error": "password does not match" })),
+                )
+                    .into_response())
+            }
+        }
+    };
+    if !crate::auth::verify_password(&password_hash, password) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({ "errcode": "M_FORBIDDEN", "error": "password does not match" })),
+        )
+            .into_response());
+    }
+    Ok(())
+}
+
+// post_delete_devices:start
+//   purpose: POST /_matrix/client/v3/delete_devices — UIA-gated deletion of the
+//            caller's own devices. Deletes their access-token validity and
+//            to-device queues.
+//   input:  State(AppState), headers, JSON body
+//   output: 200 {} on success; 401 UIA challenge or M_UNKNOWN_TOKEN
+//   sideEffects: removes devices and to-device queues; revokes device tokens
+// post_delete_devices:end
+pub async fn post_delete_devices(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Option<Json<DeleteDevicesBody>>,
+) -> Response {
+    let (user_id, _device_id) = match authenticate(&headers, &state) {
+        Ok(caller) => caller,
+        Err(HsError::MissingToken(_)) => {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "errcode": "M_MISSING_TOKEN", "error": "missing access token" })),
+            )
+                .into_response();
+        }
+        Err(HsError::UnknownToken(_)) => {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "errcode": "M_UNKNOWN_TOKEN", "error": "invalid or revoked token", "soft_logout": false })),
+            )
+                .into_response();
+        }
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "errcode": "M_UNKNOWN", "error": "internal error" })),
+            )
+                .into_response();
+        }
+    };
+
+    let body = body.map(|b| b.0).unwrap_or_default();
+    let auth = match body.auth {
+        None => return device_delete_uia_challenge(&state),
+        Some(a) => a,
+    };
+    if auth.auth_type.as_deref() != Some("m.login.password") {
+        return device_delete_uia_challenge(&state);
+    }
+    if let Err(resp) = verify_device_delete_password(&state, &user_id, &auth) {
+        return resp;
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    for device_id in body.devices.unwrap_or_default() {
+        if !seen.insert(device_id.clone()) {
+            continue;
+        }
+        state.remove_device(&user_id, &device_id);
+    }
+    // Device-list change: peers sharing a room need device_lists.left/changed,
+    // so gossip it the same way deactivate does.
+    #[cfg(feature = "cluster")]
+    let _ = crate::routes::keys::gossip_device_list_change(&state, &user_id).await;
+
+    (StatusCode::OK, Json(json!({}))).into_response()
+}
+
+// delete_device:start
+//   purpose: DELETE /_matrix/client/v3/devices/{device_id} — UIA-gated deletion
+//            of one of the caller's own devices.
+//   input:  State(AppState), Path(device_id), headers, optional JSON body
+//   output: 200 {} on success; 401 UIA challenge or M_UNKNOWN_TOKEN
+//   sideEffects: removes device and to-device queue; revokes device token
+// delete_device:end
+pub async fn delete_device(
+    State(state): State<Arc<AppState>>,
+    Path(device_id): Path<String>,
+    headers: HeaderMap,
+    body: Option<Json<DeleteDeviceBody>>,
+) -> Response {
+    let (user_id, _device_id) = match authenticate(&headers, &state) {
+        Ok(caller) => caller,
+        Err(HsError::MissingToken(_)) => {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "errcode": "M_MISSING_TOKEN", "error": "missing access token" })),
+            )
+                .into_response();
+        }
+        Err(HsError::UnknownToken(_)) => {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "errcode": "M_UNKNOWN_TOKEN", "error": "invalid or revoked token", "soft_logout": false })),
+            )
+                .into_response();
+        }
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "errcode": "M_UNKNOWN", "error": "internal error" })),
+            )
+                .into_response();
+        }
+    };
+
+    let body = body.map(|b| b.0).unwrap_or_default();
+    let auth = match body.auth {
+        None => return device_delete_uia_challenge(&state),
+        Some(a) => a,
+    };
+    if auth.auth_type.as_deref() != Some("m.login.password") {
+        return device_delete_uia_challenge(&state);
+    }
+    if let Err(resp) = verify_device_delete_password(&state, &user_id, &auth) {
+        return resp;
+    }
+
+    state.remove_device(&user_id, &device_id);
+    // Device-list change: peers sharing a room need device_lists.left/changed,
+    // so gossip it the same way deactivate does.
+    #[cfg(feature = "cluster")]
+    let _ = crate::routes::keys::gossip_device_list_change(&state, &user_id).await;
+    (StatusCode::OK, Json(json!({}))).into_response()
 }
 
 // post_deactivate:start
@@ -311,24 +556,25 @@ pub async fn post_deactivate(
     headers: HeaderMap,
     _body: Option<Json<Value>>,
 ) -> Response {
-    let token = match extract_token(&headers) {
-        Some(t) => t,
-        None => {
+    let (user_id, _device_id) = match authenticate(&headers, &state) {
+        Ok(caller) => caller,
+        Err(HsError::MissingToken(_)) => {
             return (
                 StatusCode::UNAUTHORIZED,
-                Json(json!({ "errcode": "M_UNKNOWN_TOKEN", "error": "missing Authorization header" })),
+                Json(json!({ "errcode": "M_MISSING_TOKEN", "error": "missing access token" })),
             ).into_response();
         }
-    };
-
-    let user_id = match resolve_user_id_from_token(token, &state.token_secret, &state.server_name) {
-        Some(uid) => uid,
-        None => {
+        Err(HsError::UnknownToken(_)) => {
             return (
                 StatusCode::UNAUTHORIZED,
-                Json(json!({ "errcode": "M_UNKNOWN_TOKEN", "error": "invalid or expired token" })),
-            )
-                .into_response();
+                Json(json!({ "errcode": "M_UNKNOWN_TOKEN", "error": "invalid or revoked token", "soft_logout": false })),
+            ).into_response();
+        }
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "errcode": "M_UNKNOWN", "error": "internal error" })),
+            ).into_response();
         }
     };
 
@@ -360,41 +606,100 @@ pub async fn post_deactivate(
 }
 
 // post_logout:start
-//   purpose: POST /_matrix/client/v3/logout — authenticated.
-//            SEAM: access tokens here are stateless signed HMACs (auth::sign_token/
-//            verify_token) with NO server-side revocation store — this is a
-//            deliberate, tracked architectural gap (see ROADMAP.md Phase 2, "Token
-//            epoch / revocation"), not an oversight of this endpoint. Real
-//            revocation needs a per-user epoch checked on verify; until that lands,
-//            this endpoint cannot actually invalidate the presented token. What it
-//            DOES do: exist and return spec-shaped 200 {} so real clients (which
-//            universally call this on logout) complete their local logout flow
-//            instead of erroring on a 404 — reproduced live against FluffyChat.
+//   purpose: POST /_matrix/client/v3/logout — authenticated. Revokes the presented
+//            device's token through the same revoked_devices store that
+//            DELETE /devices/{id} uses (AppState::remove_device); authenticate then
+//            rejects the old token with M_UNKNOWN_TOKEN via its device-revoked gate.
+//            A later login with the same device_id re-registers it (add_device clears
+//            the revoke marker), so same-id re-login keeps working. Before the
+//            revocation store landed this endpoint only returned a spec-shaped 200
+//            so clients could finish local logout; the single-device SEAM is closed
+//            now (all-sessions revocation is post_logout_all).
 //   input:  State(AppState), headers with Authorization: Bearer <token>
-//   output: 200 {} on success; 401 M_UNKNOWN_TOKEN on missing/invalid token
-//   sideEffects: none (see SEAM above)
+//   output: 200 {} on success; 401 M_MISSING_TOKEN / M_UNKNOWN_TOKEN on bad auth
+//   sideEffects: remove_device(user, device): revokes the token, drops that device's
+//                keys / one-time keys and to-device queues, records a device-list change
 // post_logout:end
-pub async fn post_logout(State(_state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    match extract_token(&headers) {
-        Some(_) => (StatusCode::OK, Json(json!({}))).into_response(),
-        None => (
+pub async fn post_logout(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    match authenticate(&headers, &state) {
+        // Revoke the presented device's token through the same revoked_devices store
+        // that DELETE /devices/{id} uses (remove_device); authenticate then rejects the
+        // old token with M_UNKNOWN_TOKEN. A later login with the same device_id calls
+        // add_device, which clears the revoke marker (re-login of the same id works).
+        Ok((user_id, device_id)) => {
+            state.remove_device(&user_id, &device_id);
+            (StatusCode::OK, Json(json!({}))).into_response()
+        },
+        Err(HsError::MissingToken(_)) => (
             StatusCode::UNAUTHORIZED,
-            Json(json!({ "errcode": "M_UNKNOWN_TOKEN", "error": "missing Authorization header" })),
+            Json(json!({ "errcode": "M_MISSING_TOKEN", "error": "missing access token" }))
+        )
+            .into_response(),
+        Err(HsError::UnknownToken(_)) => (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "errcode": "M_UNKNOWN_TOKEN", "error": "invalid or revoked token", "soft_logout": false }))
+        )
+            .into_response(),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "errcode": "M_UNKNOWN", "error": "internal error" }))
         )
             .into_response(),
     }
 }
 
 // post_logout_all:start
-//   purpose: POST /_matrix/client/v3/logout/all — authenticated. Same SEAM as
-//            post_logout (no token revocation store yet); exists so real clients'
-//            "log out all devices" action gets a valid 200 instead of a 404.
+//   purpose: POST /_matrix/client/v3/logout/all — authenticated. Kills every session
+//            for the caller by raising the local user's revocation epoch. All tokens
+//            minted at the old epoch then fail authenticate's epoch gate
+//            (token_epoch < record.epoch -> M_UNKNOWN_TOKEN), including the current
+//            token; a later login mints tokens at the new epoch. Before the revocation
+//            store landed this only returned a spec-shaped 200 so clients got a valid
+//            response instead of a 404; the all-sessions SEAM is closed now.
 //   input:  State(AppState), headers with Authorization: Bearer <token>
-//   output: 200 {} on success; 401 M_UNKNOWN_TOKEN on missing/invalid token
-//   sideEffects: none (see SEAM on post_logout)
+//   output: 200 {} on success; 401 M_MISSING_TOKEN / M_UNKNOWN_TOKEN on bad auth
+//   sideEffects: increments the local user's record.epoch by one (users map)
 // post_logout_all:end
 pub async fn post_logout_all(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    post_logout(State(state), headers).await
+    // All sessions are killed by raising the user's revocation epoch. Every token
+    // minted at the old epoch then fails the auth.rs epoch gate
+    // (token_epoch < record.epoch -> M_UNKNOWN_TOKEN), including the current one.
+    let (user_id, _device_id) = match authenticate(&headers, &state) {
+        Ok(caller) => caller,
+        Err(HsError::MissingToken(_)) => {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "errcode": "M_MISSING_TOKEN", "error": "missing access token" })),
+            )
+                .into_response();
+        }
+        Err(HsError::UnknownToken(_)) => {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "errcode": "M_UNKNOWN_TOKEN", "error": "invalid or revoked token", "soft_logout": false })),
+            )
+                .into_response();
+        }
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "errcode": "M_UNKNOWN", "error": "internal error" })),
+            )
+                .into_response();
+        }
+    };
+
+    let localpart = user_id
+        .strip_prefix('@')
+        .and_then(|s| s.split(':').next())
+        .unwrap_or(&user_id);
+    if let Ok(mut users) = state.users.lock() {
+        if let Some(record) = users.get_mut(localpart) {
+            record.epoch = record.epoch.saturating_add(1);
+        }
+    }
+
+    (StatusCode::OK, Json(json!({}))).into_response()
 }
 
 // post_user_directory_search:start
@@ -424,22 +729,27 @@ pub async fn post_user_directory_search(
     headers: HeaderMap,
     body: Json<UserDirectorySearchRequest>,
 ) -> Response {
-    let token = match extract_token(&headers) {
-        Some(t) => t,
-        None => {
+    let (_user_id, _device_id) = match authenticate(&headers, &state) {
+        Ok(caller) => caller,
+        Err(HsError::MissingToken(_)) => {
             return (
                 StatusCode::UNAUTHORIZED,
-                Json(json!({ "errcode": "M_UNKNOWN_TOKEN", "error": "missing Authorization header" })),
+                Json(json!({ "errcode": "M_MISSING_TOKEN", "error": "missing access token" })),
+            ).into_response();
+        }
+        Err(HsError::UnknownToken(_)) => {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "errcode": "M_UNKNOWN_TOKEN", "error": "invalid or revoked token", "soft_logout": false })),
+            ).into_response();
+        }
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "errcode": "M_UNKNOWN", "error": "internal error" })),
             ).into_response();
         }
     };
-    if resolve_user_id_from_token(token, &state.token_secret, &state.server_name).is_none() {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "errcode": "M_UNKNOWN_TOKEN", "error": "invalid or expired token" })),
-        )
-            .into_response();
-    }
 
     let term = body.search_term.to_lowercase();
     let limit = body.limit.unwrap_or(10).max(1);

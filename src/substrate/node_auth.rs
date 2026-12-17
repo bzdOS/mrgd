@@ -393,6 +393,10 @@ pub struct NodeKeyStore {
     /// Closed set: reject node_ids that were not pinned at construction.
     /// Set once when the store is built from a configured anchor, never after.
     closed: bool,
+    /// Optional persistence path for the TOFU key store (trusted peer pubkeys and
+    /// revocations). When set, mutations are flushed to disk so a restarted node
+    /// can verify signatures from peers it has already learned.
+    persist_path: Option<std::path::PathBuf>,
 }
 
 impl NodeKeyStore {
@@ -407,6 +411,7 @@ impl NodeKeyStore {
             inner: Arc::new(Mutex::new(HashMap::new())),
             revoked: Arc::new(Mutex::new(HashMap::new())),
             closed: false,
+            persist_path: None,
         }
     }
 
@@ -426,6 +431,7 @@ impl NodeKeyStore {
             inner: Arc::new(Mutex::new(pinned)),
             revoked: Arc::new(Mutex::new(HashMap::new())),
             closed: true,
+            persist_path: None,
         }
     }
 
@@ -481,6 +487,8 @@ impl NodeKeyStore {
             node_id
         );
         guard.insert(node_id.to_string(), key_bytes);
+        drop(guard);
+        self.persist_to_disk();
         true
     }
 
@@ -548,11 +556,120 @@ impl NodeKeyStore {
     pub fn snapshot(&self) -> HashMap<String, [u8; 32]> {
         self.inner.lock().map(|g| g.clone()).unwrap_or_default()
     }
-}
 
-impl Default for NodeKeyStore {
-    fn default() -> Self {
-        Self::new()
+    // NodeKeyStore::with_persistence:start
+    //   purpose: Attach a persistence file and load any previously learned keys and
+    //            revocations into this store. The file is a small JSON object keyed by
+    //            node_id with hex-encoded 32-byte pubkeys, plus a revocations map.
+    //            Existing entries in memory win on conflict (so a configured anchor or
+    //            a key loaded from seed remains authoritative for this process).
+    //   input:  path — data-dir file to read and write
+    //   output: self (builder)
+    //   sideEffects: reads file if present; sets persist_path
+    // NodeKeyStore::with_persistence:end
+    pub fn with_persistence(mut self, path: std::path::PathBuf) -> Self {
+        self.load_from_disk(&path);
+        self.persist_path = Some(path);
+        self
+    }
+
+    fn load_from_disk(&self, path: &std::path::Path) {
+        if self.closed {
+            return;
+        }
+        let bytes = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(_) => return,
+        };
+        let v: serde_json::Value = match serde_json::from_slice(&bytes) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("[node_auth] key store: failed to parse {}: {e}", path.display());
+                return;
+            }
+        };
+        if let Some(keys) = v.get("keys").and_then(|x| x.as_object()) {
+            let mut guard = match self.inner.lock() {
+                Ok(g) => g,
+                Err(_) => return,
+            };
+            for (node_id, hexv) in keys {
+                if guard.contains_key(node_id) {
+                    continue;
+                }
+                if let Some(hexs) = hexv.as_str() {
+                    if let Some(k) = hex32(hexs) {
+                        guard.insert(node_id.clone(), k);
+                    }
+                }
+            }
+        }
+        if let Some(rev) = v.get("revoked").and_then(|x| x.as_object()) {
+            let mut rg = match self.revoked.lock() {
+                Ok(g) => g,
+                Err(_) => return,
+            };
+            for (node_id, arr) in rev {
+                let list = rg.entry(node_id.clone()).or_default();
+                if let Some(items) = arr.as_array() {
+                    for hexv in items {
+                        if let Some(hexs) = hexv.as_str() {
+                            if let Some(k) = hex32(hexs) {
+                                if !list.contains(&k) {
+                                    list.push(k);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn persist_to_disk(&self) {
+        let Some(path) = self.persist_path.as_ref() else {
+            return;
+        };
+        let keys = match self.inner.lock() {
+            Ok(g) => g.clone(),
+            Err(_) => return,
+        };
+        let revoked = match self.revoked.lock() {
+            Ok(g) => g.clone(),
+            Err(_) => return,
+        };
+        let mut keys_obj = serde_json::Map::new();
+        for (node_id, k) in keys {
+            keys_obj.insert(node_id, serde_json::Value::String(hex32_encode(&k)));
+        }
+        let mut rev_obj = serde_json::Map::new();
+        for (node_id, list) in revoked {
+            let arr: Vec<serde_json::Value> = list
+                .into_iter()
+                .map(|k| serde_json::Value::String(hex32_encode(&k)))
+                .collect();
+            rev_obj.insert(node_id, serde_json::Value::Array(arr));
+        }
+        let root = serde_json::Value::Object({
+            let mut m = serde_json::Map::new();
+            m.insert("v".to_string(), serde_json::Value::Number(1.into()));
+            m.insert("keys".to_string(), serde_json::Value::Object(keys_obj));
+            m.insert("revoked".to_string(), serde_json::Value::Object(rev_obj));
+            m
+        });
+        let tmp = path.with_extension("json.tmp");
+        let data = match serde_json::to_vec(&root) {
+            Ok(d) => d,
+            Err(_) => return,
+        };
+        if std::fs::write(&tmp, &data).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+            }
+        }
     }
 }
 
@@ -869,8 +986,14 @@ impl NodeKeyStore {
                 Err(_) => return AnnOutcome::Refused("lock-poisoned"),
             };
             let list = rg.entry(f.node_id.clone()).or_default();
+            let mut changed = false;
             if !list.contains(&f.pubkey) {
                 list.push(f.pubkey);
+                changed = true;
+            }
+            drop(rg);
+            if changed {
+                self.persist_to_disk();
             }
             eprintln!(
                 "[node_auth] revoke: pubkey for node {:?} revoked — the key is dead for \
@@ -894,6 +1017,7 @@ impl NodeKeyStore {
                 if rot_ok {
                     guard.insert(f.node_id.clone(), f.pubkey);
                     drop(guard);
+                    self.persist_to_disk();
                     eprintln!(
                         "[node_auth] rotate: new pubkey for node {:?} signed by the old key — trusted",
                         f.node_id
@@ -930,6 +1054,7 @@ impl NodeKeyStore {
                 }
                 guard.insert(f.node_id.clone(), f.pubkey);
                 drop(guard);
+                self.persist_to_disk();
                 eprintln!(
                     "[node_auth] signed announce: first-seen pubkey for node {:?} — trusted",
                     f.node_id
@@ -955,6 +1080,32 @@ fn verify_sig(key: &[u8; 32], bytes: &[u8], sig: &[u8; 64]) -> bool {
         Err(_) => return false,
     };
     vk.verify_strict(bytes, &Signature::from_bytes(sig)).is_ok()
+}
+
+impl Default for NodeKeyStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn hex32_encode(bytes: &[u8; 32]) -> String {
+    let mut s = String::with_capacity(64);
+    for b in bytes {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
+
+fn hex32(s: &str) -> Option<[u8; 32]> {
+    if s.len() != 64 { return None; }
+    let mut out = [0u8; 32];
+    let b = s.as_bytes();
+    for i in 0..32 {
+        let hi = (b[i * 2] as char).to_digit(16)? as u8;
+        let lo = (b[i * 2 + 1] as char).to_digit(16)? as u8;
+        out[i] = (hi << 4) | lo;
+    }
+    Some(out)
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────

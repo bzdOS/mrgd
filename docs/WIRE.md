@@ -32,7 +32,8 @@ Two properties shape everything below:
 
 - **Zenoh pub/sub has no replay.** A subscriber that was not connected when a
   sample was published never sees it. This is why §7's query plane exists, why
-  key announcements repeat every 5 s, and why claims repeat every 5 ticks **only
+  key announcements are re-published when a peer appears (and answered when a
+  peer's key is first learned), and why claims repeat every 5 ticks **only
   within a bounded AntiEntropyPolicy burst** (see §10c — the 2026-09-23 fix limits
   re-publish to 3 eligible ticks after last activity, then silence).
 - **Delivery is at-least-once and unordered.** Every payload here is therefore
@@ -229,8 +230,12 @@ key's own signature, so a race claim can no longer rotate into anything.
 
 ### 5.5 Key announcement
 
-Published repeatedly (every 5 s in the reference implementation, because there
-is no replay) on `<K>/announce`, as a **signed frame (v2)**. The v1 blob is
+Published at startup and re-published when a peer appears on
+`<K>/announce`, as a **signed frame (v2)**. There is no replay, so a peer that
+joined later never sees the startup sample; the reference implementation
+therefore re-announces once per newly appeared peer, and answers a peer whose
+announcement was newly learned (or rotated) with its own, since that peer does
+not hold our key yet. A stable mesh stays silent. The v1 blob is
 historical: an implementation must refuse it on receipt (no magic prefix), so
 announcing requires holding the private key of the announced pubkey.
 
@@ -565,7 +570,7 @@ these are what the deployed mesh currently expects.
 | Settle delay after the peer set grows | 6 s | `MATRIX_HS_CATCHUP_SETTLE_MS` |
 | Media fetch | 5 s | `MATRIX_HS_MEDIA_FETCH_TIMEOUT_MS` |
 | One-time-key claim fetch | 800 ms | — |
-| Key announcement republish | 5 s | — |
+| Key announcement republish | on peer appearance / first-learned key | — |
 | Claim republish | 5 s | — |
 | Max accepted HLC drift | 5 min | — |
 | Max accepted media reply | 50 MiB | `MATRIX_HS_MEDIA_MAX_BYTES` |

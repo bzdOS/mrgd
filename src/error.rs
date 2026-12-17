@@ -110,7 +110,10 @@ impl IntoResponse for HsError {
             HsError::NotFound(m) => (StatusCode::NOT_FOUND, "M_NOT_FOUND", m.clone()),
             HsError::Forbidden(m) => (StatusCode::FORBIDDEN, "M_FORBIDDEN", m.clone()),
             HsError::RoomInUse(m) => (StatusCode::BAD_REQUEST, "M_ROOM_IN_USE", m.clone()),
-            HsError::UnknownToken(m) => (StatusCode::UNAUTHORIZED, "M_UNKNOWN_TOKEN", m.clone()),
+            HsError::UnknownToken(m) => {
+                let body = json!({ "errcode": "M_UNKNOWN_TOKEN", "error": m.clone(), "soft_logout": false });
+                return (StatusCode::UNAUTHORIZED, Json(body)).into_response();
+            }
             HsError::MissingToken(m) => (StatusCode::UNAUTHORIZED, "M_MISSING_TOKEN", m.clone()),
             HsError::TooLarge(m) => (StatusCode::PAYLOAD_TOO_LARGE, "M_TOO_LARGE", m.clone()),
             HsError::GateClosed(_) => unreachable!("handled above"),

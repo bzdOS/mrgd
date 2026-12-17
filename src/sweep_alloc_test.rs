@@ -480,6 +480,24 @@ fn reset_and_format_skipped_pass_prints_only_its_own_zeroes() {
     println!("{line}");
 }
 
+/// empty_pass_line_is_not_printed:start
+///   purpose: The ordinary path prints a summary only for a pass that did something:
+///            an empty pass (rooms=0, replies=0, total<=2B) is None, a pass with a room,
+///            a reply or more than the two bytes an empty key leaves is Some(line).
+///            Runs on explicit values, so no other test can disturb it.
+///   input:  none
+///   output: ()
+///   sideEffects: none
+/// empty_pass_line_is_not_printed:end
+#[test]
+fn empty_pass_line_is_not_printed() {
+    assert!(sweep_alloc::is_empty_line(0, 0, 0), "a pass that did nothing is empty");
+    assert!(sweep_alloc::is_empty_line(0, 0, 2), "an empty query key leaves 2B");
+    assert!(!sweep_alloc::is_empty_line(0, 0, 3), "anything past 2B is work");
+    assert!(!sweep_alloc::is_empty_line(1, 0, 2), "a merged room is work");
+    assert!(!sweep_alloc::is_empty_line(0, 1, 2), "a consumed reply is work");
+}
+
 /// parse_measure:start
 ///   purpose: Bytes the DeltaFromBytes site records (out, in) for `reps` parses of `blob`
 ///            on the calling thread, read through the measurement API under test.

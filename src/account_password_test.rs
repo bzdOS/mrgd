@@ -181,7 +181,7 @@ mod tests {
 
     // missing_bearer_token_rejected:start
     //   purpose: No Authorization header at all must be rejected (401
-    //            M_UNKNOWN_TOKEN), never silently proceeding as some anonymous
+    //            M_MISSING_TOKEN), never silently proceeding as some anonymous
     //            or wrong account.
     // missing_bearer_token_rejected:end
     #[tokio::test]
@@ -193,6 +193,6 @@ mod tests {
             .await;
         assert_eq!(resp.status_code().as_u16(), 401);
         let body: Value = resp.json();
-        assert_eq!(body["errcode"].as_str(), Some("M_UNKNOWN_TOKEN"));
+        assert_eq!(body["errcode"].as_str(), Some("M_MISSING_TOKEN"));
     }
 }

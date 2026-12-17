@@ -46,7 +46,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-use crate::{error::HsError, routes::keys::extract_caller, state::AppState};
+use crate::{auth::authenticate, error::HsError, state::AppState};
 
 // VersionQuery:start
 //   purpose: Parse the ?version= query parameter accepted by every /room_keys/keys
@@ -130,8 +130,7 @@ pub async fn post_room_keys_version(
     headers: HeaderMap,
     body: Option<Json<Value>>,
 ) -> Result<Json<Value>, HsError> {
-    let (user_id, _device_id) = extract_caller(&headers, &state)
-        .ok_or_else(|| HsError::UnknownToken("missing or invalid token".to_string()))?;
+    let (user_id, _device_id) = authenticate(&headers, &state)?;
     let body = body.map(|b| b.0).unwrap_or_else(|| json!({}));
 
     let algorithm = body
@@ -165,8 +164,7 @@ pub async fn get_room_keys_version_current(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, HsError> {
-    let (user_id, _device_id) = extract_caller(&headers, &state)
-        .ok_or_else(|| HsError::UnknownToken("missing or invalid token".to_string()))?;
+    let (user_id, _device_id) = authenticate(&headers, &state)?;
     let version = state
         .current_room_key_version(&user_id)
         .ok_or_else(|| HsError::NotFound("no current key backup version".to_string()))?;
@@ -187,8 +185,7 @@ pub async fn get_room_keys_version(
     headers: HeaderMap,
     Path(version): Path<String>,
 ) -> Result<Json<Value>, HsError> {
-    let (user_id, _device_id) = extract_caller(&headers, &state)
-        .ok_or_else(|| HsError::UnknownToken("missing or invalid token".to_string()))?;
+    let (user_id, _device_id) = authenticate(&headers, &state)?;
     Ok(Json(version_metadata_response(&state, &user_id, &version)?))
 }
 
@@ -211,8 +208,7 @@ pub async fn put_room_keys_version(
     Path(version): Path<String>,
     body: Option<Json<Value>>,
 ) -> Result<Json<Value>, HsError> {
-    let (user_id, _device_id) = extract_caller(&headers, &state)
-        .ok_or_else(|| HsError::UnknownToken("missing or invalid token".to_string()))?;
+    let (user_id, _device_id) = authenticate(&headers, &state)?;
     let body = body.map(|b| b.0).unwrap_or_else(|| json!({}));
 
     if let Some(body_version) = body.get("version").and_then(|v| v.as_str()) {
@@ -261,8 +257,7 @@ pub async fn delete_room_keys_version(
     headers: HeaderMap,
     Path(version): Path<String>,
 ) -> Result<Json<Value>, HsError> {
-    let (user_id, _device_id) = extract_caller(&headers, &state)
-        .ok_or_else(|| HsError::UnknownToken("missing or invalid token".to_string()))?;
+    let (user_id, _device_id) = authenticate(&headers, &state)?;
 
     let existed = state
         .delete_room_key_version(&user_id, &version)
@@ -375,8 +370,7 @@ pub async fn put_room_keys_all(
     Query(q): Query<VersionQuery>,
     body: Option<Json<Value>>,
 ) -> Result<Json<Value>, HsError> {
-    let (user_id, _device_id) = extract_caller(&headers, &state)
-        .ok_or_else(|| HsError::UnknownToken("missing or invalid token".to_string()))?;
+    let (user_id, _device_id) = authenticate(&headers, &state)?;
     let version = resolve_version(&state, &user_id, &q)?;
     let body = body.map(|b| b.0).unwrap_or_else(|| json!({}));
     let (count, etag) = put_keys_scoped(&state, &user_id, &version, None, None, body)?;
@@ -398,8 +392,7 @@ pub async fn put_room_keys_room(
     Query(q): Query<VersionQuery>,
     body: Option<Json<Value>>,
 ) -> Result<Json<Value>, HsError> {
-    let (user_id, _device_id) = extract_caller(&headers, &state)
-        .ok_or_else(|| HsError::UnknownToken("missing or invalid token".to_string()))?;
+    let (user_id, _device_id) = authenticate(&headers, &state)?;
     let version = resolve_version(&state, &user_id, &q)?;
     let body = body.map(|b| b.0).unwrap_or_else(|| json!({}));
     let (count, etag) = put_keys_scoped(&state, &user_id, &version, Some(&room_id), None, body)?;
@@ -422,8 +415,7 @@ pub async fn put_room_keys_session(
     Query(q): Query<VersionQuery>,
     body: Option<Json<Value>>,
 ) -> Result<Json<Value>, HsError> {
-    let (user_id, _device_id) = extract_caller(&headers, &state)
-        .ok_or_else(|| HsError::UnknownToken("missing or invalid token".to_string()))?;
+    let (user_id, _device_id) = authenticate(&headers, &state)?;
     let version = resolve_version(&state, &user_id, &q)?;
     let body = body.map(|b| b.0).unwrap_or_else(|| json!({}));
     let (count, etag) = put_keys_scoped(
@@ -452,8 +444,7 @@ pub async fn get_room_keys_all(
     headers: HeaderMap,
     Query(q): Query<VersionQuery>,
 ) -> Result<Json<Value>, HsError> {
-    let (user_id, _device_id) = extract_caller(&headers, &state)
-        .ok_or_else(|| HsError::UnknownToken("missing or invalid token".to_string()))?;
+    let (user_id, _device_id) = authenticate(&headers, &state)?;
     let version = resolve_version(&state, &user_id, &q)?;
     Ok(Json(
         state.get_room_key_data(&user_id, &version, None, None),
@@ -474,8 +465,7 @@ pub async fn get_room_keys_room(
     Path(room_id): Path<String>,
     Query(q): Query<VersionQuery>,
 ) -> Result<Json<Value>, HsError> {
-    let (user_id, _device_id) = extract_caller(&headers, &state)
-        .ok_or_else(|| HsError::UnknownToken("missing or invalid token".to_string()))?;
+    let (user_id, _device_id) = authenticate(&headers, &state)?;
     let version = resolve_version(&state, &user_id, &q)?;
     Ok(Json(state.get_room_key_data(
         &user_id,
@@ -500,8 +490,7 @@ pub async fn get_room_keys_session(
     Path((room_id, session_id)): Path<(String, String)>,
     Query(q): Query<VersionQuery>,
 ) -> Result<Json<Value>, HsError> {
-    let (user_id, _device_id) = extract_caller(&headers, &state)
-        .ok_or_else(|| HsError::UnknownToken("missing or invalid token".to_string()))?;
+    let (user_id, _device_id) = authenticate(&headers, &state)?;
     let version = resolve_version(&state, &user_id, &q)?;
     Ok(Json(state.get_room_key_data(
         &user_id,
@@ -561,8 +550,7 @@ pub async fn delete_room_keys_all(
     headers: HeaderMap,
     Query(q): Query<VersionQuery>,
 ) -> Result<Json<Value>, HsError> {
-    let (user_id, _device_id) = extract_caller(&headers, &state)
-        .ok_or_else(|| HsError::UnknownToken("missing or invalid token".to_string()))?;
+    let (user_id, _device_id) = authenticate(&headers, &state)?;
     let version = resolve_version(&state, &user_id, &q)?;
     let etag = delete_keys_scoped(&state, &user_id, &version, None, None)?;
     let count = state.room_key_count(&user_id, &version);
@@ -582,8 +570,7 @@ pub async fn delete_room_keys_room(
     Path(room_id): Path<String>,
     Query(q): Query<VersionQuery>,
 ) -> Result<Json<Value>, HsError> {
-    let (user_id, _device_id) = extract_caller(&headers, &state)
-        .ok_or_else(|| HsError::UnknownToken("missing or invalid token".to_string()))?;
+    let (user_id, _device_id) = authenticate(&headers, &state)?;
     let version = resolve_version(&state, &user_id, &q)?;
     let etag = delete_keys_scoped(&state, &user_id, &version, Some(&room_id), None)?;
     let count = state.room_key_count(&user_id, &version);
@@ -604,8 +591,7 @@ pub async fn delete_room_keys_session(
     Path((room_id, session_id)): Path<(String, String)>,
     Query(q): Query<VersionQuery>,
 ) -> Result<Json<Value>, HsError> {
-    let (user_id, _device_id) = extract_caller(&headers, &state)
-        .ok_or_else(|| HsError::UnknownToken("missing or invalid token".to_string()))?;
+    let (user_id, _device_id) = authenticate(&headers, &state)?;
     let version = resolve_version(&state, &user_id, &q)?;
     let etag = delete_keys_scoped(
         &state,

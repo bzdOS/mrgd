@@ -61,7 +61,7 @@
 // DEPENDENCIES: tokio, axum, matrix_hs
 // END_AI_HEADER
 
-use mrgd::persist::{compact_all, replay_from_dir};
+use mrgd::persist::{compact_all, replay_from_dir, replay_non_rooms_from_dir, replay_rooms_from_dir};
 #[cfg(feature = "cluster")]
 use mrgd::state::{ClusterConfig, ClusterState};
 use mrgd::{router, AppState};
@@ -76,14 +76,91 @@ use std::{sync::Arc, time::Duration};
 #[cfg(target_os = "freebsd")]
 mod memprobe;
 
-// Not behind the cluster feature on purpose: the env decision has to be testable on a
-// build that does not carry the layer, which is the build that needs telling.
-mod cluster_env;
+// The env decision has to be testable on a build that does not carry the cluster layer,
+// which is the build that needs telling; the module lives in the library so the invite
+// receiver can map a carrier table it was handed.
+use mrgd::carriers;
+use mrgd::cluster_env;
+
+// ONE program (matrix-hs) instead of 21: the former bin programs are now
+// probe/admin/git-remote subcommands of this binary.
+#[cfg(feature = "cluster")]
+mod catchup_probe;
+#[cfg(feature = "cluster")]
+mod relay_e0;
+#[cfg(feature = "cluster")]
+mod scope_canary;
+#[cfg(all(feature = "cluster", feature = "http-client"))]
+mod wake_e0;
+#[cfg(feature = "http-client")]
+mod git_remote_mrgd;
+#[cfg(feature = "cluster")]
+mod heap_survey;
+mod growset_converge;
+mod mrgd_admin;
+mod project_reply_probe;
+mod project_rooms_probe;
 
 #[cfg(feature = "cluster")]
-mod zenoh_session;
-#[cfg(feature = "cluster")]
-use zenoh_session::open_cluster_session;
+use mrgd::zenoh_session::open_cluster_session;
+
+// probe_tail:start
+//   purpose: Split probe argv into (probe_name, tail_args_after_name). Global env::args stays
+//            only in this entrypoint; probes receive the tail explicitly.
+//   input:  args — full process argv (["matrix-hs","probe",name,...tail])
+//   output: (&str name, &[String] tail)
+//   sideEffects: none
+// probe_tail:end
+fn probe_tail(args: &[String]) -> (&str, &[String]) {
+    let name = args.get(2).map(|s| s.as_str()).unwrap_or("");
+    let tail = if args.len() > 3 { &args[3..] } else { &[][..] };
+    (name, tail)
+}
+
+#[cfg(test)]
+mod probe_dispatch_tests {
+    use super::probe_tail;
+
+    fn args(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn probe_tail_extracts_name_and_tail() {
+        let a = args(&["matrix-hs", "probe", "heap-survey", "/tmp/dir", "label"]);
+        let (name, tail) = probe_tail(&a);
+        assert_eq!(name, "heap-survey");
+        assert_eq!(tail, &["/tmp/dir".to_string(), "label".to_string()][..]);
+    }
+
+    #[test]
+    fn probe_tail_empty_when_no_tail() {
+        let a = args(&["matrix-hs", "probe", "scope-canary"]);
+        let (name, tail) = probe_tail(&a);
+        assert_eq!(name, "scope-canary");
+        assert!(tail.is_empty());
+    }
+
+    #[test]
+    fn probe_tail_missing_name() {
+        let a = args(&["matrix-hs", "probe"]);
+        let (name, tail) = probe_tail(&a);
+        assert_eq!(name, "");
+        assert!(tail.is_empty());
+    }
+}
+
+// REPLAY_CHUNK_FILES:start
+//   purpose: Room-journal files replayed between two yields of the background
+//            startup replay. Small enough that the listener keeps answering
+//            between chunks, large enough that the yield cost stays noise
+//            against a file's parse. The whole point of the split is the RSS
+//            peak, not the yield rate.
+//   input:  none
+//   output: usize
+//   sideEffects: none
+// REPLAY_CHUNK_FILES:end
+const REPLAY_CHUNK_FILES: usize = 32;
 
 // main:start
 //   purpose: Process entry: install memprobe or the SIGUSR2 guard, build AppState, optionally open
@@ -94,6 +171,79 @@ use zenoh_session::open_cluster_session;
 // main:end
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    // ONE program (matrix-hs) instead of 21: the former bin programs are
+    // subcommands: `matrix-hs probe <name>`, `matrix-hs admin ...`,
+    // git-remote mode (argv[0] = git-remote-mrgd).
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() >= 2 && args[1] == "probe" {
+        let (name, tail) = probe_tail(&args);
+        #[cfg(feature = "cluster")]
+        if name == "scope-canary" {
+            scope_canary::run().await;
+            return Ok(());
+        }
+        #[cfg(feature = "cluster")]
+        if name == "catchup-probe" {
+            catchup_probe::run(tail).await;
+            return Ok(());
+        }
+        #[cfg(feature = "cluster")]
+        if name == "relay-e0" {
+            relay_e0::run().await?;
+            return Ok(());
+        }
+        #[cfg(feature = "cluster")]
+        if name == "heap-survey" {
+            heap_survey::run(tail);
+            return Ok(());
+        }
+        if name == "growset_converge" {
+            growset_converge::run();
+            return Ok(());
+        }
+        if name == "project_reply_probe" {
+            project_reply_probe::run().await;
+            return Ok(());
+        }
+        if name == "project_rooms_probe" {
+            project_rooms_probe::run().await;
+            return Ok(());
+        }
+        #[cfg(all(feature = "cluster", feature = "http-client"))]
+        if name == "wake-e0" {
+            wake_e0::run().await?;
+            return Ok(());
+        }
+        eprintln!("matrix-hs: unknown probe {name:?}");
+        std::process::exit(1);
+    }
+    if args.len() >= 2 && args[1] == "admin" {
+        // The admin CLI prints its own usage/error line. Its only non-success
+        // code is 2 (bad invocation), and ExitCode does not expose its value
+        // on stable, so carry that code out explicitly instead of dropping it.
+        let code = mrgd_admin::run();
+        if code != std::process::ExitCode::SUCCESS {
+            std::process::exit(2);
+        }
+        return Ok(());
+    }
+    if let Some(prog) = args.first() {
+        if prog.rsplit('/').next() == Some("git-remote-mrgd") {
+            #[cfg(feature = "http-client")]
+            {
+                if let Err(e) = git_remote_mrgd::run() {
+                    eprintln!("git-remote-mrgd: {e}");
+                    std::process::exit(1);
+                }
+            }
+            #[cfg(not(feature = "http-client"))]
+            {
+                eprintln!("git-remote-mrgd requires --features http-client");
+                std::process::exit(2);
+            }
+            return Ok(());
+        }
+    }
     // Allocator statistics on SIGUSR2, when MATRIX_HS_MEMPROBE_LOG is set.
     // Inert otherwise — see src/memprobe.rs. Installed before anything is
     // built or served so the first sample is the startup baseline.
@@ -110,9 +260,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     #[cfg(not(unix))]
     let _ = usr2_inactive_reason;
 
+    // tracing subscriber with env filter: close-reason and transport-level close events
+    // and login attempts ride tracing; without a subscriber they land in the void.
+    let close_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("zenoh_link_obfs=info,zenoh_transport=info,mrgd::routes::login=info"));
+    let _ = tracing_subscriber::fmt().with_env_filter(close_filter).try_init();
+
     let listen: SocketAddr = std::env::var("MATRIX_HS_LISTEN")
         .unwrap_or_else(|_| "127.0.0.1:8448".to_string())
         .parse()?;
+
+    // Relay mode (docs/relay-mailbox.md §3, DECIDE): MATRIX_HS_RELAY=1 — no CS-API (axum not
+    // started, no /_matrix/client, no accounts/tokens), no wildcard discovery, no proactive
+    // catch-up; the relay accepts sealed deposits <P>/r/<hash>/pdu and answers catchup-queryable
+    // hosted rooms, TTL purge is E4b.
+    let relay_flag = std::env::var("MATRIX_HS_RELAY").ok().map(|s| s.trim().to_ascii_lowercase());
+    let relay_mode = relay_flag.as_deref().map(|s| s == "1" || s == "true").unwrap_or(false);
+    if relay_mode {
+        #[cfg(feature = "cluster")]
+        {
+            println!("matrix-hs relay mode (MATRIX_HS_RELAY=1): CS-API not started");
+            mrgd::relay::run_relay(shutdown_signal()).await?;
+            return Ok(());
+        }
+        #[cfg(not(feature = "cluster"))]
+        {
+            eprintln!("matrix-hs relay mode requires --features cluster");
+            std::process::exit(2);
+        }
+    }
 
     let state = build_state().await?;
 
@@ -137,30 +313,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // MATRIX_HS_HUBD_QUEUES_DIR is set — see src/hubd_bridge.rs.
     mrgd::hubd_bridge::spawn(state.clone());
 
-    // hub state replication: journals, task event logs and project cards ride
-    // the mesh in place of git mesh-sync. No-op unless MATRIX_HS_HUBD_HUB_DIR
-    // is set — see src/hub_replic.rs.
-    mrgd::hub_replic::spawn(state.clone());
+    // APNs push gateway: accept the Matrix Push Gateway POST and forward it to
+    // APNs (one .p8 key from config, privacy-filtered payload). No-op unless
+    // MATRIX_HS_APNS_GATEWAY_LISTEN is set, and it stays down without the key
+    // config — see src/apns_gateway.rs.
+    #[cfg(feature = "http-client")]
+    mrgd::apns_gateway::spawn(state.clone());
 
-    // Relay mode (docs/relay-mailbox.md §3, DECIDE): MATRIX_HS_RELAY=1 — no CS-API (axum not
-    // started, no /_matrix/client, no accounts/tokens), no wildcard discovery, no proactive
-    // catch-up; the relay accepts sealed deposits <P>/r/<hash>/pdu and answers catchup-queryable
-    // hosted rooms, TTL purge is E4b.
-    let relay_flag = std::env::var("MATRIX_HS_RELAY").ok().map(|s| s.trim().to_ascii_lowercase());
-    let relay_mode = relay_flag.as_deref().map(|s| s == "1" || s == "true").unwrap_or(false);
-    if relay_mode {
-        #[cfg(feature = "cluster")]
-        {
-            println!("matrix-hs relay mode (MATRIX_HS_RELAY=1): CS-API not started");
-            mrgd::relay::run_relay(shutdown_signal()).await?;
-            return Ok(());
-        }
-        #[cfg(not(feature = "cluster"))]
-        {
-            eprintln!("matrix-hs relay mode requires --features cluster");
-            std::process::exit(2);
-        }
+    // hub state replication: journals, task event logs and project cards ride
+    // the mesh in place of git mesh-sync. The rules live in the runtime crate
+    // (crates/runtime/src/hub.rs), the server effects behind HubState.
+    // No-op unless MATRIX_HS_HUBD_HUB_DIR is set.
+    {
+        let adapter = std::sync::Arc::new(mrgd::hub_host::HubState::new(state.clone()));
+        tokio::spawn(async move {
+            runtime::hub::spawn(adapter).await;
+        });
     }
+
+    // Hub catalog peer sync: the node keeps its catalog in line with the mesh
+    // peers named by the carrier table, and exposes only the three-value
+    // replication status (offline | synced | syncing). No-op unless
+    // MATRIX_HS_HUBD_HUB_DIR is set.
+    spawn_hub_sync();
+
+    // The drain-cap watcher below is a separate `Send` task (the serve future is
+    // not `Send`); give it its own Arc clone so the force-exit line can report
+    // the live in-process counts that kept the graceful drain open.
+    let shutdown_watch_state = state.clone();
+    let replay_state_for_spawn = state.clone();
 
     let app = router(state);
 
@@ -174,6 +355,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     tokio::spawn(async_loop_report_rss());
 
     let listener = tokio::net::TcpListener::bind(listen).await?;
+    // Streaming room replay: deferred until the listener is bound so /versions
+    // answers while room journals are still being replayed (stand guard).
+    let replay_sync = std::env::var("MATRIX_HS_REPLAY_SYNC").map(|v| v == "1").unwrap_or(false);
+    if !replay_sync {
+        if let Some(dir) = replay_state_for_spawn.persist.data_dir.clone() {
+            let replay_state = replay_state_for_spawn.clone();
+            let replay_dir = dir.clone();
+            tokio::spawn(async move {
+                match replay_rooms_from_dir(&replay_state, &replay_dir, Some(REPLAY_CHUNK_FILES)).await {
+                    Ok(()) => {
+                        println!("persistence: room replay finished");
+                        println!("persistence: compacting journals after replay");
+                        compact_all(&replay_dir);
+                    }
+                    Err(e) => eprintln!("persistence: room replay failed: {e}"),
+                }
+            });
+        }
+    }
     let drain_cap = shutdown_drain_secs();
 
     // Serve starts accepting at startup and stays up until a shutdown signal
@@ -187,8 +387,37 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     tokio::spawn(async move {
         shutdown_signal().await;
         tokio::time::sleep(std::time::Duration::from_secs(drain_cap_watcher)).await;
+        let n_rooms = shutdown_watch_state
+            .rooms
+            .lock()
+            .map(|g| g.len())
+            .unwrap_or(0);
+        let n_room_state = shutdown_watch_state
+            .room_state
+            .lock()
+            .map(|g| g.len())
+            .unwrap_or(0);
+        // Live zenoh side at the cap: how many room sinks (subscriptions)
+        // are still open and how many peers are still connected. These are
+        // the counts that actually hold the graceful drain open when the data
+        // maps above are already empty, so they must be named, not just the
+        // cluster build flag.
+        #[cfg(feature = "cluster")]
+        let (n_cluster_sinks, n_zenoh_peers) = {
+            let mut sinks = 0usize;
+            let mut peers = 0usize;
+            if let Some(cluster) = shutdown_watch_state.cluster.as_ref() {
+                sinks = cluster.list_room_ids().len();
+                peers = cluster.session().info().peers_zid().await.count();
+            }
+            (sinks, peers)
+        };
+        #[cfg(not(feature = "cluster"))]
+        let (n_cluster_sinks, n_zenoh_peers) = (0usize, 0usize);
         eprintln!(
-            "[matrix-hs] shutdown: drain cap {drain_cap_watcher}s reached with requests still open — exiting"
+            "[matrix-hs] shutdown: drain cap {drain_cap_watcher}s reached with requests still open — forcing exit (pid={pid}, rooms={n_rooms}, room_state={n_room_state}, cluster_sinks={n_cluster_sinks}, zenoh_peers={n_zenoh_peers}, cluster={cluster}); live zenoh pairs or HTTP connections did not close; see zenoh_link_obfs/zenoh_transport close-reason logs.",
+            pid = std::process::id(),
+            cluster = cfg!(feature = "cluster"),
         );
         std::process::exit(0);
     });
@@ -215,6 +444,68 @@ fn shutdown_drain_secs() -> u64 {
         .and_then(|s| s.trim().parse::<u64>().ok())
         .filter(|&n| n > 0)
         .unwrap_or(10)
+}
+
+// spawn_hub_sync:start
+//   purpose: Start the background hub-catalog sync when the node has a hub
+//            directory (MATRIX_HS_HUBD_HUB_DIR). Peers are the mesh carrier
+//            table's node ids except this node: each gets a catalog remote
+//            (mrgd://<node>) once, then HubSync runs in a loop. The task prints
+//            only the three-value replication status (offline | synced |
+//            syncing); the catalog, its remotes and the transport stay inside
+//            the node.
+//   input:  env MATRIX_HS_HUBD_HUB_DIR (on-switch), MATRIX_HS_CARRIERS (peer
+//           node ids), MRGD_NODE_ID / MATRIX_HS_NODE_ID (self), and
+//           MATRIX_HS_HUB_SYNC_MS (period, default 30000). The git transport
+//           helper reads MRGD_GIT_* from this process's environment, inherited
+//           by the git child.
+//   output: bool (true = task started)
+//   sideEffects: spawns a tokio task; runs git in the hub catalog
+// spawn_hub_sync:end
+fn spawn_hub_sync() -> bool {
+    let Some(hub_dir) = std::env::var("MATRIX_HS_HUBD_HUB_DIR")
+        .ok()
+        .map(|dir| dir.trim().to_string())
+        .filter(|dir| !dir.is_empty())
+    else {
+        return false;
+    };
+    let self_node = std::env::var("MRGD_NODE_ID")
+        .or_else(|_| std::env::var("MATRIX_HS_NODE_ID"))
+        .unwrap_or_default();
+    let mut peers: Vec<String> = Vec::new();
+    for entry in mrgd::carriers::carriers_from_lookup(|key| std::env::var(key).ok())
+        .unwrap_or_default()
+    {
+        if entry.node_id != self_node && !peers.contains(&entry.node_id) {
+            peers.push(entry.node_id);
+        }
+    }
+    let hub_path = std::path::PathBuf::from(hub_dir);
+    if runtime::hub_git::reconcile_peer_remotes(&hub_path, &peers).is_err() {
+        eprintln!("[matrix-hs] hub-sync: offline");
+        return false;
+    }
+    let period_ms = std::env::var("MATRIX_HS_HUB_SYNC_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+        .unwrap_or(30_000);
+    let sync = std::sync::Arc::new(runtime::hub_sync::HubSync::new(hub_path));
+    tokio::spawn(async move {
+        loop {
+            eprintln!("[matrix-hs] hub-sync: syncing");
+            let worker = sync.clone();
+            let status = match tokio::task::spawn_blocking(move || worker.sync()).await {
+                Ok(Ok(status)) => status.state(),
+                // The reason stays inside the node; the outward word is offline.
+                Ok(Err(_)) | Err(_) => "offline",
+            };
+            eprintln!("[matrix-hs] hub-sync: {status}");
+            tokio::time::sleep(std::time::Duration::from_millis(period_ms)).await;
+        }
+    });
+    true
 }
 
 // relay_hints:start
@@ -297,6 +588,10 @@ fn guard_sigusr2(reason: String) {
 //            before the process exits, and that is the whole point.
 //   exposes: nothing. The future resolves exactly once.
 //   todo: the USR2 allocator sampler is a separate handler and is untouched.
+//   windows: no POSIX signals exist there; the same contract is served by
+//            Ctrl-C alone (tokio::signal::ctrl_c) in a parallel function
+//            selected by cfg, so the non-unix build sees no unix imports.
+#[cfg(unix)]
 async fn shutdown_signal() {
     use tokio::signal::unix::{signal, SignalKind};
 
@@ -339,6 +634,26 @@ async fn shutdown_signal() {
     println!(
         "[matrix-hs] {which} received — draining accepted requests, then exiting through main()"
     );
+}
+
+// Non-unix mirror of shutdown_signal: same contract (resolve exactly once on a
+// real stop, hand control back to serve()), driven by Ctrl-C instead of
+// SIGTERM/SIGINT. If the handler cannot be registered, hang forever exactly
+// like the unix (None, None) branch instead of inventing a shutdown.
+#[cfg(not(unix))]
+async fn shutdown_signal() {
+    match tokio::signal::ctrl_c().await {
+        Ok(()) => {
+            println!(
+                "[matrix-hs] Ctrl-C received — draining accepted requests, then exiting through main()"
+            );
+        }
+        Err(e) => {
+            eprintln!("[matrix-hs] shutdown: Ctrl-C handler unavailable: {e}");
+            std::future::pending::<()>().await;
+            unreachable!()
+        }
+    }
 }
 // async_shutdown_signal:end
 
@@ -395,9 +710,9 @@ async fn async_loop_report_rss() {
 //                (cluster) opens a zenoh::Session; prints startup info to stdout;
 //                (cluster) opens ZenohCrdtSink + GrowSetClaimStore + ReconcileDriver;
 //                (cluster) spawns loser handler task;
-//                (cluster) declares two wildcard queryables (Box::leaked);
+//                (cluster) declares two wildcard queryables (handles registered in ClusterState);
 //                (cluster) waits for a peer + its signing key, then runs a catch-up
-//                pass, then spawns the mid-life re-query task (Box::leaked)
+//                pass, then spawns the mid-life re-query task (handle stored in ClusterState)
 // build_state:end
 async fn build_state() -> Result<std::sync::Arc<AppState>, Box<dyn std::error::Error + Send + Sync>>
 {
@@ -452,17 +767,80 @@ async fn build_state() -> Result<std::sync::Arc<AppState>, Box<dyn std::error::E
         // peer: LAN peer mode (ladder rung 1) has no router and needs it.
         let env = cluster_env::ClusterEnv::from_process_env();
         let to_json5 = cluster_env::to_json5_endpoints;
-        let connect = env.connect.clone();
+        let node_id =
+            std::env::var("MATRIX_HS_NODE_ID").unwrap_or_else(|_| format!("node-{}", std::process::id()));
+        // Replaceable carriers (E5): a carrier table, when present, is mapped to
+        // zenoh endpoints and merged over CONNECT/LISTEN. Unset = the two env
+        // lists pass through exactly as before (see carriers::merged_endpoints).
+        let carrier_entries = carriers::carriers_from_lookup(|k| std::env::var(k).ok());
+        let carrier_map = match carrier_entries.as_ref() {
+            None => None,
+            Some(entries) => {
+                let psk = std::env::var("BSDOS_SCOUT_PSK").ok();
+                Some(
+                    carriers::map_carriers(entries, &node_id, psk.as_deref())
+                        .map_err(|e| format!("refusing to start: {e}"))?,
+                )
+            }
+        };
+        let (merged_connect, merged_listen) = carriers::merged_endpoints(
+            env.connect.as_deref(),
+            env.listen.as_deref(),
+            carrier_map.as_ref(),
+        );
+        let connect: Option<String> = if merged_connect.is_empty() {
+            None
+        } else {
+            Some(merged_connect.join(","))
+        };
+        let listen: Option<String> = if merged_listen.is_empty() {
+            None
+        } else {
+            Some(merged_listen.join(","))
+        };
         let client_mode = env.client_mode;
-        env.validate_transport_security()
-            .map_err(|e| format!("refusing to start: {e}"))?;
+        // A carrier table alone asks for the cluster layer: without it a node
+        // carrying only MATRIX_HS_CARRIERS would come up silently unmeshed.
+        let wants_cluster = env.wants_cluster() || carrier_map.is_some();
+        // The transport guard must see the endpoints the session will open,
+        // not just the legacy vars: a carrier-mapped stub/scout locator goes
+        // through the same loopback/wildcard rules.
+        cluster_env::ClusterEnv {
+            connect: connect.clone(),
+            listen: listen.clone(),
+            scouting_off: env.scouting_off,
+            scouting_on: env.scouting_on,
+            scouting_interface: env.scouting_interface.clone(),
+            client_mode,
+        }
+        .validate_transport_security()
+        .map_err(|e| format!("refusing to start: {e}"))?;
         // Cluster mode has no clear-text key sink: a missing or empty PSK is refused
-        // before any session is opened.
+        // before any session is opened. The inline key wins; MATRIX_HS_KEYS_PSK_FILE is
+        // only named in the refusal, so a unit that points at a missing or loose file is
+        // told so instead of failing with a bare "PSK is not set".
+        let psk_inline = std::env::var("MATRIX_HS_KEYS_PSK")
+            .ok()
+            .filter(|v| !v.trim().is_empty());
+        let psk_file_note = if wants_cluster && psk_inline.is_none() {
+            std::env::var("MATRIX_HS_KEYS_PSK_FILE")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .map(|path| mrgd::cluster_psk_required::psk_file_note(&path))
+        } else {
+            None
+        };
         let keys_psk = mrgd::cluster_psk_required::keys_psk_or_refuse(
-            env.wants_cluster(),
-            std::env::var("MATRIX_HS_KEYS_PSK").ok().as_deref(),
+            wants_cluster,
+            psk_inline.as_deref(),
+            psk_file_note.as_deref(),
         )?;
-        let session = if env.wants_cluster() {
+        let listen_json5 = if merged_listen.is_empty() {
+            "[]".to_string()
+        } else {
+            to_json5(&merged_listen.join(","))
+        };
+        let session = if wants_cluster {
             let mut cfg = zenoh::Config::default();
             if client_mode {
                 cfg.insert_json5("mode", "\"client\"")
@@ -474,7 +852,7 @@ async fn build_state() -> Result<std::sync::Arc<AppState>, Box<dyn std::error::E
             }
             // Always explicit: unset LISTEN must not fall back to the zenoh peer
             // default (tcp/[::]:0, all interfaces).
-            cfg.insert_json5("listen/endpoints", &env.listen_endpoints_json5())
+            cfg.insert_json5("listen/endpoints", &listen_json5)
                 .map_err(|e| format!("zenoh listen config: {e}"))?;
             for (k, v) in env.scouting_config() {
                 cfg.insert_json5(k, &v)
@@ -490,7 +868,7 @@ async fn build_state() -> Result<std::sync::Arc<AppState>, Box<dyn std::error::E
         } else {
             println!("{}", env.describe(&prefix));
             let mut cfg = zenoh::Config::default();
-            cfg.insert_json5("listen/endpoints", &env.listen_endpoints_json5())
+            cfg.insert_json5("listen/endpoints", &listen_json5)
                 .map_err(|e| format!("zenoh listen config: {e}"))?;
             for (k, v) in env.scouting_config() {
                 cfg.insert_json5(k, &v)
@@ -511,6 +889,7 @@ async fn build_state() -> Result<std::sync::Arc<AppState>, Box<dyn std::error::E
         // not started.  Re-enable for OTK/alias barrier (Policy::Strict) in future.
         let barrier_key_prefix = std::env::var("MATRIX_HS_BARRIER_KEY")
             .unwrap_or_else(|_| "mrgd/coupling/barrier".to_string());
+        let barrier_key_prefix = mrgd::zenoh_prefix::scope_base(&barrier_key_prefix);
 
         let node_id = std::env::var("MATRIX_HS_NODE_ID")
             .unwrap_or_else(|_| format!("node-{}", std::process::id()));
@@ -546,6 +925,13 @@ async fn build_state() -> Result<std::sync::Arc<AppState>, Box<dyn std::error::E
             };
             mrgd::substrate::observ::emit("zenoh.peers", &[("peers", &peers_joined)]);
         }
+
+        // Own Zenoh id at startup: lets an operator verify "who closed whom"
+        // between two nodes directly, instead of set-disjunct on CLOSE-REASON.
+        println!(
+            "[matrix-hs] startup: own zid={} node_id={node_id}",
+            session.zid().to_string()
+        );
 
         let (growset_store, synced_view) =
             GrowSetClaimStore::new(barrier_sink.clone(), node_id.clone());
@@ -597,14 +983,15 @@ async fn build_state() -> Result<std::sync::Arc<AppState>, Box<dyn std::error::E
         if let Some(g) = startup_gate.as_ref() {
             driver = driver.with_sync_gate(g.clone());
         }
-        // Leak the driver join-handle for process lifetime.
-        Box::leak(Box::new(driver.spawn()));
+        // Spawn the reconcile cycle; the JoinHandle is transferred to ClusterState below.
+        let driver_handle = driver.spawn();
 
         // ── TOFU key distribution (P1.1 internal-task item 4) ──────────────────────────
         // Open the key-announcement sink BEFORE `session` is moved into ClusterConfig
         // below (session.clone() is cheap — Arc<SessionInner> refcount bump).
         let keys_prefix = std::env::var("MATRIX_HS_KEYS_PREFIX")
             .unwrap_or_else(|_| "mrgd/matrix/keys".to_string());
+        let keys_prefix = mrgd::zenoh_prefix::scope_base(&keys_prefix);
         let keys_sink_base = Arc::new(
             ZenohCrdtSink::new(session.clone(), &keys_prefix)
                 .await
@@ -614,12 +1001,17 @@ async fn build_state() -> Result<std::sync::Arc<AppState>, Box<dyn std::error::E
         // With a PSK (always so in cluster mode) key announcements are encrypted: the
         // scope key is derived from the PSK. Single-node mode without one keeps the base sink.
         let keys_sink = mrgd::cluster_psk_required::keys_sink_for(keys_sink_base, keys_psk.as_deref());
+        // The announce task watches peers; keep the session handle before it moves into
+        // ClusterConfig below.
+        let keys_session = session.clone();
 
         // The catch-up timings and the connect flag are read here, once; the library
         // never reads the environment for them.
         let explicit_connect = connect.as_deref().is_some_and(|c| !c.trim().is_empty());
         let state = AppState::with_cluster(
             ClusterConfig::new(session, prefix.clone(), server_name.clone())
+                .with_node_id(node_id)
+                .with_carriers(carrier_entries.unwrap_or_default())
                 .with_data_dir(data_dir.clone())
                 .with_catchup(mrgd::catchup::CatchupConfig::from_env())
                 .with_explicit_connect(explicit_connect)
@@ -630,11 +1022,16 @@ async fn build_state() -> Result<std::sync::Arc<AppState>, Box<dyn std::error::E
                 .with_cluster_psk(keys_psk.clone())
                 .with_relays(relay_hints()),
         );
+        // Register the reconcile-cycle handle now that ClusterState exists.
+        if let Some(cluster) = state.cluster.as_ref() {
+            cluster.set_reconcile_handle(driver_handle);
+        }
 
         // Publish this node's own signed key announcement once immediately, then
-        // periodically re-publish (anti-entropy — Zenoh pub/sub has no replay, so a
-        // late-joining peer only learns our key from a re-publish after its subscriber
-        // comes up) AND drain incoming announcement frames, applying each through
+        // re-publish only when it is actually needed (anti-entropy — Zenoh pub/sub has
+        // no replay, so a late-joining peer only learns our key from a re-publish after
+        // its subscriber comes up; see announce_republish_gate below) AND drain incoming
+        // announcement frames, applying each through
         // state.key_store.apply_announcement (WIRE.md §5.5 v2: self-signed announce,
         // rotation signed by the old key, revocation signed by the key itself).
         // A v1 (unsigned) blob arriving on the wire is refused as malformed —
@@ -702,26 +1099,76 @@ async fn build_state() -> Result<std::sync::Arc<AppState>, Box<dyn std::error::E
             let key_store_bg = state.key_store.clone();
             let announcement_bg = own_announcement.clone();
             let bg_task = tokio::spawn(async move {
+                // announce_republish_gate:start
+                //   purpose: Re-publish the key announcement only when a peer that could
+                //            need it appears, not on a wall-clock interval. Each round
+                //            re-encrypts the same announcement under a fresh nonce, so
+                //            the payload is never byte-identical: relay payload dedup
+                //            cannot catch it and every peer logs and applies it again,
+                //            forever (a two-node pair churned ~1 recv/s: the log grew
+                //            with wall time while memory stayed flat).
+                //            Zenoh pub/sub has no replay, so exactly two events make a
+                //            re-publish necessary:
+                //            - a new peer zid appears: it may have missed the startup
+                //              announce (covers peers of older builds that declare no
+                //              presence token, and a peer that restarted);
+                //            - a drained announcement whose outcome is Learned or
+                //              Rotated: that peer does not hold our key, so it cannot
+                //              verify our PDUs. Answering once is enough: the reply
+                //              finds our key Known on the peer and stops (no ping-pong).
+                //            A stable mesh publishes nothing after the startup announce.
+                //   input:  keys_session (peer set), keys_sink, key_store, own announcement
+                //   output: none
+                //   sideEffects: publishes "announce" at most once per appeared peer and
+                //                once per newly learned peer key; drains the announce inbox
+                // announce_republish_gate:end
+                let mut known_peers: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
+                for zid in keys_session.info().peers_zid().await {
+                    known_peers.insert(zid.to_string());
+                }
                 let mut interval = tokio::time::interval(Duration::from_secs(5));
                 loop {
                     interval.tick().await;
-                    if let Err(e) = keys_sink_bg.publish("announce", announcement_bg.clone()) {
-                        eprintln!("[matrix-hs] key announcement re-publish failed: {e}");
+                    let mut announce_needed = false;
+                    let mut present: std::collections::HashSet<String> =
+                        std::collections::HashSet::new();
+                    for zid in keys_session.info().peers_zid().await {
+                        let zid = zid.to_string();
+                        present.insert(zid.clone());
+                        if known_peers.insert(zid) {
+                            announce_needed = true;
+                        }
                     }
+                    // A departed peer is forgotten: if it comes back it is an audience
+                    // again and gets one fresh announce.
+                    known_peers.retain(|z| present.contains(z));
                     match keys_sink_bg.drain("announce") {
                         Ok(blobs) => {
                             for blob in blobs {
-                                // apply_announcement logs every refusal itself;
-                                // Accepted outcomes are silent at info level.
-                                key_store_bg.apply_announcement(&blob);
+                                match key_store_bg.apply_announcement(&blob) {
+                                    mrgd::substrate::node_auth::AnnOutcome::Learned
+                                    | mrgd::substrate::node_auth::AnnOutcome::Rotated => {
+                                        announce_needed = true;
+                                    }
+                                    _ => {}
+                                }
                             }
                         }
                         Err(e) => eprintln!("[matrix-hs] key announcement drain error: {e}"),
                     }
+                    // At most one announce per tick: a fresh peer and a learned key in
+                    // the same tick need the same single publication.
+                    if announce_needed {
+                        if let Err(e) = keys_sink_bg.publish("announce", announcement_bg.clone()) {
+                            eprintln!("[matrix-hs] key announcement re-publish failed: {e}");
+                        }
+                    }
                 }
             });
-            // Leak the join-handle for process lifetime (same pattern as the barrier driver).
-            Box::leak(Box::new(bg_task));
+            if let Some(cluster) = state.cluster.as_ref() {
+                cluster.set_keys_bg_handle(bg_task);
+            }
         }
 
         // Spawn the loser handler: drains the ReconcileDriver's loser channel and
@@ -731,11 +1178,12 @@ async fn build_state() -> Result<std::sync::Arc<AppState>, Box<dyn std::error::E
         //                              whoami/login resolve old tokens to new user_id)
         //   mx:alias:<full_alias>    → mark_alias_relinquished (alias removed locally)
         //   (unknown prefix)         → log and ignore
-        // The handler runs for the process lifetime; state is Arc-cloned cheaply.
+        // Uses Weak so the task exits silently if the cluster state drops.
         {
-            let state_for_loser = state.clone();
+            let state_weak = Arc::downgrade(&state);
             tokio::spawn(async move {
                 while let Some(lost) = loser_rx.recv().await {
+                    let Some(state_ref) = state_weak.upgrade() else { break; };
                     eprintln!(
                         "[matrix-hs] grow-set loser: key={:?} \
                          winner={:?} loser={:?}",
@@ -744,7 +1192,7 @@ async fn build_state() -> Result<std::sync::Arc<AppState>, Box<dyn std::error::E
                     if let Some(localpart) = lost.username.strip_prefix("mx:username:") {
                         // Username conflict: apply deterministic rename to the losing account.
                         // loser_claimant is the full MXID "@<localpart>:<server>".
-                        if let Err(e) = state_for_loser.apply_username_loss(
+                        if let Err(e) = state_ref.apply_username_loss(
                             localpart,
                             &lost.loser_claimant,
                             &lost.winner_claimant,
@@ -754,7 +1202,7 @@ async fn build_state() -> Result<std::sync::Arc<AppState>, Box<dyn std::error::E
                     } else if let Some(alias) = lost.username.strip_prefix("mx:alias:") {
                         // Alias conflict: relinquish the losing alias locally.
                         if let Err(e) =
-                            state_for_loser.mark_alias_relinquished(alias, &lost.winner_claimant)
+                            state_ref.mark_alias_relinquished(alias, &lost.winner_claimant)
                         {
                             eprintln!("[matrix-hs] mark_alias_relinquished error: {e}");
                         }
@@ -770,12 +1218,30 @@ async fn build_state() -> Result<std::sync::Arc<AppState>, Box<dyn std::error::E
 
         if let Some(ref dir) = data_dir {
             println!("persistence: replaying from {}", dir.display());
-            replay_from_dir(&state, dir).map_err(|e| format!("replay failed: {e}"))?;
+            // Room replay is the startup RSS peak (thousands of room journals in
+            // one pass). Split it: the small non-room half replays inline, the
+            // room half streams in the background after the listener is up, so
+            // the process starts serving instead of holding the whole log set in
+            // one breath. MATRIX_HS_REPLAY_SYNC=1 restores the one-pass replay.
+            let replay_sync = std::env::var("MATRIX_HS_REPLAY_SYNC").map(|v| v == "1").unwrap_or(false);
+            if replay_sync {
+                replay_from_dir(&state, dir).map_err(|e| format!("replay failed: {e}"))?;
+            } else {
+                replay_non_rooms_from_dir(&state, dir)
+                    .map_err(|e| format!("replay failed: {e}"))?;
+                // Room replay is deferred to main() after the listener binds, so
+                // /versions answers while room journals are still being replayed.
+            }
             // Design section 5, restart: pending invites come back with the journals, so
             // an invite received before this restart still puts its room in the set.
             mrgd::node_invite::restore_pending_invites(&state, dir);
-            println!("persistence: compacting journals after replay");
-            compact_all(dir);
+            // Compaction rewrites journals, so it must not run while the background
+            // room replay still reads them: only the one-pass path compacts now; the
+            // streaming path compacts after its replay task finishes.
+            if replay_sync {
+                println!("persistence: compacting journals after replay");
+                compact_all(dir);
+            }
         }
         // Design section 5, restart: compute the set from replayed members plus pending
         // invites and subscribe each room before the first catch-up pass.
@@ -881,8 +1347,11 @@ async fn build_state() -> Result<std::sync::Arc<AppState>, Box<dyn std::error::E
                     let _ = query.reply(&reply_key, payload).await;
                 }
             });
-            Box::leak(Box::new(qable_media));
-            Box::leak(Box::new(qable_media_task));
+            // Store queryable and task handle in ClusterState for clean abort on drop.
+            if let Some(cluster) = state.cluster.as_ref() {
+                cluster.set_media_qable(qable_media);
+                cluster.set_media_task_handle(qable_media_task);
+            }
         }
 
         // OTK claim queryable: "<prefix>/keys/claim/**" → a claimed one-time-key,
@@ -900,6 +1369,41 @@ async fn build_state() -> Result<std::sync::Arc<AppState>, Box<dyn std::error::E
         // OTK queryables above) -> startup catch-up pass -> re-query loop. Returns after
         // the startup pass; the catch-up gate opens right after.
         state.cluster_join().await;
+
+        // Handshake OK: peer zid if the session already knows one, so the far
+        // side can be matched to this node's own startup zid line above.
+        if let Some(c) = state.cluster.as_ref() {
+            let session = c.session();
+            let peers: Vec<String> = session
+                .info()
+                .peers_zid()
+                .await
+                .map(|z| z.to_string())
+                .collect();
+            if !peers.is_empty() {
+                println!(
+                    "[matrix-hs] handshake ok: peer zid={}",
+                    peers.join(",")
+                );
+                // Fresh node: the single startup discovery pass ran before any peer
+                // link existed (its sweep-alloc line and "scanned 0 state replies"
+                // both precede this handshake-ok line), so invites held only by a
+                // peer were missed and join answered M_NOT_FOUND. Retry the same
+                // invite-key fetch bounded: 6 attempts, 10 s apart, spawned so
+                // startup never blocks on it.
+                let retried = state.retry_startup_discovery_if_fresh(
+                    &prefix,
+                    data_dir.as_deref(),
+                    &server_name,
+                );
+                if retried {
+                    println!(
+                        "[matrix-hs] startup invite discovery: fresh node, bounded retry armed after first peer"
+                    );
+                }
+            }
+        }
+
         if let Some(g) = startup_gate.as_ref() {
             g.note_catchup_done();
         }
@@ -919,12 +1423,17 @@ async fn build_state() -> Result<std::sync::Arc<AppState>, Box<dyn std::error::E
         if let Some(ref dir) = data_dir {
             println!("persistence enabled: data_dir={}", dir.display());
             let state = AppState::with_data_dir(dir.clone());
-            replay_from_dir(&state, dir).map_err(|e| format!("replay failed: {e}"))?;
-            println!("persistence: compacting journals after replay");
-            compact_all(dir);
+            replay_non_rooms_from_dir(&state, dir)
+                .map_err(|e| format!("replay failed: {e}"))?;
+            // Room replay streams in the background once the listener is up, so a
+            // restart serves /versions instead of holding the whole journal set in
+            // one blocking pass (the stand incident: ~2.9 GiB RSS against the cap).
+            let state = AppState::apply_server_registration_default(state);
+            // Room replay is deferred to main() after the listener binds.
             return Ok(state);
         }
         println!("single-node mode (build with --features cluster for multi-master)");
-        Ok(AppState::new())
+        let state = AppState::apply_server_registration_default(AppState::new());
+        Ok(state)
     }
 }

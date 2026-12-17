@@ -38,6 +38,8 @@
 # soak-каталогом, со своим бинарием и своим MALLOC_CONF, и только по GO
 # головы. Здесь — только стенд, чтобы его можно было проверить и снять.
 set -eu
+HERE=$(cd "$(dirname "$0")" && pwd)
+. "$HERE/harness-guard.sh"
 
 # STAND_HOME: ТОЛЬКО из окружения, никогда из paths.conf. Не задан или пуст — отказ до любой записи и запуска.
 if [ -z "${STAND_HOME:-}" ]; then
@@ -489,10 +491,12 @@ printf '[launcher] stand-lift start epoch=%s launcher_pid=%s bin_sha=%s listen=%
 # STAND_FOREGROUND=1 — только для отладки руками, не из автоматики.
 if [ "${STAND_FOREGROUND:-0}" = "1" ]; then
 	echo "stand-lift: STAND_FOREGROUND=1 — в текущей сессии, не отцепляю."
+	mrgd_harness_guard
 	exec >> "$LOG" 2>&1
 	exec "$BIN"
 fi
 
+mrgd_harness_guard
 /usr/sbin/daemon -f -o "$LOG" -p "$PIDFILE" "$BIN"
 
 # ── Пост-проверка: подъём засчитан, только если НАШ адрес реально слушает ────

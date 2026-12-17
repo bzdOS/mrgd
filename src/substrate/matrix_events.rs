@@ -275,6 +275,11 @@ pub struct RoomLog {
     /// (merges by max), which is what keeps garbage collection convergent — see
     /// collect_below.
     collected_depth: u64,
+    /// Reversible RAM window: keep only the newest N events resident in RAM.
+    /// 0 = unlimited (whole log resident, original behaviour). This is NOT garbage
+    /// collection: it does not raise collected_depth, does not delete on disk, and
+    /// old events remain in the journal/pdumeta. Trimming happens in memory only.
+    ram_window: usize,
 }
 
 impl RoomLog {
@@ -317,6 +322,7 @@ impl RoomLog {
             return;
         }
         self.events.entry(pdu.event_id.clone()).or_insert(pdu);
+        self.trim_to_ram_window();
     }
 
     // RoomLog::is_collected:start
@@ -341,6 +347,56 @@ impl RoomLog {
     // RoomLog::collected_depth:end
     pub fn collected_depth(&self) -> u64 {
         self.collected_depth
+    }
+
+    // RoomLog::ram_window:start
+    //   purpose: The reversible RAM window configured for this log (0 = unlimited).
+    //   input:  none
+    //   output: usize
+    //   sideEffects: none
+    // RoomLog::ram_window:end
+    pub fn ram_window(&self) -> usize {
+        self.ram_window
+    }
+
+    // RoomLog::set_ram_window:start
+    //   purpose: Configure the reversible RAM window for this log and trim immediately
+    //            if the log already exceeds it. 0 disables trimming.
+    //   input:  n — window size
+    //   output: none
+    //   sideEffects: may remove older PDUs from RAM (never touches collected_depth)
+    // RoomLog::set_ram_window:end
+    pub fn set_ram_window(&mut self, n: usize) {
+        self.ram_window = n;
+        self.trim_to_ram_window();
+    }
+
+    // RoomLog::trim_to_ram_window:start
+    //   purpose: Reversibly trim the in-memory event set to the newest `ram_window`
+    //            events. Does NOT touch collected_depth, does NOT delete on disk.
+    //            "Newest" = highest (depth, ts, event_id) ordering. No-op when
+    //            ram_window is 0 or the log is within it.
+    //   input:  none (uses self.ram_window)
+    //   output: number of events removed from RAM
+    //   sideEffects: removes PDUs from self.events only
+    // RoomLog::trim_to_ram_window:end
+    pub fn trim_to_ram_window(&mut self) -> usize {
+        let n = self.ram_window;
+        if n == 0 || self.events.len() <= n {
+            return 0;
+        }
+        // Collect (depth, ts, event_id) keys, sort, keep the top n.
+        let mut keys: Vec<(u64, u64, String)> =
+            self.events.values().map(|p| (p.depth, p.ts, p.event_id.clone())).collect();
+        keys.sort();
+        let cutoff_idx = keys.len() - n;
+        let cutoff = keys[cutoff_idx].clone();
+        let before = self.events.len();
+        // Remove events strictly less than cutoff; keep cutoff and above.
+        self.events.retain(|_, p| {
+            (p.depth, p.ts, p.event_id.clone()) >= cutoff
+        });
+        before - self.events.len()
     }
 
     // RoomLog::collect_below:start
@@ -425,6 +481,11 @@ impl RoomLog {
             }
             self.events.entry(id.clone()).or_insert_with(|| pdu.clone());
         }
+        // Adopt the other's window if it is tighter.
+        if other.ram_window > 0 && (self.ram_window == 0 || other.ram_window < self.ram_window) {
+            self.ram_window = other.ram_window;
+        }
+        self.trim_to_ram_window();
     }
 
     // RoomLog::delta:start
@@ -498,6 +559,7 @@ impl RoomLog {
                 .entry(pdu.event_id.clone())
                 .or_insert_with(|| pdu.clone());
         }
+        self.trim_to_ram_window();
     }
 
     // RoomLog::apply_delta_verified:start
@@ -629,6 +691,7 @@ impl RoomLog {
             accepted += 1;
         }
         tally.flush();
+        self.trim_to_ram_window();
         crate::sweep_alloc::add(crate::sweep_alloc::Site::ApplyDeltaVerified, alloc);
         crate::sweep_alloc::calibrate_input(
             crate::sweep_alloc::Site::ApplyDeltaVerified,
@@ -2377,3 +2440,127 @@ mod tests {
         assert_eq!(only_unsigned.tip(), Some(("$u0".to_string(), 0)), "nothing signed: old tail");
     }
 }
+
+// roomlog:ram_window_trim_tests:start
+//   purpose: Pin the RAM-window invariants: trim does not raise collected_depth,
+//            window=0 is a no-op, merge adopts the tighter window, and trim keeps
+//            the newest events by (depth, ts, event_id).
+#[cfg(test)]
+mod ram_window_tests {
+    use super::*;
+
+    fn add_n(log: &mut RoomLog, n: usize) {
+        let mut prev: Vec<String> = Vec::new();
+        for i in 0..n as u64 {
+            let pdu = Pdu::new(
+                "!r:s".to_string(),
+                "@u:s".to_string(),
+                "m.room.message".to_string(),
+                format!("b{i}").into_bytes(),
+                prev.clone(),
+                i,
+                i,
+            );
+            prev = vec![pdu.event_id.clone()];
+            log.add(pdu);
+        }
+    }
+
+    // trim_to_ram_window does not raise collected_depth
+    #[test]
+    fn trim_to_ram_window_does_not_raise_collected_depth() {
+        let mut log = RoomLog::new();
+        add_n(&mut log, 10);
+        // set a GC watermark
+        log.collect_below(3);
+        let cd_before = log.collected_depth();
+        log.set_ram_window(4);
+        assert_eq!(log.collected_depth(), cd_before, "trim must not raise collected_depth");
+        assert!(log.len() <= 4, "window trims to 4");
+    }
+
+    // window 0 = as before (no-op)
+    #[test]
+    fn trim_to_ram_window_zero_is_noop() {
+        let mut log = RoomLog::new();
+        add_n(&mut log, 7);
+        let len_before = log.len();
+        log.set_ram_window(0);
+        assert_eq!(log.len(), len_before, "window=0 must not trim");
+        // trim_to_ram_window returns 0
+        assert_eq!(log.trim_to_ram_window(), 0);
+    }
+
+    // merge takes tighter window
+    #[test]
+    fn merge_takes_tighter_ram_window() {
+        let mut a = RoomLog::new();
+        add_n(&mut a, 8);
+        a.set_ram_window(6);
+        let mut b = RoomLog::new();
+        add_n(&mut b, 8);
+        b.set_ram_window(3);
+        a.merge(&b);
+        assert_eq!(a.ram_window(), 3, "merge must adopt tighter window");
+        assert!(a.len() <= 3, "merged log trimmed to tighter window");
+    }
+
+    // reversibility: setting window back to 0 keeps current (trimmed) set, but 0 means no further trim
+    #[test]
+    fn trim_to_ram_window_reversible_flag() {
+        let mut log = RoomLog::new();
+        add_n(&mut log, 5);
+        log.set_ram_window(2);
+        assert!(log.len() <= 2);
+        // setting 0 stops trimming but doesn't restore trimmed (RAM-only reversible only on restart from disk)
+        log.set_ram_window(0);
+        assert_eq!(log.trim_to_ram_window(), 0, "window=0 trim is no-op");
+    }
+
+    // trim keeps newest by (depth, ts, event_id)
+    #[test]
+    fn trim_to_ram_window_keeps_newest() {
+        let mut log = RoomLog::new();
+        add_n(&mut log, 6);
+        log.set_ram_window(3);
+        assert_eq!(log.len(), 3);
+        // The three retained events should be the three highest depths.
+        let mut depths: Vec<u64> = log.delta().pdus.iter().map(|p| p.depth).collect();
+        depths.sort();
+        assert_eq!(depths, vec![3, 4, 5], "trim keeps the newest three by depth");
+    }
+
+    // ram_window:history_invariant:start
+    //   purpose: The HARD sizing invariant of the window design: resident set is
+    //            bounded by the window, not by history. Runs the SAME window over
+    //            histories of different lengths and asserts the resident count is
+    //            exactly the window for every history at or above it, i.e. 2x and
+    //            4x history keep the identical resident size (growth 0%, not just
+    //            under the 10% ceiling). Also pins that the delta still advertises
+    //            the windowed set, never the whole history.
+    //   input:  none
+    //   output: none (asserts)
+    //   sideEffects: builds throwaway RoomLogs
+    // ram_window:history_invariant:end
+    #[test]
+    fn ram_window_resident_is_independent_of_history_length() {
+        let window = 8usize;
+        let mut resident = Vec::new();
+        for n in [8usize, 16, 32] {
+            let mut log = RoomLog::new();
+            add_n(&mut log, n);
+            log.set_ram_window(window);
+            assert_eq!(
+                log.len(),
+                window,
+                "history {n}: resident must be exactly the window, got {}",
+                log.len()
+            );
+            assert_eq!(log.delta().pdus.len(), window, "history {n}: delta is windowed");
+            resident.push(log.len());
+        }
+        assert_eq!(resident, vec![window, window, window], "1x/2x/4x history: flat resident");
+    }
+}
+// roomlog:ram_window_trim_tests:end
+

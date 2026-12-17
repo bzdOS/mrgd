@@ -43,10 +43,10 @@ if [ "${BUILD:-1}" = "0" ]; then
 fi
 
 echo "==> [3/4] rebuild (cluster)"
-$SSH "$REMOTE" 'cd ~/mrgd && cargo build --release --features cluster --bin matrix-hs --bin scope-canary 2>&1 | tail -1'
+$SSH "$REMOTE" 'cd ~/mrgd && cargo build --release --features cluster --bin matrix-hs 2>&1 | tail -1'
 
-echo "==> [4/4] install canary + restart node"
-timeout 90 $SSH -o ConnectTimeout=10 "$REMOTE" 'su -m root -c "install -m 755 ~/mrgd/target/release/scope-canary /usr/local/bin/scope-canary && service mrgd_node restart"'
+echo "==> [4/4] install matrix-hs (one-build) + restart node"
+timeout 90 $SSH -o ConnectTimeout=10 "$REMOTE" 'su -m root -c "install -m 755 ~/mrgd/target/release/matrix-hs /usr/local/bin/matrix-hs && service mrgd_node restart"'
 sleep 6
 $SSH "$REMOTE" 'su -m root -c "service mrgd_node status"; tail -3 ~/mhs.log'
 

@@ -32,5 +32,6 @@
 /.fleetd-spawn*.log
 /.fleet-loop*
 /target-soak-node2/
+/target-e2e/
 *.pid
 __pycache__/

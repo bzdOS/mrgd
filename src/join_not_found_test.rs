@@ -317,4 +317,75 @@ mod tests {
         );
     }
 
+    // join_with_pending_invite_and_no_member_event_is_200:start
+    //   purpose: A per-node invite sample records a pending invite on a node before any
+    //            room state reaches it: the star relay replays invite samples but no
+    //            state blobs, so the m.room.member invite EVENT may never arrive. The
+    //            join policy in routes/room_state.rs is documented as "a pending invite
+    //            lets an invite-rule room open", so the local pending record alone must
+    //            pass the gate — and a user with neither record nor event must stay 403.
+    //   input:  fresh server state, one created invite-rule room, one injected pending invite
+    //   output: ()
+    //   sideEffects: in-memory AppState only
+    // join_with_pending_invite_and_no_member_event_is_200:end
+    #[tokio::test]
+    async fn join_with_pending_invite_and_no_member_event_is_200() {
+        let state = AppState::new();
+        let server = TestServer::new(router(state.clone()));
+        let alice = register_and_bearer(&server, "alice_pi").await;
+        let bob = register_and_bearer(&server, "bob_pi").await;
+
+        let created: Value = server
+            .post("/_matrix/client/v3/createRoom")
+            .add_header(alice.0.clone(), alice.1.clone())
+            .json(&json!({}))
+            .await
+            .json();
+        let room = created["room_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("no room_id in {created}"))
+            .to_string();
+
+        state
+            .pending_invites
+            .lock()
+            .expect("pending_invites lock")
+            .insert(
+                room.clone(),
+                crate::state::PendingInvite {
+                    room_id: room.clone(),
+                    room_secret: vec![7u8; 32],
+                    relays: vec![],
+                    invited_user: "@bob_pi:localhost".to_string(),
+                    ts: std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .expect("clock after epoch")
+                        .as_millis() as u64,
+                },
+            );
+
+        let resp = server
+            .post(&format!("/_matrix/client/v3/rooms/{room}/join"))
+            .add_header(bob.0.clone(), bob.1.clone())
+            .await;
+        assert_eq!(
+            resp.status_code(),
+            200,
+            "a pending invite must open an invite-rule room: {}",
+            resp.text()
+        );
+
+        let carol = register_and_bearer(&server, "carol_pi").await;
+        let resp = server
+            .post(&format!("/_matrix/client/v3/rooms/{room}/join"))
+            .add_header(carol.0.clone(), carol.1.clone())
+            .await;
+        assert_eq!(
+            resp.status_code(),
+            403,
+            "no invite of any kind must stay refused: {}",
+            resp.text()
+        );
+    }
+
 }

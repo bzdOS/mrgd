@@ -112,7 +112,7 @@ mod replication;
 mod roomlog;
 
 use node_keys::build_signer;
-use roomlog::{redactions_max_entries_from_env, roomlog_max_events_from_env};
+use roomlog::{redactions_max_entries_from_env, roomlog_max_events_from_env, roomlog_ram_window_from_env};
 use crate::persist::PersistCtx;
 use crate::substrate::barrier::ClaimStore;
 use crate::substrate::matrix_events::RoomLog;
@@ -122,7 +122,8 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock, RwLock},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 // ── Cluster-only imports ──────────────────────────────────────────────────────
@@ -135,6 +136,33 @@ type ToDeviceQueue = HashMap<(String, String), Vec<(u64, String, Value)>>;
 type TypingRemoteMap = HashMap<String, HashMap<String, HashMap<String, u64>>>;
 type ReceiptsMap = HashMap<String, HashMap<String, (String, String, u64)>>;
 type AccountDataRoomMap = HashMap<String, HashMap<String, HashMap<String, Value>>>;
+
+// Dual-write log rate limiter: only log once per 60 seconds per room to avoid spam.
+static DUAL_WRITE_LOG_RATE_LIMITER: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+
+// should_log_dual_write_failure:start
+//   purpose: Rate-limit dual-write error logging to once per 60 seconds per room.
+//            Prevents log spam (~56 lines/sec) when ensure_subscribed fails repeatedly
+//            for rooms without a cluster hash mapping.
+//   input:  room_id — the room whose dual-write failure is being considered for logging
+//   output: true if the error should be logged (first time or >60s since last log), false otherwise
+//   sideEffects: updates the internal rate-limiter map with the current timestamp
+// should_log_dual_write_failure:end
+fn should_log_dual_write_failure(room_id: &str) -> bool {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let map = DUAL_WRITE_LOG_RATE_LIMITER.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    let last = guard.get(room_id).copied().unwrap_or(0);
+    if now.saturating_sub(last) >= 60 {
+        guard.insert(room_id.to_string(), now);
+        true
+    } else {
+        false
+    }
+}
 
 // HLC_MAX_DRIFT_MS:start
 //   purpose: How far ahead of local wall-clock time a peer's timestamp may be before
@@ -186,6 +214,31 @@ pub struct StateEvent {
     pub event_id: String,
     pub room_id: String,
     pub origin_server_ts: u64,
+}
+
+// state_event_beats:start
+//   purpose: The one winner rule for a room-state slot (event_type, state_key): a
+//            duplicate never re-beats itself, a join supersedes an invite, otherwise
+//            the greater (origin_server_ts, event_id) wins. Pure and order-independent;
+//            shared by the live merge and the journal replay so a restart projects the
+//            same winner the running node had, whatever order the journal was written in.
+//   input:  existing — the current winner for the slot, if any; incoming — the candidate
+//   output: true when incoming must replace existing
+//   sideEffects: none
+// state_event_beats:end
+pub(crate) fn state_event_beats(existing: Option<&StateEvent>, incoming: &StateEvent) -> bool {
+    let Some(cur) = existing else { return true };
+    if cur.event_id == incoming.event_id {
+        return false;
+    }
+    if incoming.event_type == "m.room.member"
+        && cur.content.get("membership").and_then(|m| m.as_str()) == Some("invite")
+        && incoming.content.get("membership").and_then(|m| m.as_str()) == Some("join")
+    {
+        return true;
+    }
+    (incoming.origin_server_ts, incoming.event_id.as_str())
+        > (cur.origin_server_ts, cur.event_id.as_str())
 }
 
 // ── UserRecord ────────────────────────────────────────────────────────────────
@@ -250,6 +303,70 @@ pub struct UserRecord {
     /// logout_devices real, password change end sessions, and admin session-kill possible.
     /// Default 0 for backward compatibility (newly registered users).
     pub epoch: u32,
+    /// Observer account: can read every room on the server as a participant (including
+    /// rooms not joined/invited and rooms created later) but MUST NOT write anything.
+    /// Created only through the server admin CLI; never through self-registration.
+    pub observer: bool,
+    /// Hub-room display profile, synthetic role accounts only (see set_agent_profile):
+    /// the human-readable role name and avatar mxc the member events and profile
+    /// routes answer with. Derived state — recomputed from the role card on every
+    /// journal sight, so a restart self-heals on the next line; never persisted.
+    /// A real registration (non-empty device_id) never gets one written.
+    pub displayname: Option<String>,
+    /// Avatar mxc:// URI paired with displayname; None for real registrations.
+    pub avatar_url: Option<String>,
+}
+
+// ════════════════════════════════════════════════════════════════════════════════
+// is_observer:start
+//   purpose: Resolve whether a caller belongs to an observer account.
+//            Called by /sync visibility and require_read_access to decide read-all
+//            behavior, and by the router-level write guard to deny observer writes.
+//            Accepts either a full MXID ("@observer:srv", what extract_caller and
+//            the sync handlers hold) or a bare localpart: the users map is keyed
+//            by localpart, so an unstripped MXID here must never miss silently.
+//   input:  user — full MXID or localpart string
+//   output: true if the user exists and is an observer
+//   sideEffects: reads users map under lock
+// is_observer:end
+impl AppState {
+    // AppState::hub_dir:start
+    //   purpose: The hub mirror root this node serves the hub state from.
+    //   input:  none
+    //   output: Option<PathBuf> (a copy; the lock is never held by the caller)
+    //   sideEffects: none
+    // AppState::hub_dir:end
+    pub fn hub_dir(&self) -> Option<PathBuf> {
+        self.hub_dir.lock().ok().and_then(|dir| dir.clone())
+    }
+
+    // AppState::set_hub_dir:start
+    //   purpose: Point this state at a hub mirror (tests, or a node that
+    //            discovered the directory after construction).
+    //   input:  dir
+    //   output: none
+    //   sideEffects: replaces the stored path
+    // AppState::set_hub_dir:end
+    pub fn set_hub_dir(&self, dir: Option<PathBuf>) {
+        if let Ok(mut slot) = self.hub_dir.lock() {
+            *slot = dir;
+        }
+    }
+
+    pub fn is_observer(&self, user: &str) -> bool {
+        let localpart = user
+            .strip_prefix('@')
+            .and_then(|s| s.split(':').next())
+            .unwrap_or(user);
+        let guard = match self.users.lock() {
+            Ok(g) => g,
+            Err(_) => return false,
+        };
+        match guard.get(localpart) {
+            Some(r) => r.observer,
+            None => false,
+        }
+    }
 }
 
 // ── E2EE key backup (/room_keys) ─────────────────────────────────────────────
@@ -347,6 +464,14 @@ pub struct ClusterConfig {
     pub session: zenoh::Session,
     pub key_prefix: String,
     pub server_name: String,
+    /// This node's carrier-layer id (MATRIX_HS_NODE_ID): a received carrier table is
+    /// mapped with THIS id, so the node picks out its own ends. Defaults to
+    /// `server_name` when the caller does not set one.
+    pub node_id: String,
+    /// This node's carrier table as configured (MATRIX_HS_CARRIERS). Carried in a
+    /// delivered invite so the invitee can map the inviter's ends itself. Empty means
+    /// no carriers: an invite then arrives without a table and the old path is kept.
+    pub carrier_entries: Vec<crate::carriers::CarrierEntry>,
     /// Persistence / node-key directory. None = in-memory node. Set by the caller; the
     /// library never reads the environment for it.
     pub data_dir: Option<PathBuf>,
@@ -380,7 +505,9 @@ impl ClusterConfig {
         Self {
             session,
             key_prefix,
+            node_id: server_name.clone(),
             server_name,
+            carrier_entries: Vec::new(),
             data_dir: None,
             catchup: crate::catchup::CatchupConfig {
                 peer_wait: std::time::Duration::from_millis(3000),
@@ -406,6 +533,14 @@ impl ClusterConfig {
     }
     pub fn with_relays(mut self, relays: Vec<String>) -> Self {
         self.relays = relays;
+        self
+    }
+    pub fn with_node_id(mut self, node_id: String) -> Self {
+        self.node_id = node_id;
+        self
+    }
+    pub fn with_carriers(mut self, carriers: Vec<crate::carriers::CarrierEntry>) -> Self {
+        self.carrier_entries = carriers;
         self
     }
     pub fn with_data_dir(mut self, dir: Option<PathBuf>) -> Self {
@@ -473,6 +608,10 @@ pub struct ClusterState {
     /// The discovery task; aborted on drop.
     discovery_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     server_name: String,
+    /// Carrier-layer id this node maps a received carrier table with (own ends).
+    node_id: String,
+    /// This node's configured carrier table, carried in a delivered invite.
+    carrier_entries: Vec<crate::carriers::CarrierEntry>,
     data_dir: Option<PathBuf>,
     catchup: crate::catchup::CatchupConfig,
     discovery_delay_ms: u64,
@@ -500,6 +639,17 @@ pub struct ClusterState {
     cluster_psk: Option<String>,
     /// Relay hints carried in a delivered invite (design section 6).
     relays: Vec<String>,
+    /// ReconcileDriver background task — dropped on state drop (abort).
+    reconcile_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Key-announcement background task — dropped on state drop (abort).
+    keys_bg_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Media queryable — dropped on state drop (undeclare via undeclare_on_drop).
+    media_qable: Mutex<Option<zenoh::query::Queryable<zenoh::handlers::FifoChannelHandler<zenoh::query::Query>>>>,
+    /// Media queryable handler background task — dropped on state drop (abort).
+    media_task_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Bounded startup invite-discovery retry — dropped on state drop (abort), so a
+    /// shutdown mid-sleep never leaves its timer pending into the runtime teardown.
+    retry_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 /// What the startup phases leave running. Dropping it stops all of it.
@@ -528,6 +678,31 @@ impl Drop for ClusterState {
             drop(token);
         }
         drop(phases.serve.take());
+        if let Ok(slot) = self.reconcile_handle.get_mut() {
+            if let Some(h) = slot.take() {
+                h.abort();
+            }
+        }
+        if let Ok(slot) = self.keys_bg_handle.get_mut() {
+            if let Some(h) = slot.take() {
+                h.abort();
+            }
+        }
+        // Undeclare media queryable so it drops its handlers on the zenoh runtime.
+        // The queryable is declared with undeclare_on_drop, so dropping it undeclares.
+        if let Ok(slot) = self.media_qable.get_mut() {
+            slot.take();
+        }
+        if let Ok(slot) = self.media_task_handle.get_mut() {
+            if let Some(h) = slot.take() {
+                h.abort();
+            }
+        }
+        if let Ok(slot) = self.retry_handle.get_mut() {
+            if let Some(h) = slot.take() {
+                h.abort();
+            }
+        }
     }
 }
 
@@ -550,6 +725,8 @@ impl ClusterState {
             discovery_task: Mutex::new(None),
             shutdown: tokio::sync::watch::channel(()).0,
             server_name: cfg.server_name,
+            node_id: cfg.node_id,
+            carrier_entries: cfg.carrier_entries,
             data_dir: cfg.data_dir,
             catchup: cfg.catchup,
             discovery_delay_ms: cfg.discovery_delay_ms,
@@ -562,6 +739,11 @@ impl ClusterState {
             app: Mutex::new(std::sync::Weak::new()),
             cluster_psk: cfg.cluster_psk,
             relays: cfg.relays,
+            reconcile_handle: Mutex::new(None),
+            keys_bg_handle: Mutex::new(None),
+            media_qable: Mutex::new(None),
+            media_task_handle: Mutex::new(None),
+            retry_handle: Mutex::new(None),
         }
     }
 
@@ -574,6 +756,93 @@ impl ClusterState {
     // ClusterState::relays:end
     pub fn relays(&self) -> &[String] {
         &self.relays
+    }
+
+    // ClusterState::node_id:start
+    //   purpose: The carrier-layer id a received carrier table is mapped with.
+    //   input:  none
+    //   output: &str
+    //   sideEffects: none
+    // ClusterState::node_id:end
+    pub fn node_id(&self) -> &str {
+        &self.node_id
+    }
+
+    // ClusterState::carriers:start
+    //   purpose: This node's configured carrier table, put into a delivered invite.
+    //   input:  none
+    //   output: &[CarrierEntry]
+    //   sideEffects: none
+    // ClusterState::carriers:end
+    pub fn carriers(&self) -> &[crate::carriers::CarrierEntry] {
+        &self.carrier_entries
+    }
+
+    // ClusterState::set_reconcile_handle:start
+    //   purpose: Register the JoinHandle for the ReconcileDriver cycle task
+    //            so it can be aborted when ClusterState drops.
+    //   input:  handle — tokio::task::JoinHandle<()> from driver.spawn()
+    //   output: none
+    //   sideEffects: stores the handle (replaces any prior value)
+    // ClusterState::set_reconcile_handle:end
+    pub fn set_reconcile_handle(&self, handle: tokio::task::JoinHandle<()>) {
+        if let Ok(mut slot) = self.reconcile_handle.lock() {
+            *slot = Some(handle);
+        }
+    }
+
+    // ClusterState::set_keys_bg_handle:start
+    //   purpose: Register the JoinHandle for the key-announcement background task
+    //            so it can be aborted when ClusterState drops.
+    //   input:  handle — tokio::task::JoinHandle<()>
+    //   output: none
+    //   sideEffects: stores the handle (replaces any prior value)
+    // ClusterState::set_keys_bg_handle:end
+    pub fn set_keys_bg_handle(&self, handle: tokio::task::JoinHandle<()>) {
+        if let Ok(mut slot) = self.keys_bg_handle.lock() {
+            *slot = Some(handle);
+        }
+    }
+
+    // ClusterState::set_media_qable:start
+    //   purpose: Register the media queryable so it is undeclared on state drop.
+    //   input:  qable — zenoh::query::Queryable<zenoh::handlers::FifoChannelHandler<zenoh::query::Query>>
+    //   output: none
+    //   sideEffects: stores the handle (replaces any prior value)
+    // ClusterState::set_media_qable:end
+    pub fn set_media_qable(
+        &self,
+        qable: zenoh::query::Queryable<zenoh::handlers::FifoChannelHandler<zenoh::query::Query>>,
+    ) {
+        if let Ok(mut slot) = self.media_qable.lock() {
+            *slot = Some(qable);
+        }
+    }
+
+    // ClusterState::set_media_task_handle:start
+    //   purpose: Register the JoinHandle for the media queryable handler task
+    //            so it can be aborted when ClusterState drops.
+    //   input:  handle — tokio::task::JoinHandle<()>
+    //   output: none
+    //   sideEffects: stores the handle (replaces any prior value)
+    // ClusterState::set_media_task_handle:end
+    pub fn set_media_task_handle(&self, handle: tokio::task::JoinHandle<()>) {
+        if let Ok(mut slot) = self.media_task_handle.lock() {
+            *slot = Some(handle);
+        }
+    }
+
+    // ClusterState::set_retry_handle:start
+    //   purpose: Register the JoinHandle for the bounded startup invite-discovery retry
+    //            so it can be aborted when ClusterState drops.
+    //   input:  handle — tokio::task::JoinHandle<()>
+    //   output: none
+    //   sideEffects: stores the handle (replaces any prior value)
+    // ClusterState::set_retry_handle:end
+    pub fn set_retry_handle(&self, handle: tokio::task::JoinHandle<()>) {
+        if let Ok(mut slot) = self.retry_handle.lock() {
+            *slot = Some(handle);
+        }
     }
 
     // ClusterState::catchup_config:start
@@ -614,6 +883,35 @@ impl ClusterState {
             node_id,
         ))
     }
+
+    // ClusterState::node_invite_wildcard:start
+    pub fn node_invite_wildcard(&self, node_id: &str) -> Option<String> {
+        let psk = self.cluster_psk.as_ref()?;
+        Some(crate::substrate::keyexpr::node_invite_wildcard(
+            &self.key_prefix,
+            psk.as_bytes(),
+            node_id,
+        ))
+    }
+    // ClusterState::node_invite_wildcard:end
+
+    // ClusterState::node_invite_publish_key:start
+    pub fn node_invite_publish_key(&self, node_id: &str, invite_id: &str) -> Option<String> {
+        let psk = self.cluster_psk.as_ref()?;
+        Some(crate::substrate::keyexpr::node_invite_publish_key(
+            &self.key_prefix,
+            psk.as_bytes(),
+            node_id,
+            invite_id,
+        ))
+    }
+    // ClusterState::node_invite_publish_key:end
+
+    // ClusterState::own_node_invite_wildcard:start
+    pub fn own_node_invite_wildcard(&self) -> Option<String> {
+        self.node_invite_wildcard(&self.server_name)
+    }
+    // ClusterState::own_node_invite_wildcard:end
 
     // ClusterState::own_node_invite_key:start
     //   purpose: This node's own always-subscribed invite key (design section 6): every
@@ -701,6 +999,7 @@ impl ClusterState {
     pub fn room_in_selective_set(&self, room_id: &str) -> bool {
         self.room_secrets.lock().ok().map(|m| m.contains_key(room_id)).unwrap_or(false)
     }
+
 
     pub fn selective_room_ids(&self) -> Vec<String> {
         self.room_secrets.lock().ok().map(|m| m.keys().cloned().collect()).unwrap_or_default()
@@ -803,13 +1102,20 @@ impl ClusterState {
         let old = self.sink_for(room_id).await?;
         old.publish(key, bytes.clone()).map_err(|e| e.to_string())?;
 
-        if !Self::dual_write_enabled() || self.room_hash_for(room_id).is_none() {
+        let has_hash = self.room_hash_for(room_id).is_some();
+        if std::env::var("MATRIX_HS_DBG").is_ok() {
+            let hash = self.room_hash_for(room_id).unwrap_or_default();
+            eprintln!("[matrix-hs] DBG dual_publish node={} room={} key={} bytes={} old_layout=yes new_hash={} dual_write={}", self.server_name, room_id, key, bytes.len(), if has_hash { hash.as_str() } else { "none" }, Self::dual_write_enabled());
+        }
+        if !Self::dual_write_enabled() || !has_hash {
             return Ok(());
         }
         let new = match self.ensure_subscribed(room_id).await {
             Ok(s) => s,
             Err(e) => {
-                eprintln!("[matrix-hs] dual-write new layout for {room_id}: {e}");
+                if should_log_dual_write_failure(room_id) {
+                    eprintln!("[matrix-hs] dual-write new layout for {room_id}: {e}");
+                }
                 return Ok(());
             }
         };
@@ -921,6 +1227,9 @@ impl ClusterState {
             let Some(subscriber) = crate::catchup::DiscoveryReady::settle(&tx, declared) else {
                 return;
             };
+            // Coalescing accumulator for discovery crdt.recv: crdt_key -> (bucket_sec, count, distinct_ids).
+            let mut recv_acc: std::collections::HashMap<String, (u64, u64, Vec<String>)> =
+                std::collections::HashMap::new();
             while let Ok(sample) = subscriber.recv_async().await {
                 let full_key = sample.key_expr().as_str();
                 // Expected shape: "<key_prefix>/<room_id>/<crdt_key>".
@@ -971,6 +1280,17 @@ impl ClusterState {
                         this.old_samples
                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
+                    // Internal gossip keys (__device_list__, __to_device__, __ephemeral__, etc.)
+                    // are not rooms and must never be selective-dropped.
+                    // skip_node_invite_in_room_discovery:start
+                    //   purpose: per-node invite keys ride the room prefix as "n/<hash>/invite/..."
+                    //            and are handled by the dedicated node-invite subscriber; the
+                    //            room discovery loop must not treat them as rooms.
+                    // skip_node_invite_in_room_discovery:end
+                    if room_id == "n" {
+                        continue;
+                    }
+                    let is_internal_key = room_id.starts_with("__");
                     // selective_old_prefix_filter:start
                     //   purpose: the old-prefix drain filtered by the known-room set
                     //            (docs/selective-replication.md section 8.2, Q3): a sample
@@ -982,16 +1302,63 @@ impl ClusterState {
                     //   output: none — drops continue past every sink and store below
                     //   sideEffects: increments old_samples; one log line per drop
                     // selective_old_prefix_filter:end
-                    if !crate::routes::room_state::selective_in_set(&app, &room_id) {
-                        if old_layout {
-                            let n = this
-                                .old_samples
-                                .load(std::sync::atomic::Ordering::Relaxed);
-                            eprintln!(
-                                "[matrix-hs] selective old-prefix drop #{n}: outside the room set, not stored; key={full_key}"
-                            );
+                    if !is_internal_key && !crate::routes::room_state::selective_in_set(&app, &room_id) {
+                        // Wildcard discovery may surface a room this node should hold (e.g. an
+                        // invite for a local user carrying a room_secret). Promote only on that
+                        // explicit signal; pure wire discovery must not promote, or a node ends
+                        // up holding rooms with no local users (isolation break).
+                        let promoted = if crdt_key == Self::state_crdt_key() {
+                            serde_json::from_slice::<crate::routes::room_state::StateCatchupMsg>(&bytes)
+                                .ok()
+                                .map(|msg| {
+                                    msg.into_events().iter().any(|ev| {
+                                        ev.event_type == "m.room.member"
+                                            && ev.content.get("membership").and_then(|m| m.as_str()) == Some("invite")
+                                            && crate::routes::room_state::is_local_user(&app, &ev.state_key)
+                                            &&                                             ev.content.get("room_secret").and_then(|s| s.as_str())
+                                                 .and_then(|sec_b64| {
+                                                     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+                                                     URL_SAFE_NO_PAD.decode(sec_b64).ok()
+                                                 })
+                                                .filter(|secret| secret.len() == 32)
+                                                .map(|secret| {
+                                                    crate::routes::room_state::selective_note_invite(
+                                                        &app, &room_id, &secret, &ev.state_key,
+                                                    )
+                                                })
+                                                .unwrap_or(false)
+                                    })
+                                })
+                                .unwrap_or(false)
+                        } else {
+                            crate::substrate::matrix_events::delta_from_bytes(&bytes)
+                                .map(|delta| {
+                                    delta.pdus.iter().any(|pdu| {
+                                        if pdu.kind != "m.room.member" { return false; }
+                                        let Ok(content_val) = serde_json::from_slice::<serde_json::Value>(&pdu.content) else { return false; };
+                                        if content_val.get("membership").and_then(|m| m.as_str()) != Some("invite") { return false; }
+                                        let Some(invited_user) = content_val.get("state_key").and_then(|k| k.as_str()) else { return false; };
+                                        if !crate::routes::room_state::is_local_user(&app, invited_user) { return false; }
+                                          let Some(sec_b64) = content_val.get("room_secret").and_then(|s| s.as_str()) else { return false; };
+                                          use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+                                          let Ok(secret) = URL_SAFE_NO_PAD.decode(sec_b64) else { return false; };
+                                        if secret.len() != 32 { return false; }
+                                        crate::routes::room_state::selective_note_invite(&app, &room_id, &secret, invited_user)
+                                    })
+                                })
+                                .unwrap_or(false)
+                        };
+                        if !promoted && !crate::routes::room_state::selective_in_set(&app, &room_id) {
+                            if old_layout {
+                                let n = this
+                                    .old_samples
+                                    .load(std::sync::atomic::Ordering::Relaxed);
+                                eprintln!(
+                                    "[matrix-hs] selective old-prefix drop #{n}: outside the room set, not stored; key={full_key}"
+                                );
+                            }
+                            continue;
                         }
-                        continue;
                     }
                     // Observability: this sample is now being handed to the room's sink.
                     // The sink's own subscriber only logs when the sample rides that
@@ -1001,10 +1368,29 @@ impl ClusterState {
                     // Out-of-set rooms never get here: the gate above drops them first.
                     if crate::substrate::observ::enabled() {
                         let id = crate::substrate::observ::content_id(&bytes);
-                        crate::substrate::observ::emit(
-                            "crdt.recv",
-                            &[("key", full_key), ("id", &id), ("crdt_key", crdt_key)],
-                        );
+                        let bucket = crate::substrate::observ::wall_unix_secs();
+                        let stale: Vec<String> = recv_acc
+                            .iter()
+                            .filter(|(_, (b, _, _))| *b < bucket)
+                            .map(|(k, _)| k.clone())
+                            .collect();
+                        for k in stale {
+                            if let Some((_, n, ids)) = recv_acc.remove(&k) {
+                                let n_str = n.to_string();
+                                let ids_joined = ids.join(",");
+                                crate::substrate::observ::emit(
+                                    "crdt.recv",
+                                    &[("crdt_key", &k), ("n", &n_str), ("ids", &ids_joined)],
+                                );
+                            }
+                        }
+                        let entry = recv_acc
+                            .entry(crdt_key.to_string())
+                            .or_insert_with(|| (bucket, 0, Vec::new()));
+                        entry.1 += 1;
+                        if !entry.2.contains(&id) {
+                            entry.2.push(id);
+                        }
                     }
                     // Lazily create the per-room sink, then hand it the sample we just
                     // took delivery of — its own subscriber was declared too late to see it.
@@ -1012,6 +1398,17 @@ impl ClusterState {
                         Ok(sink) => sink.inject(crdt_key, bytes),
                         Err(e) => eprintln!("[matrix-hs] discovery sink_for({room_id}): {e}"),
                     }
+                }
+            }
+            // Flush any remaining coalesced discovery crdt.recv buckets on close.
+            if crate::substrate::observ::enabled() {
+                for (k, (_, n, ids)) in recv_acc.drain() {
+                    let n_str = n.to_string();
+                    let ids_joined = ids.join(",");
+                    crate::substrate::observ::emit(
+                        "crdt.recv",
+                        &[("crdt_key", &k), ("n", &n_str), ("ids", &ids_joined)],
+                    );
                 }
             }
             // Subscriber closed (session dropped) — task exits cleanly.
@@ -1948,6 +2345,13 @@ pub struct AppState {
     /// /sync can see, while the RoomLog is what grows forever underneath it.
     pub roomlog_max_events: usize,
 
+    /// RAM window for the RoomLog CRDT set (reversible trim, NOT GC).
+    /// 0 = as now (whole RoomLog resident in RAM). When > 0, only the newest N
+    /// PDUs of a room stay resident; older PDUs remain on disk (journal/pdumeta)
+    /// and are read back from disk on demand. Does NOT raise collected_depth and
+    /// does NOT delete anything on disk — the CRDT set is logically complete there.
+    pub roomlog_ram_window: usize,
+
     /// Redaction records, keyed by the REDACTED (target) event_id → the full
     /// client-event JSON of the m.room.redaction event that redacted it.
     /// NOT persisted as its own file: rebuilt on replay from the redaction events
@@ -1984,6 +2388,16 @@ pub struct AppState {
 
     /// Active UIA session IDs issued by POST /register (first-call 401 challenge).
     pub uia_sessions: Mutex<HashSet<String>>,
+
+    /// Active device IDs per user (user_id -> set). Used by GET/DELETE devices.
+    pub devices: Mutex<HashMap<String, HashSet<String>>>,
+
+    /// Device IDs whose tokens must be rejected after deletion.
+    pub revoked_devices: Mutex<HashSet<(String, String)>>,
+
+    /// Last successful-authentication time per device ((user_id, device_id) -> unix ms).
+    /// Presence/cache data for GET /devices last_seen_ts; in-memory only, not security state.
+    pub device_seen: Mutex<HashMap<(String, String), u64>>,
 
     /// Monotonic counter for minting UIA session IDs ("uia_<N>").
     pub uia_seq: AtomicU64,
@@ -2036,6 +2450,29 @@ pub struct AppState {
     /// a global process env would create across parallel `cargo test` threads).
     pub registration_shared_secret: Option<String>,
 
+    // registration_gate_field:start
+    //   purpose: Which self-registration policy POST /register and
+    //            GET /register/available enforce — see `RegistrationGate`.
+    //            Constructors read MATRIX_HS_REGISTRATION_TOKEN_FILE (set → TokenFile,
+    //            unset → Open, so library/test defaults stay open without env races);
+    //            the server binary applies the production closed-by-default policy once
+    //            via `AppState::apply_server_registration_default`.
+    //   input:   none (data)
+    //   output:  none (data)
+    //   sideEffects: none
+    // registration_gate_field:end
+    pub registration_gate: RegistrationGate,
+
+    // registration_token_lock_field:start
+    //   purpose: Serialises verify+consume of the registration token file so two
+    //            concurrent registrations with the same one-time token cannot both
+    //            pass: the loser reads the truncated file and fails closed.
+    //   input:   none (data)
+    //   output:  none (data)
+    //   sideEffects: none
+    // registration_token_lock_field:end
+    pub registration_token_lock: Mutex<()>,
+
     // appservice:start
     //   purpose: Optional application-service configuration — the agent socket
     //            (ROADMAP Phase 3 item 3, AGENT-USE-CASES Case 2). When set,
@@ -2050,7 +2487,11 @@ pub struct AppState {
     //   output:  none (data)
     //   sideEffects: none
     // appservice:end
-    pub appservice: Option<AppServiceConfig>,
+    // appservice_config / with_appservice wrap this in interior mutability so a
+    // test can inject a config after a cluster sink task has already cloned the
+    // Arc (refcount > 1): the write goes through &self, no Arc::get_mut, no
+    // process-global slot (a global races across parallel cargo-test threads).
+    pub appservice: RwLock<Option<AppServiceConfig>>,
 
     /// VoIP TURN configuration (see TurnConfig). None → GET /voip/turnServer
     /// returns an empty {} (no VoIP), unchanged from the pre-existing stub.
@@ -2105,7 +2546,12 @@ pub struct AppState {
     /// DC++-style Lua scripting engine (hook surface: on_room_visible, ...).
     /// Default is empty (no hooks → fully spec-compliant). Populated at startup
     /// from MATRIX_HS_SCRIPTS_DIR by main.rs; hot-reloadable via load_dir.
-    pub scripting: crate::scripting::Scripting,
+    pub scripting: runtime::scripting::Scripting,
+    /// Hub mirror root (MATRIX_HS_HUBD_HUB_DIR) read by GET /_mrgd/hub_state:
+    /// the same directory the hubd bridge reads. None = the endpoint answers
+    /// with the empty state. Set explicitly by tests; default reads the env.
+    pub hub_dir: Mutex<Option<PathBuf>>,
+
 }
 
 // timeline_max_events_from_env:start
@@ -2126,6 +2572,60 @@ fn timeline_max_events_from_env() -> usize {
         .unwrap_or(0)
 }
 
+// hub_dir_from_env:start
+//   purpose: The hub mirror root the node was configured with: the same
+//            MATRIX_HS_HUBD_HUB_DIR the bridge reads. None when unset/blank.
+//   input:  none
+//   output: Option<PathBuf>
+//   sideEffects: reads an environment variable
+// hub_dir_from_env:end
+fn hub_dir_from_env() -> Option<PathBuf> {
+    std::env::var("MATRIX_HS_HUBD_HUB_DIR")
+        .ok()
+        .map(|dir| dir.trim().to_string())
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+}
+
+
+// RegistrationGate:start
+//   purpose: Which self-registration policy POST /register and GET /register/available
+//            enforce. Open: legacy m.login.dummy UIA (library/test default — every
+//            pre-existing test keeps registering without touching the process env).
+//            Closed: every self-registration call returns 403 M_FORBIDDEN, no UIA
+//            challenge is ever issued. TokenFile: one-time registration token — the
+//            UIA stage is m.login.registration_token, the token is read from the
+//            file at request time and consumed (file truncated to zero bytes) once
+//            a registration succeeds, so a replayed token gets 403.
+//   input:   none (data)
+//   output:  none (data)
+//   sideEffects: none
+// RegistrationGate:end
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RegistrationGate {
+    Open,
+    Closed,
+    TokenFile(PathBuf),
+}
+
+// RegistrationGate::from_env:start
+//   purpose: Read MATRIX_HS_REGISTRATION_TOKEN_FILE (absolute path of a 0600 file
+//            holding the one-time registration token). Set → TokenFile; unset → Open.
+//            The closed-by-default server policy is applied separately by the binary
+//            (AppState::apply_server_registration_default) so library constructors
+//            stay test-friendly without env races across parallel cargo-test threads.
+//   input:   process env
+//   output:  RegistrationGate
+//   sideEffects: reads one environment variable
+// RegistrationGate::from_env:end
+impl RegistrationGate {
+    pub fn from_env() -> Self {
+        std::env::var("MATRIX_HS_REGISTRATION_TOKEN_FILE")
+            .ok()
+            .map(|p| RegistrationGate::TokenFile(PathBuf::from(p)))
+            .unwrap_or(RegistrationGate::Open)
+    }
+}
 
 impl Default for AppState {
     // AppState::default:start
@@ -2158,6 +2658,9 @@ impl Default for AppState {
             public_base_url,
             users: Mutex::new(HashMap::new()),
             uia_sessions: Mutex::new(HashSet::new()),
+            devices: Mutex::new(HashMap::new()),
+            revoked_devices: Mutex::new(HashSet::new()),
+            device_seen: Mutex::new(HashMap::new()),
             uia_seq: AtomicU64::new(0),
             persist: PersistCtx::new(data_dir),
             barrier_store: None,
@@ -2167,8 +2670,10 @@ impl Default for AppState {
             to_device: ToDevice::default(),
             token_secret,
             registration_shared_secret,
+            registration_gate: RegistrationGate::from_env(),
+            registration_token_lock: Mutex::new(()),
             turn: TurnConfig::from_env(),
-            appservice: AppServiceConfig::from_env(),
+            appservice: RwLock::new(AppServiceConfig::from_env()),
             deactivated: Mutex::new(std::collections::HashSet::new()),
             signer,
             key_store,
@@ -2178,9 +2683,11 @@ impl Default for AppState {
             media: MediaStore::default(),
             push: PushState::default(),
             account_data: AccountData::default(),
-            scripting: crate::scripting::Scripting::default(),
+            scripting: runtime::scripting::Scripting::default(),
+            hub_dir: Mutex::new(hub_dir_from_env()),
             timeline_max_events: timeline_max_events_from_env(),
             roomlog_max_events: roomlog_max_events_from_env(),
+            roomlog_ram_window: roomlog_ram_window_from_env(),
             redactions_max_entries: redactions_max_entries_from_env(),
             room_secrets: Mutex::new(HashMap::new()),
             pending_invites: Mutex::new(HashMap::new()),
@@ -2214,6 +2721,7 @@ impl AppState {
             timeline_max_events_from_env(),
             roomlog_max_events_from_env(),
             redactions_max_entries_from_env(),
+            roomlog_ram_window_from_env(),
         )
     }
 
@@ -2241,6 +2749,7 @@ impl AppState {
         timeline_max_events: usize,
         roomlog_max_events: usize,
         redactions_max_entries: usize,
+        roomlog_ram_window: usize,
     ) -> Arc<Self> {
         let token_secret = crate::auth::TokenSecret::global().bytes().to_vec();
         let (signer, key_store) = build_signer(&name, None);
@@ -2259,6 +2768,9 @@ impl AppState {
             public_base_url: None,
             users: Mutex::new(HashMap::new()),
             uia_sessions: Mutex::new(HashSet::new()),
+            devices: Mutex::new(HashMap::new()),
+            revoked_devices: Mutex::new(HashSet::new()),
+            device_seen: Mutex::new(HashMap::new()),
             uia_seq: AtomicU64::new(0),
             persist: PersistCtx::new(None),
             barrier_store: None,
@@ -2268,8 +2780,10 @@ impl AppState {
             to_device: ToDevice::default(),
             token_secret,
             registration_shared_secret: None,
+            registration_gate: RegistrationGate::from_env(),
+            registration_token_lock: Mutex::new(()),
             turn: None,
-            appservice: None,
+            appservice: RwLock::new(None),
             deactivated: Mutex::new(std::collections::HashSet::new()),
             signer,
             key_store,
@@ -2279,9 +2793,11 @@ impl AppState {
             media: MediaStore::default(),
             push: PushState::default(),
             account_data: AccountData::default(),
-            scripting: crate::scripting::Scripting::default(),
+            scripting: runtime::scripting::Scripting::default(),
+            hub_dir: Mutex::new(None),
             timeline_max_events,
             roomlog_max_events,
+            roomlog_ram_window,
             room_secrets: Mutex::new(HashMap::new()),
             pending_invites: Mutex::new(HashMap::new()),
         })
@@ -2315,6 +2831,9 @@ impl AppState {
             public_base_url,
             users: Mutex::new(HashMap::new()),
             uia_sessions: Mutex::new(HashSet::new()),
+            devices: Mutex::new(HashMap::new()),
+            revoked_devices: Mutex::new(HashSet::new()),
+            device_seen: Mutex::new(HashMap::new()),
             uia_seq: AtomicU64::new(0),
             persist: PersistCtx::new(Some(data_dir)),
             barrier_store: None,
@@ -2324,8 +2843,10 @@ impl AppState {
             to_device: ToDevice::default(),
             token_secret,
             registration_shared_secret,
+            registration_gate: RegistrationGate::from_env(),
+            registration_token_lock: Mutex::new(()),
             turn: TurnConfig::from_env(),
-            appservice: AppServiceConfig::from_env(),
+            appservice: RwLock::new(AppServiceConfig::from_env()),
             deactivated: Mutex::new(std::collections::HashSet::new()),
             signer,
             key_store,
@@ -2335,9 +2856,11 @@ impl AppState {
             media: MediaStore::default(),
             push: PushState::default(),
             account_data: AccountData::default(),
-            scripting: crate::scripting::Scripting::default(),
+            scripting: runtime::scripting::Scripting::default(),
+            hub_dir: Mutex::new(None),
             timeline_max_events: timeline_max_events_from_env(),
             roomlog_max_events: roomlog_max_events_from_env(),
+            roomlog_ram_window: roomlog_ram_window_from_env(),
             redactions_max_entries: redactions_max_entries_from_env(),
             room_secrets: Mutex::new(HashMap::new()),
             pending_invites: Mutex::new(HashMap::new()),
@@ -2370,6 +2893,14 @@ impl AppState {
         let token_secret = crate::auth::TokenSecret::global().bytes().to_vec();
         let registration_shared_secret = std::env::var("MATRIX_HS_REGISTRATION_SHARED_SECRET").ok();
         let (signer, key_store) = build_signer(&server_name, data_dir.as_deref());
+        // Server registration default: Open unless MATRIX_HS_REGISTRATION_TOKEN_FILE
+        // is set. Applied here during AppState construction, before Arc::new shares the
+        // state with the cluster discovery task, so refcount stays 1 and no
+        // Arc::get_mut panic occurs at post-wrap time. (Production binaries go through
+        // apply_server_registration_default in main.rs, which defaults to Closed.)
+        let registration_gate = std::env::var("MATRIX_HS_REGISTRATION_TOKEN_FILE")
+            .map(|p| RegistrationGate::TokenFile(PathBuf::from(p)))
+            .unwrap_or(RegistrationGate::Open);
 
         let app = AppState {
             rooms: Mutex::new(HashMap::new()),
@@ -2385,6 +2916,9 @@ impl AppState {
             public_base_url,
             users: Mutex::new(HashMap::new()),
             uia_sessions: Mutex::new(HashSet::new()),
+            devices: Mutex::new(HashMap::new()),
+            revoked_devices: Mutex::new(HashSet::new()),
+            device_seen: Mutex::new(HashMap::new()),
             uia_seq: AtomicU64::new(0),
             persist: PersistCtx::new(data_dir),
             barrier_store,
@@ -2394,8 +2928,10 @@ impl AppState {
             to_device: ToDevice::default(),
             token_secret,
             registration_shared_secret,
+            registration_gate,
+            registration_token_lock: Mutex::new(()),
             turn: TurnConfig::from_env(),
-            appservice: AppServiceConfig::from_env(),
+            appservice: RwLock::new(AppServiceConfig::from_env()),
             deactivated: Mutex::new(std::collections::HashSet::new()),
             signer,
             key_store,
@@ -2409,9 +2945,11 @@ impl AppState {
             media: MediaStore::default(),
             push: PushState::default(),
             account_data: AccountData::default(),
-            scripting: crate::scripting::Scripting::default(),
+            scripting: runtime::scripting::Scripting::default(),
+            hub_dir: Mutex::new(None),
             timeline_max_events: timeline_max_events_from_env(),
             roomlog_max_events: roomlog_max_events_from_env(),
+            roomlog_ram_window: roomlog_ram_window_from_env(),
             redactions_max_entries: redactions_max_entries_from_env(),
             room_secrets: Mutex::new(HashMap::new()),
             pending_invites: Mutex::new(HashMap::new()),
@@ -2524,6 +3062,74 @@ impl AppState {
         phases.join = Some((token, requery));
     }
 
+    // AppState::retry_startup_discovery_if_fresh:start
+    //   purpose: A fresh node (no rooms, no pending invites) whose single startup discovery
+    //            pass ran before any peer link existed retries the invite-key fetch once
+    //            the first peer is seen, bounded: 6 attempts, 10 s apart. Spawned, so the
+    //            listener and the rest of startup never wait for it; a join arriving before
+    //            the retry accepts the invite still answers M_NOT_FOUND, as before.
+    //   input:  prefix; data_dir; server_name.
+    //   output: whether a retry task was spawned (true only for a fresh node).
+    //   sideEffects: spawns a background task that issues up to 6 Zenoh wildcard GETs and
+    //                may record pending invites and catch up discovered rooms; the task
+    //                holds only a Weak reference and is aborted when ClusterState drops.
+    // AppState::retry_startup_discovery_if_fresh:end
+    #[cfg(feature = "cluster")]
+    pub fn retry_startup_discovery_if_fresh(
+        self: &Arc<Self>,
+        prefix: &str,
+        data_dir: Option<&Path>,
+        server_name: &str,
+    ) -> bool {
+        let Some(cluster) = self.cluster.as_ref() else {
+            return false;
+        };
+        let fresh = self
+            .pending_invites
+            .lock()
+            .map(|m| m.is_empty())
+            .unwrap_or(false)
+            && self
+                .room_state
+                .lock()
+                .map(|rs| rs.is_empty())
+                .unwrap_or(false);
+        if !fresh {
+            return false;
+        }
+        let session = cluster.session();
+        let cfg = cluster.catchup;
+        let prefix = prefix.to_string();
+        let data_dir = data_dir.map(|p| p.to_path_buf());
+        let server_name = server_name.to_string();
+        // Weak, not a clone: a strong reference held across the retry's 10 s sleeps would
+        // keep this state alive, and with it the task, so the abort on drop below could
+        // never fire. Taken before spawning, while a strong reference still exists.
+        let state = Arc::downgrade(self);
+        let shutdown = cluster.shutdown_signal();
+        let handle = tokio::spawn(async move {
+            let (accepted, _scanned) = crate::catchup::startup_invite_discovery_retry(
+                &state,
+                &session,
+                &prefix,
+                data_dir.as_deref(),
+                &server_name,
+                &cfg,
+                6,
+                std::time::Duration::from_secs(10),
+                shutdown,
+            )
+            .await;
+            if accepted > 0 {
+                println!(
+                    "[matrix-hs] startup invite discovery: retry accepted {accepted} invite room(s)"
+                );
+            }
+        });
+        cluster.set_retry_handle(handle);
+        true
+    }
+
     // AppState::with_cluster_started:start
     //   purpose: with_cluster + cluster_serve + cluster_join, for tests that want a node
     //            that has fully started. A phase-1 error is logged and phase 2 is skipped,
@@ -2612,20 +3218,124 @@ impl AppState {
         state
     }
 
-    // AppState::with_appservice:start
-    //   purpose: Builder-style setter injecting an AppServiceConfig on a freshly
-    //            constructed Arc<AppState> (refcount == 1). Tests use this
-    //            instead of MATRIX_HS_AS_* env vars, which would race across
-    //            parallel cargo-test threads (same rationale as
-    //            with_registration_shared_secret).
-    //   input:  state — Arc<AppState> (strong refcount == 1); cfg — AppServiceConfig
-    //   output: Arc<AppState> with appservice set
-    //   sideEffects: mutates via Arc::get_mut (panics if refcount > 1)
-    // AppState::with_appservice:end
-    pub fn with_appservice(mut state: Arc<Self>, cfg: AppServiceConfig) -> Arc<Self> {
+    // AppState::with_registration_gate:start
+    //   purpose: Builder-style setter that injects a RegistrationGate on a freshly
+    //            constructed Arc<AppState> (refcount == 1). Used by tests to exercise
+    //            the Closed / TokenFile registration gates without setting a
+    //            process-global env var (which would race across parallel
+    //            `cargo test` threads).
+    //   input:  state — Arc<AppState> (strong refcount == 1);
+    //           gate — the registration policy to enforce
+    //   output: Arc<AppState> with registration_gate replaced
+    //   sideEffects: mutates registration_gate via Arc::get_mut (panics if refcount > 1)
+    // AppState::with_registration_gate:end
+    pub fn with_registration_gate(mut state: Arc<Self>, gate: RegistrationGate) -> Arc<Self> {
         Arc::get_mut(&mut state)
-            .expect("with_appservice: Arc refcount > 1")
-            .appservice = Some(cfg);
+            .expect("with_registration_gate: Arc refcount > 1")
+            .registration_gate = gate;
+        state
+    }
+
+    // AppState::apply_server_registration_default:start
+    //   purpose: Server-binary registration policy, applied ONCE in main.rs to the
+    //            state build_state produced. MATRIX_HS_REGISTRATION_TOKEN_FILE set →
+    //            token-gated registration; unset → Closed: with the one-time token not
+    //            configured, self-registration is disabled outright (owner decision
+    //            2026-11-26: public node, registration closed, the owner account is
+    //            created through the one-time token). Library constructors stay
+    //            Open-on-absent so tests keep today's behaviour without env races.
+    //            Callers must hold refcount 1 (before any task takes a clone of the
+    //            Arc) — same contract as with_registration_gate.
+    //   input:  state — Arc<AppState> freshly built by the binary (refcount == 1)
+    //   output: Arc<AppState> with the production registration gate
+    //   sideEffects: mutates registration_gate via Arc::get_mut (panics if refcount > 1)
+    // AppState::apply_server_registration_default:end
+    pub fn apply_server_registration_default(state: Arc<Self>) -> Arc<Self> {
+        let gate = std::env::var("MATRIX_HS_REGISTRATION_TOKEN_FILE")
+            .map(|p| RegistrationGate::TokenFile(PathBuf::from(p)))
+            .unwrap_or(RegistrationGate::Closed);
+        Self::with_registration_gate(state, gate)
+    }
+
+    // AppState::verify_registration_token:start
+    //   purpose: Compare a presented one-time registration token with the token file's
+    //            trimmed content, WITHOUT consuming it. The file is read at request
+    //            time (it may be created after startup); absent, unreadable or empty
+    //            file means no valid token — fail closed. Constant-time compare.
+    //   input:  presented — the auth.token value from the UIA request body
+    //   output: Ok(true) matched | Ok(false) mismatch or no token | Err(fault) on
+    //           mutex poisoning
+    //   sideEffects: none (read-only; holds registration_token_lock)
+    // AppState::verify_registration_token:end
+    pub fn verify_registration_token(&self, presented: &str) -> Result<bool, String> {
+        let path = match &self.registration_gate {
+            RegistrationGate::TokenFile(p) => p,
+            _ => return Ok(false),
+        };
+        let _guard = self
+            .registration_token_lock
+            .lock()
+            .map_err(|e| e.to_string())?;
+        let content = std::fs::read_to_string(path).unwrap_or_default();
+        let expected = content.trim();
+        if expected.is_empty() {
+            return Ok(false);
+        }
+        Ok(crate::auth::constant_time_eq(
+            presented.as_bytes(),
+            expected.as_bytes(),
+        ))
+    }
+
+    // AppState::consume_registration_token:start
+    //   purpose: Consume the one-time registration token by truncating the token file
+    //            to zero bytes, so a replayed token reads as empty and every later
+    //            attempt fails closed. Called only after the account was created.
+    //   input:  none (uses the configured token file)
+    //   output: Ok(()) consumed | Err(fault) io or mutex error
+    //   sideEffects: truncates the token file; holds registration_token_lock
+    // AppState::consume_registration_token:end
+    pub fn consume_registration_token(&self) -> Result<(), String> {
+        let path = match &self.registration_gate {
+            RegistrationGate::TokenFile(p) => p,
+            _ => return Ok(()),
+        };
+        let _guard = self
+            .registration_token_lock
+            .lock()
+            .map_err(|e| e.to_string())?;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .map_err(|e| e.to_string())?;
+        f.set_len(0).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    // AppState::with_appservice:start
+    //   purpose: Builder-style setter injecting an AppServiceConfig. Tests use
+    //            this instead of MATRIX_HS_AS_* env vars, which would race
+    //            across parallel cargo-test threads (same rationale as
+    //            with_registration_shared_secret). The config lives in a
+    //            per-state RwLock, so the write goes through &self and works
+    //            even when a cluster sink task already holds a clone of the Arc
+    //            (refcount > 1): no Arc::get_mut panic, and no process-global
+    //            slot that would leak one test's config into another.
+    //   input:  state — Arc<AppState>; cfg — AppServiceConfig
+    //   output: Arc<AppState> (the same Arc, config stored in place)
+    //   sideEffects: writes the per-state appservice RwLock
+    // AppState::with_appservice:end
+    pub fn appservice_config(&self) -> Option<AppServiceConfig> {
+        self.appservice
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+    pub fn with_appservice(state: Arc<Self>, cfg: AppServiceConfig) -> Arc<Self> {
+        *state
+            .appservice
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(cfg);
         state
     }
 
@@ -2664,6 +3374,33 @@ impl AppState {
     //   sideEffects: inserts into self.users
     // AppState::register_user:end
     #[allow(clippy::result_unit_err)]
+    // AppState::set_agent_profile:start
+    //   purpose: Write the hub-room display profile of a SYNTHETIC role account —
+    //            the mirror of ensure_agent_user's account minting. The GUARD
+    //            carries over unchanged: a record with a non-empty device_id is a
+    //            real registration (394's claim sets it), so its profile stays
+    //            exactly as it is (absent); an absent localpart is refused too —
+    //            this writes, never mints.
+    //   input:  localpart (already normalised), displayname, avatar_url (mxc://)
+    //   output: true when a synthetic record was updated; false when the account
+    //           is real, absent, or the users mutex is poisoned
+    //   sideEffects: sets displayname/avatar_url of the existing record
+    // AppState::set_agent_profile:end
+    pub fn set_agent_profile(&self, localpart: &str, displayname: &str, avatar_url: &str) -> bool {
+        let mut users = match self.users.lock() {
+            Ok(u) => u,
+            Err(_) => return false,
+        };
+        match users.get_mut(localpart) {
+            Some(rec) if rec.device_id.is_empty() => {
+                rec.displayname = Some(displayname.to_string());
+                rec.avatar_url = Some(avatar_url.to_string());
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub fn register_user(
         &self,
         username: &str,
@@ -2683,9 +3420,57 @@ impl AppState {
                 provisional,
                 rename_required: false,
                 epoch: 0,
+                observer: false,
+                displayname: None,
+                avatar_url: None,
             },
         );
         Ok(())
+    }
+
+    // AppState::claim_synthetic_account:start
+    //   purpose: Claim an account that ensure_agent_user materialised as a
+    //            passwordless placeholder for a journal agent name. Synthetic
+    //            records carry device_id == "" — the only discriminator — which
+    //            is what makes claiming safe: a real account has a non-empty
+    //            device_id and is refused.
+    //   input:  username — localpart; password_hash — Argon2id PHC hash of the
+    //           registrant's password; device_id — client device id, non-empty;
+    //           provisional — barrier outcome for this username (false in
+    //           single-node mode), mirrored onto the claimed record.
+    //   output: true when the placeholder was claimed in place; false when the
+    //           account is real (non-empty device_id), absent, device_id is
+    //           empty, or the users mutex is poisoned — caller answers
+    //           M_USER_IN_USE in that case.
+    //   sideEffects: rewrites password_hash/device_id of the existing record and
+    //           sets provisional. The MXID is unchanged, so event history,
+    //           room memberships and device lists stay coherent.
+    // AppState::claim_synthetic_account:end
+    pub fn claim_synthetic_account(
+        &self,
+        username: &str,
+        password_hash: &str,
+        device_id: &str,
+        provisional: bool,
+    ) -> bool {
+        if device_id.is_empty() {
+            // An empty device_id would leave the account indistinguishable from a
+            // synthetic placeholder — a restart would recreate it as synthetic.
+            return false;
+        }
+        let mut users = match self.users.lock() {
+            Ok(u) => u,
+            Err(_) => return false,
+        };
+        match users.get_mut(username) {
+            Some(rec) if rec.device_id.is_empty() => {
+                rec.password_hash = password_hash.to_string();
+                rec.device_id = device_id.to_string();
+                rec.provisional = provisional;
+                true
+            }
+            _ => false,
+        }
     }
 
     // AppState::deterministic_new_localpart:start
@@ -2904,6 +3689,159 @@ impl AppState {
         Ok(sessions.remove(session_id))
     }
 
+    // AppState::add_device:start
+    //   purpose: Record that a user has an active device (login or registration).
+    //            Clears any prior revocation for that (user, device) pair, and
+    //            journals the clearing when there was one, so the next replay
+    //            does not bring the revocation back.
+    //   sideEffects: mutates self.devices and self.revoked_devices; appends an
+    //                un-revoke record to revoked_devices.jsonl when a marker was set
+    // AppState::add_device:end
+    pub fn add_device(&self, user_id: &str, device_id: &str) {
+        if device_id.is_empty() {
+            return;
+        }
+        if let Ok(mut devices) = self.devices.lock() {
+            devices
+                .entry(user_id.to_string())
+                .or_default()
+                .insert(device_id.to_string());
+        }
+        let was_revoked = self
+            .revoked_devices
+            .lock()
+            .map(|mut revoked| revoked.remove(&(user_id.to_string(), device_id.to_string())))
+            .unwrap_or(false);
+        if was_revoked {
+            self.persist_device_unrevoked(user_id, device_id);
+        }
+    }
+
+    // AppState::list_devices:start
+    //   purpose: Return the tracked active device IDs for a user, sorted.
+    //            None means "no tracked device list" (legacy callers fall back).
+    //   sideEffects: none
+    // AppState::list_devices:end
+    pub fn list_devices(&self, user_id: &str) -> Option<Vec<String>> {
+        let devices = self.devices.lock().ok()?;
+        devices.get(user_id).map(|set| {
+            let mut v: Vec<String> = set.iter().cloned().collect();
+            v.sort();
+            v
+        })
+    }
+
+    // AppState::listed_devices:start
+    //   purpose: The device IDs GET /devices reports for a user: the tracked
+    //            active set, or the registration record's single device for a
+    //            legacy account whose device set was never tracked. It is the
+    //            ONE listing source: keys/query reads it too, so a device key is
+    //            never served for a device /devices does not list.
+    //   sideEffects: none
+    // AppState::listed_devices:end
+    pub fn listed_devices(&self, user_id: &str) -> Vec<String> {
+        self.list_devices(user_id).unwrap_or_else(|| {
+            self.users
+                .lock()
+                .ok()
+                .and_then(|users| {
+                    let localpart = user_id.strip_prefix('@')?.split(':').next()?;
+                    users
+                        .get(localpart)
+                        .filter(|r| !r.device_id.is_empty())
+                        .map(|r| vec![r.device_id.clone()])
+                })
+                .unwrap_or_default()
+        })
+    }
+
+    // AppState::remove_device:start
+    //   purpose: Remove a device from the active set, revoke its token, drop its
+    //            to-device queue/delivery state, and purge its E2EE material
+    //            (device_keys, one-time keys) so keys/query stops returning a
+    //            device /devices no longer lists. Records a device-list change so
+    //            /sync sends device_lists.changed/left to the user and peers.
+    //            The token revocation is journalled so a restart does not
+    //            resurrect it.
+    //   sideEffects: mutates devices, revoked_devices, to-device queues,
+    //                e2ee.device_keys/device_otks; appends delete and revoke
+    //                records to the key journals; bumps device_list_changes
+    // AppState::remove_device:end
+    pub fn remove_device(&self, user_id: &str, device_id: &str) {
+        if let Ok(mut devices) = self.devices.lock() {
+            if let Some(set) = devices.get_mut(user_id) {
+                set.remove(device_id);
+            }
+        }
+        let newly_revoked = self
+            .revoked_devices
+            .lock()
+            .map(|mut revoked| revoked.insert((user_id.to_string(), device_id.to_string())))
+            .unwrap_or(false);
+        if newly_revoked {
+            self.persist_device_revoked(user_id, device_id);
+        }
+        let key = (user_id.to_string(), device_id.to_string());
+        if let Ok(mut queue) = self.to_device.to_device_queue.lock() {
+            queue.remove(&key);
+        }
+        if let Ok(mut delivered) = self.to_device.delivered.lock() {
+            delivered.remove(&key);
+        }
+        if let Ok(mut guard) = self.to_device.to_device_delivered_ids.lock() {
+            guard.remove(&key);
+        }
+        if let Ok(mut dk) = self.e2ee.device_keys.lock() {
+            dk.remove(&key);
+        }
+        if let Ok(mut otks) = self.e2ee.device_otks.lock() {
+            otks.remove(&key);
+        }
+        self.persist_device_keys_deleted(user_id, device_id);
+        self.persist_device_otks_deleted(user_id, device_id);
+        let _ = self.mark_device_list_changed(user_id);
+    }
+
+    // AppState::device_revoked:start
+    //   purpose: Whether an access token for (user_id, device_id) has been revoked
+    //            by device deletion.
+    //   sideEffects: none
+    // AppState::device_revoked:end
+    pub fn device_revoked(&self, user_id: &str, device_id: &str) -> bool {
+        self.revoked_devices
+            .lock()
+            .map(|g| g.contains(&(user_id.to_string(), device_id.to_string())))
+            .unwrap_or(false)
+    }
+
+    // AppState::touch_device_seen:start
+    //   purpose: Record the last time a device successfully authenticated, feeding
+    //            GET /devices last_seen_ts. Best-effort presence cache only.
+    //   input:  user_id, device_id from the verified token
+    //   sideEffects: upserts device_seen[(user, device)] = now unix ms; lock poison ignored
+    // AppState::touch_device_seen:end
+    pub fn touch_device_seen(&self, user_id: &str, device_id: &str) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        if let Ok(mut seen) = self.device_seen.lock() {
+            seen.insert((user_id.to_string(), device_id.to_string()), now);
+        }
+    }
+
+    // AppState::device_seen_ts:start
+    //   purpose: Read the last-seen unix millis for one device.
+    //   output: Some(ms) for tracked devices; None for devices seen before tracking
+    //   sideEffects: none (read-only lock)
+    // AppState::device_seen_ts:end
+    pub fn device_seen_ts(&self, user_id: &str, device_id: &str) -> Option<u64> {
+        self.device_seen
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&(user_id.to_string(), device_id.to_string())).copied())
+    }
+
     // AppState::enqueue_to_device:start
     //   purpose: Enqueue one to-device message for (target_user, target_device), assigning
     //            it a fresh position from the SAME global stream_pos counter used for room
@@ -2962,7 +3900,7 @@ impl AppState {
                 .to_device_seen
                 .lock()
                 .map_err(|e| e.to_string())?;
-            let mut guard = self
+            let guard = self
                 .to_device
                 .to_device_delivered_ids
                 .lock()
@@ -3377,7 +4315,8 @@ impl AppState {
     // AppState::ensure_room:end
     pub fn ensure_room(&self, room_id: &str) {
         let mut rooms = self.lock_rooms();
-        rooms.entry(room_id.to_string()).or_default();
+        let log = rooms.entry(room_id.to_string()).or_default();
+        log.set_ram_window(self.roomlog_ram_window);
     }
 
     // AppState::ensure_room_state:start
@@ -4570,6 +5509,9 @@ impl AppState {
             let mut guard = self.e2ee.device_keys.lock().map_err(|e| e.to_string())?;
             if let Some(dk) = guard.get_mut(&(user_id.to_string(), target_id.to_string())) {
                 fold_sigs(dk, sigs);
+                let updated = dk.clone();
+                drop(guard);
+                self.persist_device_keys(user_id, target_id, &updated);
                 return Ok(());
             }
         }

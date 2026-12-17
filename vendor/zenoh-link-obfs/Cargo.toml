@@ -74,3 +74,16 @@ zenoh-link-commons = { version = "=1.9.0", path = "../zenoh-link-commons-patched
 zenoh-protocol = { version = "=1.9.0", default-features = false }
 zenoh-result = { version = "=1.9.0", default-features = false }
 zenoh-runtime = { version = "=1.9.0" }
+
+# --- Test-only: the new-link channel type is a flume sender ---
+[dev-dependencies]
+flume = { version = "0.11.1" }
+
+# Standalone-test patches: same reason as zenoh-link-tor — the patched
+# link-commons needs the bzdOS zenoh-util fork (resolve_bind_addr_for_interface).
+# Ignored when this crate is built as a path dependency inside the app workspace
+# (the app root carries its own).
+[patch.crates-io]
+zenoh-util         = { git = "https://github.com/bzdOS/zenoh-freebsd" }
+zenoh-link         = { path = "../zenoh-link-patched" }
+zenoh-link-commons = { path = "../zenoh-link-commons-patched" }

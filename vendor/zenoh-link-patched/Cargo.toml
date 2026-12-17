@@ -70,6 +70,18 @@ version = "=1.9.0"
 version = "0.1.0"
 path = "../zenoh-link-obfs"
 
+# bsdOS: LAN-multicast AEAD link. Wired in unconditionally (NOT behind a feature
+# gate) so the `scout/` locator prefix is always routed by the dispatcher.
+[dependencies.zenoh-link-scout]
+version = "0.1.0"
+path = "../zenoh-link-scout"
+
+# bsdOS: outbound SOCKS5/.onion link. Wired in unconditionally (NOT behind a
+# feature gate) so the `tor/` locator prefix is always routed by the dispatcher.
+[dependencies.zenoh-link-tor]
+version = "0.1.0"
+path = "../zenoh-link-tor"
+
 [dependencies.zenoh-link-quic]
 version = "=1.9.0"
 optional = true

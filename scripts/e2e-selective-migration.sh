@@ -31,6 +31,7 @@ set -u
 umask 077
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$HERE/.." && pwd)
+. "$HERE/harness-guard.sh"
 N=${MESH_N:-3}
 ROOT=""
 log() { echo "e2e-selective-migration: $*" >&2; }
@@ -118,13 +119,20 @@ call() {
 #   register:end
 register() {
 	_pw=$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n'); _w=0; _tk=""; _uid=""; _k=0
+	_rtok=${3:-}
 	while { [ -z "$_tk" ] || [ -z "$_uid" ]; } && [ "$_w" -le "$STEP" ]; do
 		_k=$((_k + 1)); _un="$2$_k"
 		call POST "$1" /_matrix/client/v3/register "" "{\"username\":\"$_un\",\"password\":\"$_pw\"}"
 		_s=$(printf '%s' "$BODY" | jq -r '.session // empty' 2>/dev/null)
+		_st=$(printf '%s' "$BODY" | jq -r '.flows[0].stages[0] // empty' 2>/dev/null)
 		if [ -n "$_s" ]; then
-			call POST "$1" /_matrix/client/v3/register "" \
-				"{\"username\":\"$_un\",\"password\":\"$_pw\",\"auth\":{\"type\":\"m.login.dummy\",\"session\":\"$_s\"}}"
+			if [ "$_st" = "m.login.registration_token" ] && [ -n "$_rtok" ]; then
+				call POST "$1" /_matrix/client/v3/register "" \
+					"{\"username\":\"$_un\",\"password\":\"$_pw\",\"auth\":{\"type\":\"m.login.registration_token\",\"token\":\"$_rtok\",\"session\":\"$_s\"}}"
+			else
+				call POST "$1" /_matrix/client/v3/register "" \
+					"{\"username\":\"$_un\",\"password\":\"$_pw\",\"auth\":{\"type\":\"m.login.dummy\",\"session\":\"$_s\"}}"
+			fi
 		fi
 		_tk=$(printf '%s' "$BODY" | jq -r '.access_token // empty' 2>/dev/null)
 		_uid=$(printf '%s' "$BODY" | jq -r '.user_id // empty' 2>/dev/null)
@@ -207,13 +215,13 @@ converge_check() {
 
 STEP=${MESH_STEP_S:-90}
 TAG=$(od -An -N4 -tx1 /dev/urandom | tr 'A-F' 'a-f' | tr -d ' \n')
-AA=$(register "$U_A" "migpa$TAG"); [ -n "$AA" ] && [ "$AA" != " " ] || verdict FAIL "register-alice-on-A"
+AA=$(register "$U_A" "migpa$TAG" "$(cat "$ROOT/a/reg.token")"); [ -n "$AA" ] && [ "$AA" != " " ] || verdict FAIL "register-alice-on-A"
 T_A=${AA% *}; UID_A=${AA#* }
 [ -n "$T_A" ] && [ "$UID_A" ] || verdict FAIL "register-alice-on-A-empty"
-BB=$(register "$U_B" "migpb$TAG"); [ -n "$BB" ] && [ "$BB" != " " ] || verdict FAIL "register-bob-on-B"
+BB=$(register "$U_B" "migpb$TAG" "$(cat "$ROOT/b/reg.token")"); [ -n "$BB" ] && [ "$BB" != " " ] || verdict FAIL "register-bob-on-B"
 T_B=${BB% *}; UID_B=${BB#* }
 [ -n "$T_B" ] && [ "$UID_B" ] || verdict FAIL "register-bob-on-B-empty"
-CC=$(register "$U_C" "migpc$TAG"); [ -n "$CC" ] && [ "$CC" != " " ] || verdict FAIL "register-carol-on-C"
+CC=$(register "$U_C" "migpc$TAG" "$(cat "$ROOT/c/reg.token")"); [ -n "$CC" ] && [ "$CC" != " " ] || verdict FAIL "register-carol-on-C"
 T_C=${CC% *}; UID_C=${CC#* }
 [ -n "$T_C" ] && [ "$UID_C" ] || verdict FAIL "register-carol-on-C-empty"
 log "alice=$UID_A bob=$UID_B carol=$UID_C"
@@ -230,7 +238,7 @@ while kill -0 "$(cat "$ROOT/a/pid")" 2>/dev/null && [ "$_i" -lt 30 ]; do
 	_i=$((_i + 1))
 done
 kill -0 "$(cat "$ROOT/a/pid")" 2>/dev/null && verdict FAIL "node-a-will-not-die"
-( cd "$ROOT/a" && . ./node.env && exec nohup nice -n 15 "$MESH_BIN" >"$ROOT/a/log" 2>&1 </dev/null ) &
+( cd "$ROOT/a" && . ./node.env && mrgd_harness_guard && exec nohup nice -n 15 "$MESH_BIN" >"$ROOT/a/log" 2>&1 </dev/null ) &
 echo $! > "$ROOT/a/pid"
 _i=0
 until curl --noproxy '*' -sf -m 3 "http://127.0.0.1:$H_A/_matrix/client/versions" >/dev/null 2>&1; do
@@ -366,12 +374,12 @@ fi
 
 # room_is_known: false on c, true on a — the same call that answers 403 for a known-but-
 # unjoined room on a is what makes c's 404 mean "unknown here" rather than "not joined".
-CT_C=$(register "$U_C" "migctlc$TAG"); T_CCTL=${CT_C% *}
+CT_C=$(register "$U_C" "migctlc$TAG" "$(cat "$ROOT/c/reg.token")"); T_CCTL=${CT_C% *}
 [ -n "$T_CCTL" ] || verdict FAIL "isolation: control-register-on-c"
 call PUT "$U_C" "/_matrix/client/v3/rooms/$R1/send/m.room.message/iso-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')" "$T_CCTL" \
 	'{"msgtype":"m.text","body":"iso-known-probe"}'
 CODE_C=$CODE
-CT_A=$(register "$U_A" "migctla$TAG"); T_ACTL=${CT_A% *}
+CT_A=$(register "$U_A" "migctla$TAG" "$(cat "$ROOT/a/reg.token")"); T_ACTL=${CT_A% *}
 [ -n "$T_ACTL" ] || verdict FAIL "isolation: control-register-on-a"
 call PUT "$U_A" "/_matrix/client/v3/rooms/$R1/send/m.room.message/iso-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')" "$T_ACTL" \
 	'{"msgtype":"m.text","body":"iso-known-probe"}'
@@ -399,12 +407,12 @@ if ! curl --noproxy '*' -sf -m 5 "http://127.0.0.1:$H_C/_matrix/client/versions"
 	verdict FAIL "isolation: node-c-dead-after-peer-loss"
 fi
 
-PROBE_BIN=$_mt/debug/catchup-probe
+PROBE_BIN=$_mt/debug/matrix-hs
 # never trust a stale probe binary: it masked the source defect in a committed PASS
 rm -f "$PROBE_BIN"
 mkdir -p "$_mt"
 # bare-cargo-ok: probe builds into scratch MESH_TARGET_DIR beside the node binary
-if ! (cd "$REPO" && CARGO_TARGET_DIR="$_mt" cargo build -q --features cluster --bin catchup-probe) \
+if ! (cd "$REPO" && CARGO_TARGET_DIR="$_mt" cargo build -q --features cluster --bin matrix-hs) \
 	> "$_mt/probe-build.log" 2>&1; then
 	cat "$_mt/probe-build.log" >&2
 	verdict FAIL "probe-build-failed"
@@ -421,7 +429,7 @@ Z_C=$(sed -n "s/^export MATRIX_HS_ZENOH_LISTEN='\(.*\)'$/\1/p" "$ROOT/c/node.env
 #   sideEffects: spawns and drops one short-lived egress-only Zenoh session
 # iso_probe:end
 iso_probe() {
-	_o=$(PROBE_CONNECT="$Z_C" PROBE_TIMEOUT_MS="${MESH_PROBE_MS:-5000}" "$PROBE_BIN" "$1" 2>&1)
+	_o=$(PROBE_CONNECT="$Z_C" PROBE_TIMEOUT_MS="${MESH_PROBE_MS:-5000}" "$PROBE_BIN" probe catchup-probe "$1" 2>&1)
 	_rc=$?
 	log "probe rc=$_rc $_o"
 	[ "$_rc" = 0 ] || { printf '%s\n' "-1"; return 0; }

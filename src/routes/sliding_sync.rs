@@ -1,7 +1,8 @@
 // START_AI_HEADER
 // MODULE: matrix-hs/src/routes/sliding_sync.rs
 // PURPOSE: MSC4186 Simplified Sliding Sync — POST /_matrix/client/unstable/
-//          org.matrix.simplified_msc3575/sync (+ /_matrix/client/v1/sync).
+//          org.matrix.simplified_msc3575/sync (+ /_matrix/client/v1/sync), and the
+//          standard MSC3575 alias POST /_matrix/client/unstable/org.matrix.msc3575/sync.
 //          Makes matrix-hs usable by sliding-sync-only clients (Element X, modern
 //          FluffyChat). Reuses the SAME model as classic sync.rs (room_timeline /
 //          room_state / stream_pos); reads the local converged replica only — adds
@@ -10,7 +11,7 @@
 // PUBLIC_API: post_sliding_sync
 // END_AI_HEADER
 
-use crate::{auth, error::HsError, routes::rooms::state_event_to_json, state::AppState};
+use crate::{error::HsError, routes::rooms::state_event_to_json, state::AppState};
 use axum::{
     extract::{Query, State},
     http::HeaderMap,
@@ -20,11 +21,11 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::Instant;
 
-// extract_caller now lives in auth.rs (canonical implementation shared across route
-// modules). Derives (user_id, device_id) from the signed Bearer token, to know whose
-// to-device queue to drain.
-use auth::extract_caller;
+// authenticate now lives in auth.rs (canonical implementation shared across route
+// modules). Sliding sync requires authentication per Matrix spec, same as /sync.
+use crate::auth::authenticate;
 
 #[derive(Debug, Deserialize, Default)]
 pub struct SsQuery {
@@ -64,6 +65,7 @@ pub async fn post_sliding_sync(
     headers: HeaderMap,
     body: Option<Json<Value>>,
 ) -> Result<Json<Value>, HsError> {
+    let start = Instant::now();
     let req = body.map(|Json(v)| v).unwrap_or_else(|| json!({}));
 
     #[cfg(feature = "cluster")]
@@ -75,22 +77,32 @@ pub async fn post_sliding_sync(
     if since_pos.is_some() && timeout_ms > 0 {
         let current = state.stream_pos.load(Ordering::SeqCst);
         if current <= since_pos.unwrap_or(0) {
-            let wait_ms = timeout_ms.min(30_000);
-            let notified = state.notify.notified();
-            let _ = tokio::time::timeout(std::time::Duration::from_millis(wait_ms), notified).await;
-            #[cfg(feature = "cluster")]
-            crate::routes::sync::drain_all_cluster(&state).await?;
+            let elapsed_ms = start.elapsed().as_millis() as u64;
+            let wait_ms = crate::routes::sync::compute_longpoll_wait_ms(elapsed_ms, timeout_ms);
+
+            if wait_ms > 0 {
+                let notified = state.notify.notified();
+                let timed_out = tokio::time::timeout(
+                    tokio::time::Duration::from_millis(wait_ms),
+                    notified,
+                )
+                .await
+                .is_err();
+
+                if !timed_out {
+                    #[cfg(feature = "cluster")]
+                    crate::routes::sync::drain_all_cluster(&state).await?;
+                }
+            }
         }
     }
 
     let current_pos = state.stream_pos.load(Ordering::SeqCst);
     let initial = since_pos.is_none();
 
-    // SECURITY: build_rooms below is scoped to this caller's own joined rooms only —
-    // see its header comment. An unauthenticated request gets no rooms at all. Moved
-    // up from further below (where a second, now-removed extract_caller call used to
-    // live) so build_rooms can use it too.
-    let caller = extract_caller(&headers, &state);
+    // SECURITY: sliding sync requires authentication per Matrix spec, same as /sync.
+    // build_rooms below is scoped to this caller's own joined rooms only.
+    let caller = authenticate(&headers, &state)?;
 
     let lists_req = req.get("lists").and_then(|v| v.as_object());
 
@@ -125,7 +137,7 @@ pub async fn post_sliding_sync(
         ];
     }
 
-    let caller_user_id = caller.as_ref().map(|(uid, _)| uid.as_str());
+    let caller_user_id = Some(caller.0.as_str());
     let (rooms_map, room_count) =
         build_rooms(&state, &specs, timeline_limit, initial, caller_user_id)?;
     let (typing_rooms, receipts_rooms) = build_ephemeral_extensions(&state)?;
@@ -137,39 +149,26 @@ pub async fn post_sliding_sync(
         }
     }
 
-    // to_device / e2ee / account_data: only known when the caller authenticates
-    // (Bearer token) — see extract_caller. Unauthenticated callers keep getting the
-    // pre-existing empty defaults for to_device.events / device_one_time_keys_count /
-    // account_data ({"global": [], "rooms": {}}).
-
     // account_data extension (MSC4186 "Extensions" account_data) — see
     // AppState::account_data_global_events / account_data_room_events.
     let (global_account_data, rooms_account_data) =
-        build_account_data_extension(&state, caller.as_ref());
+        build_account_data_extension(&state, Some(&caller));
 
-    let to_device_events = match &caller {
-        Some((user_id, device_id)) => state
-            .drain_to_device(user_id, device_id, since_pos)
-            .map_err(HsError::Internal)?,
-        None => Vec::new(),
-    };
+    let to_device_events = state
+        .drain_to_device(&caller.0, &caller.1, since_pos)
+        .map_err(HsError::Internal)?;
 
     // e2ee.device_one_time_keys_count: caller's own remaining OTK inventory (reuses
     // keys.rs's count_by_algorithm, same as classic sync.rs).
-    let device_one_time_keys_count = match &caller {
-        Some((user_id, device_id)) => {
-            let otk_key = (user_id.clone(), device_id.clone());
-            state
-                .e2ee
-                .device_otks
-                .lock()
-                .map_err(|e| HsError::Internal(e.to_string()))?
-                .get(&otk_key)
-                .map(crate::routes::keys::count_by_algorithm)
-                .unwrap_or_else(|| json!({}))
-        }
-        None => json!({}),
-    };
+    let otk_key = (caller.0.clone(), caller.1.clone());
+    let device_one_time_keys_count = state
+        .e2ee
+        .device_otks
+        .lock()
+        .map_err(|e| HsError::Internal(e.to_string()))?
+        .get(&otk_key)
+        .map(crate::routes::keys::count_by_algorithm)
+        .unwrap_or_else(|| json!({}));
 
     Ok(Json(json!({
         "pos": format!("s{current_pos}"),
@@ -320,7 +319,9 @@ fn build_rooms(
         });
         // Scripting hook: on_room_visible may extend visibility beyond joined
         // rooms (mirror of routes/sync.rs::build_join_rooms).
+        // Observer accounts see every room as a participant (same rule as /sync).
         let visible = caller_is_joined
+            || state.is_observer(caller_user_id)
             || state
                 .scripting
                 .on_room_visible(caller_user_id, room_id.as_str());

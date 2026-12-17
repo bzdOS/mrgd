@@ -52,16 +52,7 @@ use axum::{
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-use crate::{error::HsError, state::AppState};
-
-// ── Auth helper ────────────────────────────────────────────────────────────────
-//
-// extract_caller now lives in auth.rs (canonical, deduped implementation shared by
-// every route module that needs the caller's identity). Re-exported here so
-// existing `use super::keys::extract_caller` imports elsewhere in this crate
-// (routes/pushers.rs, routes/ephemeral.rs, routes/media.rs, routes/room_keys.rs)
-// keep working unchanged.
-pub(crate) use crate::auth::extract_caller;
+use crate::{auth::authenticate, error::HsError, state::AppState};
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -108,8 +99,7 @@ pub async fn post_keys_upload(
     headers: HeaderMap,
     body: Option<Json<Value>>,
 ) -> Result<Json<Value>, HsError> {
-    let (user_id, device_id) = extract_caller(&headers, &state)
-        .ok_or_else(|| HsError::UnknownToken("missing or invalid token".to_string()))?;
+    let (user_id, device_id) = authenticate(&headers, &state)?;
     let key = (user_id.clone(), device_id.clone());
     let body = body.map(|b| b.0).unwrap_or_else(|| json!({}));
 
@@ -118,6 +108,7 @@ pub async fn post_keys_upload(
         if let Ok(mut guard) = state.e2ee.device_keys.lock() {
             guard.insert(key.clone(), dk.clone());
         }
+        state.persist_device_keys(&user_id, &device_id, dk);
 
         // A device_keys upload establishes a (possibly brand new) Olm identity for
         // this device — e.g. a client reinstall/app-data-clear generates a fresh
@@ -133,6 +124,9 @@ pub async fn post_keys_upload(
         // this check, reproduced live against a real FluffyChat client.
         if let Ok(mut guard) = state.e2ee.device_otks.lock() {
             guard.remove(&key);
+            let left = guard.get(&key).cloned().unwrap_or_default();
+            drop(guard);
+            state.persist_device_otks(&user_id, &device_id, &left);
         }
     }
 
@@ -145,6 +139,9 @@ pub async fn post_keys_upload(
                 slot.entry(alg_key_id.clone())
                     .or_insert_with(|| key_val.clone());
             }
+            let now = slot.clone();
+            drop(guard);
+            state.persist_device_otks(&user_id, &device_id, &now);
         }
     }
 
@@ -315,6 +312,10 @@ pub(crate) async fn drain_device_list_gossip(state: &Arc<AppState>) -> Result<()
 //            Requires a valid signed Bearer token (mxt_); unknown/missing token → 401.
 //            Body: {"device_keys": {user_id: [device_id, ...]}} (device list may be empty →
 //            return all known devices for that user).
+//            A stored key is served ONLY for a device GET /devices lists
+//            (AppState::listed_devices): device_keys orphans of deleted devices
+//            are never returned. An explicit non-empty request keeps its user
+//            entry (empty object when nothing is served), as before.
 //            Also returns one_time_key_counts for the calling user.
 //   input:  JSON body {"device_keys": {user_id: {device_id: {}, ...}}}
 //           Authorization: Bearer <signed mxt_ token>
@@ -328,8 +329,7 @@ pub async fn post_keys_query(
     headers: HeaderMap,
     body: Option<Json<Value>>,
 ) -> Result<Json<Value>, HsError> {
-    let (caller_user_id, caller_device_id) = extract_caller(&headers, &state)
-        .ok_or_else(|| HsError::UnknownToken("missing or invalid token".to_string()))?;
+    let (caller_user_id, caller_device_id) = authenticate(&headers, &state)?;
     let body = body.map(|b| b.0).unwrap_or_else(|| json!({}));
 
     let mut result: serde_json::Map<String, Value> = serde_json::Map::new();
@@ -360,10 +360,21 @@ pub async fn post_keys_query(
                     .collect()
             });
 
+            // Cross-check every served key against the device listing source of
+            // GET /devices (state.listed_devices). device_keys is a separate map
+            // and orphans of pre-purge DELETEs linger in it forever, so without
+            // this a dead device keeps an identity key in keys/query, clients
+            // keep trying to key-share to it ("one-time key was missing") and
+            // never drop it from their local device list.
+            let listed: std::collections::HashSet<String> =
+                state.listed_devices(uid).into_iter().collect();
             if let Ok(guard) = state.e2ee.device_keys.lock() {
                 match requested_device_ids {
                     Some(ref ids) if !ids.is_empty() => {
                         for did in ids {
+                            if !listed.contains(did) {
+                                continue;
+                            }
                             let slot_key = (uid.clone(), did.clone());
                             if let Some(dk) = guard.get(&slot_key) {
                                 user_result.insert(did.clone(), dk.clone());
@@ -374,7 +385,7 @@ pub async fn post_keys_query(
                         // Empty array (or absent/malformed value) means "return all
                         // devices for this user".
                         for ((stored_uid, stored_did), dk) in guard.iter() {
-                            if stored_uid == uid {
+                            if stored_uid == uid && listed.contains(stored_did) {
                                 user_result.insert(stored_did.clone(), dk.clone());
                             }
                         }
@@ -382,7 +393,21 @@ pub async fn post_keys_query(
                 }
             }
 
-            result.insert(uid.clone(), Value::Object(user_result));
+            // An EMPTY device map is not "unknown user" in this response: the key
+            // present with {} tells a client "known, no devices", and matrix-sdk-crypto
+            // marks every previously known identity of that user as deleted, wiping
+            // its local device list. A user we know nothing about is omitted instead
+            // (absence = no information), which is what the spec's device_keys map
+            // means. So insert only when there is at least one device (or when the
+            // caller explicitly asked for a non-empty device list and we must answer
+            // for it with whatever we have).
+            let explicit_request = matches!(
+                &requested_device_ids,
+                Some(ids) if !ids.is_empty()
+            );
+            if !user_result.is_empty() || explicit_request {
+                result.insert(uid.clone(), Value::Object(user_result));
+            }
 
             // Fold in this user's cross-signing keys, if any were uploaded.
             if let Some(csk) = state.get_cross_signing_keys(uid) {
@@ -458,8 +483,7 @@ pub async fn post_device_signing_upload(
     headers: HeaderMap,
     body: Option<Json<Value>>,
 ) -> Result<Response, HsError> {
-    let (user_id, _device_id) = extract_caller(&headers, &state)
-        .ok_or_else(|| HsError::UnknownToken("missing or invalid token".to_string()))?;
+    let (user_id, _device_id) = authenticate(&headers, &state)?;
     let body = body.map(|b| b.0).unwrap_or_else(|| json!({}));
 
     // ── UIA gate ─────────────────────────────────────────────────────────────
@@ -612,8 +636,7 @@ pub async fn post_signatures_upload(
     headers: HeaderMap,
     body: Option<Json<Value>>,
 ) -> Result<Json<Value>, HsError> {
-    let (_caller_user_id, _caller_device_id) = extract_caller(&headers, &state)
-        .ok_or_else(|| HsError::UnknownToken("missing or invalid token".to_string()))?;
+    let (_caller_user_id, _caller_device_id) = authenticate(&headers, &state)?;
     let body = body.map(|b| b.0).unwrap_or_else(|| json!({}));
 
     if let Some(outer) = body.as_object() {
@@ -667,6 +690,11 @@ pub fn try_claim_local(
     let prefix = format!("{algorithm}:");
     let key_id = slot.keys().find(|k| k.starts_with(&prefix)).cloned()?;
     let key_val = slot.remove(&key_id)?;
+    let left = slot.clone();
+    drop(guard);
+    // The pop is durable too: without this line a restart would resurrect the
+    // claimed key and the same OTK could be served twice.
+    state.persist_device_otks(user_id, device_id, &left);
     Some((key_id, key_val))
 }
 

@@ -56,6 +56,7 @@ esac
 port_of() { sed -n "s/.*MATRIX_HS_LISTEN='127\.0.0\.1:\([0-9]*\)'.*/\1/p" "$ROOT/$1/node.env" | head -1; }
 H_A=$(port_of a); H_B=$(port_of b); H_C=$(port_of c)
 [ -n "$H_A" ] && [ -n "$H_B" ] && [ -n "$H_C" ] || verdict FAIL "node-ports-unknown"
+PID_A=$(cat "$ROOT/a/pid"); [ -n "$PID_A" ] || verdict FAIL "node-a-pid-unknown"
 PID_B=$(cat "$ROOT/b/pid"); [ -n "$PID_B" ] || verdict FAIL "node-b-pid-unknown"
 # Let every node's peer watcher take its baseline (it sleeps 5 s after startup
 # before the first snapshot): a node broken before its peers' baseline never
@@ -63,6 +64,8 @@ PID_B=$(cat "$ROOT/b/pid"); [ -n "$PID_B" ] || verdict FAIL "node-b-pid-unknown"
 sleep 8
 # Forcibly break node b's link: SIGUSR1 asks node b to close its zenoh session (initiator).
 kill -USR1 "$PID_B" 2>/dev/null || verdict FAIL "node-b-sigusr1-failed"
+# Listener-side case: same SIGUSR1 close path on node a, the mesh listener.
+kill -USR1 "$PID_A" 2>/dev/null || verdict FAIL "node-a-sigusr1-failed"
 # Wait for a non-initiator node (a or c) to observe the peer loss and log it,
 # up to ~25 s.
 _i=0
@@ -89,4 +92,5 @@ N_INITIATOR=$(count_all initiator)
 N_REPLICA=$(count_noninit replica)
 [ "$N_REPLICA" -ge 1 ] || verdict FAIL "no-replica-line initiator=$N_INITIATOR replica_noninit=$N_REPLICA total=$N_CR"
 [ "$N_INITIATOR" -ge 1 ] || verdict FAIL "no-initiator-line initiator=$N_INITIATOR replica_noninit=$N_REPLICA total=$N_CR"
+grep -q 'CloseInner shutdown -> FIN' "$ROOT/a/log" 2>/dev/null || verdict FAIL "no-close-inner-line-in-a"
 verdict PASS "nodes=$N total=$N_CR initiator=$N_INITIATOR replica_noninit=$N_REPLICA"

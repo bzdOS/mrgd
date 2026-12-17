@@ -21,7 +21,7 @@ mrgd_canary_start()
 	echo "Starting ${name}."
 	/usr/sbin/daemon -p ${pidfile} -u freebsd -o /var/log/mrgd-canary.log \
 		/usr/bin/env CANARY_CONNECT=tcp/127.0.0.1:7449 CANARY_WATCH='home/**' \
-		/usr/local/bin/scope-canary
+		/usr/local/bin/matrix-hs probe scope-canary
 }
 
 mrgd_canary_stop()

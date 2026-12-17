@@ -22,6 +22,7 @@ use crate::state::PendingInvite;
 use crate::AppState;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 // JOIN_CATCHUP_BUDGET_MS:start
@@ -33,7 +34,7 @@ use std::time::Duration;
 //   output: 800
 //   sideEffects: none
 // JOIN_CATCHUP_BUDGET_MS:end
-const JOIN_CATCHUP_BUDGET_MS: u64 = 800;
+pub(crate) const JOIN_CATCHUP_BUDGET_MS: u64 = 800;
 
 // INVITE_TTL_MS:start
 //   purpose: Upper bound on a received invite's age (Q8: pending-invite lifetime bound).
@@ -42,6 +43,12 @@ const JOIN_CATCHUP_BUDGET_MS: u64 = 800;
 //   sideEffects: none
 // INVITE_TTL_MS:end
 const INVITE_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+
+// Per-invite unique key counter (per-invite unique publication key): each delivered
+// invite gets its own Zenoh key, so rapid createRoom calls no longer share/overwrite
+// one per-node key. Process-local monotonic counter plus the inviter ts is enough
+// for uniqueness within a node's lifetime.
+static INVITE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 // InviteBody:start
 //   purpose: The signed part of a delivered invite. Field order fixes the bytes that are
@@ -56,6 +63,11 @@ pub struct InviteBody {
     pub room_id: String,
     #[serde(default)]
     pub relays: Vec<String>,
+    /// The inviter's carrier table, carried verbatim. The invitee maps it with its own
+    /// node_id (carriers::map_carriers), so it derives its ends from the same rules the
+    /// inviter used. Absent/empty keeps the pre-carrier invite behaviour unchanged.
+    #[serde(default)]
+    pub carriers: Vec<crate::carriers::CarrierEntry>,
     /// base64 URL_SAFE_NO_PAD of the 32-byte room secret (D-key).
     pub room_secret: String,
     pub invited_user: String,
@@ -114,9 +126,9 @@ fn invite_log(line: &str) {
 //   input:  state; ev — the invite member event just published (its content carries
 //           room_secret from its first write); invited_user — the invitee MXID
 //   output: none; every refusal is one log line and never fails the HTTP request
-//   sideEffects: spawns one short publisher task (three puts over ~2 s, so a subscriber
-//                declaration still in flight on a just-started peer is covered); the
-//                receiver is idempotent, a repeat is a no-op merge
+//   sideEffects: spawns one bounded publisher task (repeated puts over ~2 min, so a
+//                cold carrier start is covered); the receiver is idempotent, a repeat
+//                is a no-op merge, and the retries stop once the invitee joined
 // deliver_invite:end
 pub(crate) fn deliver_invite(
     state: &Arc<AppState>,
@@ -136,10 +148,6 @@ pub(crate) fn deliver_invite(
     if domain == state.server_name {
         return;
     }
-    let Some(key) = cluster.node_invite_key(&domain) else {
-        invite_log("no cluster key material — per-node invite delivery is off");
-        return;
-    };
     let secret = ev
         .content
         .get("room_secret")
@@ -155,10 +163,16 @@ pub(crate) fn deliver_invite(
         v: 1,
         room_id: ev.room_id.clone(),
         relays: cluster.relays().to_vec(),
+        carriers: cluster.carriers().to_vec(),
         room_secret: b64e(&secret),
         invited_user: invited_user.to_string(),
         inviter: state.server_name.clone(),
         ts: now_ms(),
+    };
+    let invite_id = format!("{}-{}", body.ts, INVITE_SEQ.fetch_add(1, Ordering::Relaxed));
+    let Some(key) = cluster.node_invite_publish_key(&domain, &invite_id) else {
+        invite_log("no cluster key material — per-node invite delivery is off");
+        return;
     };
     let sig = b64e(&state.signer.sign(&signable(&body)));
     let payload = match serde_json::to_vec(&InviteEnvelope { body: body.clone(), sig }) {
@@ -170,27 +184,74 @@ pub(crate) fn deliver_invite(
     };
     let session = cluster.session();
     let invited = invited_user.to_string();
+    // Weak, not a clone: a strong reference held across the schedule's sleeps would
+    // keep the cluster state (and this task with it) alive past shutdown.
+    let state = Arc::downgrade(state);
     tokio::spawn(async move {
-        for (attempt, delay_ms) in [(0u32, 0u64), (1, 750), (2, 2250)] {
-            if delay_ms > 0 {
-                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        // A local put Ok only means the session accepted the sample. With no carrier
+        // link yet (cold start) Zenoh has nowhere to route it and drops it silently,
+        // and the invitee never subscribes again: the invite is lost and join answers
+        // M_NOT_FOUND forever. So the schedule spans a cold carrier start and every
+        // attempt is repeated, not stopped at the first Ok; the receiver is idempotent
+        // (pending invite keyed by room) and the retry stops once the invitee joined.
+        for (attempt, delay_ms) in INVITE_DELIVERY_RETRY_MS.iter().enumerate() {
+            if *delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(*delay_ms)).await;
+            }
+            let Some(state) = state.upgrade() else { return };
+            if attempt > 0 && invitee_joined(&state, &body.room_id, &invited) {
+                invite_log(&format!(
+                    "{} for {invited}: invitee joined, delivery retries stop",
+                    body.room_id
+                ));
+                return;
             }
             match session.put(&key, payload.clone()).await {
-                Ok(_) => {
-                    invite_log(&format!(
-                        "delivered {} for {invited} to {domain} (attempt {})",
-                        body.room_id,
-                        attempt + 1
-                    ));
-                    if attempt == 0 {
-                        continue;
-                    }
+                Ok(_) => invite_log(&format!(
+                    "delivered {} for {invited} to {domain} (attempt {})",
+                    body.room_id,
+                    attempt + 1
+                )),
+                Err(e) => {
+                    invite_log(&format!("put {key} attempt {}: {e}", attempt + 1));
                     return;
                 }
-                Err(e) => invite_log(&format!("put {key} attempt {}: {e}", attempt + 1)),
             }
         }
     });
+}
+
+// INVITE_DELIVERY_RETRY_MS:start
+//   purpose: Delays between per-node invite re-publications, in milliseconds. A cold
+//            carrier start holds the link for a minute or more; the schedule reaches
+//            ~2 minutes so at least the last attempts land on a live link.
+//   input:  none
+//   output: &[u64]
+//   sideEffects: none
+// INVITE_DELIVERY_RETRY_MS:end
+const INVITE_DELIVERY_RETRY_MS: &[u64] = &[0, 750, 2250, 5000, 10_000, 20_000, 30_000, 50_000];
+
+// invitee_joined:start
+//   purpose: Whether the invited user's membership in the room already moved past
+//            invite (join or leave) in local state, so delivery retries can stop.
+//   input:  state, room_id, user_id
+//   output: bool
+//   sideEffects: none (brief room_state read lock)
+// invitee_joined:end
+fn invitee_joined(state: &AppState, room_id: &str, user_id: &str) -> bool {
+    let Ok(rs) = state.room_state.lock() else {
+        return false;
+    };
+    rs.get(room_id).is_some_and(|events| {
+        events.iter().any(|ev| {
+            ev.event_type == "m.room.member"
+                && ev.state_key == user_id
+                && matches!(
+                    ev.content.get("membership").and_then(|m| m.as_str()),
+                    Some("join") | Some("leave")
+                )
+        })
+    })
 }
 
 // handle_invite_sample:start
@@ -201,7 +262,8 @@ pub(crate) fn deliver_invite(
 //   input:  state; prefix — cluster key prefix; key — the key the sample arrived on (logged
 //           as-is: it is what an e2e check reads to see the derivation, and it carries no
 //           open node id); bytes — sample payload
-//   output: none; every refusal is one log line
+//   output: true when the invite was recorded (the pending-invite note succeeded), false
+//           on every refusal — each refusal is one log line
 //   sideEffects: writes the room secret sidecar, pending_invites.json, opens a Zenoh
 //                subscriber for the room, issues one concrete catch-up GET, merges the
 //                reply that carries the invite member event
@@ -211,37 +273,37 @@ pub(crate) async fn handle_invite_sample(
     prefix: &str,
     key: &str,
     bytes: Vec<u8>,
-) {
+) -> bool {
     invite_log(&format!("received on {key}"));
     let env: InviteEnvelope = match serde_json::from_slice(&bytes) {
         Ok(env) => env,
         Err(e) => {
             invite_log(&format!("malformed envelope dropped ({e})"));
-            return;
+            return false;
         }
     };
     let InviteEnvelope { body, sig } = env;
     if body.v != 1 {
         invite_log(&format!("unsupported envelope version {} dropped", body.v));
-        return;
+        return false;
     }
     let now = now_ms();
     if body.ts > now.saturating_add(6 * 60 * 60 * 1000)
         || now.saturating_sub(body.ts) > INVITE_TTL_MS
     {
         invite_log(&format!("stale invite for {} dropped", body.room_id));
-        return;
+        return false;
     }
     if !room_state::is_local_user(state, &body.invited_user) {
         invite_log(&format!(
             "invite for non-local {} dropped",
             body.invited_user
         ));
-        return;
+        return false;
     }
     let Some(sig_bytes) = b64d(&sig).filter(|s| s.len() == 64) else {
         invite_log("malformed signature dropped");
-        return;
+        return false;
     };
     let payload = signable(&body);
     // The inviter's announcement rides the same mesh and may still be in flight when the
@@ -268,27 +330,91 @@ pub(crate) async fn handle_invite_sample(
             "unverifiable signature from {} dropped",
             body.inviter
         ));
-        return;
+        return false;
     }
     let Some(secret) = b64d(&body.room_secret).filter(|s| s.len() == 32) else {
         invite_log(&format!("bad room secret for {} dropped", body.room_id));
-        return;
+        return false;
+    };
+    // The inviter's carrier table is mapped with THIS node's id, so the invitee takes
+    // its own ends (listen for its stub, connect for the rest) out of the same table the
+    // inviter used. A bad table refuses the invite the way a bad table refuses startup.
+    //
+    // The exception is a tor entry naming THIS node: it is the inviter's route to us,
+    // not something we dial or serve, and the tor server half (publishing an onion
+    // service) is not implemented on the client. Refusing the whole invite over it
+    // loses the one recovery path a node has when the live invite sample was published
+    // during a cold carrier start and never routed. Every other entry is still mapped
+    // strictly, so a genuinely bad table keeps refusing the invite.
+    let mapped = if body.carriers.is_empty() {
+        None
+    } else {
+        let node_id = state
+            .cluster
+            .as_ref()
+            .map(|c| c.node_id().to_string())
+            .unwrap_or_else(|| state.server_name.clone());
+        let psk = std::env::var("BSDOS_SCOUT_PSK").ok();
+        let usable: Vec<crate::carriers::CarrierEntry> = body
+            .carriers
+            .iter()
+            .filter(|e| !(e.kind == "tor" && e.node_id == node_id))
+            .cloned()
+            .collect();
+        if usable.len() != body.carriers.len() {
+            invite_log(&format!(
+                "own tor carrier entry ignored for {node_id} (server half not implemented)"
+            ));
+        }
+        if usable.is_empty() {
+            None
+        } else {
+            match crate::carriers::map_carriers(&usable, &node_id, psk.as_deref()) {
+                Ok(map) => {
+                    invite_log(&format!(
+                        "carrier table mapped for {node_id}: {} connect, {} listen",
+                        map.connect.len(),
+                        map.listen.len()
+                    ));
+                    Some(map)
+                }
+                Err(e) => {
+                    invite_log(&format!(
+                        "bad carrier table for {} dropped: {e}",
+                        body.room_id
+                    ));
+                    return false;
+                }
+            }
+        }
     };
     if !room_state::selective_note_invite(state, &body.room_id, &secret, &body.invited_user) {
         invite_log(&format!(
             "could not record invite for {} to {}",
             body.invited_user, body.room_id
         ));
-        return;
+        return false;
     }
     record_pending_invite(state, &body, &secret);
     let Some(cluster) = state.cluster.clone() else {
-        return;
+        return true;
     };
     if let Err(e) = cluster.ensure_subscribed(&body.room_id).await {
         invite_log(&format!("subscribe {}: {e}", body.room_id));
     }
-    let session = cluster.session();
+    // Invite-carried carriers: open the one session the mapped ends name and pull the
+    // room over it. Without carriers the master session is used exactly as before.
+    let carrier_session = match mapped.as_ref() {
+        None => None,
+        Some(map) => match crate::zenoh_session::open_carrier_session(map).await {
+            Ok(session) => Some(session),
+            Err(e) => {
+                invite_log(&format!("carrier session open: {e} (using the master session)"));
+                None
+            }
+        },
+    };
+    let session = carrier_session.unwrap_or_else(|| cluster.session());
     let data_dir = state.persist.data_dir.clone();
     let max_bytes = cluster.catchup_config().max_response_bytes;
     let converged = crate::catchup::catchup_room(
@@ -309,6 +435,7 @@ pub(crate) async fn handle_invite_sample(
         body.relays,
         converged.contains(&body.room_id)
     ));
+    true
 }
 
 // record_pending_invite:start
@@ -319,6 +446,13 @@ pub(crate) async fn handle_invite_sample(
 //   sideEffects: mutates pending_invites, rewrites pending_invites.json 0600
 // record_pending_invite:end
 fn record_pending_invite(state: &Arc<AppState>, body: &InviteBody, secret: &[u8]) {
+    // A re-delivered invite (the inviter repeats puts across a cold carrier start)
+    // must not resurrect the pending invite after the invited user already joined:
+    // join_prepare dropped it on purpose, and re-adding it puts the room back on the
+    // pending-invite drain loop for good.
+    if invitee_joined(state, &body.room_id, &body.invited_user) {
+        return;
+    }
     let invite = PendingInvite {
         room_id: body.room_id.clone(),
         room_secret: secret.to_vec(),
@@ -440,7 +574,7 @@ fn has_local_member(state: &Arc<AppState>, room_id: &str) -> bool {
 //   output: bool
 //   sideEffects: none (read-only locks)
 // has_local_pending_invite:end
-fn has_local_pending_invite(state: &Arc<AppState>, room_id: &str) -> bool {
+pub(crate) fn has_local_pending_invite(state: &Arc<AppState>, room_id: &str) -> bool {
     if state
         .pending_invites
         .lock()
@@ -645,6 +779,7 @@ mod tests {
             v: 1,
             room_id: "!room:node-a.test".to_string(),
             relays: vec!["obfs/127.0.0.1:7447".to_string()],
+            carriers: Vec::new(),
             room_secret: b64e(&[7u8; 32]),
             invited_user: "@carol:node-c.test".to_string(),
             inviter: "node-a.test".to_string(),
@@ -668,5 +803,73 @@ mod tests {
         let mut bad = parsed.body.clone();
         bad.room_id = "!other:node-a.test".to_string();
         assert!(!store.verify("node-a.test", &signable(&bad), &b64d(&parsed.sig).unwrap()));
+    }
+
+    // invite_without_carriers_keeps_the_old_shape:start
+    //   purpose: An invite written by an older sender (no carriers field) deserialises with
+    //            an empty table and signs/round-trips exactly as before.
+    // invite_without_carriers_keeps_the_old_shape:end
+    #[test]
+    fn invite_without_carriers_keeps_the_old_shape() {
+        let wire = format!(
+            r#"{{"body":{{"v":1,"room_id":"!r:node-a.test","relays":[],"room_secret":"{}","invited_user":"@bob:node-b.test","inviter":"node-a.test","ts":1}},"sig":"AA"}}"#,
+            b64e(&[1u8; 32])
+        );
+        let env: InviteEnvelope = serde_json::from_str(&wire).unwrap();
+        assert!(env.body.carriers.is_empty());
+        assert_eq!(env.body.room_id, "!r:node-a.test");
+    }
+
+    // invite_carriers_map_the_invitee_own_ends:start
+    //   purpose: A table carried in an invite maps with the invitee's own node_id: its own
+    //            stub is listened on, a foreign stub is dialled, the scout group is joined.
+    // invite_carriers_map_the_invitee_own_ends:end
+    #[test]
+    fn invite_carriers_map_the_invitee_own_ends() {
+        let table = crate::carriers::parse_carriers(
+            r#"[
+              {"kind":"wifi-scout","addr":"239.255.42.98:7447","node_id":"node-a","pub":"AAA"},
+              {"kind":"stub","addr":"127.0.0.1:7449","node_id":"node-a","pub":"AAA"},
+              {"kind":"stub","addr":"127.0.0.1:7450","node_id":"node-b","pub":"BBB"}
+            ]"#,
+        )
+        .unwrap();
+        let body = InviteBody {
+            v: 1,
+            room_id: "!r:node-a".to_string(),
+            relays: Vec::new(),
+            carriers: table,
+            room_secret: b64e(&[2u8; 32]),
+            invited_user: "@bob:node-b".to_string(),
+            inviter: "node-a".to_string(),
+            ts: now_ms(),
+        };
+        let wire = serde_json::to_vec(&InviteEnvelope {
+            body: body.clone(),
+            sig: "AA".to_string(),
+        })
+        .unwrap();
+        let parsed: InviteEnvelope = serde_json::from_slice(&wire).unwrap();
+        assert_eq!(parsed.body.carriers, body.carriers);
+
+        let map = crate::carriers::map_carriers(&parsed.body.carriers, "node-b", Some("PSK")).unwrap();
+        assert!(map.listen.contains(&"tcp/127.0.0.1:7450".to_string()), "{:?}", map.listen);
+        assert!(map.connect.contains(&"tcp/127.0.0.1:7449".to_string()), "{:?}", map.connect);
+        assert!(
+            map.listen
+                .iter()
+                .any(|e| e.starts_with("scout/239.255.42.98:7447#scout_psk_base64=PSK")),
+            "{:?}",
+            map.listen
+        );
+        // An unknown kind in the carried table is refused, like at startup.
+        let mut bad = body.carriers.clone();
+        bad.push(crate::carriers::CarrierEntry {
+            kind: "balloon".to_string(),
+            addr: "127.0.0.1:1".to_string(),
+            node_id: "node-a".to_string(),
+            pubkey: "X".to_string(),
+        });
+        assert!(crate::carriers::map_carriers(&bad, "node-b", None).is_err());
     }
 }

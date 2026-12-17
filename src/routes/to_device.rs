@@ -48,14 +48,14 @@ use axum::{
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-use crate::{auth, error::HsError, state::AppState};
+use crate::{error::HsError, state::AppState};
 
 // ── Auth helper ────────────────────────────────────────────────────────────────
 //
 // extract_caller now lives in auth.rs (canonical implementation shared across route
 // modules). Derives (user_id, device_id) from the signed Bearer token —
 // auth::verify_token, only signed mxt_ tokens authenticate; no anonymous fallback.
-use auth::extract_caller;
+use crate::auth::authenticate;
 
 // wildcard_devices_for_user:start
 //   purpose: Resolve the device_id list for a "*" wildcard target (Matrix allows
@@ -108,8 +108,7 @@ pub async fn put_send_to_device(
     headers: HeaderMap,
     body: Option<Json<Value>>,
 ) -> Result<Json<Value>, HsError> {
-    let (sender_user_id, _sender_device_id) = extract_caller(&headers, &state)
-        .ok_or_else(|| HsError::UnknownToken("missing or invalid token".to_string()))?;
+    let (sender_user_id, _sender_device_id) = authenticate(&headers, &state)?;
 
     let body = body.map(|b| b.0).unwrap_or_else(|| json!({}));
     let messages = body.get("messages").and_then(|v| v.as_object());

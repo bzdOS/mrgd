@@ -13,7 +13,7 @@
 #[cfg(test)]
 mod tests {
     use crate::hubd_bridge::*;
-    use crate::hub_replic::{self, HubReplicConfig};
+    use runtime::hub::{self, HubReplicConfig};
     use crate::AppState;
     use serde_json::{json, Value};
     use sha2::{Digest, Sha256};
@@ -89,7 +89,7 @@ mod tests {
 
     // CONTRACT: HubReplicConfig built from a lookup map; panics when none results.
     fn rcfg(m: &HashMap<String, String>) -> HubReplicConfig {
-        HubReplicConfig::from_lookup(&|k| m.get(k).cloned()).expect("replic cfg")
+        HubReplicConfig::from_lookup(&crate::hub_host::HubState::new(AppState::new()), &|k| m.get(k).cloned()).expect("replic cfg")
     }
 
     // manifest:start
@@ -188,7 +188,7 @@ mod tests {
     //   sideEffects: inserts a PDU through the send route
     // client_say:end
     async fn client_say(state: &Arc<AppState>, role: &str, who: &str, text: &str, extra: Value) {
-        let room_id = ensure_queue_room(state, role);
+        let room_id = ensure_queue_room(state, role).await;
         let mut c = json!({ "msgtype": "m.text", "body": text });
         if let (Some(o), Some(e)) = (c.as_object_mut(), extra.as_object()) {
             for (k, v) in e {
@@ -202,6 +202,7 @@ mod tests {
             "m.room.message".to_string(),
             serde_json::to_vec(&c).unwrap(),
             json!({}),
+            None,
         )
         .await
         .expect("insert");
@@ -257,12 +258,12 @@ mod tests {
         let _lock = Locked::new(&hub(&root));
         let state = AppState::new();
         assert!(spawn_with(state.clone(), b.clone()));
-        assert!(hub_replic::spawn_with(state.clone(), r.clone()));
+        assert!(runtime::hub::spawn_with(std::sync::Arc::new(crate::hub_host::HubState::new(state.clone())), r.clone()));
 
         let rid = queue_room_id("sec");
         assert!(
             wait_until(|| !room_msgs(&state, &rid).is_empty()
-                && !room_msgs(&state, &hub_replic::hub_room_id()).is_empty())
+                && !room_msgs(&state, &runtime::hub::hub_room_id()).is_empty())
             .await,
             "ingest must work on a read-only hub"
         );
@@ -289,7 +290,7 @@ mod tests {
         let m = ro_env(&root);
         let state = AppState::new();
         assert!(spawn_with(state.clone(), bcfg(&m)));
-        assert!(hub_replic::spawn_with(state.clone(), rcfg(&m)));
+        assert!(runtime::hub::spawn_with(std::sync::Arc::new(crate::hub_host::HubState::new(state.clone())), rcfg(&m)));
         let rid = queue_room_id("sec");
         assert!(wait_until(|| !room_msgs(&state, &rid).is_empty()).await);
         // poll is 50 ms: this is a few dozen further cycles
@@ -394,6 +395,7 @@ mod tests {
                 CONTENT_KEY: {"role":"sec","from":"b","ts":"2026-08-05 12:00","origin":"Beta"}}))
             .unwrap(),
             json!({}),
+            None,
         )
         .await
         .unwrap();
@@ -413,24 +415,25 @@ mod tests {
         let mut m = ro_env(&root);
         m.remove("MATRIX_HS_DATA_DIR");
         assert!(BridgeConfig::from_lookup(&|k| m.get(k).cloned()).is_none());
-        assert!(HubReplicConfig::from_lookup(&|k| m.get(k).cloned()).is_none());
+        assert!(HubReplicConfig::from_lookup(&crate::hub_host::HubState::new(AppState::new()), &|k| m.get(k).cloned()).is_none());
         // data dir inside the hub, or beside queues/ in the hub's parent
         for bad in [hub(&root).join("data"), hub(&root), root.join("srv/other")] {
             let mut m = ro_env(&root);
             m.insert("MATRIX_HS_DATA_DIR".into(), bad.display().to_string());
             assert!(BridgeConfig::from_lookup(&|k| m.get(k).cloned()).is_none(), "{bad:?}");
-            assert!(HubReplicConfig::from_lookup(&|k| m.get(k).cloned()).is_none(), "{bad:?}");
+            assert!(HubReplicConfig::from_lookup(&crate::hub_host::HubState::new(AppState::new()), &|k| m.get(k).cloned()).is_none(), "{bad:?}");
         }
         // materialize_role itself is inert in readonly
         let cfg = bcfg(&ro_env(&root));
         let state = AppState::new();
         let rid = queue_room_id("sec");
-        ensure_queue_room(&state, "sec");
+        ensure_queue_room(&state, "sec").await;
         crate::routes::send::insert_pdu(
             &state, &rid, "@hubd:x".into(), "m.room.message".into(),
             serde_json::to_vec(&json!({"msgtype":"m.text","body":"x",
                 CONTENT_KEY: {"role":"sec","from":"b","ts":"2026-08-05 12:00","origin":"Beta"}})).unwrap(),
             json!({}),
+            None,
         ).await.unwrap();
         let mut counts = HashMap::new();
         assert_eq!(materialize_role(&state, &cfg, "sec", &mut counts), 0);
@@ -452,7 +455,7 @@ mod tests {
         );
         let cfg = bcfg(&m);
         let state = AppState::new();
-        ensure_queue_room(&state, "sec");
+        ensure_queue_room(&state, "sec").await;
         let mut sent = HashMap::new();
         assert_eq!(send_role(&state, &cfg, "sec", &mut sent), 0); // baseline: empty
 
@@ -470,6 +473,7 @@ mod tests {
             serde_json::to_vec(&json!({"msgtype":"m.text","body":"peer block",
                 CONTENT_KEY: {"role":"sec","from":"b","ts":"2026-08-05 12:00","origin":"Beta"}})).unwrap(),
             json!({}),
+            None,
         ).await.unwrap();
         client_say(&state, "sec", "mallory", "forged", json!({CONTENT_KEY: {"origin":"Alpha","role":"sec"}})).await;
 

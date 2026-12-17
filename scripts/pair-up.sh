@@ -55,6 +55,7 @@ for _v in $_req; do
 	eval "_x=\${$_v:-}"; [ -n "$_x" ] || die "$_v is required"
 done
 HERE=$(cd "$(dirname "$0")" && pwd)
+. "$HERE/harness-guard.sh"
 MAXPCT=${PAIR_MAX_DISK_PCT:-85}
 NICE=${PAIR_NICE:-15}
 
@@ -148,7 +149,7 @@ clean_up() {
 	CPSK=""; KPSK=""; TSEC=""
 	[ "$(stat -f %Lp "$CENV" 2>/dev/null || stat -c %a "$CENV")" = 600 ] || die "env file mode is not 0600"
 	echo "ASSERT env-mode-0600: ok"
-	sh -c "cd '$PAIR_DIR' && . ./node.env && exec daemon -p '$PAIR_DIR/pid' -o '$PAIR_DIR/log' nice -n $NICE '$PAIR_BIN'"
+	sh -c "cd '$PAIR_DIR' && . ./node.env && . '$HERE/harness-guard.sh' && mrgd_harness_guard && exec daemon -p '$PAIR_DIR/pid' -o '$PAIR_DIR/log' nice -n $NICE '$PAIR_BIN'"
 	_i=0
 	until curl -sf -m 3 "http://$PAIR_LISTEN/_matrix/client/versions" >/dev/null 2>&1; do
 		_i=$((_i + 1))
@@ -237,7 +238,7 @@ local_up() {
 	#   sideEffects: starts a process as PAIR_USER
 	# start_node:end
 	start_node() {
-		sudo -u "$PAIR_USER" sh -c "cd '$PAIR_DIR/$1' && . ./node.env && exec daemon -p '$PAIR_DIR/$1/pid' -o '$PAIR_DIR/$1/log' nice -n $NICE '$BIN'"
+		sudo -u "$PAIR_USER" sh -c "cd '$PAIR_DIR/$1' && . ./node.env && . '$HERE/harness-guard.sh' && mrgd_harness_guard && exec daemon -p '$PAIR_DIR/$1/pid' -o '$PAIR_DIR/$1/log' nice -n $NICE '$BIN'"
 		_i=0
 		until curl -sf -m 3 "http://127.0.0.1:$2/_matrix/client/versions" >/dev/null 2>&1; do
 			_i=$((_i + 1)); [ $_i -le 150 ] || return 1; sleep 1
@@ -316,7 +317,7 @@ NODE_ID="${PAIR_NODE_ID:-copy-$(date +%s)}"
 sudo chown "$PAIR_USER" "$ENVF"; sudo chmod 600 "$ENVF"
 RAW=""
 
-sudo -u "$PAIR_USER" sh -c ". '$ENVF'; exec daemon -p '$PAIR_DIR/pid' -o '$PAIR_DIR/log' nice -n $NICE '$BIN'"
+sudo -u "$PAIR_USER" sh -c ". '$ENVF' && . '$HERE/harness-guard.sh' && mrgd_harness_guard && exec daemon -p '$PAIR_DIR/pid' -o '$PAIR_DIR/log' nice -n $NICE '$BIN'"
 sleep 8
 PID=$(sudo cat "$PAIR_DIR/pid" 2>/dev/null)
 echo "pair-up: pid=$PID http=127.0.0.1:$HP zenoh=127.0.0.1:$ZP"

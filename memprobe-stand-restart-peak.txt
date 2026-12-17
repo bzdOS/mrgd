@@ -1,0 +1,24 @@
+memprobe source: <memprobe-csv> (236 rows, 2026-11-14T10:34:22Z..2026-12-16T00:46:49Z)
+stand process observed live: pid 50179 (service user) rss=164076 KiB (~160.2 MiB) vsz=9558304 KiB etime 04:12:59 cmd <stand-bin>/matrix-hs (2026-12-16 04:59:04 UTC)
+host: hw.physmem=23575425024 (~22 GiB), vm.stats.vm.v_free_count=246256 pages (~961 MiB free) at 2026-12-16 04:58Z
+rctl: service-user memoryuse:deny=3g, maxproc:deny=256 (<rctl-conf>)
+
+Restarts around 2026-12-10 01:46Z/02:16Z kills (daemon -r respawns):
+  2026-12-10 01:50:55Z seq=0 trig=start rss=44556288 B (42 MiB) vsz=62398464 alloc=1.2MiB resident=15.5MiB r5=59.5MiB retained=42.5MiB th=22
+  2026-12-10 02:20:15Z seq=0 trig=start rss=44556288 B (42 MiB) vsz=62398464 alloc=1.2MiB resident=15.5MiB r5=59.5MiB retained=42.5MiB th=22
+No usr2 samples between 2026-12-09 11:48:39Z (last usr2) and 2026-12-10 01:50:55Z start; memprobe has no in-run sample at kill moments (only post-respawn start rows), so kill-time peak is not directly recorded.
+
+Last pre-kill usr2 series (2026-12-09 05:55:49Z seq=1 .. 2026-12-09 11:48:39Z seq=36, 36 samples):
+  rss grew 3333 MiB -> 4818 MiB (peak 4839 MiB at 2026-12-09 11:38:29Z seq=35)
+  alloc 86 MiB -> 1266 MiB; resident 1419 MiB -> 1546 MiB; r5 1434 MiB -> 1619 MiB; retained 4301 MiB -> 4818 MiB; threads 36->39
+  then gap to 2026-12-09 14:41:04Z start (rss 50 MiB) => process died/restarted; next start 14:43:57Z, then 2026-12-10 01:50:55Z / 02:20:15Z.
+
+Global peak in whole file: 2026-12-09 11:38:29Z seq=35 trig=usr2 rss=5074329600 B (4.73 GiB) alloc=1263.6MiB resident=1524.3MiB r5=1597.2MiB retained=4839.4MiB th=39.
+
+Interpretation (measured): the 2026-12-09 run climbed to ~4.7 GiB RSS (retained ~4.8 GiB) over ~6h of usr2 samples, exceeding the 3 GiB rctl deny and consistent with OOM-kill class described in task; the 2026-12-10 01:46/02:16 kill moments have no memprobe sample, but the preceding series shows the same runaway-growth shape. Current live process is stable at ~160 MiB RSS after 04:12:59 uptime.
+
+Options (no code change this turn; needs head choice):
+A) Trim stand data volume (<stand-data>, 4146 room files incl growset soak). Cost: low. Risk: changes soak fidelity; task forbids deleting growset without goal decision. Accept: restart replay peak RSS < 1 GiB on memprobe start+usr2 series.
+B) Raise rctl memoryuse deny above observed peak (>=6 GiB) on the 22 GiB host. Cost: config-only. Risk: masks leak, increases host pressure (only ~0.9 GiB free observed now). Accept: no "was killed" for service uid over 24h; monitor host swap/free.
+C) Reduce replay/startup peak in code (stream/bound replay, drop transient load). Cost: code+test. Risk: behavior change in replay path. Accept: memprobe usr2 series shows bounded RSS (<1.5 GiB) across full <stand-data> replay.
+Recommendation: C as real fix (A conflicts with soak goal, B masks); short-term B only as explicit temporary guard if owner accepts risk, paired with C.

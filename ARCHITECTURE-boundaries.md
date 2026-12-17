@@ -58,7 +58,7 @@ the deployment topology record (kept private) for the measurements.
 |---|---|---|---|
 | 1 | Zenoh peer on LAN | works, zero-config | you cross a NAT |
 | 2 | **Zenoh over `ssh -L` (autossh)** | works — the queue path already uses it | the ISP filters ssh (rare; already observed on some paths) |
-| 3 | Zenoh over obfs link (AEAD) | **wired and verified 2026-08-20** — ChaCha20-Poly1305 over raw TCP, X25519+PSK, no TLS ClientHello so no JA3/JA4. Two nodes converge over an `obfs/` locator; a wrong PSK gets nothing. Enabled by `[patch.crates-io]` in `Cargo.toml`; see the scope-separation record (kept private) §5 | ТСПУ-grade DPI defeats the obfuscation |
+| 3 | Zenoh over obfs link (AEAD) | **wired and verified 2026-08-20** — ChaCha20-Poly1305 over raw TCP after a cosmetic-but-structurally-valid TLS 1.3 ClientHello/ServerHello with a fixed SNI, X25519+PSK (Elligator2 representatives in the hello `random` fields). Two nodes converge over an `obfs/` locator; a wrong PSK gets nothing. Enabled by `[patch.crates-io]` in `Cargo.toml`; see the scope-separation record (kept private) §5 | ТСПУ-grade DPI defeats the obfuscation |
 | 4 | HTTPS / CS-API | works | **first** — SNI/domain blocking, protocol fingerprinting |
 
 Rung 2 is the default east–west carrier. Rung 4 is north–south only.

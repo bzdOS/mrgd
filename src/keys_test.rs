@@ -62,6 +62,7 @@ mod tests {
             .json(&json!({
                 "username": user,
                 "password": "pw",
+                "device_id": "DEVICE1",
                 "auth": { "type": "m.login.dummy", "session": session }
             }))
             .await
@@ -417,6 +418,79 @@ mod tests {
         assert!(
             nobody.as_object().map(|m| m.is_empty()).unwrap_or(true),
             "keys/query for unknown user must return empty; got {nobody:?}"
+        );
+    }
+
+    // keys_query_hides_device_without_device_row:start
+    //   purpose: A device_keys blob with no matching device row (an orphan of a
+    //            DELETE from before the E2EE purge) must never be served by
+    //            keys/query, neither in the "all devices" form nor in an
+    //            explicit list; an explicit request for it keeps the user
+    //            entry as an empty object, as before.
+    //   input:  none
+    //   output: assertions
+    //   sideEffects: seeds one orphan device_keys entry in AppState
+    // keys_query_hides_device_without_device_row:end
+    #[tokio::test]
+    async fn keys_query_hides_device_without_device_row() {
+        let state = AppState::new();
+        let server = TestServer::new(router(state.clone()));
+        let (hn, hv) = auth(&server, "carol").await;
+
+        let real_blob = json!({
+            "user_id":   "@carol:localhost",
+            "device_id": "DEVICE1",
+            "keys": { "curve25519:DEVICE1": "real-key" }
+        });
+        server
+            .post("/_matrix/client/v3/keys/upload")
+            .add_header(hn.clone(), hv.clone())
+            .json(&json!({ "device_keys": real_blob }))
+            .await
+            .assert_status_ok();
+
+        // Orphan: keys left behind by a device deleted before the purge existed.
+        let ghost_blob = json!({
+            "user_id":   "@carol:localhost",
+            "device_id": "GHOST",
+            "keys": { "curve25519:GHOST": "ghost-key" }
+        });
+        state
+            .e2ee
+            .device_keys
+            .lock()
+            .expect("device_keys lock")
+            .insert(
+                ("@carol:localhost".to_string(), "GHOST".to_string()),
+                ghost_blob,
+            );
+
+        let all: Value = server
+            .post("/_matrix/client/v3/keys/query")
+            .add_header(hn.clone(), hv.clone())
+            .json(&json!({ "device_keys": { "@carol:localhost": [] } }))
+            .await
+            .json();
+        let devices = &all["device_keys"]["@carol:localhost"];
+        assert!(
+            !devices["DEVICE1"].is_null(),
+            "listed device must still be served; got {all:?}"
+        );
+        assert!(
+            devices["GHOST"].is_null(),
+            "device_keys orphan without a device row must not be served; got {all:?}"
+        );
+
+        let explicit: Value = server
+            .post("/_matrix/client/v3/keys/query")
+            .add_header(hn.clone(), hv.clone())
+            .json(&json!({ "device_keys": { "@carol:localhost": ["GHOST"] } }))
+            .await
+            .json();
+        let entry = &explicit["device_keys"]["@carol:localhost"];
+        assert!(
+            entry.as_object().map(|m| m.is_empty()).unwrap_or(false),
+            "explicit request for an unlisted device must answer with an empty object; got {explicit:?}"
         );
     }
 

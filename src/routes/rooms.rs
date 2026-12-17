@@ -29,7 +29,7 @@
 // END_AI_HEADER
 
 use crate::{
-    auth,
+    auth::{self, authenticate},
     error::HsError,
     state::{localpart, AppState, StateEvent},
 };
@@ -55,6 +55,9 @@ pub struct CreateRoomRequest {
     pub visibility: Option<String>,
     pub invite: Option<Vec<String>>,
     pub initial_state: Option<Vec<Value>>,
+    /// Spec creation_content: extra keys merged into m.room.create — the
+    /// minimal passthrough a space client needs ("type": "m.space").
+    pub creation_content: Option<Value>,
 }
 
 // make_state_event_id:start
@@ -114,8 +117,7 @@ pub async fn post_create_room(
     let server = &state.server_name;
 
     // Resolve caller from Authorization header — signed token required.
-    let caller_user = extract_user_from_headers(&headers, &state.token_secret, server)
-        .ok_or_else(|| HsError::UnknownToken("missing or invalid token".to_string()))?;
+    let caller_user = authenticate(&headers, &state)?.0;
 
     let room_id = {
         let rooms = state
@@ -251,19 +253,30 @@ pub async fn post_create_room(
     #[cfg(feature = "cluster")]
     if let Some(cluster) = state.cluster.as_ref() {
         cluster.set_room_secret(&room_id, room_secret.clone());
+        // (в) populate the selective set (open the per-room sink) in the same flow as
+        // createRoom, before any invite is published, so the invite member event is
+        // stored/served on the new layout instead of being dropped by the gate.
+        let _ = cluster.ensure_subscribed(&room_id).await;
     }
 
     let mut state_events: Vec<StateEvent> = Vec::new();
 
-    // m.room.create
+    // m.room.create — creation_content (spec) merges its extra keys in, so a
+    // client creating a space gets "type": "m.space" on the create event.
+    let mut create_content = json!({
+        "creator":      caller_user.clone(),
+        "room_version": "10"
+    });
+    if let Some(extra) = body.creation_content.as_ref().and_then(|v| v.as_object()) {
+        for (k, v) in extra {
+            create_content[k] = v.clone();
+        }
+    }
     state_events.push(StateEvent {
         event_type: "m.room.create".to_string(),
         state_key: "".to_string(),
         sender: caller_user.clone(),
-        content: json!({
-            "creator":      caller_user.clone(),
-            "room_version": "10"
-        }),
+        content: create_content,
         event_id: make_state_event_id("m.room.create", &room_id, ""),
         room_id: room_id.clone(),
         origin_server_ts: ts_base,
@@ -474,6 +487,8 @@ pub async fn post_create_room(
                 )?;
                 #[cfg(feature = "cluster")]
                 crate::routes::room_state::publish_state_event(&state, &ev).await?;
+                #[cfg(feature = "cluster")]
+                crate::node_invite::deliver_invite(&state, &ev, user_id);
             }
         }
     }
@@ -501,27 +516,6 @@ pub async fn post_create_room(
     state.notify.notify_waiters();
 
     Ok(Json(json!({ "room_id": room_id })))
-}
-
-// extract_user_from_headers:start
-//   purpose: Extract the sender user_id from the Authorization header for createRoom.
-//            ONLY signed "mxt_..." tokens (auth::verify_token) authenticate — no legacy
-//            "tok_<localpart>" acceptance, no anonymous "@server:" fallback.
-//            Returns None when the header is absent, malformed, or the MAC is invalid;
-//            the caller converts None to 401 M_UNKNOWN_TOKEN.
-//   input:  headers, secret — HMAC key, _server — server_name (unused; kept for symmetry)
-//   output: Option<String> — verified user_id, or None
-//   sideEffects: none
-// extract_user_from_headers:end
-fn extract_user_from_headers(headers: &HeaderMap, secret: &[u8], _server: &str) -> Option<String> {
-    let token = headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer "))?;
-    // Only signed mxt_ tokens authenticate.
-    // Note: epoch is NOT checked here — this is a low-level token verify.
-    // Full auth (with revocation gate) is via auth::extract_caller.
-    auth::verify_token(secret, token).map(|(uid, _, _)| uid)
 }
 
 // state_event_to_json:start

@@ -1,0 +1,215 @@
+// START_AI_HEADER
+// MODULE: crates/runtime/src/sandbox.rs
+// PURPOSE: Locked-down Lua execution for untrusted plugin scripts (ADR section 2.2,
+//          "Lua without io, os and network, with memory and time ceilings"). Dangerous
+//          globals (io/os/package/module loaders/network) are removed, the Lua state
+//          memory allocator is capped, and an instruction hook interrupts runaway
+//          loops. Every violation is returned to the host as an mlua error, never as a
+//          panic. Runtime-crate capability only; not wired to the homeserver.
+// DEPENDENCIES: mlua 0.10 (lua54, vendored, send), behind the runtime `scripting` feature.
+// PUBLIC_API: SandboxLimits, SANDBOX_MEMORY_LIMIT_BYTES, SANDBOX_TIME_LIMIT,
+//             SANDBOX_HOOK_INSTRUCTIONS, run_sandboxed, run_sandboxed_with
+// END_AI_HEADER
+
+//! Locked Lua sandbox for untrusted plugin chunks.
+//!
+//! A fresh [`mlua::Lua`] state is created per execution: the standard libraries are
+//! loaded by mlua, then the file/process/module-loader/network globals are removed,
+//! the allocator is given a hard memory ceiling, and a count hook enforces a wall-clock
+//! budget. Disabled-global access, out-of-memory, time-budget and ordinary Lua errors
+//! are all returned as [`mlua::Error`]; the host process is not panicked.
+
+use std::time::{Duration, Instant};
+
+use mlua::{HookTriggers, Lua, VmState};
+
+/// Default ceiling on the whole Lua state memory, in bytes. Plugin scripts are small
+/// data/logic chunks; a table/string allocation past this is a misbehaving plugin.
+pub const SANDBOX_MEMORY_LIMIT_BYTES: usize = 128 * 1024 * 1024; // 128 MiB
+
+/// Default wall-clock budget for one sandboxed chunk. A runaway loop is interrupted
+/// shortly after this elapses by the instruction hook.
+pub const SANDBOX_TIME_LIMIT: Duration = Duration::from_secs(5);
+
+/// Instruction-hook cadence (VM instructions between deadline checks). Small enough
+/// that a tight busy-loop is interrupted within the time budget; large enough to keep
+/// hook overhead low for normal scripts.
+pub const SANDBOX_HOOK_INSTRUCTIONS: u32 = 10_000;
+
+/// Tunable ceilings for one sandbox run. Production uses the [`SANDBOX_*`] constants via
+/// [`SandboxLimits::default`]; tests use smaller values to prove the barriers quickly.
+#[derive(Clone, Copy, Debug)]
+pub struct SandboxLimits {
+    /// Hard cap on Lua state allocations, in bytes.
+    pub memory_bytes: usize,
+    /// Wall-clock budget before the instruction hook aborts the chunk.
+    pub time_limit: Duration,
+    /// VM instructions between instruction-hook callbacks.
+    pub hook_instructions: u32,
+}
+
+impl Default for SandboxLimits {
+    fn default() -> Self {
+        Self {
+            memory_bytes: SANDBOX_MEMORY_LIMIT_BYTES,
+            time_limit: SANDBOX_TIME_LIMIT,
+            hook_instructions: SANDBOX_HOOK_INSTRUCTIONS,
+        }
+    }
+}
+
+/// Globals removed from untrusted scripts. `io`/`os` give file/process access,
+/// `package`/`require`/`dofile`/`loadfile`/`load` load more code from disk, and the rest
+/// are network/socket entry points (vanilla Lua loads no socket library, but clear the
+/// common names defensively). Indexing or calling a removed global is a normal Lua
+/// runtime error, which mlua returns to the host instead of panicking.
+const DISABLED_GLOBALS: &[&str] = &[
+    "io",
+    "os",
+    "package",
+    "require",
+    "dofile",
+    "loadfile",
+    "load",
+    "loadstring",
+    "socket",
+    "http",
+    "https",
+    "network",
+    "luasocket",
+];
+
+// lock_down:start
+//   purpose: Remove file/process/module-loader/network globals from a fresh Lua state.
+//   input:   initialized Lua state with the standard libraries loaded.
+//   output:  Ok(()) after every disabled global is set to nil; mlua error on table set failure.
+//   sideEffects: mutates the Lua global table only; no host filesystem or network access.
+// lock_down:end
+fn lock_down(lua: &Lua) -> mlua::Result<()> {
+    let globals = lua.globals();
+    for name in DISABLED_GLOBALS {
+        globals.set(*name, mlua::Value::Nil)?;
+    }
+    Ok(())
+}
+
+// run_sandboxed_with:start
+//   purpose: Execute one untrusted Lua source chunk under all sandbox barriers.
+//   input:  Lua source text and explicit memory/time/hook limits.
+//   output: Ok(()) if the chunk ran within limits; mlua::Error for disabled-global
+//           access, memory ceiling, time ceiling, or any Lua error (never a host panic).
+//   sideEffects: creates and drops a private Lua state; no server, network or filesystem.
+// run_sandboxed_with:end
+pub fn run_sandboxed_with(src: &str, limits: SandboxLimits) -> mlua::Result<()> {
+    let lua = Lua::new();
+    lock_down(&lua)?;
+    lua.set_memory_limit(limits.memory_bytes)?;
+
+    let started = Instant::now();
+    let deadline = limits.time_limit;
+    lua.set_hook(
+        HookTriggers::new().every_nth_instruction(limits.hook_instructions),
+        move |_lua, _debug| {
+            if started.elapsed() > deadline {
+                return Err(mlua::Error::RuntimeError(
+                    "sandbox: script time limit exceeded".to_string(),
+                ));
+            }
+            Ok(VmState::Continue)
+        },
+    );
+
+    lua.load(src).exec()
+}
+
+// run_sandboxed:start
+//   purpose: Execute a chunk under the production default sandbox limits.
+//   input:  Lua source text.
+//   output: see run_sandboxed_with.
+//   sideEffects: see run_sandboxed_with.
+// run_sandboxed:end
+pub fn run_sandboxed(src: &str) -> mlua::Result<()> {
+    run_sandboxed_with(src, SandboxLimits::default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Small limits so the barriers trigger quickly without large real allocations or
+    // long waits. Memory is above the baseline Lua+stdlib state but far below the test
+    // allocation; the time budget is short and the instruction hook is frequent.
+    fn test_limits() -> SandboxLimits {
+        SandboxLimits {
+            memory_bytes: 32 * 1024 * 1024, // 32 MiB ceiling
+            time_limit: Duration::from_millis(500),
+            hook_instructions: 1_000,
+        }
+    }
+
+    // blocked_globals:start
+    //   purpose: Dangerous globals (io/os/loaders/package) are unavailable; using one is
+    //            a returned Lua runtime error, not a host panic.
+    // blocked_globals:end
+    #[test]
+    fn blocked_globals_are_unavailable() {
+        let bad_scripts = [
+            "return io.open('/etc/hosts')",
+            "return os.execute('echo no')",
+            "return require('os')",
+            "return dofile('/etc/hosts')",
+            "return loadfile('/etc/hosts')",
+            "return package.loaded",
+        ];
+        for src in bad_scripts {
+            let res = run_sandboxed_with(src, test_limits());
+            assert!(res.is_err(), "expected denied global to error: {src}");
+        }
+    }
+
+    // memory_ceiling:start
+    //   purpose: An allocation past the mlua memory limit is rejected with an error.
+    // memory_ceiling:end
+    #[test]
+    fn allocation_over_memory_ceiling_is_rejected() {
+        // Request a string far larger than the 32 MiB state ceiling. The capped
+        // allocator fails the allocation; Lua raises a memory error instead of
+        // consuming the requested size.
+        let src = "local s = string.rep('a', 256 * 1024 * 1024); return #s";
+        let err = run_sandboxed_with(src, test_limits())
+            .expect_err("over-limit allocation must return an error, not run");
+        assert!(!err.to_string().is_empty(), "memory error should carry a message");
+    }
+
+    // time_ceiling:start
+    //   purpose: A busy infinite loop is interrupted by the instruction hook with a
+    //            clear time-limit error.
+    // time_ceiling:end
+    #[test]
+    fn busy_loop_is_interrupted_by_time_ceiling() {
+        let src = "while true do end";
+        let err = run_sandboxed_with(src, test_limits())
+            .expect_err("runaway loop must be interrupted");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("time limit"),
+            "expected clear time-limit error, got: {msg}"
+        );
+    }
+
+    // safe_script:start
+    //   purpose: A normal compute-only plugin script (math/string/table, loops) runs.
+    // safe_script:end
+    #[test]
+    fn safe_compute_script_runs() {
+        let src = r#"
+            local sum = 0
+            for i = 1, 1000 do sum = sum + i end
+            assert(sum == 500500)
+            local s = string.format("n=%d", sum)
+            assert(s == "n=500500")
+            return sum
+        "#;
+        run_sandboxed_with(src, test_limits()).expect("safe script should run within limits");
+    }
+}

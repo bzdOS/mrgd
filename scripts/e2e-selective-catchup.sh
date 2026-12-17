@@ -28,6 +28,7 @@ set -u
 umask 077
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$HERE/.." && pwd)
+. "$HERE/harness-guard.sh"
 N=${MESH_N:-3}
 ROOT=""
 log() { echo "e2e-selective-catchup: $*" >&2; }
@@ -115,13 +116,20 @@ call() {
 #   register:end
 register() {
 	_pw=$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n'); _w=0; _tk=""; _uid=""; _k=0
+	_rtok=${3:-}
 	while { [ -z "$_tk" ] || [ -z "$_uid" ]; } && [ "$_w" -le "$STEP" ]; do
 		_k=$((_k + 1)); _un="$2$_k"
 		call POST "$1" /_matrix/client/v3/register "" "{\"username\":\"$_un\",\"password\":\"$_pw\"}"
 		_s=$(printf '%s' "$BODY" | jq -r '.session // empty' 2>/dev/null)
+		_st=$(printf '%s' "$BODY" | jq -r '.flows[0].stages[0] // empty' 2>/dev/null)
 		if [ -n "$_s" ]; then
-			call POST "$1" /_matrix/client/v3/register "" \
-				"{\"username\":\"$_un\",\"password\":\"$_pw\",\"auth\":{\"type\":\"m.login.dummy\",\"session\":\"$_s\"}}"
+			if [ "$_st" = "m.login.registration_token" ] && [ -n "$_rtok" ]; then
+				call POST "$1" /_matrix/client/v3/register "" \
+					"{\"username\":\"$_un\",\"password\":\"$_pw\",\"auth\":{\"type\":\"m.login.registration_token\",\"token\":\"$_rtok\",\"session\":\"$_s\"}}"
+			else
+				call POST "$1" /_matrix/client/v3/register "" \
+					"{\"username\":\"$_un\",\"password\":\"$_pw\",\"auth\":{\"type\":\"m.login.dummy\",\"session\":\"$_s\"}}"
+			fi
 		fi
 		_tk=$(printf '%s' "$BODY" | jq -r '.access_token // empty' 2>/dev/null)
 		_uid=$(printf '%s' "$BODY" | jq -r '.user_id // empty' 2>/dev/null)
@@ -163,16 +171,41 @@ sees_msg() {
 
 STEP=${MESH_STEP_S:-90}
 TAG=$(od -An -N4 -tx1 /dev/urandom | tr 'A-F' 'a-f' | tr -d ' \n')
-AA=$(register "$U_A" "ckpa$TAG"); [ -n "$AA" ] && [ "$AA" != " " ] || verdict FAIL "register-alice-on-A"
+# Fresh one-time registration tokens for this scenario: mesh-up consumed its own
+# token on each node's reg.token file (file truncated on successful registration),
+# so write new ones before the scenario's registrations.
+for _l in a b c; do
+    _t=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+    printf '%s\n' "$_t" > "$ROOT/$_l/reg.token"
+done
+AA=$(register "$U_A" "ckpa$TAG" "$(cat "$ROOT/a/reg.token")"); [ -n "$AA" ] && [ "$AA" != " " ] || verdict FAIL "register-alice-on-A"
 T_A=${AA% *}; UID_A=${AA#* }
 [ -n "$T_A" ] && [ -n "$UID_A" ] || verdict FAIL "register-alice-on-A-empty"
-BB=$(register "$U_B" "ckpb$TAG"); [ -n "$BB" ] && [ "$BB" != " " ] || verdict FAIL "register-bob-on-B"
+BB=$(register "$U_B" "ckpb$TAG" "$(cat "$ROOT/b/reg.token")"); [ -n "$BB" ] && [ "$BB" != " " ] || verdict FAIL "register-bob-on-B"
 T_B=${BB% *}; UID_B=${BB#* }
 [ -n "$T_B" ] && [ -n "$UID_B" ] || verdict FAIL "register-bob-on-B-empty"
-CC=$(register "$U_C" "ckpc$TAG"); [ -n "$CC" ] && [ "$CC" != " " ] || verdict FAIL "register-carol-on-C"
+CC=$(register "$U_C" "ckpc$TAG" "$(cat "$ROOT/c/reg.token")"); [ -n "$CC" ] && [ "$CC" != " " ] || verdict FAIL "register-carol-on-C"
 T_C=${CC% *}; UID_C=${CC#* }
 [ -n "$T_C" ] && [ -n "$UID_C" ] || verdict FAIL "register-carol-on-C-empty"
 log "alice=$UID_A bob=$UID_B carol=$UID_C"
+
+# REGGATE: server default is Closed (apply_server_registration_default). Probing
+# /register without a token must be rejected before any UIA: 403 M_FORBIDDEN for
+# Closed gate, 401 UIA challenge (m.login.registration_token stage) for TokenFile.
+call POST "$U_A" /_matrix/client/v3/register "" '{"username":"reggate_probe","password":"pw"}'
+case "$CODE" in
+    403)
+        printf '%s' "$BODY" | jq -e '.errcode == "M_FORBIDDEN"' >/dev/null 2>&1 \
+            || verdict FAIL "reggate-403-not-m_forbidden:$BODY"
+        echo "REGGATE 403 registration_closed_m_forbidden" ;;
+    401)
+        _st=$(printf '%s' "$BODY" | jq -r '.flows[0].stages[0] // empty' 2>/dev/null)
+        [ "$_st" = "m.login.registration_token" ] \
+            || verdict FAIL "reggate-401-not-registration_token:$CODE"
+        echo "REGGATE 401 registration_requires_token" ;;
+    *)
+        verdict FAIL "reggate-expected-403-or-401-got-$CODE" ;;
+esac
 
 # ---- R1: A and B (the room B later leaves and rejoins) ----
 call POST "$U_A" /_matrix/client/v3/createRoom "$T_A" \
@@ -252,6 +285,7 @@ call POST "$U_A" "/_matrix/client/v3/rooms/$R2/invite" "$T_A" "{\"user_id\":\"$U
 until_ok "carol-invite-not-in-sync" inv_seen "$U_C" "$T_C" "$R2"
 call POST "$U_C" "/_matrix/client/v3/join/$R2" "$T_C" '{}' || verdict FAIL "join-c:$CODE"
 until_ok "carol-join-not-visible-on-A" join_on_a "$U_A" "$T_A" "$R2" "$UID_C"
+echo "JOIN404 PASS join-c-not-404-after-targeted-catchup"
 send_msg "$U_A" "$T_A" "$R2" "r2-a-to-c-$TAG" || verdict FAIL "send-r2-ac:$CODE"
 until_ok "r2-a-to-c-not-seen-on-C" sees_msg "$U_C" "$T_C" "$R2" "r2-a-to-c-$TAG"
 send_msg "$U_C" "$T_C" "$R2" "r2-c-to-a-$TAG" || verdict FAIL "send-r2-ca:$CODE"
@@ -262,18 +296,11 @@ converge_check c "$R2" r2
 # PFX comes from C's own env (the prefix every node of the run shares).
 PFX=$(sed -n "s/^export MATRIX_HS_ZENOH_PREFIX='\(.*\)'$/\1/p" "$ROOT/c/node.env" | head -1)
 [ -n "$PFX" ] || verdict FAIL "c-prefix-unknown"
-INVITE_KEY=$(grep -m1 -o "$PFX"'/n/[a-z2-7]*/invite' "$ROOT/c/log" 2>/dev/null | head -1)
-[ -n "$INVITE_KEY" ] || verdict FAIL "invite-key-not-logged-on-c"
-INVITE_HASH=${INVITE_KEY#"$PFX/n/"}; INVITE_HASH=${INVITE_HASH%/invite}
-[ "${#INVITE_HASH}" = 26 ] || verdict FAIL "invite-hash-len-${#INVITE_HASH}"
-# The segment must be pure base32 — an embedded name would show up as foreign characters —
-# and the open node name must not appear anywhere in the key.
-[ -z "$(printf '%s' "$INVITE_HASH" | tr -d 'a-z2-7')" ] || verdict FAIL "invite-hash-not-base32-segment"
-case $INVITE_KEY in
-*node-c*) verdict FAIL "invite-key-carries-open-node-id" ;;
-esac
 KPSK=$(sed -n "s/^export MATRIX_HS_KEYS_PSK='\(.*\)'$/\1/p" "$ROOT/c/node.env" | head -1)
 [ -n "$KPSK" ] || verdict FAIL "c-keys-psk-unknown"
+# Compute C's own invite-key hash (HKDF-SHA256: salt=node-id "node-c.test", IKM=KPSK)
+# and verify C's log publishes exactly that key — not another node's key learnt
+# over discovery (grep -m1 could grab a peer's key published earlier in the log).
 EXPECT=$(python3 -c '
 import base64, hashlib, hmac, sys
 kpsk, node_id = sys.argv[1].encode(), sys.argv[2].encode()
@@ -281,6 +308,14 @@ prk = hmac.new(node_id, kpsk, hashlib.sha256).digest()
 okm = hmac.new(prk, b"mrgd/node-id-hash/v1\x01", hashlib.sha256).digest()[:16]
 sys.stdout.write(base64.b32encode(okm).decode().lower().rstrip("=")[:26])
 ' "$KPSK" "node-c.test") || verdict FAIL "node-id-hash-derivation-error"
+[ "${#EXPECT}" = 26 ] || verdict FAIL "invite-hash-len-${#EXPECT}"
+[ -z "$(printf '%s' "$EXPECT" | tr -d 'a-z2-7')" ] || verdict FAIL "invite-hash-not-base32-segment"
+case $EXPECT in
+*node-c*) verdict FAIL "invite-key-carries-open-node-id" ;;
+esac
+INVITE_KEY=$(grep -m1 -o "$PFX"'/n/'"$EXPECT"'/invite' "$ROOT/c/log" 2>/dev/null | head -1)
+[ -n "$INVITE_KEY" ] || verdict FAIL "invite-key-not-logged-on-c"
+INVITE_HASH=${INVITE_KEY#"$PFX/n/"}; INVITE_HASH=${INVITE_HASH%/invite}
 [ "$EXPECT" = "$INVITE_HASH" ] || verdict FAIL "node-id-hash-derivation-mismatch:expect=$EXPECT.wire=$INVITE_HASH"
 BRUTE=$(python3 -c '
 import base64, hashlib, sys
@@ -306,7 +341,7 @@ while kill -0 "$(cat "$ROOT/c/pid")" 2>/dev/null && [ "$_i" -lt 30 ]; do
 	sleep 1
 	_i=$((_i + 1))
 done
-( cd "$ROOT/c" && . ./node.env && exec nohup nice -n 15 "$MESH_BIN" >"$ROOT/c/log" 2>&1 </dev/null ) &
+( cd "$ROOT/c" && . ./node.env && mrgd_harness_guard && exec nohup nice -n 15 "$MESH_BIN" >"$ROOT/c/log" 2>&1 </dev/null ) &
 echo $! > "$ROOT/c/pid"
 _i=0
 until curl --noproxy '*' -sf -m 3 "http://127.0.0.1:$H_C/_matrix/client/versions" >/dev/null 2>&1; do
@@ -408,13 +443,19 @@ fi
 
 # room_is_known: false on B, true on A — the same call that answers 403 for a known-but-
 # unjoined room on A is what makes B's 404 mean "unknown here" rather than "not joined".
-BT_CTL=$(register "$U_B" "isoctlb$TAG")
+# Registration tokens are one-time (file truncated on success): refresh per node so
+# the control registrations below have a valid token to present.
+for _l in a b; do
+    _t=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+    printf '%s\n' "$_t" > "$ROOT/$_l/reg.token"
+done
+BT_CTL=$(register "$U_B" "isoctlb$TAG" "$(cat "$ROOT/b/reg.token")")
 T_BCTL=${BT_CTL% *}
 [ -n "$T_BCTL" ] || verdict FAIL "isolation: control-register-on-b"
 call PUT "$U_B" "/_matrix/client/v3/rooms/$R2/send/m.room.message/iso-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')" "$T_BCTL" \
 	'{"msgtype":"m.text","body":"iso-known-probe"}'
 CODE_B=$CODE
-AT_CTL=$(register "$U_A" "isoctla$TAG")
+AT_CTL=$(register "$U_A" "isoctla$TAG" "$(cat "$ROOT/a/reg.token")")
 T_ACTL=${AT_CTL% *}
 [ -n "$T_ACTL" ] || verdict FAIL "isolation: control-register-on-a"
 call PUT "$U_A" "/_matrix/client/v3/rooms/$R2/send/m.room.message/iso-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')" "$T_ACTL" \
@@ -445,13 +486,13 @@ if ! curl --noproxy '*' -sf -m 5 "http://127.0.0.1:$H_B/_matrix/client/versions"
 	verdict FAIL "isolation: node-b-dead-after-peer-loss"
 fi
 
-PROBE_BIN=$_mt/debug/catchup-probe
+PROBE_BIN=$_mt/debug/matrix-hs
 # never trust a stale probe binary: it masked the source defect in a committed PASS;
 # rm then always rebuild so the run measures the current source
 rm -f "$PROBE_BIN"
 mkdir -p "$_mt"
 # bare-cargo-ok: probe builds into scratch MESH_TARGET_DIR beside the node binary
-if ! (cd "$REPO" && CARGO_TARGET_DIR="$_mt" cargo build -q --features cluster --bin catchup-probe) \
+if ! (cd "$REPO" && CARGO_TARGET_DIR="$_mt" cargo build -q --features cluster --bin matrix-hs) \
 	> "$_mt/probe-build.log" 2>&1; then
 	cat "$_mt/probe-build.log" >&2
 	verdict FAIL "probe-build-failed"
@@ -469,7 +510,7 @@ Z_B=$(sed -n "s/^export MATRIX_HS_ZENOH_LISTEN='\(.*\)'$/\1/p" "$ROOT/b/node.env
 #   sideEffects: spawns and drops one short-lived egress-only Zenoh session
 # iso_probe:end
 iso_probe() {
-	_o=$(PROBE_CONNECT="$Z_B" PROBE_TIMEOUT_MS="${MESH_PROBE_MS:-5000}" "$PROBE_BIN" "$1" 2>&1)
+	_o=$(PROBE_CONNECT="$Z_B" PROBE_TIMEOUT_MS="${MESH_PROBE_MS:-5000}" "$PROBE_BIN" probe catchup-probe "$1" 2>&1)
 	_rc=$?
 	log "probe rc=$_rc $_o"
 	[ "$_rc" = 0 ] || { printf '%s\n' "-1"; return 0; }

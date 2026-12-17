@@ -206,17 +206,37 @@ impl AppState {
                 return Ok(false);
             }
 
+            // Deterministic one-winner-per-slot: compare against the greatest
+            // (ts, event_id) already stored, not merely the first entry. If two
+            // own join events for the same user/room both landed here, the
+            // single maximum wins on every node regardless of insertion order;
+            // retain() below then removes every loser, leaving exactly one.
+            // A's own stored duplicate of the incoming event, if any: an entry whose
+            // event_id matches incoming's. A re-delivery of an event A already holds
+            // is idempotent and never re-beats itself.
             let existing = room_vec
                 .iter()
-                .find(|e| e.event_type == ev.event_type && e.state_key == ev.state_key);
-
-            let beats = match existing {
-                None => true,
-                Some(cur) => {
-                    (ev.origin_server_ts, ev.event_id.as_str())
-                        > (cur.origin_server_ts, cur.event_id.as_str())
+                .filter(|e| e.event_type == ev.event_type && e.state_key == ev.state_key)
+                .max_by(|a, b| {
+                    (a.origin_server_ts, &a.event_id).cmp(&(b.origin_server_ts, &b.event_id))
+                });
+            if let Some(cur) = existing {
+                if cur.event_id != ev.event_id && std::env::var("MATRIX_HS_DBG").is_ok() {
+                    eprintln!(
+                        "[matrix-hs] DBG lww {}/{} room={}: new ts={} id={} vs cur ts={} id={}",
+                        ev.event_type,
+                        ev.state_key,
+                        ev.room_id,
+                        ev.origin_server_ts,
+                        ev.event_id,
+                        cur.origin_server_ts,
+                        cur.event_id
+                    );
                 }
-            };
+            }
+            // One rule, shared with the journal replay: duplicate no-op, join over
+            // invite, else the greater (ts, event_id).
+            let beats = super::state_event_beats(existing, &ev);
 
             if !beats {
                 return Ok(false);
@@ -244,5 +264,49 @@ impl AppState {
         }
 
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod state_event_beats_test {
+    use crate::state::{state_event_beats, StateEvent};
+
+    fn ev(id: &str, ts: u64, membership: &str) -> StateEvent {
+        StateEvent {
+            event_type: "m.room.member".to_string(),
+            state_key: "@u:x".to_string(),
+            sender: "@u:x".to_string(),
+            content: serde_json::json!({ "membership": membership }),
+            event_id: id.to_string(),
+            room_id: "!r:x".to_string(),
+            origin_server_ts: ts,
+        }
+    }
+
+    #[test]
+    fn winner_is_order_independent() {
+        let events = [ev("$a", 10, "join"), ev("$b", 30, "join"), ev("$c", 20, "join")];
+        for perm in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+            let mut winner: Option<StateEvent> = None;
+            for i in perm {
+                if state_event_beats(winner.as_ref(), &events[i]) {
+                    winner = Some(events[i].clone());
+                }
+            }
+            assert_eq!(winner.expect("a winner").event_id, "$b");
+        }
+    }
+
+    #[test]
+    fn join_supersedes_invite_and_duplicate_is_noop() {
+        let invite_new = ev("$i", 99, "invite");
+        let invite_old = ev("$i2", 5, "invite");
+        let join = ev("$j", 10, "join");
+        // A join supersedes an invite even when the invite's timestamp is higher.
+        assert!(state_event_beats(Some(&invite_new), &join));
+        // Otherwise plain LWW: a later invite wins, an older one loses.
+        assert!(state_event_beats(Some(&join), &invite_new));
+        assert!(!state_event_beats(Some(&join), &invite_old));
+        assert!(!state_event_beats(Some(&join), &join.clone()));
     }
 }

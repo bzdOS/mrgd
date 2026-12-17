@@ -162,6 +162,7 @@ trap 'stop_all; exit 1' INT TERM
 ENV_FILE=$REPRO_ENV_FILE; DATA_SRC=$REPRO_DATA_SRC; PASSWORD=$REPRO_USER_PASSWORD
 ROOMLOG_CAP=${REPRO_ROOMLOG_CAP:-}; ROOM_OVERRIDE=${REPRO_ROOM:-}
 . "$(dirname "$0")/stall-lib.sh"
+. "$(dirname "$0")/harness-guard.sh"
 
 # one_run:start
 #   purpose: run one binary for N seconds under load and probe /versions every 5 s; a control run ends early
@@ -186,6 +187,7 @@ one_run() {
 		# peer never started: the connect target is a closed local port, so the grow-set gate stays armed
 		# and the node keeps dialing an absent peer.
 		loopback_env "$dd_dir"
+		mrgd_harness_guard
 		if [ -n "${REPRO_ROOMLOG_CAP:-}" ]; then
 			export MATRIX_HS_TIMELINE_MAX_EVENTS="$REPRO_ROOMLOG_CAP" MATRIX_HS_ROOMLOG_MAX_EVENTS="$REPRO_ROOMLOG_CAP"
 		fi

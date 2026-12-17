@@ -20,8 +20,8 @@ use std::{
     convert::TryInto,
     fmt,
     net::SocketAddr,
-    sync::Arc,
-    time::Duration,
+    sync::{Arc, OnceLock},
+    time::{Duration, Instant},
 };
 
 use async_trait::async_trait;
@@ -70,6 +70,11 @@ pub struct LinkUnicastObfs {
     read_mtx: AsyncMutex<()>,
     auth_identifier: LinkAuthId,
     mtu: BatchSize,
+    // Opt-in read-silence lease (MRGD_OBFS_LEASE_MS). When set, a read that waits
+    // longer than this is reported as lease_expired: the peer is still connected
+    // but no frame has arrived, which is what lets the cause line distinguish a
+    // lease expiry from a peer close (clean EOF) or a socket error. Off by default.
+    lease: Option<Duration>,
 }
 
 // SAFETY: access to the UnsafeCell is serialized through read_mtx/write_mtx, and
@@ -140,9 +145,26 @@ impl LinkUnicastObfs {
             // obfs has no certificate identity; reuse the Tcp auth-id variant.
             auth_identifier: LinkAuthId::Tcp,
             mtu,
+            lease: Self::lease_timeout_from_env(),
         })
     }
     // from_stream:end
+
+    // lease_timeout_from_env:start
+    //   purpose: Read the opt-in read-silence lease once per link (MRGD_OBFS_LEASE_MS).
+    //            A per-link field, not a process-global cache, so a test can arm one
+    //            link without changing any other.
+    //   input:  none (reads MRGD_OBFS_LEASE_MS; 0 or absent = disabled)
+    //   output: Option<Duration> — the lease window, or None when unset/zero
+    //   sideEffects: reads the environment at construction only
+    // lease_timeout_from_env:end
+    fn lease_timeout_from_env() -> Option<Duration> {
+        std::env::var("MRGD_OBFS_LEASE_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|ms| *ms > 0)
+            .map(Duration::from_millis)
+    }
 
     // NOTE: safe because read_mtx/write_mtx serialize every access. See struct doc.
     #[allow(clippy::mut_from_ref)]
@@ -163,9 +185,11 @@ impl LinkUnicastObfs {
 //   sideEffects: Flushes ObfsStream and shuts down the inner TCP stream I/O
     async fn close_inner(&self) -> ZResult<()> {
         tracing::trace!("Closing obfs link: {}", self);
+        emit_close_cause("local_shutdown(link_close)");
         let _guard = zasynclock!(self.write_mtx);
         let stream = self.get_mut_stream();
         let _ = stream.flush().await;
+        tracing::info!("CloseInner shutdown -> FIN: {}", self);
         let res = stream.inner_mut().shutdown().await;
         res.map_err(|e| zerror!(e).into())
     }
@@ -192,6 +216,7 @@ impl LinkUnicastTrait for LinkUnicastObfs {
     async fn write(&self, buffer: &[u8], _priority: Option<Priority>) -> ZResult<usize> {
         let _guard = zasynclock!(self.write_mtx);
         self.get_mut_stream().write_frames(buffer).await.map_err(|e| {
+            emit_close_cause(&format!("tx_error({e})"));
             tracing::trace!("Write error on obfs link {}: {}", self, e);
             e
         })
@@ -208,10 +233,12 @@ impl LinkUnicastTrait for LinkUnicastObfs {
         let stream = self.get_mut_stream();
         // write_frames already writes the entire buffer (looping internally).
         let n = stream.write_frames(buffer).await.map_err(|e| {
+            emit_close_cause(&format!("tx_error({e})"));
             tracing::trace!("Write error on obfs link {}: {}", self, e);
             e
         })?;
         if n != buffer.len() {
+            emit_close_cause(&format!("tx_error(short_write {n}/{})", buffer.len()));
             bail!("obfs write_all wrote {n} of {} bytes", buffer.len());
         }
         Ok(())
@@ -225,10 +252,34 @@ impl LinkUnicastTrait for LinkUnicastObfs {
 //   sideEffects: Reads AEAD frames from TCP and decrypts them
     async fn read(&self, buffer: &mut [u8], _priority: Option<Priority>) -> ZResult<usize> {
         let _guard = zasynclock!(self.read_mtx);
-        self.get_mut_stream().read_into(buffer).await.map_err(|e| {
-            tracing::trace!("Read error on obfs link {}: {}", self, e);
-            e
-        })
+        let res = match self.lease {
+            Some(lease) => {
+                match tokio::time::timeout(lease, self.get_mut_stream().read_into(buffer)).await {
+                    Ok(res) => res,
+                    Err(_) => {
+                        let ms = lease.as_millis();
+                        emit_close_cause(&format!("lease_expired({ms}ms)"));
+                        return Err(zerror!(
+                            "obfs: read lease expired after {ms}ms (peer silent past lease)"
+                        )
+                        .into());
+                    }
+                }
+            }
+            None => self.get_mut_stream().read_into(buffer).await,
+        };
+        match res {
+            Ok(0) => {
+                emit_close_cause("peer_close(eof)");
+                Ok(0)
+            }
+            Ok(n) => Ok(n),
+            Err(e) => {
+                emit_close_cause(&format!("rx_error({e})"));
+                tracing::trace!("Read error on obfs link {}: {}", self, e);
+                Err(e)
+            }
+        }
     }
     // read:end
 
@@ -240,6 +291,7 @@ impl LinkUnicastTrait for LinkUnicastObfs {
     async fn read_exact(&self, buffer: &mut [u8], _priority: Option<Priority>) -> ZResult<()> {
         let _guard = zasynclock!(self.read_mtx);
         self.get_mut_stream().read_exact_into(buffer).await.map_err(|e| {
+            emit_close_cause(&format!("rx_error({e})"));
             tracing::trace!("Read error on obfs link {}: {}", self, e);
             e
         })
@@ -597,6 +649,91 @@ async fn guarded_accept(
     }
 }
 
+// observ_enabled:start
+//   purpose: Whether the acceptor liveness lines are written — the same opt-in as
+//            CLOSE-REASON: node stderr behind a non-empty MRGD_OBSERV, so a quiet
+//            deployment stays quiet.
+//   input:  none (reads MRGD_OBSERV once)
+//   output: bool — true when the variable is set to a non-empty value
+//   sideEffects: reads the environment on first call, cached in a OnceLock
+// observ_enabled:end
+fn observ_enabled() -> bool {
+    static GATE: OnceLock<bool> = OnceLock::new();
+    *GATE.get_or_init(|| {
+        std::env::var("MRGD_OBSERV")
+            .map(|v| !v.is_empty())
+            .unwrap_or(false)
+    })
+}
+
+// alive_line:start
+//   purpose: Build one acceptor liveness line in the CLOSE-REASON channel shape.
+//   input:  pending — unfinished handshakes now; event — optional marker ("rise" when
+//           pending crossed 0 -> >0, "limit" at a pending-cap refusal)
+//   output: "[obfs-accept] alive pending=<n>[ event=<e>] mono=<ms> wall=<unix_secs>"
+//   sideEffects: reads the monotonic and wall clocks
+// alive_line:end
+fn alive_line(pending: usize, event: Option<&str>) -> String {
+    static START: OnceLock<Instant> = OnceLock::new();
+    let mono = START.get_or_init(Instant::now).elapsed().as_millis();
+    let wall = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    match event {
+        Some(e) => {
+            format!("[obfs-accept] alive pending={pending} event={e} mono={mono} wall={wall}")
+        }
+        None => format!("[obfs-accept] alive pending={pending} mono={mono} wall={wall}"),
+    }
+}
+
+// emit_alive:start
+//   purpose: Write one acceptor liveness line to the node log through the same gate
+//            as CLOSE-REASON (MRGD_OBSERV).
+//   input:  pending — unfinished handshakes now; event — optional marker
+//   output: none
+//   sideEffects: one stderr write when observability is enabled, no-op otherwise
+// emit_alive:end
+fn emit_alive(pending: usize, event: Option<&str>) {
+    if !observ_enabled() {
+        return;
+    }
+    eprintln!("{}", alive_line(pending, event));
+}
+
+// close_cause_line:start
+//   purpose: Build one transport-level CLOSE-CAUSE line for this link, next to (never
+//            replacing) the CLOSE-REASON channel the sampler parses.
+//   input:  cause — lease_expired | rx_error(<err>) | tx_error(<err>)
+//                    | peer_close(<code/причина>) | local_shutdown(<кто вызвал>)
+//   output: "CLOSE-CAUSE <cause> mono=<ms> wall=<unix_secs>"
+//   sideEffects: reads the monotonic and wall clocks
+// close_cause_line:end
+fn close_cause_line(cause: &str) -> String {
+    static START: OnceLock<Instant> = OnceLock::new();
+    let mono = START.get_or_init(Instant::now).elapsed().as_millis();
+    let wall = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format!("CLOSE-CAUSE {cause} mono={mono} wall={wall}")
+}
+
+// emit_close_cause:start
+//   purpose: Write one transport-level CLOSE-CAUSE line through the MRGD_OBSERV gate,
+//            so a quiet deployment stays quiet.
+//   input:  cause — the classified close cause
+//   output: none
+//   sideEffects: one stderr write when observability is enabled, no-op otherwise
+// emit_close_cause:end
+fn emit_close_cause(cause: &str) {
+    if !observ_enabled() {
+        return;
+    }
+    eprintln!("{}", close_cause_line(cause));
+}
+
 // accept_task:start
 //   purpose: Accept incoming TCP connections, perform AEAD handshake, deliver established links to the Zenoh channel.
 //   input:  socket: TcpListener — the bound TCP listener; server_static: Arc<StaticServerKey> — the server static key for handshake; token: CancellationToken — cancellation signal; manager: NewLinkChannelSender — channel to send new links
@@ -624,6 +761,7 @@ async fn accept_task(
     loop {
         tokio::select! {
             _ = summary_tick.tick() => {
+                emit_alive(reject::pending().current(), None);
                 reject::flush_summary();
             }
 
@@ -652,13 +790,21 @@ async fn accept_task(
 
                         // Bound unfinished handshakes (global + per IP). Over the
                         // limit: close now, read and send nothing.
+                        let pending_before = reject::pending().current();
                         let slot = match reject::pending().try_acquire(dst_addr.ip()) {
                             Some(s) => s,
                             None => {
                                 reject::record(dst_addr, reject::RejectReason::Limit, &"pending-handshake limit");
+                                emit_alive(reject::pending().current(), Some("limit"));
                                 continue; // tcp_stream dropped here
                             }
                         };
+                        // Immediate line when pending crosses 0 -> >0: the moment a
+                        // slow handshake starts is what the periodic line cannot show.
+                        let pending_now = reject::pending().current();
+                        if pending_before == 0 && pending_now > 0 {
+                            emit_alive(pending_now, Some("rise"));
+                        }
                         let server_static = server_static.clone();
                         let manager = manager.clone();
                         // Perform the AEAD handshake off the accept loop so a slow
@@ -738,6 +884,48 @@ mod tests {
         let psk = PreSharedKey([b; crate::KEY_LEN]);
         let k = StaticServerKey::derive_from_psk(&psk);
         (psk, k)
+    }
+
+    // alive_pending_line_on_delayed_handshake:start
+    //   purpose: THE acceptance scenario — a client that connects and stalls the
+    //            handshake makes the REAL accept loop cross pending 0 -> >0 and emit
+    //            `[obfs-accept] alive pending=1 event=rise` on the CLOSE-REASON
+    //            channel (MRGD_OBSERV), so the log distinguishes a live loop with a
+    //            growing queue from a loop that stands still.
+    //   input:  none (loopback listener, stalling client, MRGD_OBSERV=1)
+    //   output: none — asserts the observed pending rise and both line forms
+    //   sideEffects: sets MRGD_OBSERV for this test process, spawns the accept loop
+    // alive_pending_line_on_delayed_handshake:end
+    // multi_thread: mirrors the other loopback tests (zenoh ZRuntime adjacency).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn alive_pending_line_on_delayed_handshake() {
+        std::env::set_var("MRGD_OBSERV", "1");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, _rx) = flume::unbounded::<LinkUnicast>();
+        let token = CancellationToken::new();
+        let (_, k) = key(9);
+        let server_static = Arc::new(k);
+        let handle = tokio::spawn(accept_task(listener, server_static, token.clone(), tx));
+
+        // The client connects and sends nothing: the handshake stays pending.
+        let _client = TcpStream::connect(addr).await.unwrap();
+        let t0 = Instant::now();
+        while reject::pending().current() == 0 {
+            assert!(t0.elapsed() < Duration::from_secs(5), "pending never rose above 0");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let n = reject::pending().current();
+        assert!(n >= 1, "pending={n}");
+
+        // The line the loop emitted (event=rise) and the periodic form share this builder.
+        let rise = alive_line(n, Some("rise"));
+        assert!(rise.starts_with(&format!("[obfs-accept] alive pending={n} event=rise mono=")), "{rise}");
+        let periodic = alive_line(n, None);
+        assert!(periodic.starts_with(&format!("[obfs-accept] alive pending={n} mono=")), "{periodic}");
+
+        token.cancel();
+        let _ = handle.await;
     }
 
     // silent_client_is_closed_after_deadline:start
@@ -820,5 +1008,127 @@ mod tests {
         srv.read_exact_into(&mut buf).await.unwrap();
         assert_eq!(&buf, b"hello");
         drop(c.await.unwrap());
+    }
+
+    // close_cause_line_carries_every_class:start
+    //   purpose: The unified CLOSE-CAUSE line renders each cause class with the
+    //            exact prefix plus both clocks.
+    //   input:  the five cause strings from the task
+    //   output: each line starts with "CLOSE-CAUSE <cause> mono=" and carries wall=
+    //   sideEffects: none
+    // close_cause_line_carries_every_class:end
+    #[test]
+    fn close_cause_line_carries_every_class() {
+        for cause in [
+            "lease_expired",
+            "rx_error(connection reset)",
+            "tx_error(broken pipe)",
+            "peer_close(eof)",
+            "local_shutdown(link_close)",
+        ] {
+            let line = close_cause_line(cause);
+            assert!(line.starts_with(&format!("CLOSE-CAUSE {cause} mono=")), "{line}");
+            assert!(line.contains("wall="), "{line}");
+        }
+    }
+
+    // handshake_pair_for_close_cause:start
+    //   purpose: Build a handshaked obfs loopback pair for the close-cause test.
+    //   input:  none
+    //   output: (client ObfsStream, server ObfsStream, peer SocketAddr)
+    //   sideEffects: opens a loopback TCP pair and runs the AEAD handshake plus first frame
+    // handshake_pair_for_close_cause:end
+    async fn handshake_pair_for_close_cause(
+    ) -> (ObfsStream<TcpStream>, ObfsStream<TcpStream>, SocketAddr) {
+        let (client, server, peer) = pair().await;
+        let (psk, k) = key(4);
+        let sp = tokio::spawn(async move {
+            let mut s = ObfsStream::connect(client, &psk).await.unwrap();
+            // The server-side accept authenticates on the first frame.
+            s.write_frames(b"x").await.unwrap();
+            s.flush().await.unwrap();
+            s
+        });
+        let srv = guarded_accept(server, peer, &k, Duration::from_secs(5), test_slot())
+            .await
+            .expect("accept");
+        let cli = sp.await.unwrap();
+        (cli, srv, peer)
+    }
+
+    // close_cause_tears_every_class_on_loopback:start
+    //   purpose: A REAL loopback link is torn each way the cause line distinguishes, with
+    //            MRGD_OBSERV=1 so the transport emits one CLOSE-CAUSE line per class:
+    //            (1) peer close (clean FIN -> read Ok(0)) -> peer_close(eof)
+    //            (2) rx error (peer RST -> read Err)        -> rx_error(<err>)
+    //            (3) tx error (peer RST -> write Err)       -> tx_error(<err>)
+    //            (4) lease expired (silent peer past the
+    //                opt-in read lease -> read timeout)     -> lease_expired(<ms>)
+    //   input:  none (loopback obfs link pairs, MRGD_OBSERV=1, MRGD_OBFS_LEASE_MS for case 4)
+    //   output: none — asserts the observable outcome of each tear; the lines go to stderr
+    //   sideEffects: sets MRGD_OBSERV (and briefly MRGD_OBFS_LEASE_MS) for this test process
+    // close_cause_tears_every_class_on_loopback:end
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn close_cause_tears_every_class_on_loopback() {
+        std::env::set_var("MRGD_OBSERV", "1");
+
+        // (1) peer close: clean FIN -> Ok(0) -> peer_close(eof)
+        {
+            let (cli, srv, peer) = handshake_pair_for_close_cause().await;
+            let link = LinkUnicastObfs::from_stream(cli, peer, peer).expect("client link");
+            drop(srv);
+            let mut b = [0u8; 8];
+            assert_eq!(link.read(&mut b, None).await.expect("clean eof"), 0);
+            std::mem::forget(link);
+        }
+
+        // (2) rx error: peer RST -> read Err -> rx_error(<err>)
+        {
+            let (cli, mut srv, peer) = handshake_pair_for_close_cause().await;
+            let link = LinkUnicastObfs::from_stream(cli, peer, peer).expect("client link");
+            #[allow(deprecated)]
+            srv.inner_mut().set_linger(Some(Duration::ZERO)).unwrap();
+            drop(srv); // linger 0 -> RST, not a clean FIN
+            let mut b = [0u8; 8];
+            assert!(
+                link.read(&mut b, None).await.is_err(),
+                "RST must surface as rx_error, not a clean EOF"
+            );
+            std::mem::forget(link);
+        }
+
+        // (3) tx error: peer RST -> write Err -> tx_error(<err>)
+        {
+            let (cli, mut srv, peer) = handshake_pair_for_close_cause().await;
+            let link = LinkUnicastObfs::from_stream(cli, peer, peer).expect("client link");
+            #[allow(deprecated)]
+            srv.inner_mut().set_linger(Some(Duration::ZERO)).unwrap();
+            drop(srv);
+            let mut saw_err = false;
+            for _ in 0..64 {
+                if link.write(&[0u8; 1024], None).await.is_err() {
+                    saw_err = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(saw_err, "write after peer RST must eventually fail (tx_error)");
+            std::mem::forget(link);
+        }
+
+        // (4) lease expired: peer connected but silent past the read lease
+        {
+            std::env::set_var("MRGD_OBFS_LEASE_MS", "100");
+            let (cli, srv, peer) = handshake_pair_for_close_cause().await;
+            let link = LinkUnicastObfs::from_stream(cli, peer, peer).expect("client link");
+            std::env::remove_var("MRGD_OBFS_LEASE_MS");
+            let mut b = [0u8; 8];
+            assert!(
+                link.read(&mut b, None).await.is_err(),
+                "a silent peer past the lease must surface as lease_expired"
+            );
+            drop(srv);
+            std::mem::forget(link);
+        }
     }
 }

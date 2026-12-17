@@ -89,8 +89,33 @@ impl CrdtSink for EncryptedCrdtSink {
     fn drain(&self, key: &str) -> Result<Vec<Vec<u8>>, CrdtError> {
         let blobs = self.inner.drain(key)?;
         let mut decrypted = Vec::with_capacity(blobs.len());
+        let mut bad_count = 0usize;
         for blob in blobs {
-            decrypted.push(self.decrypt(&blob)?);
+            match self.decrypt(&blob) {
+                Ok(plain) => decrypted.push(plain),
+                Err(e) => {
+                    bad_count += 1;
+                    if crate::substrate::observ::enabled() {
+                        let blob_len = blob.len();
+                        let nonce_header_size = 12usize;
+                        crate::substrate::observ::emit(
+                            "encrypted_crdt.bad_blob",
+                            &[
+                                ("key", key),
+                                ("blob_len", &blob_len.to_string()),
+                                ("nonce_header_size", &nonce_header_size.to_string()),
+                                ("bad_count", &bad_count.to_string()),
+                                ("error", &e.to_string()),
+                            ],
+                        );
+                    }
+                }
+            }
+        }
+        if decrypted.is_empty() && bad_count > 0 {
+            return Err(CrdtError::Crypto(format!(
+                "all {} blobs failed decryption", bad_count
+            )));
         }
         Ok(decrypted)
     }
@@ -170,5 +195,48 @@ mod tests {
         // Drain with different key should fail
         let result = enc_b.drain("test");
         assert!(result.is_err(), "different scope key must not decrypt");
+    }
+
+    #[test]
+    fn drain_isolates_bad_blobs_in_batch() {
+        let (sink_a, sink_b) = MemCrdtSink::pair();
+
+        let scope_key = derive_scope_key("test-psk-123");
+
+        let enc_a = Arc::new(EncryptedCrdtSink::new(Arc::new(sink_a), scope_key));
+        let enc_b = Arc::new(EncryptedCrdtSink::new(Arc::new(sink_b), scope_key));
+
+        let mut counter = GCounter::new();
+        counter.increment(1, 42);
+        let mut good_buf = Vec::new();
+        good_buf.extend_from_slice(&(counter.delta().slots.len() as u32).to_le_bytes());
+        for (&node, &val) in &counter.delta().slots {
+            good_buf.extend_from_slice(&node.to_le_bytes());
+            good_buf.extend_from_slice(&val.to_le_bytes());
+        }
+
+        let good_encrypted = enc_a.encrypt(&good_buf).expect("encrypt ok");
+        let bad_blob = vec![0u8; 20];
+        let bad_encrypted = enc_a.encrypt(&bad_blob).expect("encrypt bad ok");
+        let mut corrupted = bad_encrypted;
+        corrupted[15] ^= 0xff;
+
+        enc_a.inner.publish("test-batch", good_encrypted).expect("publish good ok");
+        enc_a.inner.publish("test-batch", corrupted).expect("publish bad ok");
+
+        let received = enc_b.drain("test-batch").expect("drain ok");
+
+        assert_eq!(received.len(), 1, "should return only the good blob");
+
+        let mut received_delta = crate::substrate::crdt::GCounterDelta { slots: std::collections::HashMap::new() };
+        let n = u32::from_le_bytes(received[0][0..4].try_into().unwrap()) as usize;
+        let mut off = 4;
+        for _ in 0..n {
+            let node = u64::from_le_bytes(received[0][off..off+8].try_into().unwrap());
+            let val = u64::from_le_bytes(received[0][off+8..off+16].try_into().unwrap());
+            received_delta.slots.insert(node, val);
+            off += 16;
+        }
+        assert_eq!(received_delta.slots.get(&1), Some(&42));
     }
 }

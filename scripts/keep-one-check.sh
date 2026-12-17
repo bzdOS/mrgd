@@ -68,6 +68,8 @@
 #            KO_REF_NAMES      names of those script/config dirs
 #            KO_REF_EXTRA      optional: explicit files or dirs (no globs) outside KO_REF_ROOTS that are live
 #                              references; a file is read as is, a dir contributes its script/config files
+#            KO_CLEANUP_PATHS   node copy paths (copy journal, copy catalog) tracked by keep-one;
+#                              each existing path is kept and reported, never removed by hand
 #            KO_CRONTAB_FILE   crontab text to search instead of the real tables
 #            KO_LOCK_FILE      build/accept lock file (default <state dir>/accept.lock); busy = held open
 #            KO_LIVE_SHA       override the live sha256 (tests only)
@@ -107,7 +109,7 @@ paths_load() {
         pl_k="${pl_line%%=*}"
         pl_v="${pl_line#*=}"
         case "$pl_v" in \"*\") pl_v="${pl_v#\"}"; pl_v="${pl_v%\"}" ;; esac
-        case " $PATHS_KEYS KO_REF_EXTRA " in *" $pl_k "*) ;; *) continue ;; esac
+        case " $PATHS_KEYS KO_REF_EXTRA KO_CLEANUP_PATHS " in *" $pl_k "*) ;; *) continue ;; esac
         eval "pl_set=\${$pl_k+x}"
         [ -n "$pl_set" ] && continue
         eval "$pl_k=\$pl_v"
@@ -155,6 +157,7 @@ KO_REF_EXTRA="${KO_REF_EXTRA:-}"
 KO_KEEP_TARGET="${KO_KEEP_TARGET:-${KO_TARGET_ROOT}/hrc}"
 KO_MAIN_BRANCH="${KO_MAIN_BRANCH:-main}"
 KO_BACKUP_GLOB="${KO_BACKUP_GLOB:-matrix-hs*}"
+KO_CLEANUP_PATHS="${KO_CLEANUP_PATHS:-}"
 KO_SERVICE="${KO_SERVICE:-mrgd_node}"
 CAP_GB="${KEEP_ONE_CAP_GB:-12}"
 
@@ -627,6 +630,27 @@ scan_backups() {
     done
 }
 
+# scan_cleanup_paths:start
+#   purpose: node-managed copy paths (copy journal and copy catalog) tracked by
+#            keep-one: each existing path is kept and reported in the plan.
+#            Deletions happen only through --apply of the committed keep-one,
+#            never by hand. A denied path is reported DENY by add_row.
+#   input:   KO_CLEANUP_PATHS (space-separated node paths; optional, read from the
+#            node paths config). Honors the hard deny list.
+#   output:  none
+#   sideEffects: adds KEEP/DENY/SKIP rows
+# scan_cleanup_paths:end
+scan_cleanup_paths() {
+    for x in $KO_CLEANUP_PATHS; do
+        case "$x" in "") continue ;; esac
+        if [ -e "$x" ]; then
+            add_row "$x" KEEP "node copy, live (keep-one managed)"
+        else
+            printf '%s\t0\tSKIP\t%s\n' "$x" "does not exist" >>"$ROWS"
+        fi
+    done
+}
+
 # build_live:start
 #   purpose: first live cargo or rustc process (read-only ps), or the KO_LIVE_BUILD override
 #   input:   KO_LIVE_BUILD (tests only)
@@ -929,6 +953,7 @@ scan_all() {
     proc_load
     scan_trees
     scan_backups
+    scan_cleanup_paths
     for x in $EXTRA; do
         if [ "${x%/}" = "${KO_KEEP_TARGET%/}" ]; then
             add_row "$x" KEEP "the one shared build target"

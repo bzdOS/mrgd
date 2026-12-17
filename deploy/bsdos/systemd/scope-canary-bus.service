@@ -8,7 +8,7 @@ After=network-online.target matrix-hs-bus.service
 [Service]
 Environment=CANARY_WATCH=home/**
 Environment=CANARY_CONNECT=tcp/127.0.0.1:7451
-ExecStart=<bus-root>/scope-canary
+ExecStart=<bus-root>/matrix-hs probe scope-canary
 Restart=on-failure
 RestartSec=10
 

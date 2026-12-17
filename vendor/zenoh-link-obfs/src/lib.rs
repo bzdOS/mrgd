@@ -1,7 +1,7 @@
 // START_AI_HEADER
 // MODULE: mac-companion/zenoh-link-obfs/src/lib.rs
 // PURPOSE: DPI-resistant Zenoh unicast transport: AEAD-framed (SS-AEAD style) byte stream over raw TCP, with X25519 + PSK handshake.
-// INTENT: Replace TLS-based zenoh-link-tls with a transport that has no TLS ClientHello and thus no JA3/JA4 fingerprint, bypassing passive DPI classification.
+// INTENT: Replace TLS-based zenoh-link-tls with a transport whose first flight is a structurally valid but cosmetic TLS 1.3 ClientHello/ServerHello (fixed SNI), so DPI boxes do not RST non-TLS traffic to port 443; Elligator2 representatives ride in the hello random fields, then AEAD over raw TCP.
 // DEPENDENCIES: async_trait, zenoh_config, zenoh_core, zenoh_link_commons, zenoh_protocol, zenoh_result, base64
 // PUBLIC_API: PreSharedKey, StaticServerKey, KEY_LEN, MAX_PAYLOAD, LinkManagerUnicastObfs, LinkUnicastObfs, OBFS_LOCATOR_PREFIX, OBFS_PSK_BASE64, OBFS_PSK_ENV, ObfsLocatorInspector, ObfsConfigurator
 // END_AI_HEADER
@@ -10,8 +10,10 @@
 // bsdOS — zenoh-link-obfs
 //
 // A DPI-resistant Zenoh unicast transport: AEAD-framed (SS-AEAD style) byte
-// stream over raw TCP, with an X25519 + PSK handshake. No TLS, hence no
-// ClientHello and no JA3/JA4 fingerprint. See PLAN-dpi-transport.md.
+// stream over raw TCP, with an X25519 + PSK handshake. The first flight is a
+// cosmetic but structurally valid TLS 1.3 ClientHello/ServerHello with a fixed
+// SNI; the Elligator2 representatives ride in the hello random fields. No TLS
+// session is established. See PLAN-dpi-transport.md.
 //
 // Public surface mirrors `zenoh-link-tls`'s shape (LinkManager, Configurator,
 // LocatorInspector, *_LOCATOR_PREFIX) so it can be wired into Zenoh's

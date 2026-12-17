@@ -29,6 +29,7 @@ set -u
 umask 077
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$HERE/.." && pwd)
+. "$HERE/harness-guard.sh"
 STEP=${SIGNANN_STEP_S:-120}
 ROOT=""
 OFF=""   # per-check log byte offsets, see off_of
@@ -144,7 +145,7 @@ stop_node() {
 # start_node:end
 start_node() {
 	_l=$1; shift
-	( cd "$ROOT/$_l" && . ./node.env && while [ $# -gt 0 ]; do export "$1"; shift; done && \
+	( cd "$ROOT/$_l" && . ./node.env && while [ $# -gt 0 ]; do export "$1"; shift; done && mrgd_harness_guard && \
 	  exec nohup nice -n 15 "$MESH_BIN" >>"$ROOT/$_l/log" 2>&1 </dev/null ) &
 	echo $! > "$ROOT/$_l/pid"
 	_h=$(sed -n "s/.*MATRIX_HS_LISTEN='127\.0\.0\.1:\([0-9]*\)'.*/\1/p" "$ROOT/$_l/node.env" | head -1)

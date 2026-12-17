@@ -375,6 +375,20 @@ pub fn totals() -> u64 {
     snapshot().iter().map(|(_, v)| *v).sum()
 }
 
+/// is_empty_line:start
+///   purpose: True when a summary describes a pass that did nothing: no room merged, no
+///            reply consumed, and at most the two bytes an empty query key leaves behind.
+///            Such a pass is the quiet branch of the sweep, and its line must not be
+///            printed on the ordinary path (the soak diagnostics sit on the NON-empty
+///            lines, which keep printing exactly as before).
+///   input:  rooms, replies, total bytes
+///   output: bool
+///   sideEffects: none
+/// is_empty_line:end
+pub fn is_empty_line(rooms: u64, replies: u64, total: u64) -> bool {
+    rooms == 0 && replies == 0 && total <= 2
+}
+
 /// format_summary:start
 ///   purpose: One line suitable for the node log: every site with its bytes, the total,
 ///            and the per-room / per-reply denominators. Deterministic site order so two
@@ -398,6 +412,44 @@ pub fn reset_and_format(label: &str) -> String {
 
 pub fn format_summary(label: &str) -> String {
     format_line(label, rooms(), replies(), snapshot(), input_bytes)
+}
+
+/// format_summary_if_worth_it:start
+///   purpose: The ordinary-path summary: an empty pass prints nothing, a non-empty one
+///            prints exactly what `format_summary` always printed. The empty-pass check
+///            runs on the counters BEFORE formatting, so the soak diagnostics that read
+///            the non-empty lines are unchanged. `MATRIX_HS_SWEEP_ALLOC_EMPTY=1` keeps the
+///            empty lines for a deliberate measurement.
+///   input:  label — what the cycle was
+///   output: Option<String>; None when the pass was empty and the env gate is off
+///   sideEffects: none
+/// format_summary_if_worth_it:end
+pub fn format_summary_if_worth_it(label: &str) -> Option<String> {
+    if std::env::var_os("MATRIX_HS_SWEEP_ALLOC_EMPTY").is_some() {
+        return Some(format_summary(label));
+    }
+    format_line_if_worth_it(label, rooms(), replies(), snapshot(), input_bytes)
+}
+
+/// format_line_if_worth_it:start
+///   purpose: `format_line` for a pass that did something; None for an empty one, so the
+///            caller can skip printing it. Same rendering as `format_line` otherwise.
+///   input:  label, rooms, replies, snap, input_bytes
+///   output: Option<String>
+///   sideEffects: none
+/// format_line_if_worth_it:end
+pub fn format_line_if_worth_it(
+    label: &str,
+    rooms: u64,
+    replies: u64,
+    snap: Vec<(Site, u64)>,
+    input_bytes: impl Fn(Site) -> u64,
+) -> Option<String> {
+    let total: u64 = snap.iter().map(|(_, v)| *v).sum();
+    if is_empty_line(rooms, replies, total) {
+        return None;
+    }
+    Some(format_line(label, rooms, replies, snap, input_bytes))
 }
 
 /// Renders one summary line from explicit values; `format_summary` feeds it the global

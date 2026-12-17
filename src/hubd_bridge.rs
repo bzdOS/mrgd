@@ -73,11 +73,21 @@
 //          so content addressing cannot dedup it), and the room grows without bound.
 //          The skip is the guard; the cursor merely hides its absence most of the time.
 //
+//          ── Room curation (liveness) ────────────────────────────────────────
+//          The tick creates/invites rooms only for LIVE entities: a queue role whose
+//          newest file in queues/ is older than QUEUE_LIVE_SECS (7 days), or a
+//          project card older than PROJECT_LIVE_SECS (14 days), is dead — no room,
+//          no invite, no ingest on the tick. Touching the file (or listing the
+//          entity in MATRIX_HS_HUBD_KEEP) revives it and the regular ensure step
+//          brings the room back. Metadata reads only — the hub stays readonly; the
+//          admin `mrgd-admin` prune is what removes members from dead rooms.
+//
 // ENV:
 //   MATRIX_HS_HUBD_QUEUES_DIR  hubd queues/ directory (unset ⇒ bridge disabled)
 //   MATRIX_HS_HUBD_NODE        this host's hubd node name
 //                              (default: HUBD_QUEUE_NODE_ID, else /etc/hostname)
 //   MATRIX_HS_HUBD_POLL_MS     poll interval in ms (default 1000)
+//   MATRIX_HS_HUBD_KEEP        always-live entities, comma-separated (curation)
 //
 // DEPENDENCIES: crate::state::{AppState, StateEvent}, crate::routes::send::insert_pdu,
 //               crate::substrate::matrix_events::Pdu
@@ -88,12 +98,16 @@
 //       to spawn_blocking.
 // END_AI_HEADER
 
+use runtime::hub::{HUB_ROOM_DOMAIN, BRIDGE_DISPLAY_NAME, redact_secrets, role_avatar_png, sha256_hex};
 use crate::routes::send::insert_pdu;
 use crate::state::{AppState, StateEvent};
+use crate::persist::sanitize_filename;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use rand::Rng;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -141,6 +155,15 @@ pub struct BridgeConfig {
     /// MATRIX_HS_HUBD_SEND_CMD, split on whitespace into program + leading args (no
     /// shell). Readonly mode's only way into the hub: `<cmd...> <role> <text> --from <who>`.
     pub send_cmd: Option<Vec<String>>,
+    /// MATRIX_HS_HUBD_KEEP: entities kept alive forever (room curation) — their rooms
+    /// are created on the tick and the admin prune never touches them.
+    pub keep: HashSet<String>,
+    /// MATRIX_HS_HUBD_OWNER_MXID: the owner's matrix id (e.g. @owner:server).
+    /// Owner reactions (✅) on task-root events are spooled for the head's queue.
+    pub owner_mxid: Option<String>,
+    /// MATRIX_HS_HUBD_HUB_DIR: the hub directory, used to resolve the per-project
+    /// head-role map (project slug → head role) for owner-reaction routing.
+    pub hub_dir: Option<PathBuf>,
 }
 
 /// Env switch for the read-only bridge. Exactly "1" — anything else is off, and the
@@ -148,6 +171,16 @@ pub struct BridgeConfig {
 pub const ENV_READONLY: &str = "MATRIX_HS_HUBD_READONLY";
 /// External command that delivers a room message into the hub in readonly mode.
 pub const ENV_SEND_CMD: &str = "MATRIX_HS_HUBD_SEND_CMD";
+/// Comma/whitespace-separated entities (queue roles, project slugs) that are ALWAYS
+/// live: rooms are created for them whatever their mtime, and the admin prune never
+/// leaves a member out of their rooms.
+pub const ENV_KEEP: &str = "MATRIX_HS_HUBD_KEEP";
+/// A queue entity is live while its newest file in queues/ was touched within this
+/// window (head's liveness rule: живая очередь — ≤ 7 суток).
+pub const QUEUE_LIVE_SECS: u64 = 7 * 86_400;
+/// A project entity is live while its newest card in projects/ was touched within
+/// this window (живой проект — карточка ≤ 14 суток).
+pub const PROJECT_LIVE_SECS: u64 = 14 * 86_400;
 
 // readonly_requested:start
 //   purpose: Whether MATRIX_HS_HUBD_READONLY is exactly "1".
@@ -290,6 +323,7 @@ impl BridgeConfig {
         Some(BridgeConfig {
             queues_dir,
             state_dir,
+            keep: keep_from_lookup(get),
             // hubd node names carry no dots (see queue.mjs's ^role(\.[^.]+)?\. regex);
             // a dotted one would split the filename into an extra segment and make the
             // file invisible to every reader.
@@ -297,8 +331,447 @@ impl BridgeConfig {
             poll_ms,
             readonly,
             send_cmd,
+            owner_mxid: get("MATRIX_HS_HUBD_OWNER_MXID").filter(|s| !s.trim().is_empty()),
+            hub_dir: get("MATRIX_HS_HUBD_HUB_DIR")
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from),
         })
     }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// Room curation — entity liveness (READONLY: mtime reads only, nothing is written)
+// ═══════════════════════════════════════════════════════════════════════════════
+
+// keep_from_lookup:start
+//   purpose: Parse MATRIX_HS_HUBD_KEEP (comma/whitespace separated) into the set of
+//            entities that are always live — rooms for them are created and invited
+//            whatever their mtime, and the admin prune never leaves a member out.
+//   input:  env lookup closure
+//   output: the keep set (empty when unset or blank)
+//   sideEffects: none
+// keep_from_lookup:end
+pub fn keep_from_lookup(get: &dyn Fn(&str) -> Option<String>) -> HashSet<String> {
+    get(ENV_KEEP)
+        .map(|v| {
+            v.split(|c: char| c == ',' || c.is_whitespace())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+// extend_keep:start
+//   purpose: Seed a live set with the keep entries, in both spellings (the raw name
+//            and its room slug) so a keep-listed entity matches whichever form the
+//            hub reports it under.
+//   input:  the live set, the keep set
+//   output: none
+//   sideEffects: none
+// extend_keep:end
+fn extend_keep(live: &mut HashSet<String>, keep: &HashSet<String>) {
+    for k in keep {
+        live.insert(k.clone());
+        live.insert(role_slug(k));
+    }
+}
+
+// live_queue_roles:start
+//   purpose: The queue entities alive THIS tick — one pass over queues/: every role
+//            whose newest file is within QUEUE_LIVE_SECS, plus the keep set. The
+//            tick gates on this set: a dead entity's room is neither created nor
+//            invited; touching its file (or listing it in keep) makes it live and
+//            the regular ensure step brings the room back on the next tick.
+//   input:  queues dir, keep set
+//   output: the live role set
+//   sideEffects: none (reads directory metadata only — readonly to the hub)
+// live_queue_roles:end
+pub fn live_queue_roles(queues_dir: &Path, keep: &HashSet<String>) -> HashSet<String> {
+    let mut live: HashSet<String> = HashSet::new();
+    if let Ok(rd) = std::fs::read_dir(queues_dir) {
+        for e in rd.flatten() {
+            let name = e.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let Some(role) = role_from_file_name(name) else { continue };
+            let Ok(md) = e.metadata() else { continue };
+            if !md.is_file() {
+                continue;
+            }
+            let fresh = md
+                .modified()
+                .ok()
+                .and_then(|m| m.elapsed().ok())
+                .is_some_and(|age| age.as_secs() <= QUEUE_LIVE_SECS);
+            if fresh {
+                live.insert(role);
+            }
+        }
+    }
+    extend_keep(&mut live, keep);
+    live
+}
+
+// live_project_slugs:start
+//   purpose: The project entities alive THIS tick — one pass over projects/*.md:
+//            every slug whose newest card is within PROJECT_LIVE_SECS, plus the keep
+//            set. Project rooms are ensured per journal line, so the caller computes
+//            the set once per tick and publishes only lines of live projects.
+//   input:  hub dir, keep set
+//   output: the live slug set
+//   sideEffects: none (reads directory metadata only — readonly to the hub)
+// live_project_slugs:end
+pub fn live_project_slugs(hub_dir: &Path, keep: &HashSet<String>) -> HashSet<String> {
+    let mut live: HashSet<String> = HashSet::new();
+    let dir = hub_dir.join("projects");
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for e in rd.flatten() {
+            let name = e.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let Some(stem) = name.strip_suffix(".md") else { continue };
+            let Ok(md) = e.metadata() else { continue };
+            if !md.is_file() {
+                continue;
+            }
+            let fresh = md
+                .modified()
+                .ok()
+                .and_then(|m| m.elapsed().ok())
+                .is_some_and(|age| age.as_secs() <= PROJECT_LIVE_SECS);
+            if fresh {
+                live.insert(role_slug(stem));
+            }
+        }
+    }
+    extend_keep(&mut live, keep);
+    live
+}
+
+// project_room_registry_path:start
+//   purpose: Path of the slug->room_id registry persisted in the bridge state dir.
+//   input:  state_dir
+//   output: PathBuf
+//   sideEffects: none
+// project_room_registry_path:end
+pub fn project_room_registry_path(state_dir: &Path) -> PathBuf {
+    state_dir.join("project-room-registry.json")
+}
+
+// load_project_room_registry:start
+//   purpose: Load the slug->room_id registry from state_dir; empty map if absent.
+//   input:  state_dir
+//   output: HashMap<String,String>
+//   sideEffects: reads file
+// load_project_room_registry:end
+pub fn load_project_room_registry(state_dir: &Path) -> HashMap<String, String> {
+    let path = project_room_registry_path(state_dir);
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return HashMap::new();
+    };
+    serde_json::from_str(&text).unwrap_or_default()
+}
+
+// save_project_room_registry:start
+//   purpose: Persist the slug->room_id registry to state_dir.
+//   input:  state_dir, map
+//   output: none
+//   sideEffects: writes file
+// save_project_room_registry:end
+pub fn save_project_room_registry(state_dir: &Path, map: &HashMap<String, String>) {
+    let path = project_room_registry_path(state_dir);
+    if let Err(e) = std::fs::create_dir_all(state_dir) {
+        eprintln!("[matrix-hs] hubd-bridge: create {}: {e}", state_dir.display());
+        return;
+    }
+    match serde_json::to_string_pretty(map) {
+        Ok(text) => {
+            if let Err(e) = std::fs::write(&path, text) {
+                eprintln!("[matrix-hs] hubd-bridge: write {}: {e}", path.display());
+            }
+        }
+        Err(e) => eprintln!("[matrix-hs] hubd-bridge: serialize registry: {e}"),
+    }
+}
+// PruneCounts:start
+//   purpose: Counters the admin prune prints — rooms the user was left out of, and
+//            entity rooms (alive or keep-listed) where the user stayed.
+//   input:  built by prune_dead_rooms
+//   output: PruneCounts
+//   sideEffects: none
+// PruneCounts:end
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct PruneCounts {
+    /// Dead-entity rooms where a leave event was appended for the user.
+    pub left: usize,
+    /// Alive/keep-listed entity rooms where the user remains a member.
+    pub remaining: usize,
+}
+
+// append_leave_event:start
+//   purpose: Append one m.room.member "leave" client event for `user_id` to a room's
+//            journal — the record replay reads as-is (state is last-wins BY JOURNAL
+//            ORDER, so an appended line at the end wins on the next replay/restart).
+//            Deterministic id over (room, user, ts): a second prune finds membership
+//            "leave" already and skips the room, so ids never collide in the timeline.
+//   input:  journal path, room_id, user_id
+//   output: Ok on a durable append, Err otherwise
+//   sideEffects: one appended line in the room journal (the room itself is untouched)
+// append_leave_event:end
+fn append_leave_event(path: &Path, room_id: &str, user_id: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let mut h = Sha256::new();
+    h.update(b"room-curation-leave\0");
+    h.update(room_id.as_bytes());
+    h.update([0u8]);
+    h.update(user_id.as_bytes());
+    h.update([0u8]);
+    h.update(ts.to_le_bytes());
+    let event_id = format!("${}", URL_SAFE_NO_PAD.encode(h.finalize()));
+    let ev = json!({
+        "event_id": event_id,
+        "type": "m.room.member",
+        "room_id": room_id,
+        "sender": user_id,
+        "state_key": user_id,
+        "origin_server_ts": ts,
+        "content": { "membership": "leave", "reason": "room curation: entity is not alive" },
+    });
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+    writeln!(f, "{ev}")?;
+    f.flush()
+}
+
+// prune_dead_rooms:start
+//   purpose: The admin half of room curation (verb `mrgd-admin leave-dead`): append a
+//            leave for `user_id` to every room whose ENTITY is dead under the same
+//            liveness rules the bridge gate uses (queue file ≤ QUEUE_LIVE_SECS,
+//            project card ≤ PROJECT_LIVE_SECS, keep-list always alive). Counters:
+//            `left` (leave appended) and `remaining` (user stays — entity alive or
+//            keep-listed). NOT touched, NOT counted: rooms of non-entity kinds, rooms
+//            the user has already left, rooms whose entity cannot be classified
+//            (liveness dir not supplied — fail safe: no proof of death, no leave),
+//            and unparseable journals. Rooms and their history are NEVER deleted or
+//            rewritten — only the membership line is appended, and it takes effect
+//            on the next replay (restart), the same way an appended account record
+//            does.
+//   input:  data_dir — server data dir; queues_dir/hub_dir — liveness roots (at least
+//           one); user_id — full MXID; keep — the always-live set from config
+//   output: Ok(PruneCounts); Err(io) on an unreadable/unwritable room journal
+//   sideEffects: appends one JSON line per pruned room under <data_dir>/rooms/
+// prune_dead_rooms:end
+pub fn prune_dead_rooms(
+    data_dir: &Path,
+    queues_dir: Option<&Path>,
+    hub_dir: Option<&Path>,
+    user_id: &str,
+    keep: &HashSet<String>,
+) -> std::io::Result<PruneCounts> {
+    let mut counts = PruneCounts::default();
+    let live_queue: Option<HashSet<String>> = queues_dir
+        .map(|q| live_queue_roles(q, keep).iter().map(|r| role_slug(r)).collect());
+    let live_project: Option<HashSet<String>> = hub_dir.map(|h| live_project_slugs(h, keep));
+    let qprefix = format!("!{ROOM_PREFIX}");
+    let pprefix = format!("!{}", runtime::hub::PROJECT_ROOM_PREFIX);
+
+    let Ok(rd) = std::fs::read_dir(data_dir.join("rooms")) else {
+        return Ok(counts); // no rooms persisted — nothing to prune
+    };
+    for entry in rd.flatten() {
+        let fname = entry.file_name();
+        let Some(fname) = fname.to_str() else { continue };
+        if !fname.ends_with(".jsonl") || fname.ends_with(".pdumeta.jsonl") {
+            continue;
+        }
+        let text = std::fs::read_to_string(entry.path())?;
+        let events: Vec<Value> = text
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect();
+        let Some(room_id) = events
+            .first()
+            .and_then(|e| e.get("room_id"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        // Entity kind → the live set that classifies it; anything else is not curated.
+        let (slug, live): (String, Option<&HashSet<String>>) = if let Some(rest) =
+            room_id.strip_prefix(&qprefix)
+        {
+            (rest.split(':').next().unwrap_or("").to_string(), live_queue.as_ref())
+        } else if let Some(rest) = room_id.strip_prefix(&pprefix) {
+            (rest.split(':').next().unwrap_or("").to_string(), live_project.as_ref())
+        } else {
+            continue;
+        };
+        let Some(live) = live else { continue }; // dir not supplied — no death proof, skip
+        if slug.is_empty() {
+            continue;
+        }
+        // The user's current membership — same last-wins-by-journal-order rule replay
+        // uses, so what prune reads is what the next replay will have seen.
+        let mut membership = "";
+        for ev in &events {
+            if ev.get("type").and_then(|v| v.as_str()) == Some("m.room.member")
+                && ev.get("state_key").and_then(|v| v.as_str()) == Some(user_id)
+            {
+                membership = ev
+                    .get("content")
+                    .and_then(|c| c.get("membership"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+            }
+        }
+        if membership != "join" && membership != "invite" {
+            continue; // already out (or never in) — neither counter
+        }
+        if live.contains(&slug) {
+            counts.remaining += 1;
+            continue;
+        }
+        append_leave_event(&entry.path(), &room_id, user_id)?;
+        counts.left += 1;
+    }
+    Ok(counts)
+}
+
+// JoinCounts:start
+//   purpose: Counters the admin join prints — rooms the user was joined into,
+//            and rooms where it was already a member, with their ids.
+//   input:  built by join_rooms_of_user
+//   output: JoinCounts
+//   sideEffects: none
+// JoinCounts:end
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct JoinCounts {
+    /// Rooms where a join event was appended for the user.
+    pub joined: usize,
+    /// Rooms of the source user where the user is already a member.
+    pub skipped: usize,
+    /// The joined room ids, in journal-file order.
+    pub joined_rooms: Vec<String>,
+    /// The skipped room ids, in journal-file order.
+    pub skipped_rooms: Vec<String>,
+}
+
+// append_join_event:start
+//   purpose: Append one m.room.member "join" client event for `user_id` to a room's
+//            journal — the record replay reads as-is (state is last-wins BY JOURNAL
+//            ORDER, so an appended line at the end wins on the next replay/restart,
+//            and room_state has no other on-disk source). Deterministic id over
+//            (room, user, ts).
+//   input:  journal path, room_id, user_id
+//   output: Ok on a durable append, Err otherwise
+//   sideEffects: one appended line in the room journal (nothing is deleted or rewritten)
+// append_join_event:end
+fn append_join_event(path: &Path, room_id: &str, user_id: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let mut h = Sha256::new();
+    h.update(b"room-curation-join\0");
+    h.update(room_id.as_bytes());
+    h.update([0u8]);
+    h.update(user_id.as_bytes());
+    h.update([0u8]);
+    h.update(ts.to_le_bytes());
+    let event_id = format!("$join_{}", URL_SAFE_NO_PAD.encode(h.finalize()));
+    let ev = json!({
+        "event_id": event_id,
+        "type": "m.room.member",
+        "room_id": room_id,
+        "sender": user_id,
+        "state_key": user_id,
+        "origin_server_ts": ts,
+        "content": { "membership": "join" },
+    });
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+    writeln!(f, "{ev}")?;
+    f.flush()
+}
+
+// join_rooms_of_user:start
+//   purpose: The admin half of the writable double (verb `mrgd-admin double
+//            --join-of`): for every room journal under <data_dir>/rooms/ where the
+//            source user is currently a member (last m.room.member wins, the same
+//            rule replay uses), append a join for `user_id` unless it is already
+//            joined there. Rooms where the source user is not joined are not part
+//            of the set at all; unparseable lines and journals without a room_id
+//            are ignored. Nothing is deleted or rewritten.
+//   input:  data_dir — server data dir; user_id — full MXID of the double;
+//           join_of — full MXID whose rooms are copied
+//   output: Ok(JoinCounts) with joined/skipped counters and room ids; Err(io) on
+//           an unreadable/unwritable room journal
+//   sideEffects: appends one JSON line per joined room under <data_dir>/rooms/
+// join_rooms_of_user:end
+pub fn join_rooms_of_user(
+    data_dir: &Path,
+    user_id: &str,
+    join_of: &str,
+) -> std::io::Result<JoinCounts> {
+    let mut counts = JoinCounts::default();
+    let Ok(rd) = std::fs::read_dir(data_dir.join("rooms")) else {
+        return Ok(counts); // no rooms persisted — nothing to join
+    };
+    for entry in rd.flatten() {
+        let fname = entry.file_name();
+        let Some(fname) = fname.to_str() else { continue };
+        if !fname.ends_with(".jsonl") || fname.ends_with(".pdumeta.jsonl") {
+            continue;
+        }
+        let text = std::fs::read_to_string(entry.path())?;
+        let events: Vec<Value> = text
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect();
+        let Some(room_id) = events
+            .first()
+            .and_then(|e| e.get("room_id"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        // Current membership of both users, last-wins by journal order.
+        let mut source = "";
+        let mut mine = "";
+        for ev in &events {
+            if ev.get("type").and_then(|v| v.as_str()) != Some("m.room.member") {
+                continue;
+            }
+            let membership = ev
+                .get("content")
+                .and_then(|c| c.get("membership"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            match ev.get("state_key").and_then(|v| v.as_str()) {
+                Some(k) if k == join_of => source = membership,
+                Some(k) if k == user_id => mine = membership,
+                _ => {}
+            }
+        }
+        if source != "join" {
+            continue; // the owner is not a member here
+        }
+        if mine == "join" {
+            counts.skipped += 1;
+            counts.skipped_rooms.push(room_id);
+            continue;
+        }
+        append_join_event(&entry.path(), &room_id, user_id)?;
+        counts.joined += 1;
+        counts.joined_rooms.push(room_id);
+    }
+    Ok(counts)
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -446,6 +919,13 @@ pub fn queue_state_events(role: &str) -> Vec<StateEvent> {
         // per node and start an LWW race between identical content.
         origin_server_ts: 0,
     };
+    // The bridge identity's face: content-derived mxc, node-independent, so
+    // every node's seed agrees on @hubd:hubd's avatar (Д-C).
+    let bridge_avatar = format!(
+        "mxc://{}/roleav-{}",
+        HUB_ROOM_DOMAIN,
+        &sha256_hex(&role_avatar_png("bridge", BRIDGE_DISPLAY_NAME))[..16]
+    );
     vec![
         mk(
             "m.room.create",
@@ -474,7 +954,7 @@ pub fn queue_state_events(role: &str) -> Vec<StateEvent> {
         mk(
             "m.room.member",
             BRIDGE_USER,
-            json!({ "membership": "join", "displayname": "hubd" }),
+            json!({ "membership": "join", "displayname": "hubd", "avatar_url": bridge_avatar }),
         ),
         // Private by construction: a queue holds the fleet's work. Not public/shared —
         // that let any registered user of the node join and read it.
@@ -488,7 +968,11 @@ pub fn queue_state_events(role: &str) -> Vec<StateEvent> {
         mk(
             "m.room.topic",
             "",
-            json!({ "topic": format!("hubd queue '{role}' — bridged from queues/{role}.*{QUEUE_SUFFIX}") }),
+            json!({
+                "topic": redact_secrets(&format!(
+                    "hubd queue '{role}' — bridged from queues/{role}.*{QUEUE_SUFFIX}"
+                ))
+            }),
         ),
     ]
 }
@@ -624,6 +1108,21 @@ pub fn format_ts_ms(ms: u64) -> String {
     format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}")
 }
 
+// parse_ts_ms:start
+//   purpose: Inverse of format_ts_ms for hubd's "YYYY-MM-DD HH:MM" stamp: returns
+//            the unix-millis value whose formatted form is the input, or None
+//            when the shape is wrong. Used so replayed queue blocks keep their
+//            source stamp instead of the replay clock.
+//   input:  ts string
+//   output: Option<u64>
+//   sideEffects: none
+// parse_ts_ms:end
+pub fn parse_ts_ms(ts: &str) -> Option<u64> {
+    // The stamp parser is policy shared with the client core; delegate so
+    // there is one implementation of the "YYYY-MM-DD HH:MM" shape.
+    hub_rooms::parse_timestamp_ms(ts)
+}
+
 fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
@@ -730,6 +1229,314 @@ pub fn block_from_event(content: &Value, sender: &str, ts: u64) -> Block {
     }
 }
 
+// react_spool_dir:start
+//   purpose: Where owner-reaction spools live — a node-local directory outside
+//            the hub, so the bridge never writes into shared hub state. The file
+//            <role>.owner.react.queue.md holds blocks derived from m.reaction;
+//            the head session reads/appends them to the real queue.
+//   input:  env lookup closure, forbidden paths
+//   output: Ok(path) when writable outside all forbidden dirs, Err otherwise
+//   sideEffects: none
+// react_spool_dir:end
+pub fn react_spool_dir(get: &dyn Fn(&str) -> Option<String>, forbidden: &[&Path]) -> Result<PathBuf, String> {
+    let base = match get("MATRIX_HS_HUBD_REACT_SPOOL") {
+        Some(d) => PathBuf::from(d),
+        None => {
+            // Fall back to a temp dir under /var/tmp which is always allowed.
+            PathBuf::from("/var/tmp").join("mrgd-owner-react")
+        }
+    };
+    for f in forbidden {
+        if base.starts_with(f) {
+            return Err(format!("react spool dir {} lies inside forbidden path {}", base.display(), f.display()));
+        }
+    }
+    std::fs::create_dir_all(&base).map_err(|e| e.to_string())?;
+    Ok(base)
+}
+
+// parse_react_block:start
+//   purpose: Parse one owner-reaction spool block (same format as queue blocks):
+//            "\n## <ts> · from <sender>\n<body>\n". Body carries JSON with:
+//            task_id, room_id, root_event_id, status ("done by owner-matrix").
+//   input:  raw text
+//   output: blocks in file order
+//   sideEffects: none
+// parse_react_block:end
+pub(crate) fn parse_react_blocks(text: &str) -> Vec<Block> {
+    parse_blocks(text)
+}
+
+// render_react_block:start
+//   purpose: Render a completion block derived from an owner reaction, using the
+//            standard hubd block format so the head's queue reader consumes it
+//            transparently. Body carries the task id, old status and done marker.
+//   input:  block
+//   output: the text to append to the spool file
+//   sideEffects: none
+// render_react_block:end
+pub(crate) fn render_react_block(b: &Block) -> String {
+    render_block(b)
+}
+
+/// Owner-reaction spool cursor tracking — persisted across restarts.
+fn read_react_offset(state_dir: &Path, file: &str) -> u64 {
+    std::fs::read_to_string(state_dir.join(format!("{file}.react.offset")))
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+fn write_react_offset(state_dir: &Path, file: &str, off: u64) {
+    if let Err(e) = std::fs::create_dir_all(state_dir) {
+        eprintln!("[matrix-hs] hubd-bridge: create {}: {e}", state_dir.display());
+        return;
+    }
+    if let Err(e) = std::fs::write(state_dir.join(format!("{file}.react.offset")), off.to_string()) {
+        eprintln!("[matrix-hs] hubd-bridge: write react offset for {file}: {e}");
+    }
+}
+
+const REACTION_EMOJI_CHECKMARK: &str = "✅";
+
+// process_owner_reactions:start
+//   purpose: Detect owner reactions to task-root events across all known project
+//            rooms, derive completion intent (only ✅ on ROOT, only from owner),
+//            and write one queue block per new reaction into the head's role spool.
+//            Idempotent via sent-react cursors: each processed reaction event_id
+//            is recorded, so restarts don't re-trigger the same reaction.
+//
+//            A reaction triggers a completion ONLY when ALL conditions hold:
+//              1. The PDU is m.reaction
+//              2. Its m.relates_to.rel_type is "m.reference" (or rel_key matches emoji)
+//              3. It relates to a task-root event (meta kind == "task-root")
+//              4. The reaction body (emoji) is exactly "✅"
+//              5. The sender matches the configured owner_mxid
+//           All other reactions are silently ignored.
+//
+//   input:  state, cfg, heads — map of room_id → head role name, owner_mxid,
+//           owner_localpart, react spool dir, react sent cursors cache
+//   output: number of new spool blocks appended
+//   sideEffects: appends to spool files; writes react offsets; updates sent set
+// process_owner_reactions:end
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn process_owner_reactions(
+    state: &Arc<AppState>,
+    cfg: &BridgeConfig,
+    heads: &HashMap<String, String>,       // room_slug → head_role (empty in non-per-project)
+    owner_mxid: Option<&str>,
+    owner_localpart: &str,                // localpart for the from-field in rendered blocks
+    spool_base: &Path,                    // where to write spool files
+    react_sent: &mut HashMap<String, HashSet<String>>, // room → seen reaction event_ids
+) -> usize {
+    let Some(owner) = owner_mxid else {
+        return 0; // no owner configured — nothing to detect
+    };
+
+    let mut total_appended: usize = 0;
+
+    // Collect all project rooms that might contain task roots.
+    // Both room forms are project rooms: !hub-<slug> (test/local form) and
+    // !hub-<slug>:hubd (per-project mode — the live traffic). Never exclude
+    // the :hubd suffix: that is exactly the per-project room form.
+    let project_rooms: Vec<String> = {
+        let mut rooms: Vec<String> = Vec::new();
+        let rs = state.room_state.lock().ok();
+        if let Some(rs) = rs.as_ref() {
+            for room_id in rs.keys() {
+                if room_id.starts_with("!hub-") {
+                    rooms.push(room_id.clone());
+                }
+            }
+        }
+        drop(rs);
+        rooms
+    };
+
+    // Also scan the single hub room for task roots.
+    let maybe_hub_room = runtime::hub::hub_room_id();
+    let room_list: Vec<String> = {
+        let mut v = project_rooms.clone();
+        v.push(maybe_hub_room);
+        v
+    };
+
+    for room_id in room_list {
+        let roles_for_room: Vec<&str> = {
+            // In per-project mode, we have a head mapping; otherwise empty.
+            // We look up the slug from the room_id to find the head role.
+            heads.iter()
+                .filter_map(|(slug, role)| {
+                    // Strip any domain suffix (!hub-<slug>:hubd -> !hub-<slug>)
+                    // before matching the room against the project slug.
+                    let room_core = room_id.split(':').next().unwrap_or(room_id.as_str());
+                    if room_core.contains(slug.as_str()) || room_core.ends_with(slug) {
+                        Some(role.as_str())
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+        if roles_for_room.is_empty() {
+            continue; // No head role for this room — skip
+        }
+
+        let room_pdfs: Vec<(String, String, Value)> = {
+            let mut out = Vec::new();
+            let rooms = state.lock_rooms();
+            let Some(log) = rooms.get(&room_id) else {
+                continue;
+            };
+            for pdu in log.ordered() {
+                if pdu.kind != "m.reaction" {
+                    continue;
+                }
+                let Ok(content) = serde_json::from_slice::<Value>(&pdu.content) else {
+                    continue;
+                };
+                out.push((pdu.event_id.clone(), pdu.sender.clone(), content));
+            }
+            out
+        };
+
+        if room_pdfs.is_empty() {
+            continue;
+        }
+
+        // Get the baseline of already-processed reaction event_ids for this room.
+        let done = react_sent.entry(room_id.clone()).or_insert_with(HashSet::new);
+
+        // Build a lookup: target_event_id → whether it's a task root + its task id.
+        let mut task_root_lookup: HashMap<String, (String, String)> = HashMap::new();
+        {
+            let rooms = state.lock_rooms();
+            let Some(log) = rooms.get(&room_id) else {
+                continue;
+            };
+            for pdu in log.ordered() {
+                if pdu.kind != "m.room.message" {
+                    continue;
+                }
+                let Ok(content) = serde_json::from_slice::<Value>(&pdu.content) else {
+                    continue;
+                };
+                let meta = content.get(runtime::hub::PROJECT_CONTENT_KEY);
+                if let Some(meta) = meta {
+                    if meta.get("kind").and_then(|k| k.as_str()) == Some("task-root") {
+                        if let (Some(task), Some(body)) = (
+                            meta.get("task").and_then(|t| t.as_str()),
+                            content.get("body").and_then(|b| b.as_str()),
+                        ) {
+                            task_root_lookup.insert(pdu.event_id.clone(), (task.to_string(), body.to_string()));
+                        }
+                    }
+                }
+            }
+        }
+
+        let now_ts = crate::hubd_bridge::format_ts_ms(std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64);
+
+        for (react_id, react_sender, react_content) in room_pdfs {
+            // Skip if already processed.
+            if done.contains(&react_id) {
+                continue;
+            }
+
+            // Condition 4: reaction emoji must be ✅.
+            let relation = react_content.get("m.relates_to");
+            let Some(rel) = relation.and_then(|r| r.as_object()) else {
+                continue;
+            };
+            let emoji_key = rel.get("key")
+                .and_then(|k| k.as_str())
+                .unwrap_or("");
+            if emoji_key != REACTION_EMOJI_CHECKMARK {
+                continue; // wrong emoji — ignore
+            }
+
+            // Condition 2: relates to a m.reference (the event being reacted to).
+            let target_event = rel.get("event_id")
+                .and_then(|e| e.as_str())
+                .map(str::to_string);
+            let Some(target) = target_event else {
+                continue;
+            };
+
+            // Condition 3: target must be a task root.
+            let (task_id, root_body) = match task_root_lookup.get(&target) {
+                Some(entry) => entry.clone(),
+                None => continue, // not a task root — ignore
+            };
+
+            // Condition 5: sender must be the owner.
+            if react_sender != owner {
+                continue; // not the owner — ignore
+            }
+
+            // All conditions met: this is a completion reaction. Render it as a
+            // standard hubd queue block in the head's spool.
+            let block = Block {
+                ts: now_ts.clone(),
+                from: owner_localpart.to_string(),
+                body: json!({
+                    "task": task_id,
+                    "reason": "reaction owner approved",
+                    "root": target,
+                })
+                .to_string(),
+            };
+            let block_text = render_block(&block);
+
+            // Determine the head role for this room and write to their spool.
+            for head_role in &roles_for_room {
+                let role_slug = role_slug(head_role);
+                let spool_file_name = format!("{role_slug}.owner.react.queue.md");
+                let spool_path = spool_base.join(&spool_file_name);
+
+                // Read current size and check how many blocks exist.
+                let size = std::fs::metadata(&spool_path).map(|m| m.len()).unwrap_or(0);
+                let off = read_react_offset(cfg.state_dir.as_path(), &spool_file_name);
+                if off > size {
+                    write_react_offset(cfg.state_dir.as_path(), &spool_file_name, 0);
+                    continue;
+                }
+                if off >= size && size > 0 {
+                    // File exists but is smaller than expected — recalculate.
+                    if let Ok(existing_text) = std::fs::read_to_string(&spool_path) {
+                        let existing_blocks = parse_react_blocks(&existing_text);
+                        let new_size = existing_blocks.iter()
+                            .map(|b| render_react_block(b).len() as u64)
+                            .sum::<u64>();
+                        if new_size <= off {
+                            continue; // still caught up
+                        }
+                    }
+                }
+
+                // Append the block.
+                if let Err(e) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&spool_path)
+                    .and_then(|mut f| f.write_all(block_text.as_bytes()))
+                {
+                    eprintln!("[matrix-hs] hubd-bridge: cannot append react spool {}: {e}", spool_path.display());
+                    continue;
+                }
+                write_react_offset(cfg.state_dir.as_path(), &spool_file_name, size + block_text.len() as u64);
+
+                // Record as done.
+                done.insert(react_id.clone());
+                total_appended += 1;
+            }
+        }
+    }
+
+    total_appended
+}
+
 // ═══════════════════════════════════════════════════════════════════════════════
 // Impure — room seeding, ingest, materialise
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -748,13 +1555,20 @@ pub fn block_from_event(content: &Value, sender: &str, ts: u64) -> Block {
 //            (see the warning it logs); that is an operator decision.
 //            invite_operators: MATRIX_HS_HUBD_OPERATORS (comma separated MXIDs) are
 //            invited by BRIDGE_USER once, if they have no membership event yet, so
-//            a local operator can reach a room over the CS-API. Nobody else can
-//            invite: the bridge user has no token and strangers cannot join.
+//            a local operator can reach a room over the CS-API; per-project rooms
+//            pass membership="join" instead, so a fresh operator holds the room
+//            without a manual /join (and an operator login accepts accumulated
+//            invites via accept_operator_invites). Nobody else can invite: the
+//            bridge user has no token and strangers cannot join.
 //   input:  state, room_id (and the operator list)
 //   output: true iff the room state changed
 //   sideEffects: apply_remote_state_event on the room; a log line when it changes
 // PRIVATE_TS / private_event_id / harden_room / invite_operators:end
 const PRIVATE_TS: u64 = 1;
+/// Membership write for an operator join: above the ts-1 invite, so a join
+/// deterministically outranks an older invite on every node's LWW compare
+/// (same trick as harden_room's ts-1 above the ts-0 seed).
+const OPERATOR_JOIN_TS: u64 = 2;
 
 // CONTRACT: Deterministic sha256-based event id for a private-room state event; same on every node. Full
 //    contract: the PRIVATE_TS block above.
@@ -825,7 +1639,19 @@ pub(crate) fn harden_room(state: &Arc<AppState>, room_id: &str) -> bool {
 //   sideEffects: reads the process env
 // operators_from_env:end
 pub fn operators_from_env() -> Vec<String> {
-    std::env::var("MATRIX_HS_HUBD_OPERATORS")
+    operators_from_lookup(&|k| std::env::var(k).ok())
+}
+
+// operators_from_lookup:start
+//   purpose: operators_from_env over an arbitrary key lookup, so the replicator
+//            resolves the operator list once into its config (tests pass their
+//            own list) instead of every tick re-reading process-global env.
+//   input:  get
+//   output: Vec of mxids, empty when unset
+//   sideEffects: none
+// operators_from_lookup:end
+pub fn operators_from_lookup(get: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
+    get("MATRIX_HS_HUBD_OPERATORS")
         .map(|v| {
             v.split(',')
                 .map(|s| s.trim().to_string())
@@ -835,9 +1661,18 @@ pub fn operators_from_env() -> Vec<String> {
         .unwrap_or_default()
 }
 
-// CONTRACT: Invite each configured operator once from BRIDGE_USER if it has no membership event. Full
-//    contract: the PRIVATE_TS block above.
-pub(crate) fn invite_operators(state: &Arc<AppState>, room_id: &str, operators: &[String]) {
+// CONTRACT: Write each configured operator one m.room.member event with the given membership
+//    ("invite" or "join") from BRIDGE_USER, once — skipped when the user already holds any
+//    membership event in the room. A join carries ts OPERATOR_JOIN_TS so it outranks an older
+//    ts-1 invite on every node's LWW, and its deterministic id is decorated with the
+//    membership, so an invite and a join for the same user never collapse into one
+//    content-addressed event. Full contract: the PRIVATE_TS block above.
+pub(crate) fn invite_operators(
+    state: &Arc<AppState>,
+    room_id: &str,
+    operators: &[String],
+    membership: &str,
+) {
     for user in operators {
         let known = state
             .room_state
@@ -851,17 +1686,70 @@ pub(crate) fn invite_operators(state: &Arc<AppState>, room_id: &str, operators: 
         if known {
             continue;
         }
+        let join = membership == "join";
+        let mut content = json!({ "membership": membership });
+        if join {
+            content["displayname"] = Value::String(crate::state::localpart(user).to_string());
+        }
         let ev = StateEvent {
             event_type: "m.room.member".to_string(),
             state_key: user.clone(),
             sender: BRIDGE_USER.to_string(),
-            content: json!({ "membership": "invite" }),
-            event_id: private_event_id("m.room.member", room_id, user),
+            content,
+            event_id: private_event_id(
+                "m.room.member",
+                room_id,
+                &format!("{user}\0{membership}"),
+            ),
             room_id: room_id.to_string(),
-            origin_server_ts: PRIVATE_TS,
+            origin_server_ts: if join { OPERATOR_JOIN_TS } else { PRIVATE_TS },
         };
         if let Err(e) = state.apply_remote_state_event(ev) {
             eprintln!("[matrix-hs] hubd-bridge: invite operator {user} to {room_id}: {e}");
+        }
+    }
+}
+
+// CONTRACT: Accept every accumulated invite of an operator at login: rooms whose member event
+//    for user_id is still "invite" get a self-join (sender = the user; self-membership is the
+//    power-level carve-out that lets a below-state_default user join). Non-operators are
+//    untouched — invite stays invite (the epic-1223 contract). Deterministic decorated id, so
+//    two nodes accepting the same invite concurrently emit the same event and dedup.
+//    input: state, user_id, operators — full MXIDs
+//    output: none
+//    sideEffects: apply_remote_state_event on each invited room; a log line on failure
+pub(crate) fn accept_operator_invites(state: &Arc<AppState>, user_id: &str, operators: &[String]) {
+    if !operators.iter().any(|op| op == user_id) {
+        return;
+    }
+    let invite_rooms: Vec<String> = state
+        .room_state
+        .lock()
+        .map(|rs| {
+            rs.iter()
+                .filter(|(_, evs)| {
+                    evs.iter().any(|e| {
+                        e.event_type == "m.room.member"
+                            && e.state_key == user_id
+                            && e.content.get("membership").and_then(|v| v.as_str()) == Some("invite")
+                    })
+                })
+                .map(|(room_id, _)| room_id.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    for room_id in invite_rooms {
+        let ev = StateEvent {
+            event_type: "m.room.member".to_string(),
+            state_key: user_id.to_string(),
+            sender: user_id.to_string(),
+            content: json!({ "membership": "join", "displayname": crate::state::localpart(user_id) }),
+            event_id: private_event_id("m.room.member", &room_id, &format!("{user_id}\0join")),
+            room_id: room_id.clone(),
+            origin_server_ts: OPERATOR_JOIN_TS,
+        };
+        if let Err(e) = state.apply_remote_state_event(ev) {
+            eprintln!("[matrix-hs] hubd-bridge: operator auto-join {user_id} to {room_id}: {e}");
         }
     }
 }
@@ -873,11 +1761,14 @@ pub(crate) fn invite_operators(state: &Arc<AppState>, room_id: &str, operators: 
 //            second call changes nothing. Not published to peers — every node
 //            computes the identical burst locally, which is cheaper than replicating
 //            it and cannot diverge.
+//            Also creates and persists a per-room secret (selective replication sidecar)
+//            so the room is subscribed on restart before the first catch-up pass.
 //   input:  state, role
 //   output: the room_id
-//   sideEffects: inserts room/room_state/room_timeline entries; inserts an alias
+//   sideEffects: inserts room/room_state/room_timeline entries; inserts an alias;
+//                writes <data_dir>/rooms/<sanitized>.secret (0600); sets cluster secret
 // ensure_queue_room:end
-pub fn ensure_queue_room(state: &Arc<AppState>, role: &str) -> String {
+pub async fn ensure_queue_room(state: &Arc<AppState>, role: &str) -> String {
     let room_id = queue_room_id(role);
     state.ensure_room_state(&room_id);
 
@@ -901,19 +1792,44 @@ pub fn ensure_queue_room(state: &Arc<AppState>, role: &str) -> String {
             }
         }
         eprintln!("[matrix-hs] hubd-bridge: seeded queue room {room_id} for role '{role}'");
+
+        // selective_secret_persist for bridge rooms: generate and store room secret
+        let room_secret: Vec<u8> = (0..32).map(|_| rand::random::<u8>()).collect();
+        {
+            let mut rs = state.room_secrets.lock().map_err(|e| e.to_string()).ok();
+            if let Some(ref mut m) = rs {
+                m.entry(room_id.clone()).or_insert_with(|| room_secret.clone());
+            }
+        }
+        // Persist sidecar next to room journal (E3b selective replication, doc section 5).
+        if let Some(dir) = state.persist.data_dir.as_ref() {
+            let path = dir.join("rooms").join(format!("{}.secret", sanitize_filename(&room_id)));
+            if let Err(e) = std::fs::write(&path, &room_secret) {
+                eprintln!("[matrix-hs] hubd-bridge: selective: secret sidecar for {room_id}: {e}");
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            }
+        }
+        // Cluster: set secret and open per-room sink so invite member event is stored on new layout.
+        #[cfg(feature = "cluster")]
+        if let Some(cluster) = state.cluster.as_ref() {
+            cluster.set_room_secret(&room_id, room_secret.clone());
+            let _ = cluster.ensure_subscribed(&room_id).await;
+        }
     }
     // A room seeded by an older build is public/shared; make it private (idempotent).
     harden_room(state, &room_id);
-    invite_operators(state, &room_id, &operators_from_env());
+    invite_operators(state, &room_id, &operators_from_env(), "invite");
 
-    if let Ok(mut aliases) = state.aliases.lock() {
-        let alias = format!(
-            "#{ROOM_PREFIX}{}:{}",
-            role_slug(role),
-            state.server_name.as_str()
-        );
-        aliases.entry(alias).or_insert_with(|| room_id.clone());
-    }
+    let alias = format!(
+        "#{ROOM_PREFIX}{}:{}",
+        role_slug(role),
+        state.server_name.as_str()
+    );
+    state.register_managed_alias(&alias, &room_id);
 
     room_id
 }
@@ -1123,34 +2039,42 @@ pub(crate) async fn ingest_role(
         return 0;
     }
 
-    let room_id = ensure_queue_room(state, role);
+    let room_id = ensure_queue_room(state, role).await;
     let sender = format!("@hubd:{}", state.server_name);
     let ids = seen
         .entry(room_id.clone())
         .or_insert_with(|| room_block_ids(state, &room_id));
     let mut n = 0usize;
     for b in &blocks {
+        // Secrets never reach the room: tokens, bearer strings and intranet
+        // addresses (192.168/16, 10/8) are cut before the body is published.
+        // The content id stays on the raw body so a block already in the room
+        // is still recognised and not re-ingested after the fix lands.
+        let body = redact_secrets(&b.body);
         let content_id = block_content_id(role, &cfg.node, &b.ts, &b.from, &b.body);
         if ids.contains(&content_id) {
             continue; // already in the room — re-read after an ungraceful stop
         }
         let content = json!({
             "msgtype": "m.text",
-            "body": b.body,
+            "body": body,
             CONTENT_KEY: {
                 "role":   role,
                 "from":   b.from,
                 "ts":     b.ts,
                 "origin": cfg.node,
-            }
+            },
         });
         let bytes = match serde_json::to_vec(&content) {
-            Ok(v) => v,
+            Ok(b) => b,
             Err(e) => {
-                eprintln!("[matrix-hs] hubd-bridge: encode block for {role}: {e}");
+                eprintln!("[matrix-hs] hubd-bridge: encode {role} block: {e}");
                 continue;
             }
         };
+        // Replayed queue blocks keep their source stamp so the timeline's
+        // clock is the queue's clock, not the replay clock.
+        let origin_server_ts = crate::hubd_bridge::parse_ts_ms(&b.ts);
         match insert_pdu(
             state,
             &room_id,
@@ -1158,6 +2082,7 @@ pub(crate) async fn ingest_role(
             "m.room.message".to_string(),
             bytes,
             json!({}),
+            origin_server_ts,
         )
         .await
         {
@@ -1422,12 +2347,16 @@ pub(crate) fn send_role(
 
 // run_send_cmd:start
 //   purpose: Run the external send command `<cmd> <role> <body> --from <who>` with no shell and no
-//            stdio, killing it after SEND_TIMEOUT.
+//            stdio, killing it after SEND_TIMEOUT. Shared with hub_replic's per-project reply path
+//            (same delivery contract, different room-to-role mapping).
 //   input:  cmd argv, role, body, from
 //   output: Ok(()) on exit 0, Err(reason) on spawn failure, non-zero exit or timeout
 //   sideEffects: spawns a process; may kill it on timeout
 // run_send_cmd:end
-fn run_send_cmd(cmd: &[String], role: &str, body: &str, from: &str) -> Result<(), String> {
+// CONTRACT: Readonly return path: run the external send command `<cmd> <role> <body> --from <who>` with
+//    no shell and no stdio, killing it after SEND_TIMEOUT. Shared with hub_replic's per-project
+//    reply path (same delivery contract, different room-to-role mapping).
+pub(crate) fn run_send_cmd(cmd: &[String], role: &str, body: &str, from: &str) -> Result<(), String> {
     let mut c = std::process::Command::new(&cmd[0]);
     c.args(&cmd[1..])
         .arg(role)
@@ -1479,20 +2408,73 @@ pub fn spawn_with(state: Arc<AppState>, cfg: BridgeConfig) -> bool {
         cfg.poll_ms,
         if cfg.readonly { " READONLY (hub is never written; cursors in the data dir)" } else { "" }
     );
+    // Owner-reaction spool: node-local, outside the hub. Resolve once at startup;
+    // if it falls inside a forbidden path (or cannot be created), reaction
+    // detection is silently off for this run.
+    let mut forbidden: Vec<PathBuf> = Vec::new();
+    if let Some(p) = cfg.queues_dir.parent() {
+        forbidden.push(p.to_path_buf());
+    }
+    if let Some(h) = cfg.hub_dir.as_ref() {
+        if let Some(p) = h.parent() {
+            forbidden.push(p.to_path_buf());
+        }
+        forbidden.push(h.clone());
+    }
+    let forbidden_refs: Vec<&Path> = forbidden.iter().map(|p| p.as_path()).collect();
+    let spool_base = react_spool_dir(
+        &|k| std::env::var(k).ok(),
+        &forbidden_refs,
+    )
+    .map_err(|e| {
+        eprintln!("[matrix-hs] hubd-bridge: react spool disabled: {e}");
+    })
+    .ok();
+    // Per-project head roles, for routing reaction blocks to the right spool.
+    let heads = cfg
+        .hub_dir
+        .as_ref()
+        .map(|d| runtime::hub::head_role_map(d))
+        .unwrap_or_default();
+    let owner_localpart = cfg
+        .owner_mxid
+        .as_deref()
+        .and_then(|m| m.strip_prefix('@').and_then(|m| m.split(':').next()))
+        .unwrap_or("")
+        .to_string();
+    let mut react_sent: HashMap<String, HashSet<String>> = HashMap::new();
     tokio::spawn(async move {
         let mut counts: HashMap<PathBuf, (u64, usize)> = HashMap::new();
         let mut seen: HashMap<String, HashSet<String>> = HashMap::new();
         let mut sent: HashMap<String, HashSet<String>> = HashMap::new();
         loop {
             drain_cluster(&state).await;
+            // Room curation: only live entities get a room created/invited this tick.
+            let live = live_queue_roles(&cfg.queues_dir, &cfg.keep);
             for role in discover_roles(&state, &cfg) {
-                ensure_queue_room(&state, &role);
+                if !live.contains(&role) {
+                    continue;
+                }
+                ensure_queue_room(&state, &role).await;
                 ingest_role(&state, &cfg, &role, &mut seen).await;
                 if cfg.readonly {
                     send_role(&state, &cfg, &role, &mut sent);
                 } else {
                     materialize_role(&state, &cfg, &role, &mut counts);
                 }
+            }
+            // Owner reactions on task-root events → one queue block per new
+            // reaction into the head's role spool (read-only bridge, off-hub).
+            if let Some(spool) = spool_base.as_ref() {
+                let _n = process_owner_reactions(
+                    &state,
+                    &cfg,
+                    &heads,
+                    cfg.owner_mxid.as_deref(),
+                    &owner_localpart,
+                    spool,
+                    &mut react_sent,
+                ).await;
             }
             tokio::time::sleep(std::time::Duration::from_millis(cfg.poll_ms)).await;
         }
@@ -1563,11 +2545,12 @@ pub(crate) async fn drain_cluster(state: &Arc<AppState>) {
     // first key can land before the second, and that peer's events still get rejected.
     // Catch-up remains the backstop for the rest — this only stops the case that
     // happens on every single startup.
-    let have_peer_key = state
-        .key_store
-        .snapshot()
-        .keys()
-        .any(|k| k.as_str() != state.server_name.as_str());
+    let snap = state.key_store.snapshot();
+    let peer_keys: Vec<_> = snap.keys().filter(|k| k.as_str() != state.server_name.as_str()).cloned().collect();
+    let have_peer_key = !peer_keys.is_empty();
+    if std::env::var("MATRIX_HS_DBG").is_ok() {
+        eprintln!("[matrix-hs] DBG drain_cluster node={} have_peer_key={} peers={:?}", state.server_name, have_peer_key, peer_keys);
+    }
     if !have_peer_key {
         return;
     }

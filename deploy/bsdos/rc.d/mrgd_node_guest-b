@@ -4,6 +4,10 @@
 # STOP PITFALL fixed 2026-08-23: with -r, killing the child (what -p records)
 # makes the supervisor respawn it — "stop" did not stop. -P records the
 # supervisor too; stop kills BOTH. Restart is clean, no AddrInUse race.
+# DOUBLE START fixed 2026-12-14: a second start used to spawn a second
+# supervisor and overwrite both pid files, leaving the first one orphaned
+# (six supervisors on one node, OOM). Start now refuses when the supervisor
+# in the pid file is alive; stop signals every supervisor of this service.
 # Runs unprivileged as `freebsd`; env from ~/mhs.env; log ~/mhs.log.
 #
 # PROVIDE: mrgd_node
@@ -16,28 +20,98 @@ name="mrgd_node"
 rcvar="mrgd_node_enable"
 pidfile="/var/run/mrgd-node.pid"
 sup_pidfile="/var/run/mrgd-node.sup.pid"
-command="/usr/local/bin/matrix-hs-mesh"   # guest-a overrides in its own copy
+: ${mrgd_node_user:="freebsd"}
+_node_home=$(getent passwd "${mrgd_node_user}" 2>/dev/null | cut -d: -f6)
+: ${mrgd_node_bin:="/usr/local/bin/matrix-hs-mesh"}
+: ${mrgd_node_config:="${_node_home}/mhs.env"}
+: ${mrgd_node_log:="$HOME/mhs.log"}
+command="${mrgd_node_bin}"
 start_cmd="${name}_start"
 stop_cmd="${name}_stop"
 
+# mrgd_node_start:start
+#   purpose: Start the node under daemon(8) unless a supervisor already lives.
+#   input:
+#     sup_pidfile: supervisor pid file
+#     mrgd_node_user, mrgd_node_bin, mrgd_node_config, mrgd_node_log: settings
+#   output: rc 0, also when the node is already running
+#   sideEffects: echoes a start or an already-running line; spawns the
+#     supervisor and the node child; writes both pid files
+#   usedBy:
+#     start_cmd (rc.subr)
 mrgd_node_start()
 {
+	if [ -f "${sup_pidfile}" ]; then
+		_sp=$(cat "${sup_pidfile}" 2>/dev/null)
+		case "${_sp}" in
+		''|*[!0-9]*|0) ;;
+		*)
+			if kill -0 "${_sp}" 2>/dev/null; then
+				echo "${name} is already running (supervisor pid ${_sp})."
+				return 0
+			fi ;;
+		esac
+	fi
 	echo "Starting ${name}."
+	# daemon(8) switches user only as root; already that user (selftest): no -u
+	_spu=""
+	[ "$(id -un)" = "${mrgd_node_user}" ] || _spu="-u ${mrgd_node_user}"
 	/usr/sbin/daemon -r -R 5 \
-		-P ${sup_pidfile} -p ${pidfile} -u freebsd -o ~/mhs.log \
-		/bin/sh -c 'set -a; . ~/mhs.env; set +a; exec /usr/local/bin/matrix-hs-mesh'
+		-P ${sup_pidfile} -p ${pidfile} ${_spu} -o "${mrgd_node_log}" \
+		/bin/sh -c 'set -a; . "$1"; set +a; exec "$2"' mrgd_node "${mrgd_node_config}" "${mrgd_node_bin}"
 }
+# mrgd_node_start:end
 
+# mrgd_node_stop:start
+#   purpose: Stop every supervisor of this service, not only the pid file's:
+#     the orphans of an earlier start kept respawning the node.
+#   input:
+#     sup_pidfile, pidfile: pid files
+#   output: rc 0 when all signalled processes are gone
+#   sideEffects: prints each pid with its command line; TERMs, waits up to
+#     10 s, KILLs what is left, removes both pid files
+#   usedBy:
+#     stop_cmd (rc.subr)
 mrgd_node_stop()
 {
+	_sp=""
 	for f in ${sup_pidfile} ${pidfile}; do
-		if [ -f $f ]; then
-			kill $(cat $f) 2>/dev/null
-			rm -f $f
-		fi
+		[ -f "${f}" ] || continue
+		_p=$(cat "${f}" 2>/dev/null)
+		case "${_p}" in
+		''|*[!0-9]*|0|1) ;;
+		*) _sp="${_sp} ${_p}" ;;
+		esac
 	done
-	sleep 1
+	# daemon(8) rewrites its own title, so each supervisor is found as the
+	# parent of a live child of this service (the child carries the paths).
+	_cp=$(cat "${pidfile}" 2>/dev/null)
+	case "${_cp}" in
+	''|*[!0-9]*|0|1) ;;
+	*) _pp=$(ps -o ppid= -p "${_cp}" 2>/dev/null | tr -d ' '); [ -z "${_pp}" ] || _sp="${_sp} ${_pp}" ;;
+	esac
+	for _p in $(ps -ww -axo pid= -o ppid= -o command= | BIN="${mrgd_node_bin}" CFG="${mrgd_node_config}" awk '!index($0, "daemon: ") && (index(" "$0" ", " " ENVIRON["BIN"]) || index(" "$0" ", " " ENVIRON["CFG"])) {print $2}'); do
+		case " ${_sp} " in
+		*" ${_p} "*) ;;
+		*) _sp="${_sp} ${_p}" ;;
+		esac
+	done
+	for _p in ${_sp}; do
+		echo "stopping pid ${_p}: $(ps -o command= -p ${_p} 2>/dev/null)"
+		kill "${_p}" 2>/dev/null || true
+	done
+	_n=0
+	while [ "${_n}" -lt 10 ]; do
+		_alive=0
+		for _p in ${_sp}; do kill -0 "${_p}" 2>/dev/null && _alive=1 || true; done
+		[ "${_alive}" = 1 ] || break
+		sleep 1
+		_n=$((_n + 1))
+	done
+	for _p in ${_sp}; do kill -9 "${_p}" 2>/dev/null || true; done
+	rm -f ${sup_pidfile} ${pidfile}
 }
+# mrgd_node_stop:end
 
 load_rc_config ${name}
 run_rc_command "$1"

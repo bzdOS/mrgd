@@ -73,6 +73,9 @@ mod tests {
             poll_ms: 100,
             readonly: false,
             send_cmd: None,
+            keep: Default::default(),
+            owner_mxid: None,
+            hub_dir: None,
         }
     }
 
@@ -236,7 +239,7 @@ mod tests {
                 rig_dir(if interrupt { "dup-yes-b" } else { "dup-no-b" });
             let ccfg = cfg_for(&consumer_queues, &consumer_state, "rig-b");
             let mut counts: HashMap<PathBuf, (u64, usize)> = HashMap::new();
-            ensure_queue_room(&state, "rehearsal");
+            ensure_queue_room(&state, "rehearsal").await;
             let written = materialize_role(&state, &ccfg, "rehearsal", &mut counts);
             assert_eq!(written, bodies.len(), "consumer must write every block");
             let out = consumer_queues.join(queue_file_name("rehearsal", "rig-a"));

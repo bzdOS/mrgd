@@ -88,8 +88,7 @@ pub async fn put_redact_event(
 ) -> Result<Json<Value>, HsError> {
     let room_id = state.resolve_room_id(&room_id);
 
-    let (sender, _device_id) = auth::extract_caller(&headers, &state)
-        .ok_or_else(|| HsError::UnknownToken("missing or invalid token".to_string()))?;
+    let (sender, _device_id) = auth::authenticate(&headers, &state)?;
 
     // The one gate for every client write that appends to a room: known room + joined
     // sender. This replaces the membership-only test that used to live here — redact could
@@ -124,6 +123,7 @@ pub async fn put_redact_event(
         "m.room.redaction".to_string(),
         content_bytes,
         extra_fields,
+        None,
     )
     .await?;
 

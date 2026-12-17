@@ -463,6 +463,74 @@ mod tests {
         );
     }
 
+    // test:register_without_device_id_mints_unique_ids:start
+    //   purpose: Two deviceless registrations (UIA two-step, no body.device_id)
+    //            must return two DIFFERENT fresh device ids, neither the shared
+    //            legacy literal: a common id would let a later deviceless login
+    //            reissue the other account's keys (SigningKeyChanged).
+    //   input:  register "uniq_a"/"pw" and "uniq_b"/"pw" without device_id
+    //   output: 200 both; device_id fields differ, both non-empty, both != "DEVICE1"
+    //   sideEffects: users "uniq_a", "uniq_b" registered in AppState
+    // test:register_without_device_id_mints_unique_ids:end
+    #[tokio::test]
+    async fn register_without_device_id_mints_unique_ids() {
+        let server = test_server();
+        let mut ids = Vec::new();
+        for name in ["uniq_a", "uniq_b"] {
+            let c: Value = server
+                .post("/_matrix/client/v3/register")
+                .json(&json!({ "username": name, "password": "pw" }))
+                .await
+                .json();
+            let sess = c["session"].as_str().expect("session").to_string();
+            let body: Value = server
+                .post("/_matrix/client/v3/register")
+                .json(&json!({
+                    "username": name,
+                    "password": "pw",
+                    "auth": { "type": "m.login.dummy", "session": sess }
+                }))
+                .await
+                .assert_status_ok()
+                .json();
+            let d = body["device_id"].as_str().expect("device_id present").to_string();
+            assert!(!d.is_empty(), "device id must be non-empty");
+            assert_ne!(d, "DEVICE1", "deviceless register must not reuse the shared legacy literal");
+            ids.push(d);
+        }
+        assert_ne!(ids[0], ids[1], "two deviceless registrations must get DIFFERENT device ids; got {:?}", ids);
+    }
+
+    // test:register_honours_explicit_device_id:start
+    //   purpose: POST /register WITH body.device_id="MYREGDEV" must return that
+    //            id unchanged (an explicit device is honoured, never replaced).
+    //   input:  register "devreg"/"pw" with device_id "MYREGDEV"
+    //   output: 200; device_id == "MYREGDEV"
+    //   sideEffects: user "devreg" registered in AppState
+    // test:register_honours_explicit_device_id:end
+    #[tokio::test]
+    async fn register_honours_explicit_device_id() {
+        let server = test_server();
+        let c: Value = server
+            .post("/_matrix/client/v3/register")
+            .json(&json!({ "username": "devreg", "password": "pw" }))
+            .await
+            .json();
+        let sess = c["session"].as_str().expect("session").to_string();
+        let body: Value = server
+            .post("/_matrix/client/v3/register")
+            .json(&json!({
+                "username": "devreg",
+                "password": "pw",
+                "device_id": "MYREGDEV",
+                "auth": { "type": "m.login.dummy", "session": sess }
+            }))
+            .await
+            .assert_status_ok()
+            .json();
+        assert_eq!(body["device_id"].as_str(), Some("MYREGDEV"), "explicit register device_id must be honoured; got {body}");
+    }
+
     // test:guest_registration_forbidden:start
     //   purpose: POST /register?kind=guest must return 403 M_FORBIDDEN immediately.
     //            Guest registration is disabled in this homeserver.
@@ -921,5 +989,498 @@ mod tests {
             }))
             .await
             .assert_status_ok();
+    }
+
+    // ── Registration gate (Closed / TokenFile) ────────────────────────────────
+
+    // reg_gate_test_server:start
+    //   purpose: TestServer over a state whose registration gate is forced to
+    //            `gate` (explicit builder, no process-env involvement — parallel-safe).
+    //   input:  gate — the RegistrationGate policy to enforce
+    //   output: TestServer
+    //   sideEffects: none
+    // reg_gate_test_server:end
+    fn reg_gate_test_server(gate: crate::state::RegistrationGate) -> TestServer {
+        let state = AppState::with_registration_gate(AppState::new(), gate);
+        let app = router(state);
+        TestServer::new(app)
+    }
+
+    // reg_gate_token_file:start
+    //   purpose: Unique token file under TMPDIR with the given content (parallel-test
+    //            safe: process id + atomic counter in the name). Returns the path.
+    //   input:  content — the token text to write
+    //   output: PathBuf of the written file
+    //   sideEffects: creates one file under the temp dir
+    // reg_gate_token_file:end
+    fn reg_gate_token_file(content: &str) -> std::path::PathBuf {
+        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let p = std::env::temp_dir().join(format!(
+            "mrgd-reg-token-{}-{}.tok",
+            std::process::id(),
+            n
+        ));
+        std::fs::write(&p, content).expect("write token file");
+        p
+    }
+
+    // test:token_registration_claims_synthetic_account:start
+    //   purpose: A one-time-token registration must CLAIM the
+    //            passwordless placeholder that ensure_agent_user created for a
+    //            journal agent name (device_id == "") instead of failing
+    //            M_USER_IN_USE: the record is rehashed in place, the owner can
+    //            log in, and device_id becomes non-empty so a restart no longer
+    //            classifies the account as synthetic.
+    //   input:  state seeded with a synthetic record (device_id ""), step-1
+    //           challenge, step-2 token registration for the same localpart,
+    //           then POST /login with that password
+    //   output: registration 200; users[claimant].device_id non-empty; login 200
+    //   sideEffects: account claimed in place, one-time token consumed
+    // test:token_registration_claims_synthetic_account:end
+    #[tokio::test]
+    async fn token_registration_claims_synthetic_account() {
+        let file = reg_gate_token_file("one-time-token\n");
+        let state = AppState::with_registration_gate(
+            AppState::new(),
+            crate::state::RegistrationGate::TokenFile(file.clone()),
+        );
+        let synth = crate::auth::hash_password("!synthetic:test:394").expect("hash");
+        state
+            .register_user("claimant", &synth, "", false)
+            .expect("seed synthetic placeholder");
+        let server = TestServer::new(router(state.clone()));
+
+        let c: Value = server
+            .post("/_matrix/client/v3/register")
+            .json(&json!({ "username": "claimant", "password": "owner-pw" }))
+            .await
+            .json();
+        let sess = c["session"].as_str().expect("session").to_string();
+
+        let resp = server
+            .post("/_matrix/client/v3/register")
+            .json(&json!({
+                "username": "claimant", "password": "owner-pw",
+                "auth": {
+                    "type": "m.login.registration_token",
+                    "token": "one-time-token",
+                    "session": sess
+                }
+            }))
+            .await;
+        resp.assert_status(axum::http::StatusCode::OK);
+
+        let dev = state
+            .users
+            .lock()
+            .expect("users")
+            .get("claimant")
+            .map(|r| r.device_id.clone())
+            .unwrap_or_default();
+        assert!(
+            !dev.is_empty(),
+            "device_id must be non-empty after the claim, otherwise a restart reclassifies the account as synthetic"
+        );
+
+        let login = server
+            .post("/_matrix/client/v3/login")
+            .json(&json!({ "type": "m.login.password", "user": "claimant", "password": "owner-pw" }))
+            .await;
+        login.assert_status(axum::http::StatusCode::OK);
+
+        let _ = std::fs::remove_file(&file);
+    }
+
+    // test:token_registration_refuses_real_account:start
+    //   purpose: The claim must be narrow: when the name belongs
+    //            to a REAL account (non-empty device_id) the token registration
+    //            still answers 400 M_USER_IN_USE and the one-time token is NOT
+    //            consumed, so the owner can retry after resolving the conflict.
+    //   input:  state seeded with a real record (device_id "DEVICE1"), step-1
+    //           challenge, step-2 token registration for the same localpart
+    //   output: 400 M_USER_IN_USE; token file content unchanged
+    //   sideEffects: UIA session consumed; no account change; token intact
+    // test:token_registration_refuses_real_account:end
+    #[tokio::test]
+    async fn token_registration_refuses_real_account() {
+        let file = reg_gate_token_file("one-time-token\n");
+        let state = AppState::with_registration_gate(
+            AppState::new(),
+            crate::state::RegistrationGate::TokenFile(file.clone()),
+        );
+        let real = crate::auth::hash_password("real-pw").expect("hash");
+        state
+            .register_user("claimant", &real, "DEVICE1", false)
+            .expect("seed real account");
+        let server = TestServer::new(router(state.clone()));
+
+        let c: Value = server
+            .post("/_matrix/client/v3/register")
+            .json(&json!({ "username": "claimant", "password": "owner-pw" }))
+            .await
+            .json();
+        let sess = c["session"].as_str().expect("session").to_string();
+
+        let resp = server
+            .post("/_matrix/client/v3/register")
+            .json(&json!({
+                "username": "claimant", "password": "owner-pw",
+                "auth": {
+                    "type": "m.login.registration_token",
+                    "token": "one-time-token",
+                    "session": sess
+                }
+            }))
+            .await;
+        resp.assert_status(axum::http::StatusCode::BAD_REQUEST);
+        let body: Value = resp.json();
+        assert_eq!(body["errcode"].as_str(), Some("M_USER_IN_USE"), "got {body}");
+
+        let content = std::fs::read_to_string(&file).expect("read token file");
+        assert!(
+            content.contains("one-time-token"),
+            "token must NOT be consumed when the claim is refused; got {content:?}"
+        );
+
+        let _ = std::fs::remove_file(&file);
+    }
+
+    // test:closed_gate_rejects_register_and_available:start
+    //   purpose: RegistrationGate::Closed — POST /register answers 403 M_FORBIDDEN
+    //            without ever issuing a UIA challenge (no 401), and
+    //            GET /register/available is 403 as well.
+    //   input:  POST /register without auth, with a dummy auth block, and
+    //           GET /register/available
+    //   output: 403 M_FORBIDDEN on all three
+    //   sideEffects: none (no account, no UIA session)
+    // test:closed_gate_rejects_register_and_available:end
+    #[tokio::test]
+    async fn closed_gate_rejects_register_and_available() {
+        let server = reg_gate_test_server(crate::state::RegistrationGate::Closed);
+
+        // Probe without auth: 403, not a 401 UIA challenge.
+        let resp = server
+            .post("/_matrix/client/v3/register")
+            .json(&json!({ "username": "owner", "password": "pw" }))
+            .await;
+        resp.assert_status(axum::http::StatusCode::FORBIDDEN);
+        let body: Value = resp.json();
+        assert_eq!(body["errcode"].as_str(), Some("M_FORBIDDEN"), "got {body}");
+        assert!(
+            body["flows"].is_null(),
+            "closed gate must not issue a UIA challenge; got {body}"
+        );
+
+        // Completing call with the legacy dummy stage: still 403.
+        let resp = server
+            .post("/_matrix/client/v3/register")
+            .json(&json!({
+                "username": "owner", "password": "pw",
+                "auth": { "type": "m.login.dummy", "session": "uia_1" }
+            }))
+            .await;
+        resp.assert_status(axum::http::StatusCode::FORBIDDEN);
+        let body: Value = resp.json();
+        assert_eq!(body["errcode"].as_str(), Some("M_FORBIDDEN"), "got {body}");
+
+        // Availability probe: 403.
+        let resp = server
+            .get("/_matrix/client/v3/register/available?username=free")
+            .await;
+        resp.assert_status(axum::http::StatusCode::FORBIDDEN);
+        let body: Value = resp.json();
+        assert_eq!(body["errcode"].as_str(), Some("M_FORBIDDEN"), "got {body}");
+    }
+
+    // test:token_gate_challenge_offers_registration_token:start
+    //   purpose: RegistrationGate::TokenFile — the initial POST /register (no auth)
+    //            answers a 401 UIA challenge whose only stage is
+    //            m.login.registration_token (the legacy dummy stage is gone).
+    //   input:  POST /register with username+password, no auth block
+    //   output: 401; flows[0].stages == ["m.login.registration_token"]; session uia_
+    //   sideEffects: UIA session created
+    // test:token_gate_challenge_offers_registration_token:end
+    #[tokio::test]
+    async fn token_gate_challenge_offers_registration_token() {
+        let file = reg_gate_token_file("one-time-token");
+        let server = reg_gate_test_server(crate::state::RegistrationGate::TokenFile(
+            file.clone(),
+        ));
+
+        let resp = server
+            .post("/_matrix/client/v3/register")
+            .json(&json!({ "username": "owner", "password": "pw" }))
+            .await;
+        resp.assert_status(axum::http::StatusCode::UNAUTHORIZED);
+        let body: Value = resp.json();
+
+        let flows = body["flows"].as_array().expect("flows array");
+        assert_eq!(flows.len(), 1, "exactly one flow; got {body}");
+        assert_eq!(
+            flows[0]["stages"],
+            json!(["m.login.registration_token"]),
+            "token stage must be the only stage; got {body}"
+        );
+        let session = body["session"].as_str().expect("session string");
+        assert!(session.starts_with("uia_"), "got {session}");
+
+        let _ = std::fs::remove_file(&file);
+    }
+
+    // test:token_gate_full_registration_consumes_token:start
+    //   purpose: Token gate, happy path: step-2 with the right token + password
+    //            creates the account, returns user_id/access_token, and CONSUMES
+    //            the token (file truncated to empty) so the same token replayed
+    //            in a fresh flow gets 403. The password works on /login.
+    //   input:  step-1 (no auth) → session; step-2 auth.type=
+    //           m.login.registration_token, auth.token=<file content>;
+    //           then a replay of step-2 with the same token; then POST /login
+    //   output: 200 → 200 (access_token) → file empty → replay 403 → login 200
+    //   sideEffects: account created; token file truncated
+    // test:token_gate_full_registration_consumes_token:end
+    #[tokio::test]
+    async fn token_gate_full_registration_consumes_token() {
+        let file = reg_gate_token_file("one-time-token\n");
+        let server = reg_gate_test_server(crate::state::RegistrationGate::TokenFile(
+            file.clone(),
+        ));
+
+        // Step 1: challenge, take a session.
+        let c: Value = server
+            .post("/_matrix/client/v3/register")
+            .json(&json!({ "username": "owner", "password": "pw" }))
+            .await
+            .json();
+        let sess = c["session"].as_str().expect("session").to_string();
+
+        // Step 2: correct one-time token + password → 200.
+        let resp = server
+            .post("/_matrix/client/v3/register")
+            .json(&json!({
+                "username": "owner", "password": "pw",
+                "auth": {
+                    "type": "m.login.registration_token",
+                    "token": "one-time-token",
+                    "session": sess
+                }
+            }))
+            .await;
+        resp.assert_status_ok();
+        let body: Value = resp.json();
+        let user_id = body["user_id"].as_str().expect("user_id");
+        assert!(user_id.starts_with("@owner:"), "got {user_id}");
+        assert!(
+            body["access_token"].as_str().is_some(),
+            "access_token must be present; got {body}"
+        );
+
+        // Token consumed: the file is truncated to empty.
+        let left = std::fs::read_to_string(&file).expect("token file readable");
+        assert!(left.trim().is_empty(), "token must be consumed; left {left:?}");
+
+        // The password works on /login.
+        let resp = server
+            .post("/_matrix/client/v3/login")
+            .json(&json!({
+                "type": "m.login.password",
+                "identifier": { "type": "m.id.user", "user": "owner" },
+                "password": "pw"
+            }))
+            .await;
+        resp.assert_status_ok();
+
+        // Replay: same token again in a fresh flow → 403.
+        let c: Value = server
+            .post("/_matrix/client/v3/register")
+            .json(&json!({ "username": "other", "password": "pw" }))
+            .await
+            .json();
+        let sess = c["session"].as_str().expect("session").to_string();
+        let resp = server
+            .post("/_matrix/client/v3/register")
+            .json(&json!({
+                "username": "other", "password": "pw",
+                "auth": {
+                    "type": "m.login.registration_token",
+                    "token": "one-time-token",
+                    "session": sess
+                }
+            }))
+            .await;
+        resp.assert_status(axum::http::StatusCode::FORBIDDEN);
+        let body: Value = resp.json();
+        assert_eq!(body["errcode"].as_str(), Some("M_FORBIDDEN"), "got {body}");
+
+        let _ = std::fs::remove_file(&file);
+    }
+
+    // test:token_gate_wrong_token_rejected_file_intact:start
+    //   purpose: Token gate — a wrong auth.token gets 403 and the token file is
+    //            NOT consumed (content intact), so the real token still works.
+    //   input:  step-1 → session; step-2 with token "wrong-token"
+    //   output: 403 M_FORBIDDEN; file still holds the original token
+    //   sideEffects: UIA session consumed; no account
+    // test:token_gate_wrong_token_rejected_file_intact:end
+    #[tokio::test]
+    async fn token_gate_wrong_token_rejected_file_intact() {
+        let file = reg_gate_token_file("right-token");
+        let server = reg_gate_test_server(crate::state::RegistrationGate::TokenFile(
+            file.clone(),
+        ));
+
+        let c: Value = server
+            .post("/_matrix/client/v3/register")
+            .json(&json!({ "username": "owner", "password": "pw" }))
+            .await
+            .json();
+        let sess = c["session"].as_str().expect("session").to_string();
+
+        let resp = server
+            .post("/_matrix/client/v3/register")
+            .json(&json!({
+                "username": "owner", "password": "pw",
+                "auth": {
+                    "type": "m.login.registration_token",
+                    "token": "wrong-token",
+                    "session": sess
+                }
+            }))
+            .await;
+        resp.assert_status(axum::http::StatusCode::FORBIDDEN);
+        let body: Value = resp.json();
+        assert_eq!(body["errcode"].as_str(), Some("M_FORBIDDEN"), "got {body}");
+
+        let left = std::fs::read_to_string(&file).expect("token file readable");
+        assert_eq!(left, "right-token", "wrong attempt must not consume");
+
+        let _ = std::fs::remove_file(&file);
+    }
+
+    // test:token_gate_missing_password_keeps_token:start
+    //   purpose: Token gate — a valid token without a password in the body does
+    //            NOT create an account and does NOT consume the token; the same
+    //            token completes the registration afterwards.
+    //   input:  step-1; step-2 with correct token, no password; then full step-2
+    //   output: 400 M_MISSING_PARAM (file intact) → 200 on the full call
+    //   sideEffects: UIA session consumed twice; account created on the second call
+    // test:token_gate_missing_password_keeps_token:end
+    #[tokio::test]
+    async fn token_gate_missing_password_keeps_token() {
+        let file = reg_gate_token_file("one-time-token");
+        let server = reg_gate_test_server(crate::state::RegistrationGate::TokenFile(
+            file.clone(),
+        ));
+
+        let c: Value = server
+            .post("/_matrix/client/v3/register")
+            .json(&json!({ "username": "owner" }))
+            .await
+            .json();
+        let sess = c["session"].as_str().expect("session").to_string();
+
+        let resp = server
+            .post("/_matrix/client/v3/register")
+            .json(&json!({
+                "username": "owner",
+                "auth": {
+                    "type": "m.login.registration_token",
+                    "token": "one-time-token",
+                    "session": sess
+                }
+            }))
+            .await;
+        resp.assert_status(axum::http::StatusCode::BAD_REQUEST);
+        let body: Value = resp.json();
+        assert_eq!(body["errcode"].as_str(), Some("M_MISSING_PARAM"), "got {body}");
+
+        let left = std::fs::read_to_string(&file).expect("token file readable");
+        assert_eq!(left, "one-time-token", "token must survive a passwordless call");
+
+        // The same token still completes the registration.
+        let c: Value = server
+            .post("/_matrix/client/v3/register")
+            .json(&json!({ "username": "owner", "password": "pw" }))
+            .await
+            .json();
+        let sess = c["session"].as_str().expect("session").to_string();
+        let resp = server
+            .post("/_matrix/client/v3/register")
+            .json(&json!({
+                "username": "owner", "password": "pw",
+                "auth": {
+                    "type": "m.login.registration_token",
+                    "token": "one-time-token",
+                    "session": sess
+                }
+            }))
+            .await;
+        resp.assert_status_ok();
+
+        let _ = std::fs::remove_file(&file);
+    }
+
+    // test:token_gate_rejects_dummy_stage:start
+    //   purpose: Token gate — completing the flow with the legacy m.login.dummy
+    //            stage fails closed with 403 (no fresh dummy challenge) and does
+    //            not touch the token file.
+    //   input:  step-1 → session; step-2 with auth.type=m.login.dummy
+    //   output: 403 M_FORBIDDEN; token file intact
+    //   sideEffects: UIA session consumed; no account
+    // test:token_gate_rejects_dummy_stage:end
+    #[tokio::test]
+    async fn token_gate_rejects_dummy_stage() {
+        let file = reg_gate_token_file("one-time-token");
+        let server = reg_gate_test_server(crate::state::RegistrationGate::TokenFile(
+            file.clone(),
+        ));
+
+        let c: Value = server
+            .post("/_matrix/client/v3/register")
+            .json(&json!({ "username": "owner", "password": "pw" }))
+            .await
+            .json();
+        let sess = c["session"].as_str().expect("session").to_string();
+
+        let resp = server
+            .post("/_matrix/client/v3/register")
+            .json(&json!({
+                "username": "owner", "password": "pw",
+                "auth": { "type": "m.login.dummy", "session": sess }
+            }))
+            .await;
+        resp.assert_status(axum::http::StatusCode::FORBIDDEN);
+        let body: Value = resp.json();
+        assert_eq!(body["errcode"].as_str(), Some("M_FORBIDDEN"), "got {body}");
+
+        let left = std::fs::read_to_string(&file).expect("token file readable");
+        assert_eq!(left, "one-time-token", "dummy stage must not consume");
+
+        let _ = std::fs::remove_file(&file);
+    }
+
+    // test:token_gate_available_is_403:start
+    //   purpose: Token gate — GET /register/available is 403 (username probing is
+    //            part of self-registration; the acceptance expects 403 here before
+    //            any registration happens).
+    //   input:  GET /register/available?username=free
+    //   output: 403 M_FORBIDDEN
+    //   sideEffects: none
+    // test:token_gate_available_is_403:end
+    #[tokio::test]
+    async fn token_gate_available_is_403() {
+        let file = reg_gate_token_file("one-time-token");
+        let server = reg_gate_test_server(crate::state::RegistrationGate::TokenFile(
+            file.clone(),
+        ));
+
+        let resp = server
+            .get("/_matrix/client/v3/register/available?username=free")
+            .await;
+        resp.assert_status(axum::http::StatusCode::FORBIDDEN);
+        let body: Value = resp.json();
+        assert_eq!(body["errcode"].as_str(), Some("M_FORBIDDEN"), "got {body}");
+
+        let _ = std::fs::remove_file(&file);
     }
 }

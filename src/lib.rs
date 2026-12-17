@@ -19,6 +19,8 @@
 // END_AI_HEADER
 
 pub mod auth;
+pub mod carriers;
+pub mod cluster_env;
 #[cfg(feature = "cluster")]
 pub mod catchup;
 pub mod catchup_policy;
@@ -28,17 +30,115 @@ pub mod node_invite;
 pub mod error;
 pub mod embed;
 pub mod hubd_bridge;
-pub mod hub_replic;
+#[cfg(feature = "http-client")]
+pub mod apns_gateway;
+pub mod hub_host;
 pub mod persist;
 pub mod requery_backoff;
 #[cfg(feature = "cluster")]
 pub mod relay;
+#[cfg(feature = "http-client")]
+pub mod wake;
 pub mod routes;
-pub mod scripting;
 pub mod substrate;
 pub mod startup_gate;
 pub mod state;
 pub mod sweep_alloc;
+#[cfg(feature = "cluster")]
+pub mod zenoh_session;
+pub mod zenoh_prefix;
+
+// matrix_hs_bin:start
+//   purpose: One test-only helper that resolves the matrix-hs binary path for
+//            process-level integration tests that were moved from tests/*.rs into
+//            crate modules. Env override wins; otherwise derive from the test
+//            harness executable location (target/debug/deps/<name> -> target/debug/matrix-hs).
+//            Freshness guard: if binary mtime < newest src/**/*.rs mtime, panic to
+//            prevent tests running against a stale binary on shared CARGO_TARGET_DIR.
+//            The test binary (current_exe) is guarded the same way.
+//   input:  none
+//   output: PathBuf to an existing, fresh matrix-hs binary
+//   sideEffects: panics if the resolved path does not exist or is stale
+// matrix_hs_bin:end
+#[cfg(test)]
+pub(crate) fn matrix_hs_bin() -> std::path::PathBuf {
+    // START_MATRIX_HS_BIN_FRESHNESS
+    fn newest_src_mtime() -> std::time::SystemTime {
+        let mut newest = std::time::SystemTime::UNIX_EPOCH;
+        let src_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        if src_root.exists() {
+            for entry in walkdir::WalkDir::new(&src_root)
+                .into_iter()
+                .filter_map(Result::ok)
+                .filter(|e| e.path().extension().is_some_and(|ext| ext == "rs"))
+            {
+                if let Ok(meta) = entry.metadata() {
+                    if let Ok(mtime) = meta.modified() {
+                        if mtime > newest {
+                            newest = mtime;
+                        }
+                    }
+                }
+            }
+        }
+        newest
+    }
+
+    fn check_freshness(bin: &std::path::Path, label: &str) {
+        let bin_mtime = std::fs::metadata(bin)
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        let src_mtime = newest_src_mtime();
+        if bin_mtime < src_mtime {
+            panic!(
+                "stale/missing matrix-hs binary: {}; rebuild: cargo build --features cluster (same CARGO_TARGET_DIR)",
+                bin.display()
+            );
+        }
+    }
+    // END_MATRIX_HS_BIN_FRESHNESS
+
+    // START_MATRIX_HS_BIN_TEST_FRESHNESS
+    // Test-binary freshness: the running test executable (current_exe) must also
+    // be newer than the newest src mtime; a foreign test binary (e.g. deps/mrgd-<hash>
+    // built elsewhere on a shared CARGO_TARGET_DIR) is stale and must be refused.
+    fn check_test_freshness(exe: &std::path::Path) {
+        let exe_mtime = std::fs::metadata(exe)
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        let src_mtime = newest_src_mtime();
+        if exe_mtime < src_mtime {
+            panic!(
+                "stale/missing test binary: {}; rebuild: cargo test --no-run (same CARGO_TARGET_DIR)",
+                exe.display()
+            );
+        }
+    }
+    // END_MATRIX_HS_BIN_TEST_FRESHNESS
+
+    if let Ok(v) = std::env::var("MATRIX_HS_BIN") {
+        let p = std::path::PathBuf::from(v);
+        assert!(p.exists(), "MATRIX_HS_BIN points to missing binary: {}", p.display());
+        // START_MATRIX_HS_BIN_OVERRIDE
+        // Explicit override via MATRIX_HS_BIN: freshness not checked, only existence.
+        // END_MATRIX_HS_BIN_OVERRIDE
+        return p;
+    }
+    let exe = std::env::current_exe().expect("current_exe");
+    check_test_freshness(&exe);
+    let deps = exe.parent().expect("test exe parent (deps)");
+    let debug = deps.parent().expect("deps parent (debug)");
+    let bin = debug.join("matrix-hs");
+    assert!(
+        bin.exists(),
+        "matrix-hs binary not found at {}; build it first (same target dir as tests)",
+        bin.display()
+    );
+    // START_MATRIX_HS_BIN_FRESHNESS_CHECK
+    check_freshness(&bin, "derived");
+    // END_MATRIX_HS_BIN_FRESHNESS_CHECK
+    bin
+}
 
 // test_util:start
 //   purpose: Shared test-only helpers. ZENOH_TEST_LOCK serializes every test that opens a
@@ -86,13 +186,19 @@ pub(crate) mod test_util {
     //            room with no rule is treated as invite-only (the spec default), so a
     //            cluster test that joins on a second node has to let the room's state
     //            replicate there first instead of joining an empty shell. Drains the
-    //            cluster the way /sync does and polls until the rule is present.
+    //            cluster the way /sync does and, while the rule is absent, runs a
+    //            targeted one-room catch-up pull — design section 5 for a room the node
+    //            has already acquired (ensure_room_state): subscribe/drain first, query
+    //            second, so state published before the acquisition still arrives instead
+    //            of depending on wire arrival ordering. The pull is scoped to the one
+    //            room and filtered by selective_in_set, so it never widens the set.
     //   input:  the joining node's state, room_id
-    //   output: returns once m.room.join_rules is in that node's room_state; panics after ~10s
-    //   sideEffects: drains cluster deltas into the node's state
+    //   output: returns once m.room.join_rules is in that node's room_state; panics after ~15s
+    //   sideEffects: drains cluster deltas into the node's state; queries the peers'
+    //                legacy state leaves for the room (first ~40 loop iterations)
     // wait_for_join_rules:end
     pub(crate) async fn wait_for_join_rules(state: &std::sync::Arc<crate::AppState>, room_id: &str) {
-        for _ in 0..200 {
+        for i in 0..200 {
             let _ = crate::routes::sync::drain_all_cluster(state).await;
             let seen = state
                 .room_state
@@ -102,6 +208,28 @@ pub(crate) mod test_util {
                 .is_some_and(|evs| evs.iter().any(|e| e.event_type == "m.room.join_rules"));
             if seen {
                 return;
+            }
+            if i < 40 {
+                if let Some(cluster) = &state.cluster {
+                    let session = cluster.session();
+                    let prefix = cluster.key_prefix().to_string();
+                    let data_dir = state.persist.data_dir.clone();
+                    let budget = cluster
+                        .catchup_config()
+                        .timeout
+                        .min(std::time::Duration::from_millis(200));
+                    let _converged = crate::catchup::catchup_room(
+                        state,
+                        &session,
+                        &prefix,
+                        data_dir.as_deref(),
+                        room_id,
+                        budget,
+                        "join-rules wait catch-up",
+                        cluster.catchup_config().max_response_bytes,
+                    )
+                    .await;
+                }
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
@@ -238,6 +366,8 @@ pub(crate) mod test_util {
 
 #[cfg(test)]
 mod sweep_alloc_test;
+#[cfg(test)]
+mod test_child;
 mod account_data_test;
 #[cfg(test)]
 mod account_password_test;
@@ -281,8 +411,15 @@ mod private_rooms_test;
 mod hubd_readonly_test;
 #[cfg(all(test, feature = "cluster"))]
 mod hub_replic_test;
+#[cfg(all(test, feature = "cluster"))]
+mod hub_sync_loopback_test;
+mod hub_state_test;
 #[cfg(test)]
-mod hub_replic_materialise_test;
+mod hub_project_rooms_test;
+#[cfg(test)]
+mod hub_project_reply_test;
+#[cfg(test)]
+mod hub_room_curation_test;
 #[cfg(all(test, feature = "cluster"))]
 mod keys_cluster_test;
 #[cfg(all(test, feature = "cluster"))]
@@ -291,6 +428,26 @@ mod two_pool_demo_test;
 mod keys_test;
 #[cfg(test)]
 mod logout_test;
+#[cfg(all(test, unix))]
+mod observer_admin_test;
+#[cfg(test)]
+mod device_keys_persist_test;
+#[cfg(test)]
+mod stand_replay_peak_test;
+#[cfg(test)]
+mod psk_required_test;
+#[cfg(test)]
+mod retry_shutdown_test;
+#[cfg(test)]
+mod shutdown_drain_cap_test;
+#[cfg(test)]
+mod sigusr2_safe_test;
+#[cfg(test)]
+mod git_remote_runtime_guard_test;
+#[cfg(test)]
+mod sync_longpoll_budget_test;
+#[cfg(test)]
+mod sync_timeline_limit_test;
 #[cfg(test)]
 mod media_test;
 #[cfg(test)]
@@ -298,11 +455,15 @@ mod membership_test;
 #[cfg(test)]
 mod messages_test;
 #[cfg(test)]
+mod observer_test;
+#[cfg(test)]
 mod persist_test;
 #[cfg(test)]
 mod gc_orphan_test;
 #[cfg(test)]
 mod timeline_limited_signal_test;
+#[cfg(all(test, feature = "http-client"))]
+mod apns_gateway_test;
 #[cfg(test)]
 mod push_test;
 #[cfg(test)]
@@ -345,6 +506,64 @@ use std::sync::Arc;
 //   output: Router — ready to bind and serve
 //   sideEffects: none (pure construction)
 // router:end
+// observer_write_guard:start
+//   purpose: The one choke point behind "an observer writes nothing". Every non-GET
+//            request under the CS-API nests that carries a VALID observer token is
+//            refused with 403 M_FORBIDDEN before any handler runs — send, join, leave,
+//            state, profile, redact, createRoom, invites, media, to-device, pushers,
+//            logout and foreign-device-key endpoints (keys/signatures/upload,
+//            keys/device_signing/upload) all die here, so none of them can drift out
+//            of compliance by forgetting a check of its own. Two exemptions, both
+//            not writes: POST */keys/upload (routes/keys.rs keys that store by the
+//            token subject, so it can only ever carry the caller's OWN device keys —
+//            the carve-out the observer rule itself names, "device keys except their
+//            own") and the sliding-sync POSTs, which are reads despite the verb.
+//            Unauthenticated requests, non-mxt tokens (application-service bearers)
+//            and ordinary users pass through untouched: this layer never authenticates
+//            on behalf of a handler, it only recognises a known observer.
+//   input:  state — Arc<AppState>; req — incoming request; next — remaining stack
+//   output: 403 {"errcode":"M_FORBIDDEN"} for observer writes, else next.run(req)
+//   sideEffects: read-only users lookup under lock
+// observer_write_guard:end
+async fn observer_write_guard(
+    axum::extract::State(state): axum::extract::State<std::sync::Arc<AppState>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::http::Method;
+    let method = req.method().clone();
+    if method == Method::GET || method == Method::HEAD || method == Method::OPTIONS {
+        return next.run(req).await;
+    }
+    // Read-semantics POSTs an observer keeps (contract above); anything else
+    // reaching the write methods below is refused if the caller is an observer.
+    let path = req.uri().path();
+    if method == Method::POST
+        && (path.ends_with("/keys/upload")
+            || path == "/_matrix/client/v1/sync"
+            || path.ends_with("/org.matrix.msc3575/sync")
+            || path.ends_with("/org.matrix.simplified_msc3575/sync"))
+    {
+        return next.run(req).await;
+    }
+    if let Some(bearer) = crate::auth::bearer_token(req.headers()) {
+        if let Some((user_id, _, _)) = crate::auth::verify_token(&state.token_secret, &bearer) {
+            if state.is_observer(&user_id) {
+                use axum::response::IntoResponse;
+                return (
+                    axum::http::StatusCode::FORBIDDEN,
+                    axum::Json(serde_json::json!({
+                        "errcode": "M_FORBIDDEN",
+                        "error": "observer accounts are read-only",
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    }
+    next.run(req).await
+}
+
 pub fn router(state: Arc<AppState>) -> Router {
     use axum::routing::{get, post};
 
@@ -381,12 +600,21 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/_matrix/client/versions",
             get(routes::versions::get_versions),
         )
+        // ── Hub state (read-only, Bearer) ─────────────────────────────────────
+        //   The semantic state of the hub: tasks, journal, queue, decisions.
+        //   The model lives in the hub-rooms crate; the handler only reads the
+        //   hub mirror and renders it.
+        .route("/_mrgd/hub_state", get(routes::hub_state::get_hub_state))
         // ── CS-API mounted under BOTH prefixes ────────────────────────────────
         //   v3 = current spec name (Element, modern clients).
         //   r0 = legacy spec name, still emitted by matrix-nio / matrix-commander
         //        and many older clients. r0 and v3 are wire-identical for these
         //        endpoints, so we serve one route table under both mount points.
         .nest("/_matrix/client/v3", cs_api_routes())
+        .route(
+            "/_matrix/client/unstable/org.matrix.msc3575/sync",
+            post(routes::sliding_sync::post_sliding_sync),
+        )
         .route(
             "/_matrix/client/unstable/org.matrix.simplified_msc3575/sync",
             post(routes::sliding_sync::post_sliding_sync),
@@ -429,6 +657,13 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route("/_matrix/media/v3/config", get(routes::media::get_config))
         .fallback(fallback_unrecognized)
+        // Applied over the whole router (both CS-API nests, media, sliding sync):
+        // observer tokens are refused on every write method, everywhere (contract:
+        // observer_write_guard above).
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            observer_write_guard,
+        ))
         .with_state(state)
 }
 
@@ -465,7 +700,7 @@ async fn fallback_unrecognized() -> impl axum::response::IntoResponse {
 //   sideEffects: none (pure construction)
 // cs_api_routes:end
 fn cs_api_routes() -> Router<Arc<AppState>> {
-    use axum::routing::{get, post, put};
+    use axum::routing::{delete, get, post, put};
 
     Router::new()
         // ── Login: GET lists flows, POST authenticates ────────────────────────
@@ -515,6 +750,8 @@ fn cs_api_routes() -> Router<Arc<AppState>> {
             get(routes::account::get_displayname),
         )
         .route("/devices", get(routes::account::get_devices))
+        .route("/delete_devices", post(routes::account::post_delete_devices))
+        .route("/devices/{device_id}", delete(routes::account::delete_device))
         // ── Room join & directory ─────────────────────────────────────────────
         .route(
             "/join/{room_id_or_alias}",

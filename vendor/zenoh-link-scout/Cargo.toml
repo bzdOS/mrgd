@@ -1,0 +1,59 @@
+#
+# bsdOS — zenoh-link-scout
+#
+# LAN-multicast Zenoh transport: AEAD-encrypted datagrams over a UDP multicast
+# group. Discovery/announce is the multicast join itself; no listen socket is
+# opened on a unicast address, so a scout node opens no port and holds no
+# public IP. Structurally modelled on zenoh-link-obfs; the PSK is reused from
+# zenoh-link-obfs (PreSharedKey/KEY_LEN) so one key material feeds both links.
+#
+# SPDX-License-Identifier: EPL-2.0 OR Apache-2.0
+#
+[package]
+name = "zenoh-link-scout"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75.0"
+description = "bsdOS LAN-multicast AEAD link for Zenoh (internal crate)."
+license = "EPL-2.0 OR Apache-2.0"
+repository = "https://github.com/eclipse-zenoh/zenoh"
+# Keep the crate self-contained; no build script, no autodiscovery.
+build = false
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+
+[lib]
+name = "zenoh_link_scout"
+path = "src/lib.rs"
+
+[dependencies]
+async-trait = { version = "0.1.89" }
+base64 = { version = "0.22" }
+tracing = { version = "0.1.41" }
+libc = { version = "0.2", default-features = false }
+
+# --- Async runtime / sockets (same surface the UDP multicast link uses) ---
+tokio = { version = "1.47.1", default-features = false, features = ["net", "sync", "time", "macros"] }
+socket2 = { version = "0.6", default-features = false }
+
+# --- AEAD stack (audited crates only; same versions as zenoh-link-obfs) ---
+# Datagram mode: one AEAD record per UDP datagram, nonce = 64-bit counter,
+# per-sender key derived as HKDF(PSK, "mrgd-scout-datagram-v1" || 8-byte
+# sender id drawn per link from OsRng).
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+hkdf = { version = "0.12" }
+sha2 = { version = "0.10" }
+rand_core = { version = "0.6", features = ["getrandom"] }
+
+# --- PSK material is REUSED from zenoh-link-obfs (no duplicated key code) ---
+zenoh-link-obfs = { version = "0.1.0", path = "../zenoh-link-obfs" }
+
+# --- Zenoh internals (patched, path-pinned via workspace [patch.crates-io]) ---
+zenoh-config = { version = "=1.9.0" }
+zenoh-core = { version = "=1.9.0" }
+zenoh-link-commons = { version = "=1.9.0", path = "../zenoh-link-commons-patched" }
+zenoh-protocol = { version = "=1.9.0", default-features = false }
+zenoh-result = { version = "=1.9.0", default-features = false }

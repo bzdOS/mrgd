@@ -158,7 +158,7 @@ mod tests {
 
     // upload_requires_auth:start
     //   purpose: POST .../upload without an Authorization header must be rejected with
-    //            401 M_UNKNOWN_TOKEN — media upload is not an anonymous operation.
+    //            401 M_MISSING_TOKEN — media upload is not an anonymous operation.
     //   input:  none
     //   output: assertion on the response status + errcode
     //   sideEffects: none
@@ -172,7 +172,7 @@ mod tests {
             .await;
         resp.assert_status(axum::http::StatusCode::UNAUTHORIZED);
         let body: serde_json::Value = resp.json();
-        assert_eq!(body["errcode"], "M_UNKNOWN_TOKEN");
+        assert_eq!(body["errcode"], "M_MISSING_TOKEN");
     }
 
     // download_unknown_media_404:start

@@ -121,6 +121,13 @@ while [ $# -gt 0 ]; do
 done
 
 [ -n "$PID" ] || { echo "soak-run: --pid is required" >&2; exit 2; }
+# Refuse to monitor a root-owned server: a node started by sudo wrote root-owned
+# journals into the data dir for days, and a soak would have kept judging it as healthy.
+_pid_uid=$(ps -o uid= -p "$PID" 2>/dev/null | tr -d ' ')
+if [ -n "$_pid_uid" ] && [ "$_pid_uid" = 0 ]; then
+	echo "soak-run: refuse monitoring root-owned server: pid $PID runs as uid 0" >&2
+	exit 2
+fi
 [ -n "$LOG" ] || LOG="$(dirname "$MEMPROBE" 2>/dev/null || echo .)/soak-run-$(date -u +%Y%m%dT%H%M%SZ).csv"
 mkdir -p "$(dirname "$LOG")"
 

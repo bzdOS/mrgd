@@ -1,0 +1,37 @@
+[package]
+name = "runtime"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+# Full Lua scripting host (mlua/lua54). On by default so `cargo test -p runtime`
+# builds and exercises the real Lua/sandbox engine; the inert std-only stub is
+# still available with `--no-default-features`.
+default = ["scripting"]
+scripting = ["dep:mlua"]
+# MCP plugin process host (ADR 2.2). When off, MCP code does not compile and
+# manifests with mcp_endpoint are rejected at validation.
+mcp = ["dep:jsonrpsee", "dep:thiserror"]
+# Cluster mesh driver hooks (hub-room subscribe + inbound drain). The runtime
+# stays zenoh-free: the host trait methods are no-op defaults, and the server
+# turns these call sites on by enabling runtime/cluster with its own cluster.
+cluster = []
+
+[dependencies]
+# `send` makes mlua types Send+Sync (the host is shared behind an Arc).
+# `vendored` builds Lua 5.4 from source, so no system liblua dev package is needed.
+mlua = { version = "0.10", features = ["lua54", "vendored", "send"], optional = true }
+serde = { version = "1", features = ["derive"] }
+toml = "0.9"
+tokio = { version = "1", features = ["process", "io-std", "time", "macros", "rt", "fs"] }
+serde_json = { version = "1" }
+jsonrpsee = { version = "0.26", features = ["client", "server", "tokio"], optional = true }
+thiserror = { version = "1", optional = true }
+# The bus seam and the shared hub-room policy the hub projection sits on.
+bus = { path = "../bus" }
+hub-rooms = { path = "../hub-rooms" }
+sha1 = "0.10"
+sha2 = "0.10"
+base64 = "0.22"
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
+rand = "0.9"

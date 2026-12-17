@@ -53,8 +53,9 @@
 // END_AI_HEADER
 
 use crate::{
+    auth::authenticate,
     error::HsError,
-    routes::{account::resolve_user_id_from_token, rooms::state_event_to_json},
+    routes::rooms::state_event_to_json,
     state::{AppState, StateEvent},
 };
 use axum::{
@@ -63,48 +64,24 @@ use axum::{
     Json,
 };
 use serde_json::{json, Value};
+#[cfg(feature = "cluster")]
+use std::time::Duration;
 use std::sync::Arc;
 
-// extract_token_user:start
-//   purpose: Extract the verified user_id from the Authorization header.
-//            Delegates to resolve_user_id_from_token, which accepts ONLY signed "mxt_..."
-//            tokens (no legacy "tok_<localpart>" acceptance, no anonymous fallback).
-//            Returns None when the header is absent, malformed, or the MAC is invalid;
-//            callers convert None to 401 M_UNKNOWN_TOKEN.
-//   input:  headers, secret — HMAC key, server_name
-//   output: Option<String> — verified user_id, or None
-//   sideEffects: none
-// extract_token_user:end
-fn extract_token_user(headers: &HeaderMap, secret: &[u8], server_name: &str) -> Option<String> {
-    headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer "))
-        .and_then(|tok| resolve_user_id_from_token(tok, secret, server_name))
-}
-
 // require_token_user:start
-//   purpose: The token gate of every authenticated room route: Err(MissingToken) ->
-//            401 M_MISSING_TOKEN when the request carries no Bearer token at all,
-//            Err(UnknownToken) -> 401 M_UNKNOWN_TOKEN when it carries one that does not
-//            verify, Ok(user_id) otherwise.
+//   purpose: The token gate of every authenticated room route: delegates to
+//            auth::authenticate, which splits missing/no-header → M_MISSING_TOKEN,
+//            bad/revoked token → M_UNKNOWN_TOKEN, and checks token epoch for
+//            revocation. Ok(user_id) otherwise.
 //   input:  headers, state
 //   output: Result<String, HsError>
-//   sideEffects: none
+//   sideEffects: none (read-only access to AppState.users)
 // require_token_user:end
 pub(crate) fn require_token_user(
     headers: &HeaderMap,
     state: &Arc<AppState>,
 ) -> Result<String, HsError> {
-    let has_bearer = headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|s| s.starts_with("Bearer ") && s.len() > "Bearer ".len());
-    if !has_bearer {
-        return Err(HsError::MissingToken("missing access token".to_string()));
-    }
-    extract_token_user(headers, &state.token_secret, &state.server_name)
-        .ok_or_else(|| HsError::UnknownToken("missing or invalid token".to_string()))
+    authenticate(headers, state).map(|(uid, _)| uid)
 }
 
 // add_member_state_event:start
@@ -221,6 +198,88 @@ pub(crate) fn add_member_state_event(
 //   output: JSON {"room_id":"!room:server"}
 //   sideEffects: adds m.room.member join event to room_state
 // post_join_room_or_alias:end
+// user_has_invite:start
+//   purpose: Whether this node holds an invite for `user_id` to `room_id` — a
+//            pending invite (received via the per-node invite key) or an invite
+//            member event already in room_state. Used to gate the join-404
+//            targeted catch-up: a room a stranger has no invite for must not be
+//            pulled just because someone typed its id (isolation axis).
+//   input:  state, room_id, user_id
+//   output: bool
+//   sideEffects: none — read-only locks
+// user_has_invite:end
+pub(crate) fn user_has_invite(state: &Arc<AppState>, room_id: &str, user_id: &str) -> bool {
+    if state
+        .pending_invites
+        .lock()
+        .is_ok_and(|m| m.get(room_id).is_some_and(|inv| inv.invited_user == user_id))
+    {
+        return true;
+    }
+    let Ok(rs) = state.room_state.lock() else {
+        return false;
+    };
+    let Some(events) = rs.get(room_id) else {
+        return false;
+    };
+    events.iter().any(|ev| {
+        ev.event_type == "m.room.member"
+            && ev.state_key == user_id
+            && ev.content.get("membership").and_then(|m| m.as_str()) == Some("invite")
+    })
+}
+
+// join_404_catch_up:start
+//   purpose: One-or-more targeted catch-up attempts for a room the user has an invite
+//            for but which is not yet local. The budget of each attempt is JOIN_CATCHUP
+//            (800 ms), and we repeat until the room converges or MAX_JOIN_CATCHUP_MS
+//            elapses (~15 s). This covers the fresh-node case where one quick pass is
+//            insufficient — A may have significant data, or the mesh may be slow on
+//            first contact. Without retries the join would return M_NOT_FOUND even
+//            though the room exists on a live peer.
+//   input:  state; session, prefix, data_dir, room_id as used by catchup_room
+//   output: converged room_ids — includes room_id if any attempt converged
+//   sideEffects: none beyond catchup_room's own merges
+// join_404_catch_up:end
+#[cfg(feature = "cluster")]
+async fn join_404_catch_up(
+    state: &Arc<AppState>,
+    session: &zenoh::Session,
+    prefix: &str,
+    data_dir: Option<&std::path::Path>,
+    room_id: &str,
+    max_total_ms: u64,
+) -> std::collections::HashSet<String> {
+    use crate::node_invite::JOIN_CATCHUP_BUDGET_MS;
+    let mut converged = std::collections::HashSet::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(max_total_ms);
+    let Some(cluster) = state.cluster.as_ref() else {
+        return converged;
+    };
+    while !converged.contains(room_id) && std::time::Instant::now() < deadline {
+        let budget = cluster
+            .catchup_config()
+            .timeout
+            .min(Duration::from_millis(JOIN_CATCHUP_BUDGET_MS));
+        converged = crate::catchup::catchup_room(
+            state,
+            session,
+            prefix,
+            data_dir,
+            room_id,
+            budget,
+            "join-404 catch-up",
+            cluster.catchup_config().max_response_bytes,
+        )
+        .await;
+        // Brief pause between retries so we don't flood the mesh.
+        if !converged.contains(room_id) && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+    converged
+}
+
 pub async fn post_join_room_or_alias(
     State(state): State<Arc<AppState>>,
     Path(room_id_or_alias): Path<String>,
@@ -232,7 +291,38 @@ pub async fn post_join_room_or_alias(
     // Same rule as the room-id path: a resolvable alias is not a licence
     // to invent the room behind it.
     if !room_is_known(&state, &room_id) {
-        return Err(HsError::RoomNotFound(room_id));
+        // Invite check before catch-up: only run targeted catch-up for a room
+        // the user is invited to. An unknown room with no local invite stays
+        // 404 — catch-up must not pull history for a room with no membership.
+        if !user_has_invite(&state, &room_id, &user_id) {
+            return Err(HsError::RoomNotFound(room_id));
+        }
+        // The room has not been replicated to this node yet (would be 404).
+        // Run targeted catch-up with retries — one quick pass may not converge for
+        // a freshly-started node that needs to acquire its first room from a peer.
+        #[cfg(feature = "cluster")]
+        {
+            if let Some(cluster) = &state.cluster {
+                let session = cluster.session();
+                let prefix = cluster.key_prefix().to_string();
+                let data_dir = state.persist.data_dir.clone();
+                let converged = join_404_catch_up(
+                    &state,
+                    &session,
+                    &prefix,
+                    data_dir.as_deref(),
+                    &room_id,
+                    15_000, // ~15 s max total across all retries
+                )
+                .await;
+                // Drop converged value unless debug; the real question is whether the
+                // room became known after the call.
+                let _ = converged;
+            }
+        }
+        if !room_is_known(&state, &room_id) {
+            return Err(HsError::RoomNotFound(room_id));
+        }
     }
     require_join_allowed(&state, &room_id, &user_id)?;
     // Design section 5: subscribe first, query second, so nothing falls in the gap —
@@ -266,7 +356,41 @@ pub async fn post_join_room(
     // join for a typo or a not-yet-arrived room id silently produced an
     // empty shell: one membership event, no content, forever in the room list.
     if !room_is_known(&state, &room_id) {
-        return Err(HsError::RoomNotFound(room_id));
+        // Invite check before catch-up: only run targeted catch-up for a room
+        // the user is invited to. An unknown room with no local invite stays
+        // 404 — catch-up must not pull history for a room with no membership.
+        if !user_has_invite(&state, &room_id, &user_id) {
+            return Err(HsError::RoomNotFound(room_id));
+        }
+        // The room has not been replicated to this node yet (would be 404).
+        // Run one targeted catch-up for it — a concrete GET <P>/r/<h>/catchup —
+        // then repeat the join exactly once before refusing.
+        #[cfg(feature = "cluster")]
+        {
+            if let Some(cluster) = &state.cluster {
+                let session = cluster.session();
+                let prefix = cluster.key_prefix().to_string();
+                let data_dir = state.persist.data_dir.clone();
+                let budget = cluster
+                    .catchup_config()
+                    .timeout
+                    .min(Duration::from_millis(crate::node_invite::JOIN_CATCHUP_BUDGET_MS));
+                let _converged = crate::catchup::catchup_room(
+                    &state,
+                    &session,
+                    &prefix,
+                    data_dir.as_deref(),
+                    &room_id,
+                    budget,
+                    "join-404 catch-up",
+                    cluster.catchup_config().max_response_bytes,
+                )
+                .await;
+            }
+        }
+        if !room_is_known(&state, &room_id) {
+            return Err(HsError::RoomNotFound(room_id));
+        }
     }
     require_join_allowed(&state, &room_id, &user_id)?;
     // Design section 5: subscribe first, query second, so nothing falls in the gap —
@@ -301,8 +425,9 @@ pub async fn post_join_room(
 //            members even if a stored history_visibility says otherwise.
 //            READ (GET state, state/{type}[/{key}], members, joined_members, messages)
 //            needs a valid token (401 M_MISSING_TOKEN / M_UNKNOWN_TOKEN), then an
-//            existing room (404), then either history_visibility == "world_readable" or
-//            a current membership of "join" (403 M_FORBIDDEN otherwise).
+//            existing room (404), then either an observer account (read-all, see
+//            AppState::is_observer), history_visibility == "world_readable", or a
+//            current membership of "join" (403 M_FORBIDDEN otherwise).
 //            Simplification against the spec: invited and left users are treated as
 //            strangers for reads. The spec lets an invited user see the room from the
 //            invite on (history_visibility "invited"/"shared") and a user who left read
@@ -314,7 +439,7 @@ pub async fn post_join_room(
 // room_state_content / require_join_allowed / require_read_access:end
 fn is_managed_room(room_id: &str) -> bool {
     crate::hubd_bridge::role_from_room_id(room_id).is_some()
-        || room_id == crate::hub_replic::HUB_ROOM_ID
+        || room_id == runtime::hub::HUB_ROOM_ID
 }
 
 // CONTRACT: Content of the empty-key state event of a type in a room, if present. Full contract: block above.
@@ -350,7 +475,12 @@ fn require_join_allowed(
             .and_then(|c| c.get("join_rule").and_then(Value::as_str).map(str::to_string))
             .unwrap_or_else(|| "invite".to_string())
     };
-    let invited = membership.as_deref() == Some("invite");
+    // The documented policy allows a pending invite through, and a pending invite is
+    // what a per-node invite sample records on this node (user_has_invite). Requiring
+    // the invite member EVENT as well strands a fresh node behind the star relay,
+    // which replays invites but no state blobs: the invite stands locally, the event
+    // never arrives, join answers 403.
+    let invited = membership.as_deref() == Some("invite") || user_has_invite(state, room_id, user_id);
     let allowed = match rule.as_str() {
         "public" => true,
         "invite" | "knock" | "restricted" | "knock_restricted" => invited,
@@ -375,6 +505,14 @@ fn require_read_access(
     let user = require_token_user(headers, state)?;
     if !room_is_known(state, room_id) {
         return Err(HsError::RoomNotFound(room_id.to_string()));
+    }
+    // Observer accounts read every room as a participant, including rooms they were
+    // never invited to (their read-all door). Checked after room_is_known so an
+    // observer never learns which room ids do not exist; checked here, not in each
+    // handler, so /members, /joined_members and /messages cannot drift apart from
+    // the /sync visibility rule in routes/sync.rs.
+    if state.is_observer(&user) {
+        return Ok(());
     }
     let world_readable = room_state_content(state, room_id, "m.room.history_visibility")
         .and_then(|c| c.get("history_visibility").and_then(Value::as_str).map(str::to_string))
@@ -574,8 +712,7 @@ pub async fn post_leave_room(
     headers: HeaderMap,
     _body: Option<Json<Value>>,
 ) -> Result<Json<Value>, HsError> {
-    let user_id = extract_token_user(&headers, &state.token_secret, &state.server_name)
-        .ok_or_else(|| HsError::UnknownToken("missing or invalid token".to_string()))?;
+    let (user_id, _device_id) = authenticate(&headers, &state)?;
     let room_id = state.resolve_room_id(&room_id);
     require_room_exists(&state, &room_id)?;
     #[cfg_attr(not(feature = "cluster"), allow(unused_variables))]
@@ -604,8 +741,7 @@ pub async fn post_invite_room(
     headers: HeaderMap,
     Json(body): Json<InviteBody>,
 ) -> Result<Json<Value>, HsError> {
-    let caller = extract_token_user(&headers, &state.token_secret, &state.server_name)
-        .ok_or_else(|| HsError::UnknownToken("missing or invalid token".to_string()))?;
+    let (caller, _device_id) = authenticate(&headers, &state)?;
     let room_id = state.resolve_room_id(&room_id);
     require_room_exists(&state, &room_id)?;
     require_caller_joined(&state, &room_id, &caller)?;
@@ -646,8 +782,7 @@ pub async fn post_kick_room(
     headers: HeaderMap,
     Json(body): Json<KickBanBody>,
 ) -> Result<Json<Value>, HsError> {
-    let caller = extract_token_user(&headers, &state.token_secret, &state.server_name)
-        .ok_or_else(|| HsError::UnknownToken("missing or invalid token".to_string()))?;
+    let (caller, _device_id) = authenticate(&headers, &state)?;
     let room_id = state.resolve_room_id(&room_id);
     require_room_exists(&state, &room_id)?;
     require_caller_joined(&state, &room_id, &caller)?;
@@ -685,8 +820,7 @@ pub async fn post_ban_room(
     headers: HeaderMap,
     Json(body): Json<KickBanBody>,
 ) -> Result<Json<Value>, HsError> {
-    let caller = extract_token_user(&headers, &state.token_secret, &state.server_name)
-        .ok_or_else(|| HsError::UnknownToken("missing or invalid token".to_string()))?;
+    let (caller, _device_id) = authenticate(&headers, &state)?;
     let room_id = state.resolve_room_id(&room_id);
     require_room_exists(&state, &room_id)?;
     require_caller_joined(&state, &room_id, &caller)?;
@@ -726,8 +860,7 @@ pub async fn post_unban_room(
     headers: HeaderMap,
     Json(body): Json<UnbanBody>,
 ) -> Result<Json<Value>, HsError> {
-    let caller = extract_token_user(&headers, &state.token_secret, &state.server_name)
-        .ok_or_else(|| HsError::UnknownToken("missing or invalid token".to_string()))?;
+    let (caller, _device_id) = authenticate(&headers, &state)?;
     let room_id = state.resolve_room_id(&room_id);
     require_room_exists(&state, &room_id)?;
     require_caller_joined(&state, &room_id, &caller)?;
@@ -770,8 +903,7 @@ pub async fn post_forget_room(
     headers: HeaderMap,
     _body: Option<Json<Value>>,
 ) -> Result<Json<Value>, HsError> {
-    let user_id = extract_token_user(&headers, &state.token_secret, &state.server_name)
-        .ok_or_else(|| HsError::UnknownToken("missing or invalid token".to_string()))?;
+    let (user_id, _device_id) = authenticate(&headers, &state)?;
     let room_id = state.resolve_room_id(&room_id);
     require_room_exists(&state, &room_id)?;
     match current_membership(&state, &room_id, &user_id)? {
@@ -871,7 +1003,8 @@ pub async fn get_room_state(
 //            Return the content of a specific state event.
 //   input:  State(AppState), room_id, event_type, state_key path params
 //   output: JSON content of the state event, or 404
-//   sideEffects: none
+//   sideEffects: may run one targeted catch-up while a membership event is still an
+//                invite, so a peer's newer join can converge before the answer
 // get_room_state_event:end
 pub async fn get_room_state_event(
     State(state): State<Arc<AppState>>,
@@ -880,6 +1013,53 @@ pub async fn get_room_state_event(
 ) -> Result<Json<Value>, HsError> {
     let room_id = state.resolve_room_id(&room_id);
     require_read_access(&state, &headers, &room_id)?;
+
+    // A membership that is still an invite here may already be a join on the peer
+    // that published it. The live state sample can be missed across a restart, so
+    // pull the current projection before answering this read. Stops as soon as the
+    // local event is no longer an invite; a refusal stays inside catch-up.
+    // get_room_state_event_catchup:start
+    //   purpose: Recover a peer's newer membership state for an invited room before
+    //            answering a state-event read.
+    //   input:  state, room_id, event_type, state_key
+    //   output: none (one targeted catch-up pass at most)
+    //   sideEffects: may merge remote state into room_state
+    // get_room_state_event_catchup:end
+    #[cfg(feature = "cluster")]
+    if let Some(cluster) = state.cluster.as_ref() {
+        let still_invited = state
+            .room_state
+            .lock()
+            .map(|rs| {
+                rs.get(&room_id).is_some_and(|events| {
+                    events.iter().any(|ev| {
+                        ev.event_type == event_type
+                            && ev.state_key == state_key
+                            && ev.content.get("membership").and_then(|m| m.as_str())
+                                == Some("invite")
+                    })
+                })
+            })
+            .unwrap_or(false);
+        if still_invited {
+            let session = cluster.session();
+            let prefix = cluster.key_prefix().to_string();
+            let data_dir = state.persist.data_dir.as_deref();
+            let cfg = cluster.catchup_config();
+            let _ = crate::catchup::catchup_room(
+                &state,
+                &session,
+                &prefix,
+                data_dir,
+                &room_id,
+                cfg.timeout,
+                "state event catch-up",
+                cfg.max_response_bytes,
+            )
+            .await;
+        }
+    }
+
     let rs = state
         .room_state
         .lock()
@@ -1040,7 +1220,8 @@ fn parse_messages_token(token: &Option<String>) -> Option<usize> {
 //            page — reproduced live and fixed here.
 //   input:  State(AppState), room_id path param, Query(MessagesParams)
 //   output: JSON {"chunk":[...],"start":"t<N>","end"?:"t<M>"}
-//   sideEffects: none
+//   sideEffects: may run one targeted catch-up when the room has no local message,
+//                so a remote message held by the relay mailbox can be pulled in
 // get_room_messages:end
 pub async fn get_room_messages(
     State(state): State<Arc<AppState>>,
@@ -1057,7 +1238,65 @@ pub async fn get_room_messages(
             .lock()
             .map_err(|e| HsError::Internal(e.to_string()))?;
         if !rooms.contains_key(&room_id) {
-            return Err(HsError::RoomNotFound(room_id.clone()));
+            return Err(HsError::RoomNotFound(room_id));
+        }
+    }
+
+    // A selective room's history catch-up key used to be omitted from the query
+    // planner, so a message published on a peer could sit in its relay mailbox with
+    // this node never asking for it. Pull once while the local timeline has no
+    // message at all; after the first one lands normal pub/sub and sync drains take
+    // over. Best-effort: a refusal is logged inside catch-up, never returned here.
+    // get_room_messages_catchup:start
+    //   purpose: Recover the first remote message of a selective room via targeted
+    //            catch-up when pub/sub missed it across a restart.
+    //   input:  state, room_id
+    //   output: none (one targeted catch-up pass at most)
+    //   sideEffects: may merge remote history into rooms/room_timeline
+    // get_room_messages_catchup:end
+    #[cfg(feature = "cluster")]
+    if let Some(cluster) = state.cluster.as_ref() {
+        let has_message = state
+            .room_timeline
+            .lock()
+            .map(|rt| {
+                rt.get(&room_id).is_some_and(|entries| {
+                    entries.iter().any(|(_, ev)| {
+                        !matches!(
+                            ev.get("type").and_then(|t| t.as_str()),
+                            Some(
+                                "m.room.member"
+                                    | "m.room.create"
+                                    | "m.room.power_levels"
+                                    | "m.room.join_rules"
+                                    | "m.room.encryption"
+                                    | "m.room.name"
+                                    | "m.room.topic"
+                                    | "m.room.avatar"
+                                    | "m.room.history_visibility"
+                                    | "m.room.canonical_alias"
+                            )
+                        )
+                    })
+                })
+            })
+            .unwrap_or(true);
+        if !has_message {
+            let session = cluster.session();
+            let prefix = cluster.key_prefix().to_string();
+            let data_dir = state.persist.data_dir.as_deref();
+            let cfg = cluster.catchup_config();
+            let _ = crate::catchup::catchup_room(
+                &state,
+                &session,
+                &prefix,
+                data_dir,
+                &room_id,
+                cfg.timeout,
+                "messages catch-up",
+                cfg.max_response_bytes,
+            )
+            .await;
         }
     }
 
@@ -1153,8 +1392,7 @@ pub async fn put_room_state_event(
     Json(content): Json<Value>,
 ) -> Result<Json<Value>, HsError> {
     let room_id = state.resolve_room_id(&room_id);
-    let sender = extract_token_user(&headers, &state.token_secret, &state.server_name)
-        .ok_or_else(|| HsError::UnknownToken("missing or invalid token".to_string()))?;
+    let (sender, _device_id) = authenticate(&headers, &state)?;
 
     // The one gate for every client write that appends to a room: known room + joined
     // sender. Not a copy of the check — the same function send and redact call.
@@ -1330,6 +1568,37 @@ impl From<StateDeltaMsg> for StateEvent {
     }
 }
 
+// state_delta_wire:start
+//   purpose: The ONE encoder of a state delta on the wire: publish_state_event sends
+//            these bytes on the room's live "state" key AND seals the same bytes into the
+//            relay mailbox. A second, differently-shaped encoder for the relay is how
+//            the two sides drifted apart before (the relay branch recognised only the
+//            StateCatchupMsg wrapper while every deposit is a bare StateDeltaMsg, so a
+//            deposited member join unsealed and was then dropped as unparseable).
+//   input:  ev — the StateEvent just written locally
+//   output: Result<Vec<u8>, serde_json::Error> — StateDeltaMsg JSON
+//   sideEffects: none
+// state_delta_wire:end
+#[cfg(feature = "cluster")]
+pub(crate) fn state_delta_wire(ev: &StateEvent) -> Result<Vec<u8>, serde_json::Error> {
+    serde_json::to_vec(&StateDeltaMsg::from(ev))
+}
+
+// state_event_from_wire:start
+//   purpose: Decode one state delta as deposited to the relay mailbox (bare
+//            StateDeltaMsg JSON, one event per envelope) back into a StateEvent.
+//            Consumer side of state_delta_wire: a relay catch-up reply carries these
+//            sealed, so recognising them is what lets a member recover a membership
+//            PDU (the join) from the relay when pub/sub missed it.
+//   input:  bytes — one unsealed relay envelope payload
+//   output: Some(StateEvent) when it is a state delta, None for any other payload
+//   sideEffects: none
+// state_event_from_wire:end
+#[cfg(feature = "cluster")]
+pub(crate) fn state_event_from_wire(bytes: &[u8]) -> Option<StateEvent> {
+    serde_json::from_slice::<StateDeltaMsg>(bytes).ok().map(Into::into)
+}
+
 // publish_state_event:start
 //   purpose: Publish one room-state event to its room's ZenohCrdtSink under the
 //            "state" routing key (state::ClusterState::state_crdt_key()). Best-effort:
@@ -1351,15 +1620,69 @@ pub(crate) async fn publish_state_event(
         None => return Ok(()), // single-node mode — local write already happened
     };
 
-    let msg: StateDeltaMsg = ev.into();
-    let bytes = serde_json::to_vec(&msg).map_err(|e| HsError::Internal(e.to_string()))?;
-
+    let bytes = state_delta_wire(ev).map_err(|e| HsError::Internal(e.to_string()))?;
     cluster
-        .dual_publish(&ev.room_id, crate::state::ClusterState::state_crdt_key(), bytes)
+        .dual_publish(&ev.room_id, crate::state::ClusterState::state_crdt_key(), bytes.clone())
         .await
         .map_err(HsError::Internal)?;
 
+    // Relay deposit of the STATE delta too: the relay store is the only catch-up
+    // source a member has when the mesh cannot route to it, and a membership PDU
+    // missing there is a member that catches up to an incomplete room.
+    if let Some(secret) = cluster.room_secret(&ev.room_id) {
+        crate::routes::send::deposit_to_relay(cluster, &ev.room_id, &secret, &bytes).await;
+    }
+
     Ok(())
+}
+
+// drain_invite_backoff:start
+//   purpose: Per-room idle detector for the drain pending-invite targeted
+//            catch-up. A room whose invite reason never converges would otherwise
+//            be queried on every poll, printing a sweep-alloc summary with
+//            rooms=0 replies=0 each time. The entry counts consecutive empty
+//            passes and stretches the interval exponentially; any progress or a
+//            changed reason resets it.
+//   input:  fails — consecutive empty passes; reason — (pending, invite-member)
+//   output: backoff entry with the next due time
+//   sideEffects: none (pure data, stored in the static map below)
+// drain_invite_backoff:end
+#[cfg(feature = "cluster")]
+struct DrainInviteBackoffEntry {
+    fails: u32,
+    next_due: std::time::Instant,
+    last_pending: bool,
+    last_invite_member: bool,
+}
+
+// drain_invite_delay_secs:start
+//   purpose: Exponential backoff for an unconverged invite room: base 60 s,
+//            doubling per consecutive empty pass, capped at 1800 s.
+//   input:  fails — consecutive empty passes so far
+//   output: delay in seconds before the next targeted catch-up
+//   sideEffects: none
+// drain_invite_delay_secs:end
+#[cfg(feature = "cluster")]
+fn drain_invite_delay_secs(fails: u32) -> u64 {
+    const BASE_SECS: u64 = 60;
+    const MAX_SECS: u64 = 1800;
+    let shift = fails.min(5);
+    BASE_SECS.saturating_mul(1u64 << shift).min(MAX_SECS)
+}
+
+// drain_invite_backoff_map:start
+//   purpose: Live backoff table for drain pending-invite rooms, keyed by room id.
+//   input:  none
+//   output: process-wide map (empty on first use)
+//   sideEffects: one allocation on first call, then locked mutation per drain pass
+// drain_invite_backoff_map:end
+#[cfg(feature = "cluster")]
+fn drain_invite_backoff_map(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, DrainInviteBackoffEntry>> {
+    static MAP: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, DrainInviteBackoffEntry>>,
+    > = std::sync::OnceLock::new();
+    MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
 // drain_cluster_state:start
@@ -1378,8 +1701,10 @@ pub(crate) async fn publish_state_event(
 //   input:  state — Arc<AppState> with cluster layer active
 //   output: Result<(), HsError>
 //   sideEffects: may mutate room_state / room_timeline / stream_pos (via
-//                apply_remote_state_event); calls state.notify.notify_waiters() once
-//                if any delta was actually applied (batched, not per-delta)
+//                apply_remote_state_event); for a room with a pending invite, runs one
+//                targeted catch-up so a membership state PDU published during a restart
+//                gap can still converge; calls state.notify.notify_waiters() once if any
+//                delta was actually applied (batched, not per-delta)
 // drain_cluster_state:end
 #[cfg(feature = "cluster")]
 pub(crate) async fn drain_cluster_state(state: &Arc<AppState>) -> Result<(), HsError> {
@@ -1425,6 +1750,136 @@ pub(crate) async fn drain_cluster_state(state: &Arc<AppState>) -> Result<(), HsE
                 any_applied = true;
             }
         }
+
+        // A pending invite is exactly the case where a peer's newer membership PDU can
+        // be missed by pub/sub across a warm restart: this node was not subscribed when
+        // it was published, and the state channel has no replay. Pull the room's current
+        // state from the peer on the new-layout key so the invite can converge to join
+        // without waiting for another write. Best-effort: a refusal is one log line.
+        // Also covers the case where this node is the inviter and still holds an
+        // invite member event for some user: that user's join published by another node
+        // (e.g. after a warm restart where the invitee's per-node subscription was
+        // recreated later) must be actively pulled, since pub/sub can miss it.
+        // Only rooms this node holds a secret for can be subscribed to at all, so a
+        // room without a secret (not ours) is skipped here instead of printing
+        // "no room secret" on every pass.
+        // drain_pending_invite_state_catchup:start
+        //   purpose: Recover a peer's membership state PDU missed while this node had
+        //            no subscription for a room it was invited to.
+        //   input:  state, room_id, cluster catch-up config
+        //   output: none (one targeted catch-up pass)
+        //   sideEffects: may merge remote state into room_state; never publishes
+        // drain_pending_invite_state_catchup:end
+        let has_secret = state
+            .cluster
+            .as_ref()
+            .map(|c| c.room_in_selective_set(room_id))
+            .unwrap_or(false);
+        if !has_secret {
+            continue;
+        }
+
+        let has_pending = crate::node_invite::has_local_pending_invite(state, room_id);
+        let has_invite_member = state
+            .room_state
+            .lock()
+            .ok()
+            .and_then(|rs| {
+                rs.get(room_id).map(|evs| {
+                    evs.iter().any(|ev| {
+                        ev.event_type == "m.room.member"
+                            && ev.content.get("membership").and_then(|m| m.as_str())
+                                == Some("invite")
+                    })
+                })
+            })
+            .unwrap_or(false);
+        if has_pending || has_invite_member {
+            // Idle detector: an unconverged invite room must not be queried on
+            // every poll — that is the rooms=0 replies=0 spam. Skip silently
+            // until the per-room backoff is due; reset on reason change.
+            let now = std::time::Instant::now();
+            let due = match drain_invite_backoff_map().lock() {
+                Ok(guard) => match guard.get(room_id) {
+                    Some(e)
+                        if e.last_pending == has_pending
+                            && e.last_invite_member == has_invite_member =>
+                    {
+                        now >= e.next_due
+                    }
+                    _ => true,
+                },
+                Err(_) => true,
+            };
+            if !due {
+                continue;
+            }
+            // Subscribe first, query second, so nothing falls in the gap.
+            if let Some(cluster) = state.cluster.as_ref() {
+                // drain_subscribe_quiet_no_secret:start
+                //   purpose: The no-secret refusal is known and actionable by nobody, yet it
+                //            printed one line per drain tick. Keep it off the log; every
+                //            OTHER Err from ensure_subscribed prints exactly as before.
+                //   input:  cluster, room_id
+                //   output: ()
+                //   sideEffects: may open a subscription (ensure_subscribed unchanged)
+                // drain_subscribe_quiet_no_secret:end
+                if let Err(e) = cluster.ensure_subscribed(room_id).await {
+                    let no_secret = e == format!("no room secret for {room_id}");
+                    if !no_secret {
+                        eprintln!("[matrix-hs] drain subscribe {room_id}: {e}");
+                    }
+                }
+            }
+            let session = cluster.session();
+            let prefix = cluster.key_prefix().to_string();
+            let data_dir = state.persist.data_dir.as_deref();
+            let cfg = cluster.catchup_config();
+            let converged = crate::catchup::catchup_room(
+                state,
+                &session,
+                &prefix,
+                data_dir,
+                room_id,
+                cfg.timeout,
+                "drain pending-invite state catch-up",
+                cfg.max_response_bytes,
+            )
+            .await;
+            // Progress (a peer answered) clears the backoff; an empty pass
+            // stretches it. A changed reason starts over.
+            let reset = !converged.is_empty();
+            if let Ok(mut guard) = drain_invite_backoff_map().lock() {
+                if reset {
+                    guard.remove(room_id);
+                } else {
+                    let fails = guard
+                        .get(room_id)
+                        .map(|e| {
+                            if e.last_pending == has_pending
+                                && e.last_invite_member == has_invite_member
+                            {
+                                e.fails.saturating_add(1)
+                            } else {
+                                0
+                            }
+                        })
+                        .unwrap_or(0);
+                    let delay = drain_invite_delay_secs(fails);
+                    guard.insert(
+                        room_id.clone(),
+                        DrainInviteBackoffEntry {
+                            fails,
+                            next_due: now
+                                + std::time::Duration::from_secs(delay),
+                            last_pending: has_pending,
+                            last_invite_member: has_invite_member,
+                        },
+                    );
+                }
+            }
+            let _ = converged;
+        }
     }
 
     if any_applied {
@@ -1435,10 +1890,20 @@ pub(crate) async fn drain_cluster_state(state: &Arc<AppState>) -> Result<(), HsE
 }
 
 // selective_in_set:start
-//   purpose: Whether `room_id` is in this node's selective-replication set: a local
-//            user is joined, or a local user holds a pending invite. Only set rooms
-//            are stored from replication and subscribed on the new per-room keys
-//            (docs/selective-replication.md section 4).
+//   purpose: Whether `room_id` is in this node's selective-replication set: the node
+//            holds the room locally (an entry in room_state — creator, ensure_room_state,
+//            join, invite processing, or targeted catch-up acquisition) or holds its
+//            room secret (creator / received invite / persisted secret-only room). Only
+//            set rooms are stored from replication and subscribed on the per-room keys
+//            (docs/selective-replication.md section 4). A room known ONLY from the wire
+//            is NOT in the set — that is the isolation invariant (942f471). This is
+//            loop-free because every wire path is gated BEFORE it could create the
+//            room_state entry: the history-reply gate and the state-reply gate in
+//            catchup_pass, the merge_state_catchup gate, and the wildcard subscriber
+//            filter in ClusterState — all drop out-of-set samples with "selective drop",
+//            so presence in room_state can only come from a deliberate local
+//            acquisition. Discovery of a room a node should hold happens via targeted
+//            catch-up on invite / 404, not by blanket promotion.
 //   input:  state, room_id
 //   output: bool
 //   sideEffects: none — read-only locks, no mutation
@@ -1447,19 +1912,11 @@ pub(crate) fn selective_in_set(state: &Arc<AppState>, room_id: &str) -> bool {
     if selective_secret(state, room_id).is_some() {
         return true;
     }
-    let rs = match state.room_state.lock() {
-        Ok(g) => g,
-        Err(_) => return false,
-    };
-    let Some(events) = rs.get(room_id) else {
-        return false;
-    };
-    events.iter().any(|ev| {
-        ev.event_type == "m.room.member"
-            && (ev.content.get("membership").and_then(|m| m.as_str()) == Some("join")
-                || ev.content.get("membership").and_then(|m| m.as_str()) == Some("invite"))
-            && is_local_user(state, &ev.state_key)
-    })
+    state
+        .room_state
+        .lock()
+        .map(|rs| rs.contains_key(room_id))
+        .unwrap_or(false)
 }
 
 // selective_is_local_user:start
@@ -1542,6 +1999,8 @@ pub(crate) fn selective_note_invite(
     }
     true
 }
+
+
 
 // room_is_known:start
 //   purpose: Whether this node can answer a join for `room_id` at all. Three sources count

@@ -24,6 +24,7 @@ pub mod versions;
 pub mod account_data;
 pub mod account_password;
 pub mod ephemeral;
+pub mod hub_state;
 pub mod keys;
 pub mod media;
 pub mod push;

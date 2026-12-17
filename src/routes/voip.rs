@@ -43,7 +43,7 @@ use serde_json::{json, Value};
 use sha1::Sha1;
 use std::sync::Arc;
 
-use crate::{error::HsError, routes::account::resolve_user_id_from_token, state::AppState};
+use crate::{auth::authenticate, error::HsError, state::AppState};
 
 type HmacSha1 = Hmac<Sha1>;
 
@@ -63,12 +63,7 @@ pub async fn get_voip_turn_server(
 ) -> Result<Json<Value>, HsError> {
     // Matrix requires this endpoint to be authenticated — the caller's MXID is
     // bound into the TURN username, so an anonymous caller has no identity to mint.
-    let user_id = headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer "))
-        .and_then(|tok| resolve_user_id_from_token(tok, &state.token_secret, &state.server_name))
-        .ok_or_else(|| HsError::UnknownToken("missing or invalid token".to_string()))?;
+    let (user_id, _device_id) = authenticate(&headers, &state)?;
 
     // No TURN configured → empty response (no VoIP), unchanged from the old stub.
     let cfg = match &state.turn {

@@ -36,7 +36,7 @@ use rand::{rngs::OsRng, RngCore};
 use sha2::Sha256;
 use std::sync::OnceLock;
 
-use crate::state::AppState;
+use crate::{error::HsError, state::AppState};
 
 // ── Argon2 password hashing ────────────────────────────────────────────────────
 
@@ -153,29 +153,26 @@ pub fn verify_token(secret: &[u8], token: &str) -> Option<(String, String, u32)>
     Some((user_id.to_string(), device_id.to_string(), epoch))
 }
 
-// extract_caller:start
-//   purpose: Derive the authenticated (user_id, device_id) pair from a request's
-//            Authorization header. Canonical implementation shared by all routes that
-//            need the caller's identity (formerly copy-pasted across
-//            routes/{keys,sync,sliding_sync,to_device}.rs — deduped here verbatim).
-//            Verifies the Bearer token via verify_token (signed mxt_ tokens only).
-//            Checks token epoch >= current record.epoch for revocation (Phase 2 internal-task):
-//            incremented on logout_devices, password change, or admin session-kill.
-//            Resolves device_id from AppState.users by localpart; falls back to
-//            "DEVICE1" if the user isn't registered locally (mirrors prior per-file
-//            behavior exactly).
+// authenticate:start
+//   purpose: Canonical authentication for all mandatory-auth routes. Splits the
+//            three failure modes the old code collapsed into one:
+//              - no Authorization header / not Bearer / empty credential → M_MISSING_TOKEN
+//              - Bearer present but MAC invalid / token revoked (epoch < record.epoch) → M_UNKNOWN_TOKEN
+//              - otherwise Ok((user_id, device_id))
 //   input:  headers — HeaderMap; state — &AppState
-//   output: Option<(String, String)> — (user_id, device_id), or None if unauthenticated
-//                                       or token epoch is revoked
-//   sideEffects: none (read-only access to AppState.users)
-// extract_caller:end
-pub fn extract_caller(headers: &HeaderMap, state: &AppState) -> Option<(String, String)> {
+//   output: Result<(String, String), HsError> — (user_id, device_id) on success
+//   sideEffects: best-effort upsert of the device last-seen cache (state.device_seen); auth decision unchanged
+// authenticate:end
+pub fn authenticate(headers: &HeaderMap, state: &AppState) -> Result<(String, String), HsError> {
     let token = headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer "))?;
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| HsError::MissingToken("missing access token".to_string()))?;
 
-    let (user_id, _token_device, token_epoch) = verify_token(&state.token_secret, token)?;
+    let (user_id, _token_device, token_epoch) = verify_token(&state.token_secret, token)
+        .ok_or_else(|| HsError::UnknownToken("invalid or revoked token".to_string()))?;
 
     let localpart = user_id
         .strip_prefix('@')
@@ -185,11 +182,14 @@ pub fn extract_caller(headers: &HeaderMap, state: &AppState) -> Option<(String, 
     // Check token epoch for revocation if user is registered locally.
     // (Federation-compatible: remote/unregistered users have no epoch to check —
     // a remote operator's logout won't affect this server's locally-minted tokens anyway).
-    let users = state.users.lock().ok()?;
+    let users = state
+        .users
+        .lock()
+        .map_err(|e| HsError::Internal(e.to_string()))?;
     if let Some(record) = users.get(localpart) {
         // Local user: epoch must be valid (not revoked).
         if token_epoch < record.epoch {
-            return None; // Token revoked
+            return Err(HsError::UnknownToken("invalid or revoked token".to_string()));
         }
     }
 
@@ -210,7 +210,29 @@ pub fn extract_caller(headers: &HeaderMap, state: &AppState) -> Option<(String, 
     };
     drop(users);
 
-    Some((user_id, device_id))
+    // Revoked (deleted) devices cannot keep using their access token even though
+    // the HMAC itself is still valid.
+    if state.device_revoked(&user_id, &device_id) {
+        return Err(HsError::UnknownToken("device has been deleted".to_string()));
+    }
+
+    state.touch_device_seen(&user_id, &device_id);
+
+    Ok((user_id, device_id))
+}
+
+// extract_caller:start
+//   purpose: Derive the authenticated (user_id, device_id) pair from a request's
+//            Authorization header. Thin wrapper over authenticate — preserves the
+//            optional-auth call sites that treat a missing/invalid token as "no
+//            known caller" rather than an error.
+//   input:  headers — HeaderMap; state — &AppState
+//   output: Option<(String, String)> — (user_id, device_id), or None if unauthenticated
+//                                       or token epoch is revoked
+//   sideEffects: none (read-only access to AppState.users)
+// extract_caller:end
+pub fn extract_caller(headers: &HeaderMap, state: &AppState) -> Option<(String, String)> {
+    authenticate(headers, state).ok()
 }
 
 // ── Internal helpers ──────────────────────────────────────────────────────────

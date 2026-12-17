@@ -104,6 +104,13 @@ mod tests {
         let server_a = TestServer::new(router(state_a.clone()));
         let server_b = TestServer::new(router(state_b.clone()));
 
+        // A serves the cluster queryables: node-b's acquisition of the room (below) is
+        // answered by a targeted state pull, not by wire arrival ordering.
+        assert!(
+            state_a.cluster_serve().await.is_none(),
+            "node-a must serve its queryables for node-b's targeted catch-up"
+        );
+
         let (auth_a_name, auth_a_val) = register_and_bearer(&server_a, "alice").await;
         let (auth_b_name, auth_b_val) = register_and_bearer(&server_b, "bob").await;
 

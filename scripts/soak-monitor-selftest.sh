@@ -34,7 +34,7 @@
 set -eu
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
-OUT_BASE="${SCRIPT_DIR}/../soak-pending"
+OUT_BASE="${TMPDIR:-/tmp}/soak-pending"
 while [ $# -gt 0 ]; do
 	case "$1" in
 	--keep-dir) OUT_BASE=${2:?--keep-dir needs a path}; shift 2 ;;
@@ -190,6 +190,9 @@ check "default sample step is 600 s" \
 check "default warm-up is 3 checkpoints (30 min)" \
 	"$(grep -c 'warmup: first 3 checkpoints' "$GATE_LOG" 2>/dev/null || echo 0)" "1"
 
+fixture_stop
+writers_stop
+
 echo
 echo "artifacts: $RUN_DIR"
 if [ "$fails" -ne 0 ]; then
@@ -197,3 +200,4 @@ if [ "$fails" -ne 0 ]; then
 	exit 1
 fi
 echo "RESULT: PASS (all checks)"
+exit 0

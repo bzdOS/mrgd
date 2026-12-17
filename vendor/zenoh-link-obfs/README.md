@@ -2,13 +2,22 @@
 
 DPI-resistant Zenoh unicast transport for bsdOS. Implements
 [`PLAN-dpi-transport.md`](../../PLAN-dpi-transport.md) variant **(a)**: a custom
-Zenoh link that carries the Zenoh byte-stream over **AEAD-framed raw TCP** instead
-of TLS. There is no TLS ClientHello, so there is **no JA3/JA4 TLS fingerprint** for a
-passive DPI box (ТСПУ/GFW) to classify.
+Zenoh link that carries the Zenoh byte-stream over **AEAD-framed raw TCP** after a
+cosmetic **TLS 1.3 handshake**.
+
+The first bytes on the wire are a structurally valid TLS 1.3 `ClientHello`
+(client → server), answered by a `ServerHello` (server → client), with a fixed
+SNI (`selectel.ru`). This is camouflage, not TLS: no TLS session is established
+and the record layer below it is our own AEAD. It exists because ТСПУ/GFW boxes
+inject an RST on non-TLS first bytes to port 443. The two 32-byte Elligator2
+representatives ride in the `random` fields of the two hellos; everything after
+them is ChaCha20-Poly1305 records over the raw TCP stream.
 
 > **Handshake design:** The ephemeral public keys are encoded with **Elligator2**
-> before being sent, so the handshake prefix is computationally indistinguishable
-> from uniform random. See [§Crypto design](#crypto-design) and
+> before being sent, so the value carried in each hello's `random` field is
+> computationally indistinguishable from uniform random. The hello structure
+> around it is fixed, though, so it is itself a stable fingerprint — see
+> [§Crypto design](#crypto-design) and
 > [§Residual limitations](#residual-limitations-plan-5).
 
 ## What it is
@@ -16,9 +25,10 @@ passive DPI box (ТСПУ/GFW) to classify.
 - Locator prefix: **`obfs/<host:port>`** (e.g. `obfs/0.0.0.0:443`).
 - Handshake: **X25519** ephemeral ECDH on both sides, mixed with a **PSK**-bound
   static server key, run through **HKDF-SHA256** → session key (PLAN §4.2).
-  Ephemeral pubkeys are sent as **Elligator2 representatives** (32 bytes +
-  1-byte random tweak = 33 bytes per side), making the handshake prefix
-  computationally indistinguishable from uniform random.
+  Ephemeral pubkeys are sent as **Elligator2 representatives** (32 bytes per
+  side; the tweak is folded into the representative's high bits and is not sent),
+  carried in the `random` field of the cosmetic TLS hello, so the hello's random
+  value is computationally indistinguishable from uniform random.
 - Record framing (SS-AEAD style, PLAN §4.3):
   `[enc(u16 len)+16B tag][enc(payload)+16B tag]`, ChaCha20-Poly1305,
   96-bit little-endian **per-direction** counter nonce (separate c2s/s2c
@@ -44,13 +54,14 @@ encoding and `MontgomeryPoint::from_representative::<RFC9380>(repr)` for decodin
 **Wire format for each ephemeral message:**
 
 ```
-[32 bytes — Elligator2 representative][1 byte — random tweak]
+[32 bytes — Elligator2 representative]
 ```
 
-The tweak is a random byte chosen per connection; it is sent in the clear and
-controls which of the two Elligator2 pre-images is used during encoding. The
-decoder uses only the 32-byte representative (the decode is unique regardless of
-the tweak value).
+The tweak is a random byte chosen per connection, but it is **not** sent: the
+`curve25519-elligator2` crate folds it into the two high-order bits of the
+representative (standard Elligator2 bit-stuffing), and the decoder clears those
+bits with `from_representative::<RFC9380>`. The decoder therefore needs only the
+32-byte representative.
 
 **Retry loop:** only ~50% of X25519 scalars are Elligator2-representable.
 `gen_ephemeral_elligator()` retries with a fresh scalar+tweak until it finds one;
@@ -128,22 +139,41 @@ To activate, one of the following is needed (outside this crate's file ownership
 
 ## Residual limitations (PLAN §5)
 
+**Wire length:** each ephemeral message is 32 bytes (the representative alone;
+the tweak is not transmitted). The total handshake material carried in the two
+hellos is 64 bytes.
+
+### Fixed TLS hello is itself a fingerprint
+
+The camouflage hello is built from constants: a fixed SNI, a fixed cipher-suite
+list, a fixed extension set and a fixed outer record version. A passive DPI box
+can therefore compute a **stable JA3/JA4** for this transport exactly as it would
+for any real TLS stack. The goal is not to be fingerprint-free but to look like
+an ordinary TLS 1.3 client instead of a non-TLS byte stream that a ТСПУ box
+resets on port 443. Randomising the hello (cipher order, extensions, GREASE,
+padding) is not done here and would be a separate step.
+
+### No padding / record-length fingerprint
+
+AEAD records are not padded: a near-MTU batch is split into ~4 records of the
+fixed `MAX_PAYLOAD` size (16383 bytes) plus a remainder, so record sizes are
+themselves observable. Record padding and length jitter (PLAN §5, Этап 3) are
+the planned mitigation and are not implemented.
+
 ### Passive-DPI: handshake prefix
 
-The handshake prefix is now encoded with **Elligator2** and is designed to be
-computationally indistinguishable from uniform random. The passive-DPI
-distinguisher on raw X25519 pubkeys has been closed.
+The value carried in each hello's `random` field is encoded with **Elligator2**
+and is designed to be computationally indistinguishable from uniform random. The
+passive-DPI distinguisher on raw X25519 pubkeys has been closed; the fixed hello
+structure around it is the remaining passive signal (see above).
 
-**Remaining caveat:** `curve25519-elligator2` version `0.1.0-alpha.2` is a
-pre-release fork pending upstream integration into `curve25519-dalek`. It has not
-received an independent third-party security audit. If the upstream integration is
-completed (and the fork is yanked), the dependency should be updated to the
-canonical `curve25519-dalek` API. See `REVIEW` comments in `Cargo.toml`.
+### Unaudited Elligator2 fork
 
-**Wire length:** each ephemeral message is now 33 bytes (32-byte representative +
-1-byte tweak) rather than 32. The total handshake exchange is 66 bytes instead of
-64. This is not a security concern but must be noted for any interop or protocol
-documentation (PLAN §4.2 will need a note update).
+`curve25519-elligator2` version `0.1.0-alpha.2` is a pre-release fork pending
+upstream integration into `curve25519-dalek`. It has not received an independent
+third-party security audit. If the upstream integration is completed (and the
+fork is yanked), the dependency should be updated to the canonical
+`curve25519-dalek` API. See `REVIEW` comments in `Cargo.toml`.
 
 ### No server authentication (PSK-binding only)
 

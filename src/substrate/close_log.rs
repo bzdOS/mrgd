@@ -20,10 +20,12 @@
 //! The line is written only when MRGD_OBSERV is enabled, so the scenario opts
 //! in through both variables and a quiet deployment stays quiet.
 //!
-//! WHAT IT DOES NOT DO. It does not open or close a session; it observes the
-//! session already held by ClusterState and reacts to a signal. The peer set is
-//! polled with session.info().peers_zid(), which zenoh's base (non-unstable)
-//! API exposes and which drops a peer the moment its transport is removed.
+//! WHAT IT DOES. It does not open a session; it observes the session already held
+//! by ClusterState and reacts to a close: an operator close (SIGUSR1 handler or the
+//! operator-shutdown teardown) goes through close_and_log, which emits the CLOSE-REASON
+//! line before the zenoh close path (close -> close_inner shutdown -> FIN / transport
+//! close). The peer set is polled with session.info().peers_zid(), which zenoh's base
+//! (non-unstable) API exposes and which drops a peer the moment its transport is removed.
 
 #[cfg(feature = "cluster")]
 use std::collections::HashSet;
@@ -59,6 +61,34 @@ pub fn close_reason_line(side: &str, reason: &str) -> String {
     )
 }
 
+// close_cause_line:start
+//   purpose: Build the unified close-cause line emitted NEXT TO (never replacing)
+//            the CLOSE-REASON line, so a sampler that parses deaths by CLOSE-REASON
+//            keeps working while an operator learns WHY the link closed.
+//   input:  cause — one of lease_expired | rx_error(<err>) | tx_error(<err>)
+//                    | peer_close(<code/причина>) | local_shutdown(<кто вызвал>)
+//   output: "CLOSE-CAUSE <cause> mono=<ms> wall=<unix_secs>"
+//   sideEffects: reads the process (mono) and the wall clocks
+// close_cause_line:end
+pub fn close_cause_line(cause: &str) -> String {
+    format!(
+        "CLOSE-CAUSE {cause} mono={} wall={}",
+        crate::substrate::observ::mono_millis(),
+        crate::substrate::observ::wall_unix_secs()
+    )
+}
+
+// emit_close_cause:start
+//   purpose: Write one CLOSE-CAUSE line through the same MRGD_OBSERV gate as
+//            CLOSE-REASON, so a quiet deployment stays quiet.
+//   input:  cause — the classified close cause
+//   output: none
+//   sideEffects: writes to stderr when MRGD_OBSERV is set; no-op otherwise
+// emit_close_cause:end
+pub fn emit_close_cause(cause: &str) {
+    emit_close(&close_cause_line(cause));
+}
+
 // emit_close:start
 //   purpose: Write one ready CLOSE-REASON line to stderr (the node log) when
 //            observability is enabled. Kept in one place so every caller writes
@@ -73,6 +103,24 @@ pub fn emit_close(line: &str) {
         return;
     }
     eprintln!("{line}");
+}
+
+#[cfg(feature = "cluster")]
+// close_and_log:start
+//   purpose: Emit this node's CLOSE-REASON line for an initiator close, then close the
+//            zenoh session through the zenoh close path (close -> close_inner shutdown ->
+//            FIN / zenoh transport close), so a close that does not ride the SIGUSR1 handler
+//            still leaves the initiator line behind.
+//   input:  session — master zenoh::Session to close; reason — why this close was initiated;
+//           who — the caller that asked for the local shutdown (sigusr1, relay_shutdown, ...)
+//   output: Result — the session close outcome
+//   sideEffects: emits one CLOSE-REASON line and one CLOSE-CAUSE local_shutdown(<who>) line
+//                (both gated by MRGD_OBSERV) then closes the session
+// close_and_log:end
+pub async fn close_and_log(session: zenoh::Session, reason: &str, who: &str) -> Result<(), String> {
+    emit_close(&close_reason_line("initiator", reason));
+    emit_close_cause(&format!("local_shutdown({who})"));
+    session.close().await.map_err(|e| e.to_string())
 }
 
 #[cfg(feature = "cluster")]
@@ -147,6 +195,10 @@ pub fn spawn(session: zenoh::Session, mut shutdown: watch::Receiver<()>) {
                     "{} peer_zid={gone}",
                     close_reason_line("replica", "eof")
                 ));
+                emit_close(&format!(
+                    "{} peer_zid={gone}",
+                    close_cause_line("peer_close(eof)")
+                ));
             }
             // peers that (re)appeared are learned silently; only a loss is a close
             known = now;
@@ -175,8 +227,7 @@ fn install_sigusr1_close(
             tokio::spawn(async move {
                 while s.recv().await.is_some() {
                     initiated.store(true, std::sync::atomic::Ordering::Relaxed);
-                    emit_close(&close_reason_line("initiator", "signal"));
-                    if let Err(e) = session.close().await {
+                    if let Err(e) = close_and_log(session.clone(), "signal", "sigusr1").await {
                         eprintln!("[matrix-hs] CLOSE-REASON initiator signal: session close failed: {e}");
                     }
                 }
@@ -209,5 +260,34 @@ mod tests {
         let wall = line.split("wall=").nth(1).expect("wall= in close line");
         let secs: u64 = wall.trim().parse().expect("wall must be a unix epoch second");
         assert!(secs > 1_500_000_000, "wall must be a plausible unix epoch second: {secs}");
+    }
+
+    // close_cause_line_carries_every_class_test:start
+    //   purpose: The unified CLOSE-CAUSE line renders each of the five cause classes
+    //            with the exact prefix and both clocks, beside the untouched CLOSE-REASON.
+    //   input:  the five cause strings from the task
+    //   output: each line starts with "CLOSE-CAUSE <cause> mono=" and carries wall=
+    //   sideEffects: none
+    // close_cause_line_carries_every_class_test:end
+    #[test]
+    fn close_cause_line_carries_every_class() {
+        let causes = [
+            "lease_expired",
+            "rx_error(connection reset)",
+            "tx_error(broken pipe)",
+            "peer_close(eof)",
+            "local_shutdown(sigusr1)",
+        ];
+        for cause in causes {
+            let line = super::close_cause_line(cause);
+            assert!(
+                line.starts_with(&format!("CLOSE-CAUSE {cause} mono=")),
+                "{line}"
+            );
+            assert!(line.contains("wall="), "{line}");
+            let wall = line.split("wall=").nth(1).expect("wall= in cause line");
+            let secs: u64 = wall.trim().parse().expect("wall must be a unix epoch second");
+            assert!(secs > 1_500_000_000, "plausible wall: {secs}");
+        }
     }
 }

@@ -16,6 +16,7 @@
 set -u
 umask 077
 HERE=$(cd "$(dirname "$0")" && pwd)
+. "$HERE/harness-guard.sh"
 N=${MESH_N:-3}
 HOST=${MESH_HOST:-127.0.0.1}
 MAXMB=${MESH_MAX_LOG_MB:-50}
@@ -124,13 +125,61 @@ for _l in $LABELS; do
 	eval "H_$_l=$_h; Z_$_l=$_z"
 done
 
+# scout carrier: one shared multicast group port for every node (a UDP multicast
+# group has no per-node listen port; all members join the same group:port).
+# The replaceability leg: node a ALSO listens on the plain tcp/ stub carrier on
+# loopback and node c dials it, so the same node code is exercised over both
+# carriers in one run (contract: carriers are replaceable per locator).
+case ${MESH_CARRIER:-obfs} in
+scout)
+	_zg=$Z_a
+	for _l in $LABELS; do eval "Z_$_l=$_zg"; done
+	STUB_TCP=$(free_port 28400 "$TAKEN"); [ -n "$STUB_TCP" ] || verdict FAIL "no-free-port"
+	TAKEN="$TAKEN $STUB_TCP"
+	;;
+scout-carrier)
+	# Same topology as scout, but the endpoints come from the carrier table
+	# (MATRIX_HS_CARRIERS) the node maps itself — the harness writes one
+	# shared table, each node keeps its own node_id.
+	_zg=$Z_a
+	for _l in $LABELS; do eval "Z_$_l=$_zg"; done
+	STUB_TCP=$(free_port 28400 "$TAKEN"); [ -n "$STUB_TCP" ] || verdict FAIL "no-free-port"
+	TAKEN="$TAKEN $STUB_TCP"
+	;;
+invite-carrier)
+	# A carries a loopback stub table and listens on it; B starts with a plain
+	# CONNECT to that stub and NO carrier table at all, so the only way it learns
+	# any other end is the table A's invite carries.
+	;;
+obfs) ;;
+*) verdict FAIL "bad-MESH_CARRIER" ;;
+esac
+
 PSK=$(head -c 32 /dev/urandom | base64 | tr -d '\n')
 KPSK=$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n')  # shared by all nodes of the run
 printf '%s\n' "$PSK" > "$ROOT/test.psk"; chmod 600 "$ROOT/test.psk"
+# Carrier table for scout-carrier mode: one shared table for the mesh, each
+# node maps its own ends from node_id. Loopback-only by construction (the node
+# refuses anything else); the pub fields ride along as contract (d') ballast
+# and are not consulted by the mapper.
+if [ "${MESH_CARRIER:-obfs}" = scout-carrier ]; then
+	_pub_a=$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')
+	_pub_b=$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')
+	_pub_c=$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')
+	CARRIER_TABLE='[{"kind":"wifi-scout","addr":"239.255.42.98:'"$Z_a"'","node_id":"node-a","pub":"'"$_pub_a"'"}'
+	CARRIER_TABLE=$CARRIER_TABLE',{"kind":"wifi-scout","addr":"239.255.42.98:'"$Z_a"'","node_id":"node-b","pub":"'"$_pub_b"'"}'
+	CARRIER_TABLE=$CARRIER_TABLE',{"kind":"wifi-scout","addr":"239.255.42.98:'"$Z_a"'","node_id":"node-c","pub":"'"$_pub_c"'"}'
+	CARRIER_TABLE=$CARRIER_TABLE',{"kind":"stub","addr":"'"$HOST:$STUB_TCP"'","node_id":"node-a","pub":"'"$_pub_a"'"}]'
+	export CARRIER_TABLE
+	printf '%s\n' "$CARRIER_TABLE" > "$ROOT/carriers.json"; chmod 600 "$ROOT/carriers.json"
+	_pub_a=""; _pub_b=""; _pub_c=""
+fi
 
 # mk_env:start
 #   purpose: write one node's env file (0600)
-#   input:   $1 label, $2 http port, $3 zenoh port, $4 connect address (host:port) or empty
+#   input:   $1 label, $2 http port, $3 zenoh port, $4 connect address (host:port) or empty,
+#            $5 extra tcp/ stub listen port or empty (scout mode, node a),
+#            $6 tcp/ stub connect target host:port or empty (scout mode, node c)
 #   sideEffects: creates $ROOT/$1/data and $ROOT/$1/node.env
 # mk_env:end
 mk_env() {
@@ -141,8 +190,40 @@ mk_env() {
 		echo "export MATRIX_HS_LISTEN='$HOST:$2'"
 		echo "export MATRIX_HS_SERVER_NAME='node-$1.test'"
 		echo "export MATRIX_HS_NODE_ID='node-$1'"
-		echo "export MATRIX_HS_ZENOH_LISTEN='obfs/$HOST:$3#obfs_psk_base64=$PSK'"
-		[ -z "$4" ] || echo "export MATRIX_HS_ZENOH_CONNECT='obfs/$4#obfs_psk_base64=$PSK'"
+		case ${MESH_CARRIER:-obfs} in
+		scout)
+			# LAN-multicast carrier: all nodes join the same group on loopback
+			# (iface=bind=127.0.0.1 keeps everything loopback-only in tests).
+			_listen="scout/239.255.42.98:$3#scout_psk_base64=$PSK;iface=$HOST;bind=$HOST:$3"
+			[ -z "$5" ] || _listen="$_listen,tcp/$HOST:$5"
+			echo "export MATRIX_HS_ZENOH_LISTEN='$_listen'"
+			[ -z "$6" ] || echo "export MATRIX_HS_ZENOH_CONNECT='tcp/$6'"
+			;;
+		scout-carrier)
+			# Carrier-table mode: the node maps MATRIX_HS_CARRIERS to endpoints
+			# itself (carriers.rs). The table is shared by the mesh; node_id
+			# decides which stub end is listen and which is connect. The
+			# scout PSK rides BSDOS_SCOUT_PSK out of band (never in ps).
+			echo "export BSDOS_SCOUT_PSK='$PSK'"
+			echo "export MATRIX_HS_CARRIERS='$CARRIER_TABLE'"
+			;;
+		invite-carrier)
+			# A holds the carrier table and listens on its stub; every other node
+			# starts with a bare CONNECT to that stub and no carriers, so the
+			# invite is what hands it the table.
+			if [ "$1" = a ]; then
+				_pub=$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')
+				echo "export MATRIX_HS_CARRIERS='[{\"kind\":\"stub\",\"addr\":\"$HOST:$3\",\"node_id\":\"node-a\",\"pub\":\"$_pub\"}]'"
+				_pub=""
+			else
+				echo "export MATRIX_HS_ZENOH_CONNECT='tcp/$4'"
+			fi
+			;;
+		obfs)
+			echo "export MATRIX_HS_ZENOH_LISTEN='obfs/$HOST:$3#obfs_psk_base64=$PSK'"
+			[ -z "$4" ] || echo "export MATRIX_HS_ZENOH_CONNECT='obfs/$4#obfs_psk_base64=$PSK'"
+			;;
+		esac
 		echo "export MATRIX_HS_ZENOH_SCOUTING='off'"
 		echo "export MATRIX_HS_ZENOH_PREFIX='mrgd/mesh/room'"
 		echo "export MATRIX_HS_KEYS_PREFIX='mrgd/mesh/keys'"
@@ -150,6 +231,13 @@ mk_env() {
 		echo "export MATRIX_HS_KEYS_PSK='$KPSK'"
 		echo "export MATRIX_HS_TOKEN_SECRET='$_s'"
 		echo "export MATRIX_HS_CATCHUP_INTERVAL_SECS='$CATCHUP_S'"
+		# Registration gate: the binary defaults to Closed (apply_server_registration_default).
+		# Give each node a one-time token file so the harness can register via
+		# m.login.registration_token; the file is read per request and truncated on success.
+		_reg_tok=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+		printf '%s\n' "$_reg_tok" > "$ROOT/$1/reg.token"
+		chmod 600 "$ROOT/$1/reg.token"
+		echo "export MATRIX_HS_REGISTRATION_TOKEN_FILE='$ROOT/$1/reg.token'"
 		# Observability is opt-in and belongs to the caller: a set MRGD_OBSERV is the
 		# only way a scenario can see per-room subscribe/receive lines in a node log,
 		# so nothing (a deliberate silence) is written when the caller did not ask.
@@ -164,7 +252,14 @@ mk_env() {
 for _l in $LABELS; do
 	eval "_h=\$H_$_l; _z=\$Z_$_l"
 	if [ "$_l" = a ]; then _c=""; else _c="$HOST:$Z_a"; fi
-	mk_env "$_l" "$_h" "$_z" "$_c"
+	_sl=""; _sc=""
+	case ${MESH_CARRIER:-obfs} in
+	scout|scout-carrier)
+		[ "$_l" = a ] && _sl=${STUB_TCP:-}
+		[ "$_l" = c ] && _sc="$HOST:${STUB_TCP:-}"
+		;;
+	esac
+	mk_env "$_l" "$_h" "$_z" "$_c" "$_sl" "$_sc"
 done
 PSK=""; KPSK=""
 # no wildcard or non-loopback listen address may appear in any env file
@@ -185,7 +280,7 @@ log_cap() {
 
 for _l in $LABELS; do
 	(
-		cd "$ROOT/$_l" && . ./node.env && exec nohup nice -n 15 "$MESH_BIN" >"$ROOT/$_l/log" 2>&1 </dev/null
+		cd "$ROOT/$_l" && . ./node.env && mrgd_harness_guard && exec nohup nice -n 15 "$MESH_BIN" >"$ROOT/$_l/log" 2>&1 </dev/null
 	) &
 	echo $! > "$ROOT/$_l/pid"
 done
@@ -202,29 +297,60 @@ for _l in $LABELS; do
 done
 log "all nodes answer"
 
-# listeners: loopback only; own keys distinct
+# listeners: loopback only; own keys distinct. In scout mode the group socket binds
+# the MULTICAST GROUP address (a unicast-bound socket never matches a multicast
+# destination on FreeBSD, measured 23.11): the group address opens no unicast port
+# and membership stays on the configured (loopback) interface, so it passes the
+# no-external-listen gate by the same reasoning as 127.0.0.1.
 for _l in $LABELS; do
 	_pid=$(cat "$ROOT/$_l/pid")
-	_bad=$(sockstat -4l | awk -v p="$_pid" '$3==p && $6 !~ /^127\.0\.0\.1:/{print $6}')
+	_grp_ok=""
+	case ${MESH_CARRIER:-obfs} in
+	scout|scout-carrier) _grp_ok='&& $6 !~ /^239\.255\.42\.98:/' ;;
+	esac
+	_bad=$(sockstat -4l | awk -v p="$_pid" "\$3==p $_grp_ok && \$6 !~ /^127\.0\.0\.1:/{print \$6}")
 	_bad6=$(sockstat -6l | awk -v p="$_pid" '$3==p{print $6}')
 	{ [ -z "$_bad" ] && [ -z "$_bad6" ]; } || verdict FAIL "node-$_l-listens-off-loopback"
 done
 KEYS=$(for _l in $LABELS; do cat "$ROOT/$_l"/data/*.key 2>/dev/null | od -An -tx1 | tr -d ' \n'; echo; done | grep -v '^$' | sort | uniq -d)
 [ -z "$KEYS" ] || verdict FAIL "shared-node-key"
 
-# peer count: b and c each hold a connection to a's Zenoh port
-for _l in $LABELS; do
-	[ "$_l" != a ] || continue
-	_pid=$(cat "$ROOT/$_l/pid"); _i=0
-	until sockstat -4c | awk -v p="$_pid" '$3==p' | grep -q ":$Z_a"; do
-		log_cap
-		_i=$((_i + 1)); [ $_i -le 60 ] || verdict FAIL "node-$_l-no-peer-link"; sleep 1
+# peer link: obfs counts TCP connections to a's zenoh port; scout counts a bound
+# UDP socket on the shared group port per node (convergence itself is proven by
+# the scenario's message flow, not by sockets).
+case ${MESH_CARRIER:-obfs} in
+scout|scout-carrier)
+	# Every node must hold the shared group socket. PEERS counts the members
+	# besides a, the way the obfs branch counts a's TCP peers: without it the
+	# final verdict line reads an unbound variable under `set -u` and the run
+	# dies after a successful round trip.
+	PEERS=0
+	for _l in $LABELS; do
+		_pid=$(cat "$ROOT/$_l/pid"); _i=0
+		until sockstat -4u | awk -v p="$_pid" '$3==p' | grep -q ":$Z_a"; do
+			log_cap
+			_i=$((_i + 1)); [ $_i -le 60 ] || verdict FAIL "node-$_l-no-group-socket"; sleep 1
+		done
+		[ "$_l" = a ] || PEERS=$((PEERS + 1))
 	done
-done
-_pa=$(cat "$ROOT/a/pid")
-PEERS=$(sockstat -4c | awk -v p="$_pa" '$3!=p' | grep -c ":$Z_a")
-[ "$PEERS" -ge $((N - 1)) ] || verdict FAIL "peer-count-$PEERS"
-log "peers on a: $PEERS"
+	[ "$PEERS" -ge $((N - 1)) ] || verdict FAIL "peer-count-$PEERS"
+	log "peers on the group: $PEERS"
+	;;
+*)
+	for _l in $LABELS; do
+		[ "$_l" != a ] || continue
+		_pid=$(cat "$ROOT/$_l/pid"); _i=0
+		until sockstat -4c | awk -v p="$_pid" '$3==p' | grep -q ":$Z_a"; do
+			log_cap
+			_i=$((_i + 1)); [ $_i -le 60 ] || verdict FAIL "node-$_l-no-peer-link"; sleep 1
+		done
+	done
+	_pa=$(cat "$ROOT/a/pid")
+	PEERS=$(sockstat -4c | awk -v p="$_pa" '$3!=p' | grep -c ":$Z_a")
+	[ "$PEERS" -ge $((N - 1)) ] || verdict FAIL "peer-count-$PEERS"
+	log "peers on a: $PEERS"
+	;;
+esac
 
 # call:start
 #   purpose: one HTTP call to a node; sets CODE and BODY; token goes through a 0600 header file
@@ -250,14 +376,21 @@ call() {
 # register:end
 register() {
 	_pw=$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n'); _w=0; _tk=""; _k=0
+	_rtok=${3:-}
 	while [ -z "$_tk" ] && [ "$_w" -le "$STEP_S" ]; do
 		log_cap
 		_k=$((_k + 1)); _un="$2$_k"
 		call POST "$1" /_matrix/client/v3/register "" "{\"username\":\"$_un\",\"password\":\"$_pw\"}"
 		_s=$(printf '%s' "$BODY" | jq -r '.session // empty' 2>/dev/null)
+		_st=$(printf '%s' "$BODY" | jq -r '.flows[0].stages[0] // empty' 2>/dev/null)
 		if [ -n "$_s" ]; then
-			call POST "$1" /_matrix/client/v3/register "" \
-				"{\"username\":\"$_un\",\"password\":\"$_pw\",\"auth\":{\"type\":\"m.login.dummy\",\"session\":\"$_s\"}}"
+			if [ "$_st" = "m.login.registration_token" ] && [ -n "$_rtok" ]; then
+				call POST "$1" /_matrix/client/v3/register "" \
+					"{\"username\":\"$_un\",\"password\":\"$_pw\",\"auth\":{\"type\":\"m.login.registration_token\",\"token\":\"$_rtok\",\"session\":\"$_s\"}}"
+			else
+				call POST "$1" /_matrix/client/v3/register "" \
+					"{\"username\":\"$_un\",\"password\":\"$_pw\",\"auth\":{\"type\":\"m.login.dummy\",\"session\":\"$_s\"}}"
+			fi
 		fi
 		_tk=$(printf '%s' "$BODY" | jq -r '.access_token // empty' 2>/dev/null)
 		[ -n "$_tk" ] || { sleep 3; _w=$((_w + 3)); }
@@ -285,7 +418,8 @@ TAG=$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')
 for _l in $LABELS; do
 	eval "U_$_l=http://$HOST:\$H_$_l"
 	eval "_u=\$U_$_l"
-	_t=$(register "$_u" "mesh_${_l}_$TAG"); [ -n "$_t" ] || verdict FAIL "register-$_l"
+	_rtok=$(cat "$ROOT/$_l/reg.token")
+	_t=$(register "$_u" "mesh_${_l}_$TAG" "$_rtok"); [ -n "$_t" ] || verdict FAIL "register-$_l"
 	eval "T_$_l=\$_t"
 done
 # user_ids:start

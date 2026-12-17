@@ -14,10 +14,13 @@
 // END_AI_HEADER
 
 use crate::{auth, error::HsError, state::AppState};
-use axum::{extract::State, http::HeaderMap, Json};
+use axum::extract::State;
+use axum::http::HeaderMap;
+use axum::Json;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::Arc;
+use tracing::info;
 
 // LoginRequest:start
 //   purpose: Deserialise the JSON body of POST /login.
@@ -82,8 +85,10 @@ fn session_device_id(requested: Option<String>) -> String {
 //                 "device_id":"<device_id>","home_server":"<server>",
 //                 "well_known":{"m.homeserver":{"base_url":"<url>"}}}
 //           403 M_FORBIDDEN on unknown user or password mismatch
-//   sideEffects: none (read-only access to AppState.users + AppState.renamed;
-//                reads OsRng when generating a device id for the password path)
+//   sideEffects: reads OsRng when generating a device id for the password path;
+//                an operator login also accepts accumulated invites (writes
+//                membership=join state for those rooms — hubd_bridge
+//                accept_operator_invites); everything else is read-only
 // post_login:end
 pub async fn post_login(
     State(state): State<Arc<AppState>>,
@@ -97,7 +102,7 @@ pub async fn post_login(
     // valid AS token is never a password-bypass for human accounts. Workers-as-
     // devices: body.device_id names the worker's device; absent → generated.
     if body.login_type.as_deref() == Some("m.login.application_service") {
-        let cfg = state.appservice.as_ref().ok_or_else(|| {
+        let cfg = state.appservice_config().ok_or_else(|| {
             HsError::Forbidden("application service logins are not enabled".to_string())
         })?;
         let bearer = crate::auth::bearer_token(&headers).ok_or_else(|| {
@@ -141,6 +146,7 @@ pub async fn post_login(
             .device_id
             .clone()
             .unwrap_or_else(|| format!("AS{}", crate::auth::random_device_suffix()));
+        state.add_device(&user_id, &device_id);
         let access_token = auth::sign_token(&state.token_secret, &user_id, &device_id, epoch);
         let server_name = &state.server_name;
 
@@ -203,6 +209,7 @@ pub async fn post_login(
         let (hash, user_id, epoch) = if let Some(record) = users.get(new_localpart) {
             let supplied = body.password.as_deref().unwrap_or("");
             if !auth::verify_password(&record.password_hash, supplied) {
+                info!(user_id = %new_user_id, outcome = 403, "login attempt");
                 return Err(HsError::Forbidden("invalid password".to_string()));
             }
             (
@@ -212,6 +219,7 @@ pub async fn post_login(
             )
         } else {
             // Renamed but new record not found locally (shouldn't happen) — reject.
+            info!(user_id = %new_user_id, outcome = 403, "login attempt");
             return Err(HsError::Forbidden("unknown user".to_string()));
         };
         drop(users);
@@ -219,9 +227,11 @@ pub async fn post_login(
 
         let device_id = session_device_id(body.device_id.clone());
 
+        state.add_device(&user_id, &device_id);
         let access_token = auth::sign_token(&state.token_secret, &user_id, &device_id, epoch);
         let server_name = &state.server_name;
 
+        info!(user_id = %user_id, outcome = 200, "login attempt");
         return Ok(Json(json!({
             "access_token": access_token,
             "user_id":      user_id,
@@ -248,21 +258,34 @@ pub async fn post_login(
             // Registered user — verify password with Argon2.
             let supplied = body.password.as_deref().unwrap_or("");
             if !auth::verify_password(&record.password_hash, supplied) {
+                info!(user_id = %username, outcome = 403, "login attempt");
                 return Err(HsError::Forbidden("invalid password".to_string()));
             }
             let uid = format!("@{username}:{}", state.server_name);
             (uid, record.epoch)
         } else {
             // Unregistered — reject.
+            info!(user_id = %username, outcome = 403, "login attempt");
             return Err(HsError::Forbidden("unknown user".to_string()));
         }
     };
 
     let device_id = session_device_id(body.device_id.clone());
 
+    state.add_device(&user_id, &device_id);
     let access_token = auth::sign_token(&state.token_secret, &user_id, &device_id, epoch);
     let server_name = &state.server_name;
 
+    // 256: a successful operator login accepts every accumulated invite, so the
+    // Element window shows project rooms immediately. Non-operators keep invite
+    // semantics (epic-1223).
+    crate::hubd_bridge::accept_operator_invites(
+        &state,
+        &user_id,
+        &crate::hubd_bridge::operators_from_env(),
+    );
+
+    info!(user_id = %user_id, outcome = 200, "login attempt");
     Ok(Json(json!({
         "access_token": access_token,
         "user_id":      user_id,

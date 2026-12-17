@@ -1,0 +1,1506 @@
+// START_AI_HEADER
+// MODULE: crates/runtime/src/scripting.rs
+// PURPOSE: DC++-hub-style server scripting. Loads Lua scripts from a directory
+//          at startup (hot-reloadable via load_dir) and dispatches Matrix event
+//          hooks to them. The homeserver stays a generic spec-compliant server;
+//          all behavioral customization (visibility overrides, command bots,
+//          Zenoh bridges, automation rules) lives in Lua, not in Rust.
+//
+//          Current hook surface:
+//            on_room_visible(user_id, room_id) -> bool
+//              May a user see a room they are NOT joined to in /sync and
+//              sliding_sync? Default false (standard Matrix membership).
+//              Used e.g. to give a monitoring account visibility into all rooms.
+//
+//          Read-only hub data surface (no writes, no plugin storage of its own):
+//            hub_rooms() -> {{id, name}, ...}          project rooms of the hub dir
+//            hub_room_events(room_id) -> {event, ...}  task events of that room
+//            hub_journal_tail(room_id, n?) -> {line, ...} journal tail of the room
+//            hub_tasks(room_id|slug) -> {event, ...}   tasks of one project
+//            hub_presence() -> {presence, ...}         agents present on the node
+//            hub_laws(room_id|slug) -> {string, ...}  laws of one project
+//            hub_widgets_vocab() -> {names={...}, by_role={role={...}}}
+//              widget vocabulary parsed from the Markdown file bound via
+//              MATRIX_HS_WIDGETS_VOCAB (or set_widgets_vocab); empty when the
+//              env is unset or the file is unreadable, so Lua views degrade
+//              to a fallback widget
+//
+//          load_dir accepts a flat directory of *.lua files (original behaviour)
+//          or a plugin package directory controlled by manifest.toml
+//          (manifest.rs, entry = lua_module); see load_scripts_into.
+//
+//          Design note: Scripting holds an RwLock<Option<Arc<Lua>>> so it can
+//          be Default (empty, hooks return spec defaults) and populated after
+//          AppState construction in main.rs::build_state. mlua::Lua is Send+Sync.
+// DEPENDENCIES: mlua (lua54), only with the `scripting` feature; without it
+//          Scripting is an inert stub with the same API (hooks return defaults)
+// END_AI_HEADER
+
+#[cfg(feature = "scripting")]
+use mlua::{Function, Lua, Value as LuaValue};
+#[cfg(feature = "scripting")]
+use std::path::{Path, PathBuf};
+#[cfg(feature = "scripting")]
+use std::sync::{Arc, RwLock};
+
+#[cfg(feature = "scripting")]
+use crate::manifest::{parse_manifest, EntryPoint};
+
+/// Journal lines hub_journal_tail returns when the Lua caller omits the limit.
+#[cfg(feature = "scripting")]
+const HUB_JOURNAL_TAIL_DEFAULT: usize = 20;
+
+/// Server-side Lua scripting engine. Lives inside AppState.
+///
+/// Empty by default (no hooks → standard Matrix behaviour). `load_dir` populates
+/// it from `*.lua` files or a manifest-driven plugin package; the held `Lua` is
+/// swapped atomically so scripts can be hot-reloaded without rebuilding the
+/// server. `hub_dir` binds the read-only `hub_*` globals to a hub directory.
+#[cfg(feature = "scripting")]
+pub struct Scripting {
+    lua: RwLock<Option<Arc<Lua>>>,
+    /// Hub directory the hub_* read surface serves; None = empty answers.
+    hub_dir: Arc<RwLock<Option<PathBuf>>>,
+    /// Widget-vocabulary file the hub_widgets_vocab surface serves; None = empty answer.
+    vocab_path: Arc<RwLock<Option<PathBuf>>>,
+}
+
+#[cfg(feature = "scripting")]
+impl Default for Scripting {
+    fn default() -> Self {
+        Self {
+            lua: RwLock::new(None),
+            hub_dir: Arc::new(RwLock::new(None)),
+            vocab_path: Arc::new(RwLock::new(None)),
+        }
+    }
+}
+
+#[cfg(feature = "scripting")]
+impl Scripting {
+    // load_dir:start
+    //   purpose: Load Lua from `dir` into a fresh state and swap it in: first the
+    //            read-only hub_* surface is registered, then the scripts load —
+    //            a manifest.toml at `dir` makes it one plugin package
+    //            (manifest-controlled), otherwise every flat *.lua file runs and
+    //            every immediate subdirectory holding manifest.toml loads as a
+    //            package. Missing dir / unreadable files are silently skipped
+    //            (the server runs fine with no scripts). MATRIX_HS_HUBD_HUB_DIR,
+    //            when set, binds the hub_* surface to that directory.
+    //   input:  scripts directory (flat dir or plugin package dir)
+    //   output: none (previous Lua state is replaced)
+    //   sideEffects: reads files under dir; executes Lua chunks; swaps self.lua;
+    //                may bind self.hub_dir from the process env
+    // load_dir:end
+    pub fn load_dir(&self, dir: &str) {
+        let lua = Arc::new(Lua::new());
+        if let Ok(d) = std::env::var("MATRIX_HS_HUBD_HUB_DIR") {
+            if !d.trim().is_empty() {
+                if let Ok(mut guard) = self.hub_dir.write() {
+                    *guard = Some(PathBuf::from(d));
+                }
+            }
+        }
+        // vocab_env:start
+        //   purpose: Bind the hub_widgets_vocab surface's file from the process
+        //            env (MATRIX_HS_WIDGETS_VOCAB); unset/empty leaves None so
+        //            the surface answers empty and Lua views degrade to a
+        //            fallback widget.
+        //   input:  none (reads the process env)
+        //   output: none
+        //   sideEffects: may update self.vocab_path
+        // vocab_env:end
+        if let Ok(v) = std::env::var("MATRIX_HS_WIDGETS_VOCAB") {
+            if !v.trim().is_empty() {
+                if let Ok(mut guard) = self.vocab_path.write() {
+                    *guard = Some(PathBuf::from(v));
+                }
+            }
+        }
+        let _ = register_hub_surface(
+            &lua,
+            Arc::clone(&self.hub_dir),
+            Arc::clone(&self.vocab_path),
+        );
+        load_scripts_into(&lua, dir);
+        if let Ok(mut guard) = self.lua.write() {
+            *guard = Some(lua);
+        }
+    }
+
+    // set_hub_dir:start
+    //   purpose: Point the hub_* read surface at a hub directory explicitly
+    //            (programmatic override: tests bind a fixture dir; production
+    //            normally relies on MATRIX_HS_HUBD_HUB_DIR read by load_dir).
+    //   input:  hub directory path
+    //   output: none
+    //   sideEffects: updates self.hub_dir; already-loaded Lua states pick the
+    //                new directory up on the next hub_* call (shared handle)
+    // set_hub_dir:end
+    pub fn set_hub_dir(&self, dir: &Path) {
+        if let Ok(mut guard) = self.hub_dir.write() {
+            *guard = Some(dir.to_path_buf());
+        }
+    }
+
+    // set_widgets_vocab:start
+    //   purpose: Point the hub_widgets_vocab surface at a vocabulary file
+    //            explicitly (programmatic override: tests bind a fixture file;
+    //            production relies on MATRIX_HS_WIDGETS_VOCAB read by load_dir).
+    //   input:  vocabulary file path
+    //   output: none
+    //   sideEffects: updates self.vocab_path; already-loaded Lua states pick
+    //                the new file up on the next hub_widgets_vocab call
+    //                (shared handle)
+    // set_widgets_vocab:end
+    pub fn set_widgets_vocab(&self, path: &Path) {
+        if let Ok(mut guard) = self.vocab_path.write() {
+            *guard = Some(path.to_path_buf());
+        }
+    }
+
+    /// True if any Lua state currently holds the hook (used to short-circuit
+    /// the lookup when scripting is disabled / unconfigured).
+    fn with_hook<R>(&self, name: &str, with: impl FnOnce(&Function) -> R) -> Option<R> {
+        let guard = self.lua.read().ok()?;
+        let lua = guard.as_ref()?;
+        let f: Function = lua.globals().get(name).ok()?;
+        Some(with(&f))
+    }
+
+    /// Hook: may `user_id` see `room_id` even though they are not a joined
+    /// member? Returns false (spec behaviour) when no script defines the hook
+    /// or the call errors. Membership logic in sync/sliding_sync is the
+    /// default; this can only EXTEND visibility, never narrow it.
+    pub fn on_room_visible(&self, user_id: &str, room_id: &str) -> bool {
+        self.with_hook("on_room_visible", |f| {
+            f.call::<bool>((user_id, room_id)).unwrap_or(false)
+        })
+        .unwrap_or(false)
+    }
+
+    // hub_view_package:start
+    //   purpose: Build the L3 renderer package for one hub view: run the Lua
+    //            hub_widget_view hook, convert the returned table to UTF-8 JSON
+    //            bytes, sha256 those bytes and assemble the renderer Pointer
+    //            (widgetSetVersion from the manifest min_widget_set, fallbackText
+    //            the agreed HubFallback/L2 token). Read-only: no events, network
+    //            or stand writes; the client-side checks (semver, hash verify,
+    //            size, depth and unknown-name fallback) stay in renderer.dart.
+    //   input:  room_id, widget_set_version (manifest min_widget_set.version),
+    //           fallback_text (HubFallback/L2 string)
+    //   output: Some(Ok((bytes, Pointer))) when the hook exists and converts;
+    //           None when scripting is off / no Lua state / hook missing;
+    //           Err(String) on a Lua call or JSON conversion failure.
+    //   sideEffects: none (calls the read-only hub_* Lua surface; in-memory only)
+    // hub_view_package:end
+    pub fn hub_view_package(
+        &self,
+        room_id: &str,
+        widget_set_version: &str,
+        fallback_text: &str,
+    ) -> Option<Result<(Vec<u8>, crate::manifest::Pointer), String>> {
+        self.with_hook("hub_widget_view", |f: &Function| {
+            let run: mlua::Result<(Vec<u8>, crate::manifest::Pointer)> = (|| {
+                let view = f.call::<LuaValue>((room_id.to_string(),))?;
+                let value = lua_to_json(view)?;
+                let bytes =
+                    serde_json::to_vec(&value).map_err(|e| mlua::Error::external(e))?;
+                let sha = crate::hub::sha256_hex(&bytes);
+                let pointer = crate::manifest::Pointer {
+                    widget_set_version: widget_set_version.to_string(),
+                    sha256: sha,
+                    fallback_text: fallback_text.to_string(),
+                };
+                Ok((bytes, pointer))
+            })();
+            run.map_err(|e| e.to_string())
+        })
+    }
+}
+
+// load_scripts_into:start
+//   purpose: Populate one Lua state from a scripts directory. A manifest.toml at
+//            the directory root makes it a plugin package and only the
+//            manifest's entry loads; otherwise every flat *.lua file executes
+//            (original behaviour) and every immediate subdirectory that holds a
+//            manifest.toml loads as a package beside them.
+//   input:  Lua state, directory path
+//   output: none
+//   sideEffects: reads files under dir; executes Lua chunks (globals only)
+// load_scripts_into:end
+#[cfg(feature = "scripting")]
+fn load_scripts_into(lua: &Lua, dir: &str) {
+    let root = Path::new(dir);
+    if root.join("manifest.toml").is_file() {
+        load_package(lua, root);
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for ent in entries.flatten() {
+        let path = ent.path();
+        if path.is_dir() {
+            if path.join("manifest.toml").is_file() {
+                load_package(lua, &path);
+            }
+        } else if path.extension().and_then(|e| e.to_str()) == Some("lua") {
+            if let Ok(src) = std::fs::read_to_string(&path) {
+                // exec registers top-level `function on_*` in _G.
+                let _ = lua.load(&src).set_name(path.to_string_lossy()).exec();
+            }
+        }
+    }
+}
+
+// load_package:start
+//   purpose: Manifest-controlled load of one plugin package directory: parse
+//            manifest.toml (manifest.rs) and execute the lua_module entry's
+//            `<module>.lua`. An mcp_endpoint entry is skipped here — that path
+//            belongs to the out-of-process host (ADR 2.2) and is not touched
+//            here; an invalid manifest is logged and skipped, never fatal.
+//   input:  Lua state, package directory containing manifest.toml
+//   output: none
+//   sideEffects: reads the package files; executes the module chunk (globals)
+// load_package:end
+#[cfg(feature = "scripting")]
+fn load_package(lua: &Lua, pkg: &Path) {
+    let Ok(text) = std::fs::read_to_string(pkg.join("manifest.toml")) else {
+        return;
+    };
+    let manifest = match parse_manifest(&text) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("[matrix-hs] scripting: package {}: {e}", pkg.display());
+            return;
+        }
+    };
+    match manifest.entry {
+        EntryPoint::LuaModule { module } => {
+            let src_path = pkg.join(format!("{module}.lua"));
+            if let Ok(src) = std::fs::read_to_string(&src_path) {
+                let _ = lua.load(&src).set_name(src_path.to_string_lossy()).exec();
+            }
+        }
+        EntryPoint::McpEndpoint { .. } => {}
+    }
+}
+
+// register_hub_surface:start
+//   purpose: Bind the read-only hub_* globals into one Lua state. Each function
+//            resolves its source (hub directory / vocabulary file) at CALL time
+//            through the shared handles, so set_hub_dir, set_widgets_vocab and
+//            hot-reload take effect without re-registration. All four only
+//            read hub files; none of them writes.
+//   input:  Lua state, shared hub-directory handle, shared vocab-path handle
+//   output: Ok(()) when hub_rooms, hub_room_events, hub_journal_tail,
+//           hub_tasks, hub_presence, hub_laws and hub_widgets_vocab are set
+//   sideEffects: adds four globals; file reads happen only when Lua calls them
+// register_hub_surface:end
+#[cfg(feature = "scripting")]
+fn register_hub_surface(
+    lua: &Lua,
+    hub: Arc<RwLock<Option<PathBuf>>>,
+    vocab: Arc<RwLock<Option<PathBuf>>>,
+) -> mlua::Result<()> {
+    let globals = lua.globals();
+
+    let h = Arc::clone(&hub);
+    let rooms = lua.create_function(move |lua, ()| {
+        let table = lua.create_table()?;
+        let Some(dir) = hub_dir_path(&h) else {
+            return Ok(table);
+        };
+        for (i, (id, name)) in read_project_rooms(&dir).into_iter().enumerate() {
+            let row = lua.create_table()?;
+            row.set("id", id)?;
+            row.set("name", name)?;
+            table.set(i + 1, row)?;
+        }
+        Ok(table)
+    })?;
+    globals.set("hub_rooms", rooms)?;
+
+    let h = Arc::clone(&hub);
+    let events = lua.create_function(move |lua, room_id: String| {
+        let table = lua.create_table()?;
+        let Some(dir) = hub_dir_path(&h) else {
+            return Ok(table);
+        };
+        let Some(slug) = crate::hub::project_slug_from_room_id(&room_id) else {
+            return Ok(table);
+        };
+        let lines = read_room_json_lines(&dir, slug, "tasks.", ".events.jsonl");
+        for (i, ev) in lines.iter().enumerate() {
+            table.set(i + 1, json_to_lua(lua, ev)?)?;
+        }
+        Ok(table)
+    })?;
+    globals.set("hub_room_events", events)?;
+
+    let h = Arc::clone(&hub);
+    let tail = lua.create_function(move |lua, (room_id, limit): (String, Option<usize>)| {
+        let table = lua.create_table()?;
+        let Some(dir) = hub_dir_path(&h) else {
+            return Ok(table);
+        };
+        let Some(slug) = crate::hub::project_slug_from_room_id(&room_id) else {
+            return Ok(table);
+        };
+        let mut lines = read_room_json_lines(&dir, slug, "journal.", ".jsonl");
+        let take = limit.unwrap_or(HUB_JOURNAL_TAIL_DEFAULT).min(lines.len());
+        let start = lines.len() - take;
+        for (i, ev) in lines.split_off(start).iter().enumerate() {
+            table.set(i + 1, json_to_lua(lua, ev)?)?;
+        }
+        Ok(table)
+    })?;
+    globals.set("hub_journal_tail", tail)?;
+
+    // tasks_surface:start
+    //   purpose: Read-only tasks of one project: the task events recorded for
+    //            it (id, status, depends_on, ...), mirroring hub_room_events but
+    //            exposed under a task-oriented name for the view. Only reads.
+    //   input:  room_id or project slug (string)
+    //   output: array of task event objects; empty when no hub dir / no slug
+    //   sideEffects: file reads only
+    // tasks_surface:end
+    let h = Arc::clone(&hub);
+    let tasks = lua.create_function(move |lua, arg: String| {
+        let table = lua.create_table()?;
+        let Some(dir) = hub_dir_path(&h) else {
+            return Ok(table);
+        };
+        let slug = crate::hub::project_slug_from_room_id(&arg)
+            .map(|s| s.to_string())
+            .unwrap_or(arg);
+        let lines = read_room_json_lines(&dir, &slug, "tasks.", ".events.jsonl");
+        for (i, ev) in lines.iter().enumerate() {
+            table.set(i + 1, json_to_lua(lua, ev)?)?;
+        }
+        Ok(table)
+    })?;
+    globals.set("hub_tasks", tasks)?;
+
+    // presence_surface:start
+    //   purpose: Read-only presence of agents on this node: reads the
+    //            presence/ directory (and presence.jsonl / presence.json) of
+    //            the hub dir. Only reads; missing dir degrades to empty.
+    //   input:  none
+    //   output: array of presence objects
+    //   sideEffects: file reads only
+    // presence_surface:end
+    let h = Arc::clone(&hub);
+    let presence = lua.create_function(move |lua, ()| {
+        let table = lua.create_table()?;
+        let Some(dir) = hub_dir_path(&h) else {
+            return Ok(table);
+        };
+        let mut rows: Vec<serde_json::Value> = Vec::new();
+        // presence/<name>.json (object or array)
+        let pres_dir = dir.join("presence");
+        if let Ok(rd) = std::fs::read_dir(&pres_dir) {
+            let mut files: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+            files.sort();
+            for f in files {
+                if !f.is_file() {
+                    continue;
+                }
+                let Ok(text) = std::fs::read_to_string(&f) else {
+                    continue;
+                };
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                    match v {
+                        serde_json::Value::Array(arr) => rows.extend(arr),
+                        other => rows.push(other),
+                    }
+                }
+            }
+        }
+        // presence.jsonl
+        if let Ok(text) = std::fs::read_to_string(dir.join("presence.jsonl")) {
+            for line in text.lines() {
+                let line = line.trim();
+                if line.is_empty() {
+                    continue;
+                }
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+                    rows.push(v);
+                }
+            }
+        }
+        // presence.json
+        if let Ok(text) = std::fs::read_to_string(dir.join("presence.json")) {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                    match v {
+                        serde_json::Value::Array(arr) => rows.extend(arr),
+                        other => rows.push(other),
+                    }
+                }
+            }
+        }
+        for (i, v) in rows.iter().enumerate() {
+            table.set(i + 1, json_to_lua(lua, v)?)?;
+        }
+        Ok(table)
+    })?;
+    globals.set("hub_presence", presence)?;
+
+    // laws_surface:start
+    //   purpose: Read-only laws of one project: the "## Laws" section of its
+    //            project card (projects/<slug>.md). Only reads.
+    //   input:  room_id or project slug (string)
+    //   output: array of law strings; empty when no card / no section
+    //   sideEffects: file reads only
+    // laws_surface:end
+    let h = Arc::clone(&hub);
+    let laws = lua.create_function(move |lua, arg: String| {
+        let table = lua.create_table()?;
+        let Some(dir) = hub_dir_path(&h) else {
+            return Ok(table);
+        };
+        let slug = crate::hub::project_slug_from_room_id(&arg)
+            .map(|s| s.to_string())
+            .unwrap_or(arg);
+        let card_path = dir.join("projects").join(format!("{}.md", slug));
+        let Ok(text) = std::fs::read_to_string(&card_path) else {
+            return Ok(table);
+        };
+        let mut in_laws = false;
+        let mut laws_out: Vec<String> = Vec::new();
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("## ") {
+                if in_laws {
+                    break;
+                }
+                if trimmed.eq_ignore_ascii_case("## laws") {
+                    in_laws = true;
+                }
+                continue;
+            }
+            if in_laws {
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let law = trimmed
+                    .trim_start_matches("- ")
+                    .trim_start_matches("* ")
+                    .trim()
+                    .to_string();
+                if !law.is_empty() {
+                    laws_out.push(law);
+                }
+            }
+        }
+        for (i, law) in laws_out.iter().enumerate() {
+            table.set(i + 1, law.clone())?;
+        }
+        Ok(table)
+    })?;
+    globals.set("hub_laws", laws)?;
+
+    // vocab_surface:start
+    //   purpose: Bind the read-only hub_widgets_vocab global: the widget
+    //            vocabulary as {names={...}, by_role={role={...}}} parsed from
+    //            the file bound via MATRIX_HS_WIDGETS_VOCAB /
+    //            set_widgets_vocab. Resolved at CALL time; unset or unreadable
+    //            file gives empty tables so the Lua side can serve the whole
+    //            view through a fallback widget.
+    //   input:  Lua state, shared vocab-path handle
+    //   output: the hub_widgets_vocab global is set
+    //   sideEffects: adds one global; the file is read only when Lua calls it
+    // vocab_surface:end
+    let v = Arc::clone(&vocab);
+    let widgets = lua.create_function(move |lua, ()| {
+        let outer = lua.create_table()?;
+        let names = lua.create_table()?;
+        let by_role = lua.create_table()?;
+        let entries = v
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone())
+            .map(|path| read_widgets_vocab(&path))
+            .unwrap_or_default();
+        // Role groups keep first-seen order; names keep parse order.
+        let mut groups: Vec<(String, Vec<String>)> = Vec::new();
+        for (i, (name, role)) in entries.into_iter().enumerate() {
+            names.set(i + 1, name.clone())?;
+            match groups.iter_mut().find(|(r, _)| r == &role) {
+                Some((_, list)) => list.push(name),
+                None => groups.push((role, vec![name])),
+            }
+        }
+        for (role, list) in groups {
+            let t = lua.create_table()?;
+            for (i, n) in list.into_iter().enumerate() {
+                t.set(i + 1, n)?;
+            }
+            by_role.set(role, t)?;
+        }
+        outer.set("names", names)?;
+        outer.set("by_role", by_role)?;
+        Ok(outer)
+    })?;
+    globals.set("hub_widgets_vocab", widgets)?;
+
+    Ok(())
+}
+
+/// Keywords that mark the role of a vocabulary line: the first one found in
+/// the lowercased line is the role of its widget names; no match = "other".
+#[cfg(feature = "scripting")]
+const WIDGET_ROLE_KEYWORDS: [&str; 10] = [
+    "kanban", "graph", "thread", "presence", "laws", "journal", "attempts", "morning", "whatsnew",
+    "agenda",
+];
+
+// vocab_parser:start
+//   purpose: Parse a Markdown widget vocabulary: every backtick span on a line
+//            is a widget name (1..=64 chars after trim, deduped globally in
+//            first-seen order); the role of each name is the line's role.
+//            Lines without names are skipped; an unreadable file yields an
+//            empty list (the Lua side degrades to a fallback widget).
+//   input:  vocabulary file path
+//   output: (name, role) pairs in first-seen order; empty on read failure
+//   sideEffects: one file read; never writes
+// vocab_parser:end
+#[cfg(feature = "scripting")]
+fn read_widgets_vocab(path: &Path) -> Vec<(String, String)> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut out: Vec<(String, String)> = Vec::new();
+    for line in text.lines() {
+        let lower = line.to_lowercase();
+        let role = WIDGET_ROLE_KEYWORDS
+            .iter()
+            .find(|k| lower.contains(*k))
+            .copied()
+            .unwrap_or("other")
+            .to_string();
+        // Odd segments of a backtick split are the spans themselves.
+        let mut spans = line.split('`');
+        while let Some(_before) = spans.next() {
+            let Some(inside) = spans.next() else {
+                break;
+            };
+            let name = inside.trim();
+            if name.is_empty() || name.len() > 64 {
+                continue;
+            }
+            if out.iter().any(|(n, _)| n == name) {
+                continue;
+            }
+            out.push((name.to_string(), role.clone()));
+        }
+    }
+    out
+}
+
+// hub_dir_path:start
+//   purpose: Snapshot the shared hub-directory handle for one hub_* call.
+//   input:  shared Arc<RwLock<Option<PathBuf>>>
+//   output: Some(path clone) when a directory is bound, None otherwise
+//   sideEffects: takes a read lock briefly; no filesystem access
+// hub_dir_path:end
+#[cfg(feature = "scripting")]
+fn hub_dir_path(hub: &Arc<RwLock<Option<PathBuf>>>) -> Option<PathBuf> {
+    hub.read().ok().and_then(|guard| guard.clone())
+}
+
+// read_project_rooms:start
+//   purpose: The hub's project rooms as (room id, display name): one row per
+//            projects/*.md card, id from hub::project_room_id(role_slug(stem)),
+//            name from the card's first "# " header else the slug (the same
+//            rule hub-rooms project_face dresses the room with). Sorted by id.
+//   input:  hub directory
+//   output: Vec<(room_id, name)>, empty when projects/ is missing
+//   sideEffects: filesystem reads only; never writes
+// read_project_rooms:end
+#[cfg(feature = "scripting")]
+fn read_project_rooms(dir: &Path) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(dir.join("projects")) {
+        for ent in rd.flatten() {
+            let path = ent.path();
+            if path.extension().and_then(|x| x.to_str()) != Some("md") {
+                continue;
+            }
+            if !ent.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let slug = crate::hub::role_slug(stem);
+            let id = crate::hub::project_room_id(&slug);
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            let name = text
+                .lines()
+                .find(|l| l.starts_with("# "))
+                .map(|l| l[2..].trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| slug.clone());
+            out.push((id, name));
+        }
+    }
+    out.sort();
+    out
+}
+
+// read_room_json_lines:start
+//   purpose: JSON lines of the room's project across the hub's append files:
+//            every `<prefix>*<suffix>` file in the hub root (sorted by name,
+//            line order inside), keeping only objects whose "project" field is
+//            the room's slug. Lines without a project belong to no room.
+//   input:  hub directory, project slug, file-name prefix and suffix
+//   output: parsed line objects in read order
+//   sideEffects: filesystem reads only; unparseable lines are skipped
+// read_room_json_lines:end
+#[cfg(feature = "scripting")]
+fn read_room_json_lines(
+    dir: &Path,
+    slug: &str,
+    prefix: &str,
+    suffix: &str,
+) -> Vec<serde_json::Value> {
+    let mut files: Vec<PathBuf> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for ent in rd.flatten() {
+            let name = ent.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if name.starts_with(prefix) && name.ends_with(suffix) && ent.path().is_file() {
+                files.push(ent.path());
+            }
+        }
+    }
+    files.sort();
+    let mut out = Vec::new();
+    for file in files {
+        let Ok(text) = std::fs::read_to_string(&file) else {
+            continue;
+        };
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+                continue;
+            };
+            if v.get("project").and_then(|p| p.as_str()) == Some(slug) {
+                out.push(v);
+            }
+        }
+    }
+    out
+}
+
+// json_to_lua:start
+//   purpose: Present one parsed hub JSON line to Lua as a table/string/number/
+//            boolean; JSON null becomes an absent key (nil), objects keep their
+//            field names, arrays keep 1-based order.
+//   input:  Lua state, one serde_json value
+//   output: the equivalent mlua value
+//   sideEffects: allocates Lua values only; no I/O
+// json_to_lua:end
+#[cfg(feature = "scripting")]
+fn json_to_lua(lua: &Lua, v: &serde_json::Value) -> mlua::Result<LuaValue> {
+    Ok(match v {
+        serde_json::Value::Null => LuaValue::Nil,
+        serde_json::Value::Bool(b) => LuaValue::Boolean(*b),
+        serde_json::Value::Number(n) => LuaValue::Number(n.as_f64().unwrap_or(f64::NAN)),
+        serde_json::Value::String(s) => LuaValue::String(lua.create_string(s)?),
+        serde_json::Value::Array(a) => {
+            let t = lua.create_table()?;
+            for (i, item) in a.iter().enumerate() {
+                t.set(i + 1, json_to_lua(lua, item)?)?;
+            }
+            LuaValue::Table(t)
+        }
+        serde_json::Value::Object(o) => {
+            let t = lua.create_table()?;
+            for (k, item) in o {
+                t.set(k.as_str(), json_to_lua(lua, item)?)?;
+            }
+            LuaValue::Table(t)
+        }
+    })
+}
+
+// lua_to_json:start
+//   purpose: Reverse of json_to_lua for the package builder: a hub_widget_view
+//            Lua table becomes serde_json::Value so it can be serialized to the
+//            renderer package bytes. Integer-keyed 1..n tables are arrays,
+//            string-keyed tables are objects; nil/bool/integer/number/string map
+//            directly. The view only carries JSON-friendly data.
+//   input:  one owned mlua value returned by the view hook
+//   output: the equivalent serde_json value; RuntimeError on a non-JSON Lua type
+//   sideEffects: allocates JSON values only; no I/O
+// lua_to_json:end
+#[cfg(feature = "scripting")]
+fn lua_to_json(v: LuaValue) -> mlua::Result<serde_json::Value> {
+    Ok(match v {
+        LuaValue::Nil => serde_json::Value::Null,
+        LuaValue::Boolean(b) => serde_json::Value::Bool(b),
+        LuaValue::Integer(i) => serde_json::Value::from(i),
+        LuaValue::Number(n) => serde_json::Number::from_f64(n)
+            .map_or(serde_json::Value::Null, serde_json::Value::Number),
+        LuaValue::String(s) => serde_json::Value::String(s.to_str()?.to_owned()),
+        LuaValue::Table(t) => {
+            let mut pairs: Vec<(LuaValue, LuaValue)> = Vec::new();
+            for pair in t.pairs::<LuaValue, LuaValue>() {
+                let (k, val) = pair?;
+                pairs.push((k, val));
+            }
+            let all_int_keys = pairs
+                .iter()
+                .all(|(k, _)| matches!(k, LuaValue::Integer(_)));
+            if all_int_keys {
+                let mut items: Vec<(i64, LuaValue)> = Vec::new();
+                for (k, val) in pairs {
+                    if let LuaValue::Integer(i) = k {
+                        items.push((i, val));
+                    }
+                }
+                items.sort_by_key(|(i, _)| *i);
+                let mut arr = Vec::with_capacity(items.len());
+                for (_, val) in items {
+                    arr.push(lua_to_json(val)?);
+                }
+                serde_json::Value::Array(arr)
+            } else {
+                let mut map = serde_json::Map::new();
+                for (k, val) in pairs {
+                    let key = match k {
+                        LuaValue::String(s) => s.to_str()?.to_owned(),
+                        LuaValue::Integer(i) => i.to_string(),
+                        other => format!("{other:?}"),
+                    };
+                    map.insert(key, lua_to_json(val)?);
+                }
+                serde_json::Value::Object(map)
+            }
+        }
+        other => {
+            return Err(mlua::Error::RuntimeError(format!(
+                "hub view contains a non-JSON Lua value: {other:?}"
+            )));
+        }
+    })
+}
+
+/// Inert stand-in used when the `scripting` feature is off: no Lua, hooks
+/// return the spec defaults.
+#[cfg(not(feature = "scripting"))]
+#[derive(Default)]
+pub struct Scripting;
+
+#[cfg(not(feature = "scripting"))]
+impl Scripting {
+    /// No-op without the `scripting` feature.
+    pub fn load_dir(&self, _dir: &str) {}
+
+    /// No-op without the `scripting` feature (there is no hub_* surface).
+    pub fn set_hub_dir(&self, _dir: &std::path::Path) {}
+
+    /// Always false (standard Matrix membership) without the `scripting` feature.
+    pub fn on_room_visible(&self, _user_id: &str, _room_id: &str) -> bool {
+        false
+    }
+
+    /// No package builder without the `scripting` feature (no Lua view).
+    pub fn hub_view_package(
+        &self,
+        _room_id: &str,
+        _widget_set_version: &str,
+        _fallback_text: &str,
+    ) -> Option<Result<(Vec<u8>, crate::manifest::Pointer), String>> {
+        None
+    }
+}
+
+// test:hub_plugin_package_reads_fixture_hub:start
+//   purpose: RED->GREEN for the hub data slice: the manifest-driven package
+//            plugins/hub loads through load_dir, its module executes, and the
+//            hub_* natives read a TEST hub directory the test itself creates —
+//            project rooms (id/name), the room's task events and the room's
+//            journal tail — with no writes anywhere.
+//   input:  fixture hub dir (projects/*.md, journal.*.jsonl,
+//           tasks.*.events.jsonl) built in the test; package dir resolved from
+//           CARGO_MANIFEST_DIR/../../plugins/hub.
+//   output: Lua asserts pass and the chunk returns "ok".
+//   sideEffects: creates and removes the fixture temp dir; reads the package
+//                and the fixture; no hub, no network, no env changes.
+// test:hub_plugin_package_reads_fixture_hub:end
+#[cfg(all(test, feature = "scripting"))]
+mod tests {
+    use super::*;
+
+    fn eval<R: mlua::FromLuaMulti>(s: &Scripting, src: &str) -> mlua::Result<R> {
+        let guard = s.lua.read().expect("lua lock");
+        let lua = guard.as_ref().expect("lua state loaded");
+        lua.load(src).set_name("hub-plugin-test").eval()
+    }
+
+    #[test]
+    fn hub_plugin_package_reads_fixture_hub() {
+        let hub = std::env::temp_dir().join(format!("mhs_hubplugin_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&hub);
+        std::fs::create_dir_all(hub.join("projects")).unwrap();
+        std::fs::write(
+            hub.join("projects").join("alpha.md"),
+            "# Alpha Project\n\n## Digest\nalpha rules.\n",
+        )
+        .unwrap();
+        std::fs::write(hub.join("projects").join("beta.md"), "# Beta\n").unwrap();
+        std::fs::write(
+            hub.join("journal.nodeone.jsonl"),
+            [
+                r#"{"ts":100,"project":"alpha","agent":"a","kind":"note","text":"alpha-1"}"#,
+                r#"{"ts":101,"project":"beta","agent":"b","kind":"note","text":"beta-1"}"#,
+                r#"{"ts":102,"project":"alpha","agent":"a","kind":"done","text":"alpha-2"}"#,
+                r#"{"ts":103,"project":"alpha","agent":"a","kind":"note","text":"alpha-3"}"#,
+            ]
+            .join("\n")
+                + "\n",
+        )
+        .unwrap();
+        std::fs::write(
+            hub.join("tasks.nodeone.events.jsonl"),
+            [
+                r#"{"ev":"add","id":"t1","project":"alpha"}"#,
+                r#"{"ev":"close","id":"t1","project":"alpha"}"#,
+                r#"{"ev":"add","id":"t2","project":"beta"}"#,
+                r#"{"ev":"add","id":"t3"}"#,
+            ]
+            .join("\n")
+                + "\n",
+        )
+        .unwrap();
+
+        let pkg = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/hub");
+        let s = Scripting::default();
+        s.load_dir(pkg.to_str().expect("utf-8 package path"));
+        s.set_hub_dir(&hub);
+
+        let summary = eval::<String>(
+            &s,
+            r#"
+            assert(type(hub_plugin_overview) == "function",
+                "package module must have executed")
+            local rooms = hub_rooms()
+            assert(#rooms == 2, "expected 2 rooms, got " .. #rooms)
+            local byid = {}
+            for _, r in ipairs(rooms) do byid[r.id] = r.name end
+            assert(byid["!hub-alpha:hubd"] == "Alpha Project",
+                "alpha name: " .. tostring(byid["!hub-alpha:hubd"]))
+            assert(byid["!hub-beta:hubd"] == "Beta",
+                "beta name: " .. tostring(byid["!hub-beta:hubd"]))
+            local ev = hub_room_events("!hub-alpha:hubd")
+            assert(#ev == 2, "alpha events: " .. #ev)
+            assert(ev[1].ev == "add" and ev[1].id == "t1", "first event fields")
+            local evb = hub_room_events("!hub-beta:hubd")
+            assert(#evb == 1 and evb[1].id == "t2", "beta events: " .. #evb)
+            assert(#hub_room_events("!hub-nope:hubd") == 0, "unknown room")
+            local tail = hub_journal_tail("!hub-alpha:hubd", 2)
+            assert(#tail == 2, "tail len: " .. #tail)
+            assert(tail[1].text == "alpha-2" and tail[2].text == "alpha-3",
+                "tail text: " .. tostring(tail[1] and tail[1].text))
+            local full = hub_journal_tail("!hub-alpha:hubd")
+            assert(#full == 3, "default tail: " .. #full)
+            local ov = hub_plugin_overview("!hub-alpha:hubd")
+            assert(ov.rooms == 2 and ov.events == 2 and ov.tail == 3,
+                "overview counts: " .. tostring(ov.rooms) .. "/" ..
+                tostring(ov.events) .. "/" .. tostring(ov.tail))
+            assert(ov.room_names ==
+                "!hub-alpha:hubd=Alpha Project,!hub-beta:hubd=Beta",
+                "room_names: " .. tostring(ov.room_names))
+            return "ok"
+            "#,
+        )
+        .expect("lua assertions must pass");
+        assert_eq!(summary, "ok");
+
+        let _ = std::fs::remove_dir_all(&hub);
+    }
+
+    // test:hub_plugin_view_uses_vocab_and_falls_back:start
+    //   purpose: The view slice: hub.lua builds the "HubWhole" rfw description
+    //            as { data = { view, by_role }, widgets } from the fixture hub
+    //            data, takes every widget name from the SYNTHETIC vocabulary
+    //            by role, serves HubFallback for a role the vocabulary lacks
+    //            and for a role with no data source, and degrades the whole
+    //            view to HubFallback when the vocabulary is unreadable.
+    //   input:  fixture hub dir and synthetic vocab file written by the test;
+    //           package dir resolved from CARGO_MANIFEST_DIR/../../plugins/hub.
+    //   output: Lua asserts pass and the chunks return "ok".
+    //   sideEffects: creates and removes the fixture temp dir; no env changes,
+    //                no hub, no network.
+    // test:hub_plugin_view_uses_vocab_and_falls_back:end
+    #[test]
+    fn hub_plugin_view_uses_vocab_and_falls_back() {
+        let dir = std::env::temp_dir().join(format!("mhs_hubview_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let hub = dir.join("hub");
+        std::fs::create_dir_all(hub.join("projects")).unwrap();
+        std::fs::write(hub.join("projects").join("alpha.md"), "# Alpha Project\n").unwrap();
+        std::fs::write(
+            hub.join("tasks.nodeone.events.jsonl"),
+            [
+                r#"{"ev":"add","id":"t1","project":"alpha"}"#,
+                r#"{"ev":"add","id":"t2","project":"alpha"}"#,
+                r#"{"ev":"close","id":"t1","project":"alpha"}"#,
+                r#"{"ev":"add","id":"t3","project":"alpha","depends_on":["t1"]}"#,
+            ]
+            .join("\n")
+                + "\n",
+        )
+        .unwrap();
+        std::fs::write(
+            hub.join("journal.nodeone.jsonl"),
+            [
+                r#"{"ts":100,"project":"alpha","kind":"note","text":"a1"}"#,
+                r#"{"ts":101,"project":"alpha","kind":"attempt","text":"a2"}"#,
+                r#"{"ts":102,"project":"alpha","kind":"done","text":"a3"}"#,
+            ]
+            .join("\n")
+                + "\n",
+        )
+        .unwrap();
+        let vocab = dir.join("VOCAB.md");
+        std::fs::write(
+            &vocab,
+            "# Synthetic widget vocabulary (hub view test)\n\
+             Board: `FakeBoard` and `FakeBoardCard` — kanban\n\
+             Mesh: `FakeMesh` and `FakeMeshEdge` — graph\n\
+             Log: `FakeLog` — journal\n\
+             Tries: `FakeAttempts` — attempts\n\
+             Chip: `FakePresenceChip` — presence\n\
+             Fallback: `HubFallback`\n",
+        )
+        .unwrap();
+
+        let pkg = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/hub");
+        let s = Scripting::default();
+        s.load_dir(pkg.to_str().expect("utf-8 package path"));
+        s.set_hub_dir(&hub);
+        s.set_widgets_vocab(&vocab);
+        let summary = eval::<String>(
+            &s,
+            r#"
+            local view = hub_widget_view("!hub-alpha:hubd")
+            assert(view.data.view == "HubWhole", "view name")
+            assert(#view.widgets == 10, "one widget per role: " .. #view.widgets)
+            local vocab = hub_widgets_vocab()
+            local allowed = { HubFallback = true }
+            for _, n in ipairs(vocab.names) do allowed[n] = true end
+            for _, w in ipairs(view.widgets) do
+                assert(allowed[w.type],
+                    "widget name not in the vocabulary: " .. tostring(w.type))
+            end
+            assert(view.data.by_role.kanban == "FakeBoard", "kanban role")
+            assert(view.data.by_role.graph == "FakeMesh", "graph role")
+            assert(view.data.by_role.journal == "FakeLog", "journal role")
+            assert(view.data.by_role.attempts == "FakeAttempts", "attempts role")
+            assert(view.data.by_role.presence == "FakePresenceChip",
+                "presence now has a data source: " ..
+                tostring(view.data.by_role.presence))
+            assert(view.data.by_role.laws == "HubFallback",
+                "role outside vocab must fall back: " .. tostring(view.data.by_role.laws))
+            assert(view.data.by_role.thread == "HubFallback", "thread falls back")
+            local by = {}
+            for _, w in ipairs(view.widgets) do by[w.role] = w.data end
+            assert(by.kanban.tasks == 3, "kanban tasks: " .. tostring(by.kanban.tasks))
+            assert(by.kanban.columns.open[1] == "t2" and by.kanban.columns.open[2] == "t3",
+                "kanban open cards")
+            assert(by.kanban.columns.closed[1] == "t1", "kanban closed cards")
+            assert(#by.graph.nodes == 3, "graph nodes: " .. #by.graph.nodes)
+            assert(#by.graph.edges == 1 and by.graph.critical_path == 2,
+                "graph edges/critical: " .. #by.graph.edges .. "/" ..
+                tostring(by.graph.critical_path))
+            assert(by.journal.lines == 3, "journal lines: " .. tostring(by.journal.lines))
+            assert(by.attempts.n == 1, "attempts: " .. tostring(by.attempts.n))
+            return "ok"
+            "#,
+        )
+        .expect("hub view assertions must pass");
+        assert_eq!(summary, "ok");
+
+        s.set_widgets_vocab(&dir.join("MISSING.md"));
+        let summary = eval::<String>(
+            &s,
+            r#"
+            local view = hub_widget_view("!hub-alpha:hubd")
+            assert(view.data.view == "HubWhole", "view name in fallback")
+            assert(view.data.by_role.whole == "HubFallback", "by_role falls back")
+            assert(#view.widgets == 1, "whole view must be one widget")
+            assert(view.widgets[1].type == "HubFallback", "whole view falls back")
+            return "ok"
+            "#,
+        )
+        .expect("missing vocabulary must degrade the whole view");
+        assert_eq!(summary, "ok");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // test:hub_view_package_builds_pointer:start
+    //   purpose: Variant A package+pointer: the Rust builder runs hub_widget_view
+    //            on the synthetic fixture, serializes the view to UTF-8 JSON
+    //            bytes, hashes them and returns Pointer with the manifest
+    //            widget-set version and a non-empty fallback text. Round-trip:
+    //            bytes parse back to a widgets array carrying type/data, and the
+    //            pointer sha256 equals sha256_hex of the exact bytes.
+    //   input:  fixture hub dir + synthetic vocab; real plugins/hub/manifest.toml
+    //           for the expected widget-set version.
+    //   output: assertions pass; builder returns bytes and a Pointer.
+    //   sideEffects: creates/removes a temp dir; reads the package + manifest;
+    //                no hub, no network, no env changes.
+    // test:hub_view_package_builds_pointer:end
+    #[test]
+    fn hub_view_package_builds_pointer() {
+        let dir = std::env::temp_dir().join(format!("mhs_pkg_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let hub = dir.join("hub");
+        std::fs::create_dir_all(hub.join("projects")).unwrap();
+        std::fs::write(hub.join("projects").join("alpha.md"), "# Alpha Project\n").unwrap();
+        std::fs::write(
+            hub.join("tasks.nodeone.events.jsonl"),
+            [
+                r#"{"ev":"add","id":"t1","project":"alpha"}"#,
+                r#"{"ev":"close","id":"t1","project":"alpha"}"#,
+                r#"{"ev":"add","id":"t2","project":"alpha"}"#,
+            ]
+            .join("\n")
+                + "\n",
+        )
+        .unwrap();
+        std::fs::write(
+            hub.join("journal.nodeone.jsonl"),
+            r#"{"ts":100,"project":"alpha","kind":"note","text":"a1"}"#.to_string() + "\n",
+        )
+        .unwrap();
+        let vocab = dir.join("VOCAB.md");
+        std::fs::write(
+            &vocab,
+            "# Synthetic widget vocabulary (package test)\n\
+             Board: `FakeBoard` and `FakeBoardCard` — kanban\n\
+             Mesh: `FakeMesh` — graph\n\
+             Log: `FakeLog` — journal\n\
+             Tries: `FakeAttempts` — attempts\n\
+             Chip: `FakePresenceChip` — presence\n\
+             Fallback: `HubFallback`\n",
+        )
+        .unwrap();
+
+        let pkg = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/hub");
+        let s = Scripting::default();
+        s.load_dir(pkg.to_str().expect("utf-8 package path"));
+        s.set_hub_dir(&hub);
+        s.set_widgets_vocab(&vocab);
+
+        // widget-set version comes from the real plugin manifest, not hardcoded.
+        let manifest_text =
+            std::fs::read_to_string(pkg.join("manifest.toml")).expect("read hub manifest");
+        let manifest =
+            crate::manifest::parse_manifest(&manifest_text).expect("hub manifest parses");
+        let version = manifest.min_widget_set.version.clone();
+
+        let (bytes, pointer) = s
+            .hub_view_package("!hub-alpha:hubd", &version, "HubFallback")
+            .expect("hub_widget_view hook exists")
+            .expect("package builds");
+
+        // round-trip view -> bytes -> JSON structure
+        let pkg_json: serde_json::Value =
+            serde_json::from_slice(&bytes).expect("package bytes are JSON");
+        let top = pkg_json
+            .get("data")
+            .expect("package has top-level data");
+        assert_eq!(top.get("view").and_then(|v| v.as_str()), Some("HubWhole"));
+        assert_eq!(
+            top.get("by_role").and_then(|b| b.get("kanban")).and_then(|v| v.as_str()),
+            Some("FakeBoard")
+        );
+        let widgets = pkg_json
+            .get("widgets")
+            .and_then(|w| w.as_array())
+            .expect("package has a widgets array");
+        assert_eq!(widgets.len(), 10, "one widget per VIEW_ROLES");
+        for w in widgets {
+            let ty = w.get("type").and_then(|t| t.as_str()).unwrap_or("");
+            assert!(!ty.is_empty(), "every widget has a type: {w}");
+        }
+
+        // a data-bearing role carries its part under `data`; fallback roles omit it.
+        let kanban = widgets
+            .iter()
+            .find(|w| w.get("role").and_then(|r| r.as_str()) == Some("kanban"))
+            .expect("kanban widget present");
+        assert_eq!(kanban.get("type").and_then(|t| t.as_str()), Some("FakeBoard"));
+        let data = kanban.get("data").expect("kanban widget has data");
+        assert_eq!(data.get("tasks").and_then(|t| t.as_i64()), Some(2));
+
+        let has_fallback = widgets
+            .iter()
+            .any(|w| w.get("type").and_then(|t| t.as_str()) == Some("HubFallback"));
+        assert!(has_fallback, "synthetic vocab leaves some roles to HubFallback");
+
+        // pointer honesty: hash over the exact bytes, manifest version, non-empty text.
+        assert_eq!(pointer.sha256, crate::hub::sha256_hex(&bytes));
+        assert_eq!(pointer.sha256.len(), 64);
+        assert!(pointer.sha256.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(pointer.widget_set_version, version);
+        assert!(!pointer.fallback_text.is_empty());
+        assert_eq!(pointer.fallback_text, "HubFallback");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // test:hub_plugin_view_conformance_real_vocab:start
+    //   purpose: Conformance against the REAL vocabulary file, run only when
+    //            MATRIX_HS_WIDGETS_VOCAB points at it (acceptance checklist):
+    //            every widget name the view emits is a name of that vocabulary.
+    //            Never runs in the plain test pass; no real widget name is
+    //            hardcoded here.
+    //   input:  the env-bound real vocabulary file; fixture hub dir
+    //   output: panic when the env is unset; asserts otherwise
+    //   sideEffects: reads the real file; creates and removes the fixture dir
+    // test:hub_plugin_view_conformance_real_vocab:end
+    #[test]
+    #[ignore = "needs the real vocabulary file: set MATRIX_HS_WIDGETS_VOCAB"]
+    fn hub_plugin_view_conformance_real_vocab() {
+        let Some(path) = std::env::var_os("MATRIX_HS_WIDGETS_VOCAB") else {
+            panic!("set MATRIX_HS_WIDGETS_VOCAB to the real vocab file to run conformance");
+        };
+        let path = PathBuf::from(path);
+        let dir = std::env::temp_dir().join(format!("mhs_hubviewconf_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("projects")).unwrap();
+        std::fs::write(dir.join("projects").join("alpha.md"), "# Alpha\n").unwrap();
+        let pkg = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/hub");
+        let s = Scripting::default();
+        s.load_dir(pkg.to_str().expect("utf-8 package path"));
+        s.set_hub_dir(&dir);
+        s.set_widgets_vocab(&path);
+        eval::<String>(
+            &s,
+            r#"
+            local vocab = hub_widgets_vocab()
+            assert(#vocab.names > 0, "the real vocabulary must parse non-empty")
+            local allowed = {}
+            for _, n in ipairs(vocab.names) do allowed[n] = true end
+            local view = hub_widget_view("!hub-alpha:hubd")
+            for _, w in ipairs(view.widgets) do
+                assert(allowed[w.type] or w.type == "HubFallback",
+                    "view widget not in the real vocabulary: " .. tostring(w.type))
+            end
+            return "ok"
+            "#,
+        )
+        .expect("view names must conform to the real vocabulary");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // test:hub_widgets_vocab_synthetic:start
+    //   purpose: The vocab surface on a SYNTHETIC dictionary (fictional names
+    //            only): names keep parse order, roles group first-seen, a line
+    //            without a keyword lands in "other", and an unreadable file
+    //            degrades to empty names/by_role (fallback view).
+    //   input:  a tempdir vocab file written by the test; set_widgets_vocab
+    //   output: Lua asserts pass and the chunks return "ok"
+    //   sideEffects: creates and removes the temp dir; no env changes
+    // test:hub_widgets_vocab_synthetic:end
+    #[test]
+    fn hub_widgets_vocab_synthetic() {
+        let dir = std::env::temp_dir().join(format!("mhs_vocab_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("VOCAB.md");
+        std::fs::write(
+            &file,
+            "# Fake widget vocabulary (synthetic test fixture)\n\
+             Board columns: `FakeKanbanCol` and `FakeKanbanCard` — kanban\n\
+             Mesh view: `FakeGraphPath` — graph\n\
+             Rows: `FakeRowList`\n",
+        )
+        .unwrap();
+
+        let s = Scripting::default();
+        s.load_dir("");
+        s.set_widgets_vocab(&file);
+        let summary = eval::<String>(
+            &s,
+            r#"
+            local v = hub_widgets_vocab()
+            assert(type(v) == "table", "vocab table")
+            assert(#v.names == 4, "names: " .. #v.names)
+            assert(v.names[1] == "FakeKanbanCol" and v.names[2] == "FakeKanbanCard"
+                and v.names[3] == "FakeGraphPath" and v.names[4] == "FakeRowList",
+                "name order")
+            assert(v.by_role.kanban[1] == "FakeKanbanCol"
+                and v.by_role.kanban[2] == "FakeKanbanCard", "kanban role")
+            assert(v.by_role.graph[1] == "FakeGraphPath", "graph role")
+            assert(v.by_role.other[1] == "FakeRowList", "other role")
+            return "ok"
+            "#,
+        )
+        .expect("synthetic vocab assertions must pass");
+        assert_eq!(summary, "ok");
+
+        s.set_widgets_vocab(&dir.join("NOPE.md"));
+        let summary = eval::<String>(
+            &s,
+            r#"
+            local v = hub_widgets_vocab()
+            assert(#v.names == 0, "unreadable file gives empty names")
+            local roles = 0
+            for _ in pairs(v.by_role) do roles = roles + 1 end
+            assert(roles == 0, "unreadable file gives empty by_role")
+            return "ok"
+            "#,
+        )
+        .expect("unreadable file must degrade to an empty vocab");
+        assert_eq!(summary, "ok");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // test:hub_widgets_vocab_env_binding:start
+    //   purpose: The production bind path: load_dir picks MATRIX_HS_WIDGETS_VOCAB
+    //            up (set -> vocab present; removed -> empty vocab). The only
+    //            test that touches this env var, both sides inside one body so
+    //            parallel tests never see a half-state.
+    //   input:  tempdir vocab file + empty scripts dir; the process env
+    //   output: names count 1 then 0
+    //   sideEffects: sets and removes MATRIX_HS_WIDGETS_VOCAB; temp dir removed
+    // test:hub_widgets_vocab_env_binding:end
+    #[test]
+    fn hub_widgets_vocab_env_binding() {
+        let dir = std::env::temp_dir().join(format!("mhs_vocabenv_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("VOCAB.md");
+        std::fs::write(&file, "Chips: `FakePresenceChip` — presence\n").unwrap();
+        let empty = dir.join("scripts");
+        std::fs::create_dir_all(&empty).unwrap();
+
+        std::env::set_var("MATRIX_HS_WIDGETS_VOCAB", &file);
+        let s = Scripting::default();
+        s.load_dir(empty.to_str().expect("utf-8 dir"));
+        let n = eval::<usize>(
+            &s,
+            r#"
+            local v = hub_widgets_vocab()
+            assert(v.by_role.presence[1] == "FakePresenceChip", "env-bound vocab")
+            return #v.names
+            "#,
+        )
+        .expect("env-bound vocab must load");
+        assert_eq!(n, 1);
+
+        std::env::remove_var("MATRIX_HS_WIDGETS_VOCAB");
+        let s2 = Scripting::default();
+        s2.load_dir(empty.to_str().expect("utf-8 dir"));
+        let n = eval::<usize>(
+            &s2,
+            r#"
+            local v = hub_widgets_vocab()
+            assert(#v.names == 0, "unset env gives empty vocab")
+            return #v.names
+            "#,
+        )
+        .expect("unset env must give an empty vocab");
+        assert_eq!(n, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // test:hub_widgets_vocab_conformance_real_file:start
+    //   purpose: Conformance against the REAL vocabulary file, run only when
+    //            MATRIX_HS_WIDGETS_VOCAB points at it (acceptance checklist);
+    //            never runs in the plain test pass. Checks the parser actually
+    //            understood the real file (non-empty) and every returned name
+    //            occurs in the raw text. No real widget names are hardcoded.
+    //   input:  the env-bound real vocabulary file
+    //   output: panic when the env is unset; asserts otherwise
+    //   sideEffects: reads the real file only
+    // test:hub_widgets_vocab_conformance_real_file:end
+    #[test]
+    #[ignore = "needs the real vocabulary file: set MATRIX_HS_WIDGETS_VOCAB"]
+    fn hub_widgets_vocab_conformance_real_file() {
+        let Some(path) = std::env::var_os("MATRIX_HS_WIDGETS_VOCAB") else {
+            panic!("set MATRIX_HS_WIDGETS_VOCAB to the real vocab file to run conformance");
+        };
+        let path = PathBuf::from(path);
+        let raw = std::fs::read_to_string(&path).expect("vocab file must be readable");
+        let s = Scripting::default();
+        s.load_dir("");
+        s.set_widgets_vocab(&path);
+        let joined = eval::<String>(
+            &s,
+            r#"
+            local v = hub_widgets_vocab()
+            assert(#v.names > 0, "the real vocabulary must parse non-empty")
+            assert(type(v.by_role) == "table", "by_role present")
+            return table.concat(v.names, "\x01")
+            "#,
+        )
+        .expect("real vocab must load");
+        for name in joined.split('\x01') {
+            assert!(
+                raw.contains(name),
+                "returned name must occur in the raw file: {name}"
+            );
+        }
+    }
+
+    // test:hub_view_package_card_root_answers_signature:start
+    //   purpose: The task-card slice: hub_view_package on a fixture hub
+    //            returns, under the thread widget, one card per task root
+    //            with the root event, at least one answer, and a sender
+    //            signature on the root and on every answer. The widget name
+    //            comes from the synthetic vocabulary's thread role (not a
+    //            hardcoded name); the measured fields are printed by name.
+    //   input:  fixture hub dir (projects/alpha.md, tasks.*.events.jsonl with a
+    //           root add plus report/attempt/close answers and a second root),
+    //           synthetic vocab binding a thread widget; real plugins/hub.
+    //   output: package JSON thread widget data.cards carries t1 root + answers;
+    //           assertions pass; eprintln names root, answer count, senders.
+    //   sideEffects: creates/removes the fixture temp dir; no env changes, no
+    //                hub, no network, no writes outside the temp dir.
+    // test:hub_view_package_card_root_answers_signature:end
+    #[test]
+    fn hub_view_package_card_root_answers_signature() {
+        let dir = std::env::temp_dir().join(format!("mhs_card_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let hub = dir.join("hub");
+        std::fs::create_dir_all(hub.join("projects")).unwrap();
+        std::fs::write(hub.join("projects").join("alpha.md"), "# Alpha Project\n").unwrap();
+        std::fs::write(
+            hub.join("tasks.nodeone.events.jsonl"),
+            [
+                r#"{"ev":"add","id":"t1","project":"alpha","agent":"head","ts":100,"text":"ship the card"}"#,
+                r#"{"ev":"report","id":"t1","project":"alpha","agent":"dev","ts":101,"kind":"report","text":"first answer"}"#,
+                r#"{"ev":"attempt","id":"t1","project":"alpha","agent":"dev","ts":102,"kind":"attempt","text":"second answer"}"#,
+                r#"{"ev":"close","id":"t1","project":"alpha","agent":"head","ts":103,"status":"done"}"#,
+                r#"{"ev":"add","id":"t2","project":"alpha","agent":"head","ts":104,"text":"other root"}"#,
+            ]
+            .join("\n")
+                + "\n",
+        )
+        .unwrap();
+        let vocab = dir.join("VOCAB.md");
+        std::fs::write(
+            &vocab,
+            "# Synthetic widget vocabulary (card test)\n\
+             Thread: `FakeThreadCard` and `FakeThreadReply` — thread\n\
+             Board: `FakeBoard` — kanban\n\
+             Fallback: `HubFallback`\n",
+        )
+        .unwrap();
+
+        let pkg = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/hub");
+        let s = Scripting::default();
+        s.load_dir(pkg.to_str().expect("utf-8 package path"));
+        s.set_hub_dir(&hub);
+        s.set_widgets_vocab(&vocab);
+
+        let manifest_text =
+            std::fs::read_to_string(pkg.join("manifest.toml")).expect("read hub manifest");
+        let manifest =
+            crate::manifest::parse_manifest(&manifest_text).expect("hub manifest parses");
+        let version = manifest.min_widget_set.version.clone();
+
+        let (bytes, _pointer) = s
+            .hub_view_package("!hub-alpha:hubd", &version, "HubFallback")
+            .expect("hub_widget_view hook exists")
+            .expect("package builds");
+        let pkg_json: serde_json::Value =
+            serde_json::from_slice(&bytes).expect("package bytes are JSON");
+        let widgets = pkg_json
+            .get("widgets")
+            .and_then(|w| w.as_array())
+            .expect("package has a widgets array");
+
+        let thread = widgets
+            .iter()
+            .find(|w| w.get("role").and_then(|r| r.as_str()) == Some("thread"))
+            .expect("a thread role widget is present");
+        assert_eq!(
+            thread.get("type").and_then(|t| t.as_str()),
+            Some("FakeThreadCard"),
+            "thread widget name must come from the vocabulary"
+        );
+        let data = thread
+            .get("data")
+            .expect("a vocab-bound thread role carries card data, not fallback");
+        let cards = data
+            .get("cards")
+            .and_then(|c| c.as_array())
+            .expect("card data has a cards array");
+        assert_eq!(data.get("n").and_then(|n| n.as_i64()), Some(2), "two task roots");
+
+        let t1 = cards
+            .iter()
+            .find(|c| c.get("id").and_then(|i| i.as_str()) == Some("t1"))
+            .expect("t1 card present");
+        let root = t1.get("root").expect("card has a root event");
+        assert_eq!(root.get("id").and_then(|i| i.as_str()), Some("t1"));
+        assert_eq!(root.get("ev").and_then(|e| e.as_str()), Some("add"));
+        assert_eq!(root.get("agent").and_then(|a| a.as_str()), Some("head"));
+        let root_sender = root
+            .get("sender")
+            .and_then(|s| s.as_str())
+            .filter(|s| !s.is_empty())
+            .expect("root carries a non-empty sender signature");
+        assert_eq!(root_sender, "head");
+
+        let answers = t1
+            .get("answers")
+            .and_then(|a| a.as_array())
+            .expect("card has an answers array");
+        assert!(
+            answers.len() >= 1,
+            "task root must have at least one answer, got {}",
+            answers.len()
+        );
+        for (i, a) in answers.iter().enumerate() {
+            let sig = a
+                .get("sender")
+                .and_then(|s| s.as_str())
+                .filter(|s| !s.is_empty());
+            assert!(sig.is_some(), "answer {i} must carry a sender signature: {a}");
+        }
+        assert_eq!(answers[0].get("ev").and_then(|e| e.as_str()), Some("report"));
+        assert_eq!(answers[0].get("agent").and_then(|a| a.as_str()), Some("dev"));
+        assert_eq!(
+            answers[0].get("sender").and_then(|s| s.as_str()),
+            Some("dev"),
+            "sender signature normalises from the agent field"
+        );
+
+        let senders: Vec<&str> = answers
+            .iter()
+            .map(|a| a.get("sender").and_then(|s| s.as_str()).unwrap_or("?"))
+            .collect();
+        eprintln!(
+            "CARD_OK widget={} root=t1 root_sender={} answers={} answer_senders={:?}",
+            thread.get("type").and_then(|t| t.as_str()).unwrap_or("?"),
+            root_sender,
+            answers.len(),
+            senders
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

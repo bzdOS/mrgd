@@ -153,6 +153,13 @@ mod tests {
         let server_a = TestServer::new(router(state_a.clone()));
         let server_b = TestServer::new(router(state_b.clone()));
 
+        // pool-a serves the cluster queryables: pool-b's acquisition of the room (below)
+        // is answered by a targeted state pull, not by wire arrival ordering.
+        assert!(
+            state_a.cluster_serve().await.is_none(),
+            "node-a must serve its queryables for node-b's targeted catch-up"
+        );
+
         // ── Step 1: tenants, one call each, no passwords anywhere ─────────────
         let tenant_a = as_register_tenant(&server_a, "poola-as-token", "poola_fleet").await;
         let tenant_b = as_register_tenant(&server_b, "poolb-as-token", "poolb_fleet").await;

@@ -1,7 +1,7 @@
 #!/bin/sh
 # START_AI_HEADER
 # MODULE: deploy/bsdos/rc.d/mrgd_node
-# VERSION: 1
+# VERSION: 2
 # PURPOSE: rc.d service script for the matrix-hs node (mrgd_node): refuses an unsafe
 #          env before start, prepares the log, runs the node under daemon(8) as an
 #          unprivileged user, stops both supervisor and child.
@@ -16,6 +16,13 @@
 # - the log lives in a root-owned directory and is root:<node group> 0640
 # - start refuses, and stop skips, a pid file that points to a live process that is not
 #   this service (command and user are compared); stop signals only pids of its own pid files
+# - the daemon(8) start wrapper (/bin/sh -c <body> mrgd_node <conf> <bin> <memprobe>)
+#   counts as this service's own child until it execs the binary
+# - a start on a live pair (supervisor and child binary) reports already-running and
+#   exits 0 before daemon(8); a live supervisor without a live child (empty, dead or
+#   still-wrapper child pid) is unwedged first: the pids named by OUR pid files only
+#   are signalled, both pid files removed, and start proceeds; rc.subr's own manual-start
+#   short circuit is disabled with rc_fast so the precheck is the one answering
 # - stop kills BOTH pid files (supervisor and child), else -r respawns the child
 # - the rc.conf variable for the env file is mrgd_node_config, never *_env / *_env_file
 #   (rc.subr reserved names)
@@ -33,6 +40,10 @@
 # - rc.d actions via run_rc_command: start (precheck, start), stop
 # - rc.conf knobs: mrgd_node_{enable,user,home,bin,config,psk_file,log,memprobe,pidfile,
 #   sup_pidfile,live_hub_paths,forbidden_listen_hosts}
+# - rc.conf boot switch of one instance: mrgd_node_inst_<name>_enable (YES) and its
+#   conf mrgd_node_inst_<name>_conf (absolute path of the instance conf); at boot the
+#   instance is served by its wrapper script (mrgd_node_prod, mrgd_node_b), which
+#   execs this one with MRGD_NODE_INSTANCE and MRGD_NODE_INSTANCE_CONF exported
 # - named instance: env MRGD_NODE_INSTANCE (name) and MRGD_NODE_INSTANCE_CONF (conf file), see INSTANCE
 # END_PUBLIC_API
 # END_AI_HEADER
@@ -49,10 +60,12 @@
 # INSTANCE (optional): a named second node next to the unnamed service, same script.
 #   MRGD_NODE_INSTANCE=<name>       a-z first, then a-z 0-9 _ (at most 24 characters)
 #   MRGD_NODE_INSTANCE_CONF=<path>  absolute path of the instance conf (regular file, not a symlink)
-# Both come from the environment of the script call (service(8) cleans the
-# environment: run the script by its path). Neither set: the behaviour is the
-# unnamed service, unchanged. Either set (even empty): both must be valid, else
-# one refusal line and exit 1, for every action (stop included).
+# With both set in the environment of the script call (service(8) cleans the
+# environment: run the script by its path), the script serves the instance.
+# With neither set — the rc(8) boot call — the script discovers one enabled
+# instance from rc.conf instead (see BOOT below). Either set (even empty):
+# both must be valid, else one refusal line and exit 1, for every action
+# (stop included).
 # The conf is the env file of the node (read as data here, sourced by the node
 # user at start) and also carries the rc knobs under the prefix
 # mrgd_node_inst_<name>_{enable,user,home,bin,psk_file,obfs_psk_file,log,memprobe,pidfile,
@@ -72,6 +85,19 @@
 # 0600, not empty) and is exported to the node as BSDOS_OBFS_PSK, the value is
 # never printed. stop acts on the pid files of the instance only and removes
 # them.
+#
+# BOOT (rc(8) starts scripts with no environment): with neither MRGD_NODE_INSTANCE
+# nor MRGD_NODE_INSTANCE_CONF set, the script serves the unnamed service when
+# mrgd_node_enable is YES; otherwise it looks for exactly one
+# mrgd_node_inst_<name>_enable set to YES in rc.conf and enters that instance,
+# taking the instance conf from mrgd_node_inst_<name>_conf (absolute path, same
+# checks as MRGD_NODE_INSTANCE_CONF). None enabled: the unnamed service,
+# unchanged. Several enabled: one refusal line, nothing starts. The unnamed
+# service enabled wins over any instance: an instance beside a live unnamed
+# service needs its own wrapper script (one rc script serves one service) —
+# deploy/bsdos/rc.d/mrgd_node_prod and mrgd_node_b do exactly that: they gate
+# on mrgd_node_inst_<name>_enable, export MRGD_NODE_INSTANCE and
+# MRGD_NODE_INSTANCE_CONF (the conf path from rc.conf) and exec this script.
 #
 # PROVIDE: mrgd_node
 # REQUIRE: NETWORKING DAEMON
@@ -96,6 +122,11 @@
 #                                         # use; space- or ':'-separated (a
 #                                         # [v6] entry is kept whole); empty =
 #                                         # only the wildcards are refused
+#   # boot of one named instance (no env at rc(8) boot): exactly one
+#   # mrgd_node_inst_<name>_enable="YES" plus its conf path; the instance still
+#   # needs MRGD_NODE_INSTANCE/CONF when started by hand (service(8) cleans env).
+#   # mrgd_node_inst_b_enable="YES"
+#   # mrgd_node_inst_b_conf="/path/to/instance-b.env"
 #
 # ── NAMES: rc.subr reserved variables ────────────────────────────────────────
 # rc.subr(8) reserves ${name}_{env,env_file,user,group,groups,chdir,chroot,
@@ -194,6 +225,15 @@ rcvar="mrgd_node_enable"
 start_precmd="${name}_precheck"
 start_cmd="${name}_start"
 stop_cmd="${name}_stop"
+# rc.subr answers a manual start on a running service with its own
+# "already running?" and return 1 before start_precmd can run; that short
+# circuit is skipped when rc_fast is set (the same knob service(8) uses for
+# one* args and /etc/rc uses for faststart). Our precheck owns live-state
+# resolution (already running, wedge recovery, foreign refusal) and is the
+# answer to a start on any live state, so keep the generic check out of the
+# way. stop and restart go through our stop_cmd and the rc_pid-respecting
+# default restart path, neither of which reads rc_fast for anything here.
+rc_fast=yes
 
 load_rc_config ${name}
 : ${mrgd_node_pidfile:="/var/run/mrgd-node.pid"}
@@ -765,7 +805,7 @@ mrgd_node_instance_gate()
 
 # mrgd_node_instance_apply:start
 #   purpose: Switch the script to a named instance: validate the name and the conf path, remember the values of the unnamed service, read the instance values from the conf as data, run the overlap gate, then replace pidfile, sup_pidfile, command, rcvar and every mrgd_node_* setting.
-#   context: The unnamed service's values are already set by the config block. Nothing of rc.conf is kept: every knob is overwritten from the conf or from a name-derived default.
+#   context: The unnamed service's values are already set by the config block. Every node knob is overwritten from the conf or from a name-derived default; the one exception is the enable switch (rcvar), which keeps the value rc.conf gave it (see the assignment at the end) and falls back to the conf only when rc.conf has none.
 #   input:
 #     MRGD_NODE_INSTANCE: instance name (environment)
 #     MRGD_NODE_INSTANCE_CONF: absolute path of the instance conf (environment)
@@ -856,7 +896,14 @@ mrgd_node_instance_apply()
 	sup_pidfile=${mrgd_node_sup_pidfile}
 	command=${mrgd_node_bin}
 	rcvar=${_ipf}_enable
-	eval "${rcvar}=\${_en}"
+	# The enable switch is rc.conf's: rc(8) reads it, the mrgd_node_<name>
+	# wrapper gates on it, and load_rc_config has already sourced it into the
+	# shell before this runs. The instance conf is only the fallback when
+	# rc.conf leaves it empty (a direct MRGD_NODE_INSTANCE call), never an
+	# override: a conf disagreeing with rc.conf would refuse a start the
+	# wrapper had just let through.
+	eval "_v=\${${rcvar}-}"
+	[ -n "${_v}" ] || eval "${rcvar}=\${_en}"
 	return 0
 }
 # mrgd_node_instance_apply:end
@@ -945,31 +992,82 @@ mrgd_node_obfs_psk_gate()
 }
 # mrgd_node_obfs_psk_gate:end
 
+# mrgd_node_boot_instance:start
+#   purpose: Boot discovery of one enabled instance (rc(8) starts scripts with no
+#     environment): with neither MRGD_NODE_INSTANCE nor MRGD_NODE_INSTANCE_CONF
+#     set and the unnamed service not enabled, look for mrgd_node_inst_<name>_enable
+#     set to YES in rc.conf. Exactly one enabled: export MRGD_NODE_INSTANCE and
+#     MRGD_NODE_INSTANCE_CONF (from mrgd_node_inst_<name>_conf). None: do nothing
+#     (the unnamed service, unchanged). Several: one warning line and refusal.
+#     The unnamed service enabled (mrgd_node_enable YES) wins: no discovery.
+#   input:
+#     MRGD_NODE_INSTANCE, MRGD_NODE_INSTANCE_CONF: environment (must both be unset)
+#     mrgd_node_enable: unnamed service switch from rc.conf (global)
+#   output: rc 0 when no instance boot (or the env is now set for exactly one),
+#     rc 1 after one warning line when several instances are enabled
+#   sideEffects: warns; exports MRGD_NODE_INSTANCE and MRGD_NODE_INSTANCE_CONF;
+#     sets globals _bn _bc _bv _be
+#   usedBy:
+#     mrgd_node_instance_init
+mrgd_node_boot_instance()
+{
+	case "${mrgd_node_enable}" in
+	[Yy][Ee][Ss]|[Tt][Rr][Uu][Ee]|[Oo][Nn]|1) return 0 ;;
+	esac
+	_bn=
+	for _bv in $(set | sed -n -E 's/^(mrgd_node_inst_.*_enable)=.*/\1/p'); do
+		eval "_be=\${${_bv}-}"
+		case "${_be}" in
+		[Yy][Ee][Ss]|[Tt][Rr][Uu][Ee]|[Oo][Nn]|1)
+			if [ -n "${_bn}" ]; then
+				warn "several named instances enabled in rc.conf — refusing (enable exactly one mrgd_node_inst_<name>_enable)."
+				return 1
+			fi
+			_bn=${_bv} ;;
+		esac
+	done
+	[ -n "${_bn}" ] || return 0
+	eval "_bc=\${${_bn%_enable}_conf-}"
+	MRGD_NODE_INSTANCE=${_bn#mrgd_node_inst_}
+	MRGD_NODE_INSTANCE=${MRGD_NODE_INSTANCE%_enable}
+	MRGD_NODE_INSTANCE_CONF=${_bc}
+	export MRGD_NODE_INSTANCE MRGD_NODE_INSTANCE_CONF
+	return 0
+}
+# mrgd_node_boot_instance:end
+
 # mrgd_node_instance_init:start
-#   purpose: Entry point of the instance mechanism: do nothing unless MRGD_NODE_INSTANCE or MRGD_NODE_INSTANCE_CONF is set (even to an empty string), else apply the instance.
+#   purpose: Entry point of the instance mechanism: with env set (even empty) apply the instance; with neither set, try boot discovery of one enabled instance from rc.conf (see BOOT), else serve the unnamed service.
 #   input:
 #     MRGD_NODE_INSTANCE, MRGD_NODE_INSTANCE_CONF: environment
+#     mrgd_node_enable: unnamed service switch from rc.conf (global)
 #   output: rc 0 when no instance is requested or it was set up, rc 1 after a refusal
-#   sideEffects: as mrgd_node_instance_apply
+#   sideEffects: as mrgd_node_instance_apply; boot discovery exports env of one enabled instance
 #   usedBy:
 #     script body (before run_rc_command)
 mrgd_node_instance_init()
 {
-	[ -n "${MRGD_NODE_INSTANCE+x}${MRGD_NODE_INSTANCE_CONF+x}" ] || return 0
+	if [ -z "${MRGD_NODE_INSTANCE+x}${MRGD_NODE_INSTANCE_CONF+x}" ]; then
+		mrgd_node_boot_instance || return 1
+		[ -n "${MRGD_NODE_INSTANCE+x}${MRGD_NODE_INSTANCE_CONF+x}" ] || return 0
+	fi
 	mrgd_node_instance_apply
 }
 # mrgd_node_instance_init:end
 
 # mrgd_node_ours:start
 #   purpose: Decide whether a process (user and command line) is this service.
+#     The child is the node binary or this script's daemon(8) start wrapper
+#     (the wrapper is the child process before it execs the binary; not knowing
+#     it wedges start on a live supervisor with a pre-exec child).
 #   input:
-#     $1: kind, "sup" (daemon supervisor) or "child" (the node binary)
+#     $1: kind, "sup" (daemon supervisor) or "child" (node binary or its start wrapper)
 #     $2: user of the process
 #     $3: command line of the process
 #   output: rc 0 when it matches the kind, else rc 1
 #   sideEffects: none
 #   usedBy:
-#     mrgd_node_pidfile_foreign
+#     mrgd_node_pidfile_foreign, mrgd_node_pidfile_live
 mrgd_node_ours()
 {
 	_ow_w=${3%% *}
@@ -980,11 +1078,62 @@ mrgd_node_ours()
 		return 1 ;;
 	child)
 		[ "$2" = "${mrgd_node_user}" ] || return 1
-		[ "${_ow_w##*/}" = "${mrgd_node_bin##*/}" ] ;;
+		[ "${_ow_w##*/}" = "${mrgd_node_bin##*/}" ] && return 0
+		mrgd_node_our_wrapper "$3" ;;
 	*) return 1 ;;
 	esac
 }
 # mrgd_node_ours:end
+
+# mrgd_node_our_wrapper:start
+#   purpose: Tell whether a command line is this service's daemon(8) start wrapper:
+#     /bin/sh -c <body> mrgd_node <conf> <bin> [<memprobe>], the child of daemon(8)
+#     before it execs the node binary. The tail names this service's own conf and
+#     binary, so a foreign shell and another instance's wrapper do not match.
+#   input:
+#     $1: command line of the process
+#     mrgd_node_config, mrgd_node_bin: settings (globals)
+#   output: rc 0 when it is our start wrapper, else rc 1
+#   sideEffects: none
+#   usedBy:
+#     mrgd_node_ours, mrgd_node_precheck
+mrgd_node_our_wrapper()
+{
+	case "$1" in
+	*/bin/sh[[:space:]]-c[[:space:]]*)
+		case "$1" in
+		*" mrgd_node ${mrgd_node_config} ${mrgd_node_bin}"*) return 0 ;;
+		esac ;;
+	esac
+	return 1
+}
+# mrgd_node_our_wrapper:end
+
+# mrgd_node_pidfile_live:start
+#   purpose: The pid of the LIVE process a pid file names when that process is
+#     ours; tells alive-ours from dead/missing/malformed and from alive-foreign
+#     (pidfile_foreign alone cannot tell the first two apart).
+#   input:
+#     $1: kind (sup or child)
+#     $2: pid file path
+#   output: rc 0 and _pl=pid when alive and ours (command line in _lc); rc 1 and
+#     _pl empty when missing, malformed or dead; rc 2 and _pl=pid when alive and foreign
+#   sideEffects: runs ps(1); sets globals _pl _lu _lc
+#   usedBy:
+#     mrgd_node_precheck
+mrgd_node_pidfile_live()
+{
+	_pl=
+	[ -f "$2" ] || return 1
+	_pl=$(cat "$2" 2>/dev/null)
+	case "${_pl}" in ''|*[!0-9]*|0) _pl=; return 1 ;; esac
+	[ -n "$(ps -o pid= -p "${_pl}" 2>/dev/null)" ] || { _pl=; return 1; }
+	_lu=$(ps -o user= -p "${_pl}" 2>/dev/null | tr -d '[:space:]')
+	_lc=$(ps -o command= -p "${_pl}" 2>/dev/null)
+	mrgd_node_ours "$1" "${_lu}" "${_lc}" && return 0
+	return 2
+}
+# mrgd_node_pidfile_live:end
 
 # mrgd_node_pidfile_foreign:start
 #   purpose: Tell whether a pid file points to a LIVE process that is not this service.
@@ -1009,21 +1158,84 @@ mrgd_node_pidfile_foreign()
 # mrgd_node_pidfile_foreign:end
 
 # mrgd_node_precheck:start
-#   purpose: Pre-start refusals (rc.subr start_precmd): run every gate on the env file and the binary before anything is started.
+#   purpose: Pre-start refusals (rc.subr start_precmd): resolve the live state of the
+#     pid pair before the gates (already-running exits 0 without reaching daemon(8);
+#     a wedged live supervisor is unwedged by pids from our own pid files only), then
+#     run every gate on the env file and the binary.
 #   context: The env is read as data through mrgd_node_envval. Refusal list: see the
 #     header comment of this file, section Refusals before start.
 #   input:
 #     mrgd_node_bin: node binary (global)
 #     mrgd_node_config: env file (global)
-#   output: rc 0 when start may proceed, rc 1 on the first refusal
-#   sideEffects: warn to stderr on refusal; runs strings(1) on the binary; sets globals _listen _zl _zc _zm _zmode _cluster _zsc (and _pm _ps _pc _pf _pst via the PSK gate)
+#     sup_pidfile, pidfile: pid files (globals)
+#   output: rc 0 when start may proceed, rc 1 on the first refusal; exits 0 with the
+#     whole script on "already running" so start never reaches daemon(8)
+#   sideEffects: warn to stderr on refusal and on wedge recovery; may signal and
+#     await the pids named by our own pid files and remove both; runs strings(1) on
+#     the binary; sets globals _listen _zl _zc _zm _zmode _cluster _zsc (and _pm _ps
+#     _pc _pf _pst via the PSK gate; _pv _pu _pc2 via the state block)
 #   usedBy:
 #     start_precmd (rc.subr)
 mrgd_node_precheck()
 {
+	# mrgd_node_user_gate:start
+	#   purpose: Refuse to run the node as root: a root-run stand once wrote root-owned
+	#     files into its own data dir, and the node could not persist on later starts
+	#     (append_line ...jsonl: Permission denied, os error 13).
+	#   input:
+	#     mrgd_node_user: configured node account (global)
+	#   output: rc 0 for an unprivileged account, rc 1 (with a warning) for root or empty
+	#   sideEffects: warn to stderr on refusal
+	#   usedBy:
+	#     mrgd_node_precheck (unnamed service and named instances alike)
+	case "${mrgd_node_user}" in
+	''|root)
+		warn "mrgd_node_user='${mrgd_node_user}' - the node must run as an unprivileged account; a root-run stand once wrote root-owned files into its data dir - refusing."
+		return 1 ;;
+	esac
+	# mrgd_node_user_gate:end
 	if mrgd_node_pidfile_foreign sup "${sup_pidfile}" || mrgd_node_pidfile_foreign child "${pidfile}"; then
 		warn "pid file ${sup_pidfile} or ${pidfile} points to a live process that is not ${name} — refusing."
 		return 1
+	fi
+	# Live-state resolution, before the gates (daemon(8) wedge and double start).
+	_pv=
+	if mrgd_node_pidfile_live sup "${sup_pidfile}"; then _pv=sup; _pu=${_pl}; fi
+	_pc2=
+	if mrgd_node_pidfile_live child "${pidfile}"; then
+		_pc2=${_pl}
+		if mrgd_node_our_wrapper "${_lc}"; then _pc2="${_pc2} wrp"; fi
+	fi
+	if [ "${_pv}" = sup ]; then
+		case "${_pc2}" in
+		''|*' wrp')
+			# live supervisor, no live node child (pid file empty, stale or still
+			# the pre-exec wrapper): daemon(8) would refuse with "already running,
+			# pid: -1" and the service would wedge. Clear ONLY the pids named by
+			# our own pid files, drop both files and let start proceed.
+			_pw=${_pu}
+			_pp=$(cat "${pidfile}" 2>/dev/null)
+			case "${_pp}" in ''|*[!0-9]*|0) ;; *) _pw="${_pw} ${_pp}" ;; esac
+			warn "${name}: recovery — live supervisor without a live node child; clearing pid(s) ${_pw} from our pid files."
+			for _p in ${_pw}; do kill "${_p}" 2>/dev/null; done
+			if ! mrgd_node_waitgone 10 "${_pw}"; then
+				for _p in ${_pw}; do kill -9 "${_p}" 2>/dev/null; done
+				mrgd_node_waitgone 5 "${_pw}" || {
+					warn "${name}: wedged supervisor still alive after KILL — refusing."
+					return 1
+				}
+			fi
+			rm -f "${sup_pidfile}" "${pidfile}"
+			;;
+		*)
+			echo "${name} is already running (supervisor pid ${_pu})."
+			exit 0 ;;
+		esac
+	elif [ -n "${_pc2}" ]; then
+		_ppid=${_pc2% wrp}
+		warn "${name}: ${sup_pidfile} is dead or stale while the child (pid ${_ppid}) runs."
+		echo "${name} is already running (child pid ${_ppid})."
+		exit 0
 	fi
 	if [ ! -x "${mrgd_node_bin}" ]; then
 		warn "binary missing or not executable: ${mrgd_node_bin}"
@@ -1221,6 +1433,31 @@ mrgd_node_waitgone()
 }
 # mrgd_node_waitgone:end
 
+# mrgd_node_own_instance_pids:start
+#   purpose: Discover the PIDs of this service's own processes for the current
+#     instance (MRGD_NODE_INSTANCE) when no pid file is available, by scanning
+#     the environment of all live processes via procstat(1).
+#   input:
+#     _in: instance name (global)
+#   output: prints space-separated PIDs (own matrix-hs / daemon processes only)
+#   sideEffects: runs procstat(1)
+#   usedBy:
+#     mrgd_node_stop
+mrgd_node_own_instance_pids()
+{
+    _oinv="MRGD_NODE_INSTANCE=${_in} "
+    procstat -a -e 2>/dev/null | while read -r _opid _ocomm _oenv; do
+        case "${_opid}" in ''|*[!0-9]*) continue ;; esac
+        case " ${_oenv} " in
+            *"${_oinv}"*)
+                case "${_ocomm}" in
+                    matrix-hs|daemon) printf '%s ' "${_opid}" ;;
+                esac ;;
+        esac
+    done
+}
+# mrgd_node_own_instance_pids:end
+
 # mrgd_node_stop:start
 #   purpose: Stop the node: TERM the supervisor and the child, wait up to 10 s for both to exit, KILL what is left and wait again, then remove both pid files.
 #   context: STOP PITFALL: with daemon -r, killing only the child makes the supervisor
@@ -1251,6 +1488,18 @@ mrgd_node_stop()
 			esac
 		fi
 	done
+	# No pid files (removed or missing): discover own processes of this
+	# instance by MRGD_NODE_INSTANCE and stop them, so a restart after the
+	# pid files were taken down still kills the live node instead of
+	# refusing on the occupied listener.
+	if [ -z "${_sp}" ] && [ -n "${_in:-}" ]; then
+		for _opid in $(mrgd_node_own_instance_pids); do
+			case " ${_sp} " in
+			*" ${_opid} "*) ;;
+			*) _sp="${_sp} ${_opid}" ;;
+			esac
+		done
+	fi
 	for _p in ${_sp}; do
 		kill "${_p}" 2>/dev/null
 	done

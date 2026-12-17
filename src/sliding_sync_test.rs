@@ -4,7 +4,7 @@
 //          console self-test loop (no real client/phone needed). Mirrors
 //          element_handshake_test: register -> login -> createRoom -> send ->
 //          POST sliding sync -> assert MSC4186 response shape/content.
-// DEPENDENCIES: axum-test, serde_json, matrix_hs::{router, AppState}
+// DEPENDENCIES: axum-test, tower, serde_json, matrix_hs::{router, AppState}
 // END_AI_HEADER
 #[cfg(test)]
 mod tests {
@@ -141,5 +141,41 @@ mod tests {
             .json(&json!({ "lists": { "all": { "ranges": [[0, 10]], "timeline_limit": 5 } } }))
             .await
             .assert_status_ok();
+    }
+
+    // route-map guard: every sliding-sync path advertised in /versions must be
+    // mounted. Without a token a mounted route answers 401; an unmounted one
+    // answers 404 M_UNRECOGNIZED -- the exact mismatch a client saw as
+    // "Unrecognized request" while /versions claimed org.matrix.msc3575.
+    #[tokio::test]
+    async fn advertised_sliding_sync_paths_are_mounted() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        let app = router(AppState::new());
+        for path in [
+            "/_matrix/client/unstable/org.matrix.msc3575/sync",
+            "/_matrix/client/unstable/org.matrix.simplified_msc3575/sync",
+            "/_matrix/client/v1/sync",
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(path)
+                        .header("content-type", "application/json")
+                        .body(Body::from("{}"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::UNAUTHORIZED,
+                "{path}: mounted routes answer 401 without a token, 404 means not mounted"
+            );
+        }
     }
 }

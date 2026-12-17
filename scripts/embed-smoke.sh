@@ -15,6 +15,7 @@ set -eu
 
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 ROOT=$(CDPATH= cd -- "$HERE/.." && pwd)
+. "$HERE/harness-guard.sh"
 
 TARGET_DIR=${EMBED_TARGET_DIR:-$ROOT/.scratch-embed/embed-target}
 HARNESS_SRC=$HERE/embed-harness.c
@@ -41,4 +42,7 @@ DATA_DIR=$(mktemp -d "${TMPDIR:-/tmp}/embed-data.XXXXXX")
 trap 'rm -rf "$DATA_DIR"' EXIT
 
 # Port 0 => the harness picks a free loopback port itself.
+# The data dir is an argument here, not env: check it in a subshell so the
+# variable does not leak into the harness environment.
+( MATRIX_HS_DATA_DIR="$DATA_DIR" mrgd_harness_guard ) || exit $?
 "$HARNESS_BIN" "$SO" "$DATA_DIR" 0
