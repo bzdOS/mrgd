@@ -15,7 +15,8 @@ mod tests {
     use crate::state::{AppServiceConfig, ClusterConfig};
     use crate::{hub_host::HubState, AppState};
     use runtime::hub::{
-        hub_room_id, project_room_id, spawn_with, HubHost, HubReplicConfig, CONFLICT_CONTENT_KEY,
+        ensure_project_room_with_hub, hub_room_id, project_room_id, spawn_with, HubHost,
+        HubReplicConfig, CONFLICT_CONTENT_KEY,
     };
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -1081,6 +1082,30 @@ mod tests {
             );
         }
 
+        // The project room exists on ONE node; the other gets only its SECRET,
+        // the way an invite carries it (hub_sync_loopback_test shares the hub
+        // room's secret the same way). Both nodes are then in the room's
+        // selective set before the edits below, so neither drops the other's
+        // card events, and the room is never created on the second node here.
+        let project_room = project_room_id("demo");
+        let host_a = HubState::new(state_a.clone());
+        ensure_project_room_with_hub(&host_a, "demo", Some(&dir_a), &[]);
+        let project_secret = state_a
+            .room_secrets
+            .lock()
+            .unwrap()
+            .get(&project_room)
+            .cloned()
+            .expect("node A seeded the project room with a secret");
+        state_b
+            .room_secrets
+            .lock()
+            .unwrap()
+            .insert(project_room.clone(), project_secret.clone());
+        if let Some(c) = state_b.cluster.as_ref() {
+            c.set_room_secret(&project_room, project_secret);
+        }
+
         // No peer keys yet: drain_cluster returns early, so neither node can
         // deliver to the other and each section write below is made against
         // its own register - concurrent by construction, not by timing.
@@ -1088,7 +1113,6 @@ mod tests {
         std::fs::write(dir_a.join("projects/demo.md"), format!("{base}## Facts\n\nfacts from A\n")).unwrap();
         std::fs::write(dir_b.join("projects/demo.md"), format!("{base}## Facts\n\nfacts from B\n")).unwrap();
 
-        let host_a = HubState::new(state_a.clone());
         let host_b = HubState::new(state_b.clone());
         let hub = hub_room_id();
         let has_body = |host: &HubState, marker: &str| -> bool {
