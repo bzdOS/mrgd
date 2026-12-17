@@ -85,6 +85,12 @@ A measurement window is **not** this script: a window starts its own launcher,
 its own binary and its own allocator settings, on an explicit GO. The lift
 exists so the stand can be brought up, checked and taken down again.
 
+The lift also carries the timeline cap fuse. The binary reads
+`MATRIX_HS_TIMELINE_MAX_EVENTS` (`src/state/mod.rs`); the stand env file is shared
+by manual lifts and windows, so the lift does not rewrite it: `STAND_TIMELINE_MAX_EVENTS`
+(from `mrgd_stand_timeline_max_events`, default `500`) wins over the file's value
+after it is sourced. `0` means no cap; a non-integer is refused before `exec`.
+
 ### Turning the lift into boot-time automation
 
 Two options, and the order is not optional:

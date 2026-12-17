@@ -5,7 +5,8 @@
 #          (listen, zenoh endpoints, hubd bridge paths, port, cluster feature) and only then starts
 #          the binary.
 # DEPENDENCIES: sh, sockstat, realpath, the matrix-hs binary
-# PUBLIC_API: script (env: STAND_HOME (required, env only), STAND_WAIT, STAND_FORBIDDEN_LISTEN_HOSTS)
+# PUBLIC_API: script (env: STAND_HOME (required, env only), STAND_WAIT, STAND_FORBIDDEN_LISTEN_HOSTS,
+#             STAND_TIMELINE_MAX_EVENTS)
 # END_AI_HEADER
 
 # ПОДЪЁМ СТЕНДА matrix-hs — воспроизводимая запись и идемпотентный запуск.
@@ -114,6 +115,22 @@ mkdir -p "$(dirname "$LOG")" "$(dirname "$MEMPROBE")" 2>/dev/null || :
 set -a
 . "$ENV_FILE"
 set +a
+
+# timeline-cap:start
+# CONTRACT: STAND_TIMELINE_MAX_EVENTS, when set by the caller, wins over the env file's
+#   MATRIX_HS_TIMELINE_MAX_EVENTS (the key the binary reads, src/state/mod.rs). The stand
+#   env is shared by manual lifts and measurement windows, so a fuse is set where the
+#   stand is lifted, not by rewriting that file. A non-integer is refused; 0 = no cap.
+if [ -n "${STAND_TIMELINE_MAX_EVENTS:-}" ]; then
+	case "$STAND_TIMELINE_MAX_EVENTS" in
+		*[!0-9]*)
+			echo "stand-lift: STAND_TIMELINE_MAX_EVENTS='$STAND_TIMELINE_MAX_EVENTS' — нужно целое число (0 = без потолка)." >&2
+			exit 2 ;;
+	esac
+	MATRIX_HS_TIMELINE_MAX_EVENTS=$STAND_TIMELINE_MAX_EVENTS
+	export MATRIX_HS_TIMELINE_MAX_EVENTS
+fi
+# timeline-cap:end
 
 [ -n "${MATRIX_HS_LISTEN:-}" ] || {
 	echo "stand-lift: в env нет MATRIX_HS_LISTEN — не знаю, что поднимать." >&2
