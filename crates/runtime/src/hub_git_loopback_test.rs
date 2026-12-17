@@ -224,21 +224,34 @@ mod tests {
     //            or zenoh) edit ONE task from their own per-node event logs.
     //            Both update events survive, the combined sorted task-event
     //            set is identical on the two dirs after the git remotes settle,
-    //            and the replicated hub manifests fingerprint equal. This is
-    //            the direct-git sibling of the mesh concurrent-task-edits
-    //            convergence test, same assertion form, over the proven
-    //            two-node linear git sync harness: each node writes a disjoint
-    //            tasks.<node>.events.jsonl, so same-task edits merge without a
-    //            content conflict and the union is arrival-order independent.
+    //            and the replicated hub manifests fingerprint equal. The
+    //            assertion set is run for BOTH arrival orders (A publishes
+    //            first and B pulls before its own edit; B publishes first
+    //            and A pulls before its own edit), and the two orders must
+    //            agree on the combined set and on the manifest sha256.
+    //            This is the direct-git sibling of the mesh
+    //            concurrent-task-edits convergence test, same assertion
+    //            form, over the proven two-node linear git sync harness:
+    //            each node writes a disjoint tasks.<node>.events.jsonl,
+    //            so same-task edits merge without a content conflict and
+    //            the union is arrival-order independent.
     //   input:  none
     //   output: assertions (both markers on both nodes, combined lines eq,
-    //           manifest sha256 eq)
-    //   sideEffects: two temp hub dirs and two local bare git remotes; local
-    //            git add/commit/pull/push through HubSync only; no network,
-    //            stand or prod touch
+    //           manifest sha256 eq) per order; the two orders must agree on
+    //           the combined set and the manifest sha256
+    //   sideEffects: two temp hub dirs and two local bare git remotes per
+    //            order; local git add/commit/pull/push through HubSync only;
+    //            no network, stand or prod touch
     // test:hub_git_loopback_concurrent_task_edits_converge:end
     #[test]
     fn hub_git_loopback_concurrent_task_edits_converge() {
+        let (ca1, sha1) = concurrent_task_edit_scenario(false);
+        let (ca2, sha2) = concurrent_task_edit_scenario(true);
+        assert_eq!(ca1, ca2, "the combined task-event set must be identical for either arrival order");
+        assert_eq!(sha1, sha2, "the converged manifest sha256 must be identical for either arrival order");
+    }
+
+    fn concurrent_task_edit_scenario(b_first: bool) -> (Vec<String>, String) {
         let root = tmp("concurrent");
         let dir_a = root.join("hub-a");
         let dir_b = root.join("hub-b");
@@ -312,41 +325,46 @@ mod tests {
             lines
         }
 
+        fn pull_until(dir: &Path, file: &str, marker: &str) -> bool {
+            for _ in 0..20 {
+                let _ = HubSync::new(dir).sync();
+                if file_has(&dir.join(file), marker) {
+                    return true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            false
+        }
+
         let marker_a = "GIT-EDIT-A-fieldX";
         let marker_b = "GIT-EDIT-B-fieldY";
 
-        // A edits first and publishes; B pulls that commit (fast-forward, B has
-        // no local edit yet) before writing its own, keeping history linear.
-        append_update(&dir_a, "node-a", "t-1", marker_a);
-        let _ = HubSync::new(&dir_a).sync();
-
-        let mut b_got_a = false;
-        for _ in 0..20 {
+        // First arrival: the first node edits t-1 and publishes; the other
+        // node pulls that commit before writing its own, keeping history
+        // linear.
+        if b_first {
+            append_update(&dir_b, "node-b", "t-1", marker_b);
             let _ = HubSync::new(&dir_b).sync();
-            if file_has(&dir_b.join("tasks.node-a.events.jsonl"), marker_a) {
-                b_got_a = true;
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(200));
-        }
-        assert!(b_got_a, "B must pull A's concurrent edit over direct git");
-
-        // B now edits the same task on its own log and publishes on top of the
-        // integrated head; A then pulls B's disjoint per-node log.
-        append_update(&dir_b, "node-b", "t-1", marker_b);
-        let st = HubSync::new(&dir_b).sync().unwrap();
-        assert_eq!(st.state(), "synced", "B must publish its concurrent edit");
-
-        let mut a_got_b = false;
-        for _ in 0..20 {
+            assert!(pull_until(&dir_a, "tasks.node-b.events.jsonl", marker_b), "A must pull B's first edit over direct git");
+        } else {
+            append_update(&dir_a, "node-a", "t-1", marker_a);
             let _ = HubSync::new(&dir_a).sync();
-            if file_has(&dir_a.join("tasks.node-b.events.jsonl"), marker_b) {
-                a_got_b = true;
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(200));
+            assert!(pull_until(&dir_b, "tasks.node-a.events.jsonl", marker_a), "B must pull A's first edit over direct git");
         }
-        assert!(a_got_b, "A must pull B's concurrent edit over direct git");
+
+        // Second arrival: the other node edits t-1 and publishes; the first
+        // node then pulls that commit.
+        if b_first {
+            append_update(&dir_a, "node-a", "t-1", marker_a);
+            let st = HubSync::new(&dir_a).sync().unwrap();
+            assert_eq!(st.state(), "synced", "A must publish its second edit");
+            assert!(pull_until(&dir_b, "tasks.node-a.events.jsonl", marker_a), "B must pull A's second edit over direct git");
+        } else {
+            append_update(&dir_b, "node-b", "t-1", marker_b);
+            let st = HubSync::new(&dir_b).sync().unwrap();
+            assert_eq!(st.state(), "synced", "B must publish its second edit");
+            assert!(pull_until(&dir_a, "tasks.node-b.events.jsonl", marker_b), "A must pull B's second edit over direct git");
+        }
 
         // Drive both remotes until the replicated manifests settle equal.
         for _ in 0..20 {
@@ -385,5 +403,6 @@ mod tests {
         assert_eq!(sha_a, sha_b, "converged git hub manifests must fingerprint equal");
 
         let _ = std::fs::remove_dir_all(&root);
+        (ca, sha_a)
     }
 }
