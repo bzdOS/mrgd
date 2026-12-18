@@ -21,10 +21,17 @@
 // reports stats.retained = 0 and stats.mapped back at its 16 MiB baseline after
 // arena.0.purge. opt.retain reads 1 by default and 0 with the symbol.
 //
-// DEPENDENCIES: libc (mallctl)
+// DEPENDENCIES: libc (mallctl) — FreeBSD only: there jemalloc ships inside the
+//          platform libc. On other platforms libc has no mallctl, so the
+//          mallctl calls below compile only under target_os = "freebsd" and
+//          the module keeps its documented "not jemalloc" behaviour:
+//          retain_opt() -> None, release_retained_extents() -> nothing to
+//          flush or purge. The malloc_conf policy symbol and the persist
+//          callers stay platform-independent: one path on every platform.
 // PUBLIC_API: release_retained_extents, retain_opt
 // END_AI_HEADER
 
+#[cfg(target_os = "freebsd")]
 use std::os::raw::c_void;
 
 // malloc_conf_retain_false:start
@@ -64,25 +71,34 @@ pub static malloc_conf: MallocConfPtr = MallocConfPtr(MALLOC_CONF.as_ptr());
 //   sideEffects: none
 // retain_opt:end
 pub fn retain_opt() -> Option<bool> {
-    let name = std::ffi::CString::new("opt.retain").ok()?;
-    // opt.retain is a C bool: one byte.
-    let mut out: u8 = 0;
-    let mut len = std::mem::size_of::<u8>();
-    // SAFETY: name is NUL-terminated; out/len describe one writable byte, which
-    // is the size of the option's value type.
-    let rc = unsafe {
-        libc::mallctl(
-            name.as_ptr(),
-            &mut out as *mut u8 as *mut c_void,
-            &mut len,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if rc != 0 {
+    #[cfg(not(target_os = "freebsd"))]
+    {
+        // libc here is not jemalloc: no mallctl, no opt.retain.
         return None;
     }
-    Some(out != 0)
+
+    #[cfg(target_os = "freebsd")]
+    {
+        let name = std::ffi::CString::new("opt.retain").ok()?;
+        // opt.retain is a C bool: one byte.
+        let mut out: u8 = 0;
+        let mut len = std::mem::size_of::<u8>();
+        // SAFETY: name is NUL-terminated; out/len describe one writable byte, which
+        // is the size of the option's value type.
+        let rc = unsafe {
+            libc::mallctl(
+                name.as_ptr(),
+                &mut out as *mut u8 as *mut c_void,
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 {
+            return None;
+        }
+        return Some(out != 0);
+    }
 }
 
 // release_retained_extents:start
@@ -117,18 +133,29 @@ pub fn release_retained_extents() {
 }
 
 fn mallctl_noarg(name: &str) -> bool {
-    let Ok(cname) = std::ffi::CString::new(name) else {
+    #[cfg(not(target_os = "freebsd"))]
+    {
+        // libc here is not jemalloc: nothing to flush or purge.
+        let _ = name;
         return false;
-    };
-    // SAFETY: a no-argument mallctl write; cname is NUL-terminated and the
-    // pointers are null exactly because this command takes no value.
-    unsafe {
-        libc::mallctl(
-            cname.as_ptr(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            0,
-        ) == 0
+    }
+
+    #[cfg(target_os = "freebsd")]
+    {
+        let Ok(cname) = std::ffi::CString::new(name) else {
+            return false;
+        };
+        // SAFETY: a no-argument mallctl write; cname is NUL-terminated and the
+        // pointers are null exactly because this command takes no value.
+        let hit = unsafe {
+            libc::mallctl(
+                cname.as_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+            ) == 0
+        };
+        return hit;
     }
 }
