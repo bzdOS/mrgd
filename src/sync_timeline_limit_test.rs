@@ -458,4 +458,17 @@ fn ignored_user_hidden_then_restored() {
         restored.contains("from-ignored"),
         "event must return after the ignore is lifted; response: {restored}"
     );
+
+    // Lenient: an older client may still write the array form. It must hide too.
+    put(
+        port,
+        &ignore_path,
+        &format!(r#"{{"ignored_users":["{other_id}"]}}"#),
+        Some(&viewer),
+    ).unwrap();
+    let lenient = get(port, "/_matrix/client/v3/sync?timeout=0", Some(&viewer)).unwrap();
+    assert!(
+        !lenient.contains("from-ignored"),
+        "a lenient array form must also hide the sender; response: {lenient}"
+    );
 }
