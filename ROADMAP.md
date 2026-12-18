@@ -253,6 +253,31 @@ are settled too.
 
 ---
 
+## Progress review 2026-12-18
+
+Two updates to the bus/runtime seam since the previous review. Both are on the
+runtime side; the bus trait itself is unchanged.
+
+### The bus/runtime seam ([`docs/adr-seam.md`](docs/adr-seam.md), §6 path)
+
+- ✅ **4. Production Lua plugins run inside the sandbox.** The production
+  scripting host now loads plugins through the memory- and time-limited Lua
+  sandbox instead of the unrestricted standard library. io, os, package and
+  the loaders are removed, resource ceilings apply, and a script that breaks a
+  limit or calls a removed global returns an error to the host instead of
+  panicking, leaving the previously loaded state in place. Hot reload of
+  scripts is unchanged. Merged 2026-12-18.
+
+### Next stage
+
+1. **Script callbacks under the same sandbox.** Add `on_message`, `on_command`
+   and `on_timer` hooks and a script-initiated send, with the same memory and
+   time ceilings as the sandbox now used for production plugins. This is the
+   next slice in `crates/runtime`; the plugin view and the bus trait stay out
+   of it.
+
+---
+
 ## Phase 1 — Make multi-master true
 
 Close the gap between "replicates between live nodes" and "converges, period."
