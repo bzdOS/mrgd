@@ -299,14 +299,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     #[cfg(target_os = "freebsd")]
     memprobe::watch(state.clone());
 
-    // Load DC++-style Lua server scripts (on_room_visible, ...). Missing dir or
-    // no scripts → no-op (server runs fully spec-compliant). Override path with
-    // MATRIX_HS_SCRIPTS_DIR. Hot-reload: SIGHUP-friendly via re-calling load_dir.
+    // Load DC++-style Lua server scripts (on_room_visible, ...) into the sandbox:
+    // dangerous globals removed, memory/time ceilings enforced by the runtime.
+    // Missing dir or no scripts → no-op (server runs fully spec-compliant). Override
+    // path with MATRIX_HS_SCRIPTS_DIR. Hot-reload via re-calling load_dir.
     // The default is relative to the working directory, so a checkout runs without
     // configuration; set the env var when the scripts live elsewhere.
     let scripts_dir = std::env::var("MATRIX_HS_SCRIPTS_DIR")
         .unwrap_or_else(|_| "scripts".to_string());
-    state.scripting.load_dir(&scripts_dir);
+    if let Err(e) = state.scripting.load_dir(&scripts_dir) {
+        eprintln!("[matrix-hs] scripting: load_dir: {e}");
+    }
 
     // hubd queue bridge: mirror queues/<role>.<node>.queue.md into well-known rooms
     // and remote rooms back into per-host files. No-op unless

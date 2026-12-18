@@ -45,7 +45,7 @@ mod tests {
         .unwrap();
 
         let s = Scripting::default();
-        s.load_dir(dir);
+        s.load_dir(dir).expect("sandbox load_dir must accept the test script");
 
         assert!(
             s.on_room_visible("@aki:localhost", "!anything:localhost"),
@@ -67,7 +67,10 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         fs::write(format!("{dir}/hook.lua"), lua_body).unwrap();
-        state.scripting.load_dir(&dir);
+        state
+            .scripting
+            .load_dir(&dir)
+            .expect("sandbox load_dir must accept the test script");
         TestServer::new(router(state))
     }
 

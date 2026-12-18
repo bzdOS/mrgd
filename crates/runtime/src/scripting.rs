@@ -33,7 +33,9 @@
 //          be Default (empty, hooks return spec defaults) and populated after
 //          AppState construction in main.rs::build_state. mlua::Lua is Send+Sync.
 // DEPENDENCIES: mlua (lua54), only with the `scripting` feature; without it
-//          Scripting is an inert stub with the same API (hooks return defaults)
+//          Scripting is an inert stub with the same API (hooks return defaults).
+//          load_dir builds its Lua through sandbox::new_sandboxed_lua so production
+//          plugins run with dangerous globals removed and memory/time ceilings.
 // END_AI_HEADER
 
 #[cfg(feature = "scripting")]
@@ -45,6 +47,8 @@ use std::sync::{Arc, RwLock};
 
 #[cfg(feature = "scripting")]
 use crate::manifest::{parse_manifest, EntryPoint};
+#[cfg(feature = "scripting")]
+use crate::sandbox::{new_sandboxed_lua, SandboxClock, SandboxLimits};
 
 /// Journal lines hub_journal_tail returns when the Lua caller omits the limit.
 #[cfg(feature = "scripting")]
@@ -55,10 +59,13 @@ const HUB_JOURNAL_TAIL_DEFAULT: usize = 20;
 /// Empty by default (no hooks → standard Matrix behaviour). `load_dir` populates
 /// it from `*.lua` files or a manifest-driven plugin package; the held `Lua` is
 /// swapped atomically so scripts can be hot-reloaded without rebuilding the
-/// server. `hub_dir` binds the read-only `hub_*` globals to a hub directory.
+/// server. `hub_dir` binds the read-only `hub_*` globals to a hub directory. Every
+/// loaded state is sandboxed (globals locked down, memory ceiling, time hook); `clock`
+/// re-arms that time budget before each top-level Lua entry point.
 #[cfg(feature = "scripting")]
 pub struct Scripting {
     lua: RwLock<Option<Arc<Lua>>>,
+    clock: RwLock<Option<SandboxClock>>,
     /// Hub directory the hub_* read surface serves; None = empty answers.
     hub_dir: Arc<RwLock<Option<PathBuf>>>,
     /// Widget-vocabulary file the hub_widgets_vocab surface serves; None = empty answer.
@@ -70,6 +77,7 @@ impl Default for Scripting {
     fn default() -> Self {
         Self {
             lua: RwLock::new(None),
+            clock: RwLock::new(None),
             hub_dir: Arc::new(RwLock::new(None)),
             vocab_path: Arc::new(RwLock::new(None)),
         }
@@ -79,8 +87,8 @@ impl Default for Scripting {
 #[cfg(feature = "scripting")]
 impl Scripting {
     // load_dir:start
-    //   purpose: Load Lua from `dir` into a fresh state and swap it in: first the
-    //            read-only hub_* surface is registered, then the scripts load —
+    //   purpose: Load Lua from `dir` into a fresh SANDBOXED state and swap it in: first
+    //            the read-only hub_* surface is registered, then the scripts load —
     //            a manifest.toml at `dir` makes it one plugin package
     //            (manifest-controlled), otherwise every flat *.lua file runs and
     //            every immediate subdirectory holding manifest.toml loads as a
@@ -88,12 +96,13 @@ impl Scripting {
     //            (the server runs fine with no scripts). MATRIX_HS_HUBD_HUB_DIR,
     //            when set, binds the hub_* surface to that directory.
     //   input:  scripts directory (flat dir or plugin package dir)
-    //   output: none (previous Lua state is replaced)
-    //   sideEffects: reads files under dir; executes Lua chunks; swaps self.lua;
-    //                may bind self.hub_dir from the process env
+    //   output: Ok(()) when loaded (previous state replaced); mlua::Error when a script
+    //           violates the sandbox (denied global, memory/time ceiling) or fails to
+    //           execute — returned to the host, previous state left in place.
+    //   sideEffects: reads files under dir; executes Lua chunks under sandbox limits;
+    //                swaps self.lua and self.clock; may bind self.hub_dir from the env
     // load_dir:end
-    pub fn load_dir(&self, dir: &str) {
-        let lua = Arc::new(Lua::new());
+    pub fn load_dir(&self, dir: &str) -> mlua::Result<()> {
         if let Ok(d) = std::env::var("MATRIX_HS_HUBD_HUB_DIR") {
             if !d.trim().is_empty() {
                 if let Ok(mut guard) = self.hub_dir.write() {
@@ -117,14 +126,35 @@ impl Scripting {
                 }
             }
         }
-        let _ = register_hub_surface(
+        let (lua, clock) = new_sandboxed_lua(SandboxLimits::default())?;
+        register_hub_surface(
             &lua,
             Arc::clone(&self.hub_dir),
             Arc::clone(&self.vocab_path),
-        );
-        load_scripts_into(&lua, dir);
+        )?;
+        clock.arm();
+        load_scripts_into(&lua, dir)?;
         if let Ok(mut guard) = self.lua.write() {
-            *guard = Some(lua);
+            *guard = Some(Arc::new(lua));
+        }
+        if let Ok(mut guard) = self.clock.write() {
+            *guard = Some(clock);
+        }
+        Ok(())
+    }
+
+    // arm_sandbox:start
+    //   purpose: Re-arm the loaded state's wall-clock budget before a top-level Lua
+    //            entry, so a persistent state does not stay expired from load time.
+    //   input:  none (reads the loaded sandbox clock, if any)
+    //   output: none
+    //   sideEffects: updates the shared deadline timestamp only
+    // arm_sandbox:end
+    fn arm_sandbox(&self) {
+        if let Ok(guard) = self.clock.read() {
+            if let Some(clock) = guard.as_ref() {
+                clock.arm();
+            }
         }
     }
 
@@ -162,6 +192,7 @@ impl Scripting {
     /// True if any Lua state currently holds the hook (used to short-circuit
     /// the lookup when scripting is disabled / unconfigured).
     fn with_hook<R>(&self, name: &str, with: impl FnOnce(&Function) -> R) -> Option<R> {
+        self.arm_sandbox();
         let guard = self.lua.read().ok()?;
         let lua = guard.as_ref()?;
         let f: Function = lua.globals().get(name).ok()?;
@@ -226,32 +257,33 @@ impl Scripting {
 //            (original behaviour) and every immediate subdirectory that holds a
 //            manifest.toml loads as a package beside them.
 //   input:  Lua state, directory path
-//   output: none
+//   output: Ok(()) when every chunk loaded; the first mlua error (denied global,
+//           memory/time ceiling, Lua error) is returned to the host instead of a panic
 //   sideEffects: reads files under dir; executes Lua chunks (globals only)
 // load_scripts_into:end
 #[cfg(feature = "scripting")]
-fn load_scripts_into(lua: &Lua, dir: &str) {
+fn load_scripts_into(lua: &Lua, dir: &str) -> mlua::Result<()> {
     let root = Path::new(dir);
     if root.join("manifest.toml").is_file() {
-        load_package(lua, root);
-        return;
+        return load_package(lua, root);
     }
     let Ok(entries) = std::fs::read_dir(root) else {
-        return;
+        return Ok(());
     };
     for ent in entries.flatten() {
         let path = ent.path();
         if path.is_dir() {
             if path.join("manifest.toml").is_file() {
-                load_package(lua, &path);
+                load_package(lua, &path)?;
             }
         } else if path.extension().and_then(|e| e.to_str()) == Some("lua") {
             if let Ok(src) = std::fs::read_to_string(&path) {
                 // exec registers top-level `function on_*` in _G.
-                let _ = lua.load(&src).set_name(path.to_string_lossy()).exec();
+                lua.load(&src).set_name(path.to_string_lossy()).exec()?;
             }
         }
     }
+    Ok(())
 }
 
 // load_package:start
@@ -261,30 +293,32 @@ fn load_scripts_into(lua: &Lua, dir: &str) {
 //            belongs to the out-of-process host (ADR 2.2) and is not touched
 //            here; an invalid manifest is logged and skipped, never fatal.
 //   input:  Lua state, package directory containing manifest.toml
-//   output: none
+//   output: Ok(()) when the module loaded; mlua error from the module chunk is
+//           returned to the host (invalid manifest still logged and skipped)
 //   sideEffects: reads the package files; executes the module chunk (globals)
 // load_package:end
 #[cfg(feature = "scripting")]
-fn load_package(lua: &Lua, pkg: &Path) {
+fn load_package(lua: &Lua, pkg: &Path) -> mlua::Result<()> {
     let Ok(text) = std::fs::read_to_string(pkg.join("manifest.toml")) else {
-        return;
+        return Ok(());
     };
     let manifest = match parse_manifest(&text) {
         Ok(m) => m,
         Err(e) => {
             eprintln!("[matrix-hs] scripting: package {}: {e}", pkg.display());
-            return;
+            return Ok(());
         }
     };
     match manifest.entry {
         EntryPoint::LuaModule { module } => {
             let src_path = pkg.join(format!("{module}.lua"));
             if let Ok(src) = std::fs::read_to_string(&src_path) {
-                let _ = lua.load(&src).set_name(src_path.to_string_lossy()).exec();
+                lua.load(&src).set_name(src_path.to_string_lossy()).exec()?;
             }
         }
         EntryPoint::McpEndpoint { .. } => {}
     }
+    Ok(())
 }
 
 // register_hub_surface:start
@@ -807,7 +841,9 @@ pub struct Scripting;
 #[cfg(not(feature = "scripting"))]
 impl Scripting {
     /// No-op without the `scripting` feature.
-    pub fn load_dir(&self, _dir: &str) {}
+    pub fn load_dir(&self, _dir: &str) -> Result<(), String> {
+        Ok(())
+    }
 
     /// No-op without the `scripting` feature (there is no hub_* surface).
     pub fn set_hub_dir(&self, _dir: &std::path::Path) {}
@@ -846,9 +882,75 @@ mod tests {
     use super::*;
 
     fn eval<R: mlua::FromLuaMulti>(s: &Scripting, src: &str) -> mlua::Result<R> {
+        s.arm_sandbox();
         let guard = s.lua.read().expect("lua lock");
         let lua = guard.as_ref().expect("lua state loaded");
         lua.load(src).set_name("hub-plugin-test").eval()
+    }
+
+    // test:production_load_dir_enforces_sandbox:start
+    //   purpose: The real production load_dir path runs plugins under the sandbox: a
+    //            script using os.time() and a busy infinite loop each return an mlua
+    //            error to the host instead of panicking; a normal script runs and a
+    //            rewritten script takes effect on hot-reload.
+    //   input:  temp dirs with the three Lua sources, written by the test.
+    //   output: Err(mlua::Error) for the two violations; normal hook answers; reload
+    //           swaps the hook; no panic in any case.
+    //   sideEffects: creates and removes temp dirs; no hub, no network, no env changes.
+    // test:production_load_dir_enforces_sandbox:end
+    #[test]
+    fn production_load_dir_enforces_sandbox() {
+        let base =
+            std::env::temp_dir().join(format!("mhs_sandbox_guard_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+
+        let denied = base.join("denied");
+        std::fs::create_dir_all(&denied).unwrap();
+        std::fs::write(denied.join("bad.lua"), "return os.time()\n").unwrap();
+        let s = Scripting::default();
+        let err = s
+            .load_dir(denied.to_str().unwrap())
+            .expect_err("os.time() must be denied by the sandbox");
+        assert!(
+            !err.to_string().is_empty(),
+            "denied global must carry an mlua error"
+        );
+
+        let runaway = base.join("runaway");
+        std::fs::create_dir_all(&runaway).unwrap();
+        std::fs::write(runaway.join("loop.lua"), "while true do end\n").unwrap();
+        let err = s
+            .load_dir(runaway.to_str().unwrap())
+            .expect_err("busy loop must be interrupted by the sandbox");
+        assert!(
+            err.to_string().contains("time limit"),
+            "expected a time-limit error, got: {err}"
+        );
+
+        let good = base.join("good");
+        std::fs::create_dir_all(&good).unwrap();
+        let hook = good.join("hook.lua");
+        std::fs::write(
+            &hook,
+            "function on_room_visible(u, r) return u == '@a:localhost' end\n",
+        )
+        .unwrap();
+        s.load_dir(good.to_str().unwrap())
+            .expect("normal script must load under the sandbox");
+        assert!(s.on_room_visible("@a:localhost", "!r:localhost"));
+        assert!(!s.on_room_visible("@b:localhost", "!r:localhost"));
+
+        std::fs::write(
+            &hook,
+            "function on_room_visible(u, r) return u == '@b:localhost' end\n",
+        )
+        .unwrap();
+        s.load_dir(good.to_str().unwrap())
+            .expect("hot-reload must load under the sandbox");
+        assert!(!s.on_room_visible("@a:localhost", "!r:localhost"));
+        assert!(s.on_room_visible("@b:localhost", "!r:localhost"));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -889,7 +991,8 @@ mod tests {
 
         let pkg = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/hub");
         let s = Scripting::default();
-        s.load_dir(pkg.to_str().expect("utf-8 package path"));
+        s.load_dir(pkg.to_str().expect("utf-8 package path"))
+            .expect("test package must load under the sandbox");
         s.set_hub_dir(&hub);
 
         let summary = eval::<String>(
@@ -991,7 +1094,8 @@ mod tests {
 
         let pkg = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/hub");
         let s = Scripting::default();
-        s.load_dir(pkg.to_str().expect("utf-8 package path"));
+        s.load_dir(pkg.to_str().expect("utf-8 package path"))
+            .expect("test package must load under the sandbox");
         s.set_hub_dir(&hub);
         s.set_widgets_vocab(&vocab);
         let summary = eval::<String>(
@@ -1104,7 +1208,8 @@ mod tests {
 
         let pkg = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/hub");
         let s = Scripting::default();
-        s.load_dir(pkg.to_str().expect("utf-8 package path"));
+        s.load_dir(pkg.to_str().expect("utf-8 package path"))
+            .expect("test package must load under the sandbox");
         s.set_hub_dir(&hub);
         s.set_widgets_vocab(&vocab);
 
@@ -1189,7 +1294,8 @@ mod tests {
         std::fs::write(dir.join("projects").join("alpha.md"), "# Alpha\n").unwrap();
         let pkg = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/hub");
         let s = Scripting::default();
-        s.load_dir(pkg.to_str().expect("utf-8 package path"));
+        s.load_dir(pkg.to_str().expect("utf-8 package path"))
+            .expect("test package must load under the sandbox");
         s.set_hub_dir(&dir);
         s.set_widgets_vocab(&path);
         eval::<String>(
@@ -1236,7 +1342,7 @@ mod tests {
         .unwrap();
 
         let s = Scripting::default();
-        s.load_dir("");
+        s.load_dir("").expect("empty dir is a sandbox no-op");
         s.set_widgets_vocab(&file);
         let summary = eval::<String>(
             &s,
@@ -1296,7 +1402,8 @@ mod tests {
 
         std::env::set_var("MATRIX_HS_WIDGETS_VOCAB", &file);
         let s = Scripting::default();
-        s.load_dir(empty.to_str().expect("utf-8 dir"));
+        s.load_dir(empty.to_str().expect("utf-8 dir"))
+            .expect("empty dir is a sandbox no-op");
         let n = eval::<usize>(
             &s,
             r#"
@@ -1310,7 +1417,8 @@ mod tests {
 
         std::env::remove_var("MATRIX_HS_WIDGETS_VOCAB");
         let s2 = Scripting::default();
-        s2.load_dir(empty.to_str().expect("utf-8 dir"));
+        s2.load_dir(empty.to_str().expect("utf-8 dir"))
+            .expect("empty dir is a sandbox no-op");
         let n = eval::<usize>(
             &s2,
             r#"
@@ -1344,7 +1452,7 @@ mod tests {
         let path = PathBuf::from(path);
         let raw = std::fs::read_to_string(&path).expect("vocab file must be readable");
         let s = Scripting::default();
-        s.load_dir("");
+        s.load_dir("").expect("empty dir is a sandbox no-op");
         s.set_widgets_vocab(&path);
         let joined = eval::<String>(
             &s,
@@ -1411,7 +1519,8 @@ mod tests {
 
         let pkg = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/hub");
         let s = Scripting::default();
-        s.load_dir(pkg.to_str().expect("utf-8 package path"));
+        s.load_dir(pkg.to_str().expect("utf-8 package path"))
+            .expect("test package must load under the sandbox");
         s.set_hub_dir(&hub);
         s.set_widgets_vocab(&vocab);
 

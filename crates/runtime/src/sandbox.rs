@@ -5,20 +5,25 @@
 //          globals (io/os/package/module loaders/network) are removed, the Lua state
 //          memory allocator is capped, and an instruction hook interrupts runaway
 //          loops. Every violation is returned to the host as an mlua error, never as a
-//          panic. Runtime-crate capability only; not wired to the homeserver.
+//          panic. Also supplies new_sandboxed_lua, the persistent sandboxed state the
+//          scripting host uses for production load_dir and its hot-reloaded hooks.
 // DEPENDENCIES: mlua 0.10 (lua54, vendored, send), behind the runtime `scripting` feature.
-// PUBLIC_API: SandboxLimits, SANDBOX_MEMORY_LIMIT_BYTES, SANDBOX_TIME_LIMIT,
-//             SANDBOX_HOOK_INSTRUCTIONS, run_sandboxed, run_sandboxed_with
+// PUBLIC_API: SandboxLimits, SandboxClock, SANDBOX_MEMORY_LIMIT_BYTES,
+//             SANDBOX_TIME_LIMIT, SANDBOX_HOOK_INSTRUCTIONS, new_sandboxed_lua,
+//             run_sandboxed, run_sandboxed_with
 // END_AI_HEADER
 
 //! Locked Lua sandbox for untrusted plugin chunks.
 //!
-//! A fresh [`mlua::Lua`] state is created per execution: the standard libraries are
-//! loaded by mlua, then the file/process/module-loader/network globals are removed,
-//! the allocator is given a hard memory ceiling, and a count hook enforces a wall-clock
-//! budget. Disabled-global access, out-of-memory, time-budget and ordinary Lua errors
-//! are all returned as [`mlua::Error`]; the host process is not panicked.
+//! A fresh [`mlua::Lua`] state is created per execution (and per scripting load):
+//! the standard libraries are loaded by mlua, then the file/process/module-loader/network
+//! globals are removed, the allocator is given a hard memory ceiling, and a count hook
+//! enforces a wall-clock budget. Disabled-global access, out-of-memory, time-budget and
+//! ordinary Lua errors are all returned as [`mlua::Error`]; the host process is not
+//! panicked. [`new_sandboxed_lua`] returns a state plus a resettable clock so a persistent
+//! scripting host can re-arm the budget before each top-level Lua entry point.
 
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use mlua::{HookTriggers, Lua, VmState};
@@ -93,6 +98,73 @@ fn lock_down(lua: &Lua) -> mlua::Result<()> {
     Ok(())
 }
 
+// sandbox_clock:start
+//   purpose: Resettable wall-clock deadline shared with a sandboxed Lua state's
+//            instruction hook. A persistent host arms it before each top-level Lua
+//            entry (load, hook call) so a long-lived state does not stay expired from
+//            the moment it was built.
+//   input:  time budget from SandboxLimits; arm() takes no input.
+//   output: arm() starts a fresh budget; expired() reports whether it was exceeded.
+//   sideEffects: mutates only the shared timestamp; no host filesystem or network.
+// sandbox_clock:end
+#[derive(Clone)]
+pub struct SandboxClock {
+    started: Arc<Mutex<Instant>>,
+    deadline: Duration,
+}
+
+impl SandboxClock {
+    fn new(deadline: Duration) -> Self {
+        Self {
+            started: Arc::new(Mutex::new(Instant::now())),
+            deadline,
+        }
+    }
+
+    /// Start a fresh wall-clock budget for the next Lua execution.
+    pub fn arm(&self) {
+        *self.started.lock().expect("sandbox clock lock poisoned") = Instant::now();
+    }
+
+    fn expired(&self) -> bool {
+        self.started
+            .lock()
+            .expect("sandbox clock lock poisoned")
+            .elapsed()
+            > self.deadline
+    }
+}
+
+// new_sandboxed_lua:start
+//   purpose: Build one sandboxed Lua state: dangerous globals removed, memory ceiling
+//            set, and an instruction hook that enforces the wall-clock budget. The
+//            returned clock re-arms that budget before each top-level Lua entry point.
+//   input:  explicit memory/time/hook limits (SandboxLimits::default in production).
+//   output: the locked-down Lua state and its resettable clock; mlua error on setup.
+//   sideEffects: creates a private Lua state; no server, network or filesystem.
+// new_sandboxed_lua:end
+pub fn new_sandboxed_lua(limits: SandboxLimits) -> mlua::Result<(Lua, SandboxClock)> {
+    let lua = Lua::new();
+    lock_down(&lua)?;
+    lua.set_memory_limit(limits.memory_bytes)?;
+
+    let clock = SandboxClock::new(limits.time_limit);
+    let hook_clock = clock.clone();
+    lua.set_hook(
+        HookTriggers::new().every_nth_instruction(limits.hook_instructions),
+        move |_lua, _debug| {
+            if hook_clock.expired() {
+                return Err(mlua::Error::RuntimeError(
+                    "sandbox: script time limit exceeded".to_string(),
+                ));
+            }
+            Ok(VmState::Continue)
+        },
+    );
+    clock.arm();
+    Ok((lua, clock))
+}
+
 // run_sandboxed_with:start
 //   purpose: Execute one untrusted Lua source chunk under all sandbox barriers.
 //   input:  Lua source text and explicit memory/time/hook limits.
@@ -101,24 +173,8 @@ fn lock_down(lua: &Lua) -> mlua::Result<()> {
 //   sideEffects: creates and drops a private Lua state; no server, network or filesystem.
 // run_sandboxed_with:end
 pub fn run_sandboxed_with(src: &str, limits: SandboxLimits) -> mlua::Result<()> {
-    let lua = Lua::new();
-    lock_down(&lua)?;
-    lua.set_memory_limit(limits.memory_bytes)?;
-
-    let started = Instant::now();
-    let deadline = limits.time_limit;
-    lua.set_hook(
-        HookTriggers::new().every_nth_instruction(limits.hook_instructions),
-        move |_lua, _debug| {
-            if started.elapsed() > deadline {
-                return Err(mlua::Error::RuntimeError(
-                    "sandbox: script time limit exceeded".to_string(),
-                ));
-            }
-            Ok(VmState::Continue)
-        },
-    );
-
+    let (lua, clock) = new_sandboxed_lua(limits)?;
+    clock.arm();
     lua.load(src).exec()
 }
 
