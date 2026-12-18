@@ -428,7 +428,7 @@ fn ignored_user_hidden_then_restored() {
     put(
         port,
         &ignore_path,
-        &format!(r#"{{"ignored_users":["{other_id}"]}}"#),
+        &format!(r#"{{"ignored_users":{{"{other_id}":{{}}}}}}"#),
         Some(&viewer),
     ).unwrap();
 
@@ -437,11 +437,19 @@ fn ignored_user_hidden_then_restored() {
         !hidden.contains("from-ignored"),
         "ignored sender's event must be withheld; response: {hidden}"
     );
+    let hidden_json = body_json(&hidden);
+    let state_events = hidden_json["rooms"]["join"][&room_id]["state"]["events"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no state.events; response: {hidden}"));
+    assert!(
+        state_events.iter().any(|ev| ev["sender"].as_str() == Some(other_id.as_str())),
+        "state events from an ignored sender must still be delivered; response: {hidden}"
+    );
 
     put(
         port,
         &ignore_path,
-        r#"{"ignored_users":[]}"#,
+        r#"{"ignored_users":{}}"#,
         Some(&viewer),
     ).unwrap();
 

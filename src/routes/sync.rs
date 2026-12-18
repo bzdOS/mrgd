@@ -304,23 +304,30 @@ pub async fn get_sync(
 }
 
 // ignored_users:start
-//   purpose: Read the caller's m.ignored_user_list global account data. Events
-//            from these senders are withheld from /sync and their invites are
-//            not delivered, as the Matrix spec requires.
+//   purpose: Read the caller's m.ignored_user_list global account data. The spec
+//            form is a map of MXID -> {}: its keys are the ignored senders. An
+//            array of MXIDs is accepted leniently. Only a sender's timeline
+//            events and invites are withheld; state events are still delivered.
 //   input:  state — Arc<AppState>; user_id — authenticated caller's MXID
 //   output: HashSet<String> of ignored sender MXIDs
 //   sideEffects: none
 // ignored_users:end
 fn ignored_users(state: &Arc<AppState>, user_id: &str) -> HashSet<String> {
-    state
-        .account_data_global_events(user_id)
-        .into_iter()
-        .filter(|ev| ev.get("type").and_then(|v| v.as_str()) == Some("m.ignored_user_list"))
-        .filter_map(|ev| ev.get("content").and_then(|c| c.get("ignored_users")).cloned())
-        .filter_map(|v| v.as_array().cloned())
-        .flatten()
-        .filter_map(|v| v.as_str().map(str::to_string))
-        .collect()
+    let mut out = HashSet::new();
+    for ev in state.account_data_global_events(user_id) {
+        if ev.get("type").and_then(|v| v.as_str()) != Some("m.ignored_user_list") {
+            continue;
+        }
+        let Some(users) = ev.get("content").and_then(|c| c.get("ignored_users")) else {
+            continue;
+        };
+        if let Some(map) = users.as_object() {
+            out.extend(map.keys().filter(|k| k.starts_with('@')).cloned());
+        } else if let Some(arr) = users.as_array() {
+            out.extend(arr.iter().filter_map(|v| v.as_str().map(str::to_string)));
+        }
+    }
+    out
 }
 
 // event_from_ignored_user:start
@@ -536,15 +543,13 @@ fn build_join_rooms(
             }
         };
 
-        // Ignored senders' events are withheld from /sync on both initial and
-        // incremental sync. Filter before the incremental "room has new events"
+        // Ignored senders' TIMELINE events are withheld from /sync, initial and
+        // incremental alike. Filter before the incremental "room has new events"
         // check so a room whose only new events are from ignored users is not
-        // emitted as an empty room.
+        // emitted as an empty room. State events are deliberately kept: the
+        // Matrix ignore spec requires servers to still send state events from
+        // ignored users, so the room name and power levels stay consistent.
         let timeline_events: Vec<Value> = timeline_events
-            .into_iter()
-            .filter(|ev| !event_from_ignored_user(ev, ignored, caller_user_id))
-            .collect();
-        let state_json_events: Vec<Value> = state_json_events
             .into_iter()
             .filter(|ev| !event_from_ignored_user(ev, ignored, caller_user_id))
             .collect();
