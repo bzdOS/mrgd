@@ -641,6 +641,32 @@ pub fn prune_dead_rooms(
     Ok(counts)
 }
 
+// prune_dead_rooms_for_operators:start
+//   purpose: Room curation for the configured operator accounts: append a leave
+//            for every operator to each room whose entity is dead. Idempotent by
+//            tick — prune_dead_rooms skips a room once the operator's membership
+//            reads "leave", so a repeated tick emits no second event.
+//   input:  data_dir — server data dir; queues_dir/hub_dir — liveness roots;
+//           operators — MATRIX_HS_HUBD_OPERATORS mxids; keep — always-live set
+//   output: Ok(PruneCounts) summed over the operators
+//   sideEffects: appends leave lines under <data_dir>/rooms/
+// prune_dead_rooms_for_operators:end
+pub fn prune_dead_rooms_for_operators(
+    data_dir: &Path,
+    queues_dir: Option<&Path>,
+    hub_dir: Option<&Path>,
+    operators: &[String],
+    keep: &HashSet<String>,
+) -> std::io::Result<PruneCounts> {
+    let mut total = PruneCounts::default();
+    for op in operators {
+        let counts = prune_dead_rooms(data_dir, queues_dir, hub_dir, op, keep)?;
+        total.left += counts.left;
+        total.remaining += counts.remaining;
+    }
+    Ok(total)
+}
+
 // JoinCounts:start
 //   purpose: Counters the admin join prints — rooms the user was joined into,
 //            and rooms where it was already a member, with their ids.
@@ -2436,6 +2462,9 @@ pub fn spawn_with(state: Arc<AppState>, cfg: BridgeConfig) -> bool {
         .as_ref()
         .map(|d| runtime::hub::head_role_map(d))
         .unwrap_or_default();
+    // Operator accounts are resolved once at startup, like the head map. Their
+    // membership in dead-entity rooms is curated every tick below.
+    let operators = operators_from_env();
     let owner_localpart = cfg
         .owner_mxid
         .as_deref()
@@ -2461,6 +2490,22 @@ pub fn spawn_with(state: Arc<AppState>, cfg: BridgeConfig) -> bool {
                     send_role(&state, &cfg, &role, &mut sent);
                 } else {
                     materialize_role(&state, &cfg, &role, &mut counts);
+                }
+            }
+            // Room curation: operator accounts leave rooms of dead entities.
+            // Idempotent — a room where the operator already reads "leave" is
+            // skipped, so a later tick emits no second event.
+            if !operators.is_empty() {
+                if let Some(data_dir) = state.persist.data_dir.as_ref() {
+                    if let Err(e) = prune_dead_rooms_for_operators(
+                        data_dir,
+                        Some(&cfg.queues_dir),
+                        cfg.hub_dir.as_deref(),
+                        &operators,
+                        &cfg.keep,
+                    ) {
+                        eprintln!("[matrix-hs] hubd-bridge: operator curation prune: {e}");
+                    }
                 }
             }
             // Owner reactions on task-root events → one queue block per new

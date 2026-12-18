@@ -16,7 +16,9 @@
 
 #[cfg(test)]
 mod room_curation_tests {
-    use crate::hubd_bridge::{prune_dead_rooms, queue_room_id, spawn_with, BridgeConfig};
+    use crate::hubd_bridge::{
+        prune_dead_rooms, prune_dead_rooms_for_operators, queue_room_id, spawn_with, BridgeConfig,
+    };
     use runtime::hub::{self, project_room_id, spawn_with as hub_spawn_with, HubReplicConfig};
     use crate::AppState;
     use serde_json::{json, Value};
@@ -617,6 +619,72 @@ mod room_curation_tests {
         assert!(
             !join.contains_key(dead_room.as_str()),
             "the owner's /sync must NOT contain the dead room: {join:?}"
+        );
+    }
+
+    // test:operators_leave_dead_room_once:start
+    //   purpose: Every configured operator is left out of a dead-entity room on a
+    //            curation tick, and a second tick emits no further leave event.
+    //   input:  temp hub copy with one stale queue; a dead room journal joining two operators
+    //   output: first tick left=2, second tick left=0, one leave line per operator in the journal
+    //   sideEffects: temp dir; two appended leave lines
+    // test:operators_leave_dead_room_once:end
+    #[test]
+    fn operators_leave_dead_room_once() {
+        let root = tmp("opprune");
+        set_age(
+            &queue_file(&root, "deadq", "\n## 2026-10-01 10:00 · from x\ndead\n"),
+            8 * 86_400 + 60,
+        );
+        let data = root.join("data");
+        let room = queue_room_id("deadq");
+        let ops = ["@op1:hubtest".to_string(), "@op2:hubtest".to_string()];
+        write_journal(
+            &data,
+            &room,
+            &[
+                create_ev(&room),
+                member_ev(&room, &ops[0], "join", 1),
+                member_ev(&room, &ops[1], "join", 2),
+            ],
+        );
+        let queues = hub(&root).join("queues");
+
+        let first = prune_dead_rooms_for_operators(
+            &data,
+            Some(&queues),
+            None,
+            &ops,
+            &HashSet::new(),
+        )
+        .expect("first curation tick must succeed");
+        assert_eq!(first.left, 2, "both operators leave the dead room");
+
+        let second = prune_dead_rooms_for_operators(
+            &data,
+            Some(&queues),
+            None,
+            &ops,
+            &HashSet::new(),
+        )
+        .expect("second curation tick must succeed");
+        assert_eq!(second.left, 0, "a repeated tick must emit no leave event");
+
+        for op in &ops {
+            assert_eq!(
+                journal_member(&data, &room, op).as_deref(),
+                Some("leave"),
+                "operator {op} must be left, exactly once"
+            );
+        }
+        let text = std::fs::read_to_string(
+            data.join("rooms").join(format!("{}.jsonl", crate::persist::sanitize_filename(&room))),
+        )
+        .unwrap();
+        assert_eq!(
+            text.lines().filter(|l| l.contains("\"membership\":\"leave\"")).count(),
+            2,
+            "exactly one leave line per operator, no duplicates"
         );
     }
 }
