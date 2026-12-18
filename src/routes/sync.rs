@@ -32,6 +32,7 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
@@ -202,13 +203,20 @@ pub async fn get_sync(
     // To-device / device-lists changes: require authentication. An unauthenticated caller
     // used to receive these empty defaults via extract_caller None — now rejected above.
     let account_data_user = &caller.0;
+    let ignored = ignored_users(&state, account_data_user);
     let global_account_data: Vec<Value> = state.account_data_global_events(account_data_user);
 
     // Parse the sync filter once; it is used only during initial sync (since_pos=None).
     let sync_filter = SyncFilter::parse(params.filter.as_deref());
 
-    let join_rooms = build_join_rooms(&state, since_pos, Some(account_data_user), &sync_filter)?;
-    let invite_rooms = build_invite_rooms(&state, account_data_user);
+    let join_rooms = build_join_rooms(
+        &state,
+        since_pos,
+        Some(account_data_user),
+        &sync_filter,
+        &ignored,
+    )?;
+    let invite_rooms = build_invite_rooms(&state, account_data_user, &ignored);
 
     let to_device_events = state
         .drain_to_device(&caller.0, &caller.1, since_pos)
@@ -295,6 +303,41 @@ pub async fn get_sync(
     Ok(Json(body))
 }
 
+// ignored_users:start
+//   purpose: Read the caller's m.ignored_user_list global account data. Events
+//            from these senders are withheld from /sync and their invites are
+//            not delivered, as the Matrix spec requires.
+//   input:  state — Arc<AppState>; user_id — authenticated caller's MXID
+//   output: HashSet<String> of ignored sender MXIDs
+//   sideEffects: none
+// ignored_users:end
+fn ignored_users(state: &Arc<AppState>, user_id: &str) -> HashSet<String> {
+    state
+        .account_data_global_events(user_id)
+        .into_iter()
+        .filter(|ev| ev.get("type").and_then(|v| v.as_str()) == Some("m.ignored_user_list"))
+        .filter_map(|ev| ev.get("content").and_then(|c| c.get("ignored_users")).cloned())
+        .filter_map(|v| v.as_array().cloned())
+        .flatten()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect()
+}
+
+// event_from_ignored_user:start
+//   purpose: Whether a sync event's sender is on the caller's ignore list.
+//            The caller themselves is never treated as ignored: a stray
+//            self-entry must not hide their own membership or messages.
+//   input:  ev — client event value with a "sender" field; ignored — caller's
+//           ignore set; caller — the caller's MXID
+//   output: bool
+//   sideEffects: none
+// event_from_ignored_user:end
+fn event_from_ignored_user(ev: &Value, ignored: &HashSet<String>, caller: &str) -> bool {
+    ev.get("sender")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| s != caller && ignored.contains(s))
+}
+
 // build_join_rooms:start
 //   purpose: Build the rooms.join map for the sync response.
 //            For each room: state events in state.events, message events in timeline.events.
@@ -315,6 +358,7 @@ pub async fn get_sync(
 //           check and to fill each room's account_data.events block (see
 //           AppState::account_data_room_events)
 //           sync_filter — parsed filter with room.timeline.limit and lazy_load_members
+//           ignored — MXIDs on the caller's m.ignored_user_list; their events are withheld
 //   output: Result<serde_json::Map<String, Value>, HsError>
 //   sideEffects: acquires room_state, room_timeline mutexes
 // build_join_rooms:end
@@ -323,6 +367,7 @@ fn build_join_rooms(
     since_pos: Option<u64>,
     account_data_user: Option<&str>,
     sync_filter: &SyncFilter,
+    ignored: &HashSet<String>,
 ) -> Result<serde_json::Map<String, Value>, HsError> {
     let Some(caller_user_id) = account_data_user else {
         return Ok(serde_json::Map::new());
@@ -491,6 +536,19 @@ fn build_join_rooms(
             }
         };
 
+        // Ignored senders' events are withheld from /sync on both initial and
+        // incremental sync. Filter before the incremental "room has new events"
+        // check so a room whose only new events are from ignored users is not
+        // emitted as an empty room.
+        let timeline_events: Vec<Value> = timeline_events
+            .into_iter()
+            .filter(|ev| !event_from_ignored_user(ev, ignored, caller_user_id))
+            .collect();
+        let state_json_events: Vec<Value> = state_json_events
+            .into_iter()
+            .filter(|ev| !event_from_ignored_user(ev, ignored, caller_user_id))
+            .collect();
+
         let ephemeral_events = ephemeral_events_for_room(state, room_id);
         let room_account_data: Vec<Value> = account_data_user
             .map(|uid| state.account_data_room_events(uid, room_id))
@@ -579,13 +637,15 @@ fn build_join_rooms(
 //            having no membership filter at all, an invited-but-not-joined user
 //            saw the room as already fully joined instead of a pending invite
 //            (reproduced live via FluffyChat's invite flow).
-//   input:  state — Arc<AppState>, caller_user_id — the authenticated caller's user_id
+//   input:  state — Arc<AppState>, caller_user_id — the authenticated caller's user_id,
+//           ignored — MXIDs on the caller's m.ignored_user_list; invites from them are dropped
 //   output: serde_json::Map<String, Value> — room_id -> {"invite_state":{"events":[...]}}
 //   sideEffects: acquires room_state mutex
 // build_invite_rooms:end
 fn build_invite_rooms(
     state: &Arc<AppState>,
     caller_user_id: &str,
+    ignored: &HashSet<String>,
 ) -> serde_json::Map<String, Value> {
     let mut invite_rooms = serde_json::Map::new();
     let Ok(room_state_guard) = state.room_state.lock() else {
@@ -601,14 +661,19 @@ fn build_invite_rooms(
         let Some(invite_event) = invite_event else {
             continue;
         };
+        // An invite from an ignored user is not delivered at all (Matrix spec).
+        if invite_event.sender != caller_user_id && ignored.contains(&invite_event.sender) {
+            continue;
+        }
 
         let stripped: Vec<Value> = state_events
             .iter()
             .filter(|ev| {
-                matches!(
-                    ev.event_type.as_str(),
-                    "m.room.create" | "m.room.name" | "m.room.join_rules"
-                ) || std::ptr::eq(*ev, invite_event)
+                (ev.sender == caller_user_id || !ignored.contains(&ev.sender))
+                    && (matches!(
+                        ev.event_type.as_str(),
+                        "m.room.create" | "m.room.name" | "m.room.join_rules"
+                    ) || std::ptr::eq(*ev, invite_event))
             })
             .map(state_event_to_json)
             .collect();

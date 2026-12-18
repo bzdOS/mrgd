@@ -377,3 +377,77 @@ fn sync_incremental_no_duplicates() {
     // Incremental should only have the 2 NEW events, not the initial ones.
     assert_eq!(count_incremental, 2, "incremental expected 2 new timeline events, got {count_incremental}");
 }
+
+// ignored_user_hidden_then_restored:start
+//   purpose: m.ignored_user_list hides that sender's timeline events from /sync,
+//            and lifting the ignore restores them.
+//   input:  none (loopback matrix-hs on a free port, two registered users)
+//   output: the ignored sender's message absent while ignored, present afterwards
+//   sideEffects: spawns matrix-hs on loopback; child killed and reaped on drop
+// ignored_user_hidden_then_restored:end
+#[test]
+fn ignored_user_hidden_then_restored() {
+    let server = TestServer::spawn("ignore", "sync-ignore-test-token");
+    let port = server.port;
+
+    let viewer = register_user_token(port, "ignoreview", "sync-ignore-test-token");
+    std::fs::write(&server.tokfile, "sync-ignore-test-token-2").unwrap();
+    let other = register_user_token(port, "ignoreother", "sync-ignore-test-token-2");
+
+    let who = get(port, "/_matrix/client/v3/account/whoami", Some(&viewer)).unwrap();
+    let viewer_id = body_json(&who)["user_id"].as_str().unwrap().to_string();
+    let who = get(port, "/_matrix/client/v3/account/whoami", Some(&other)).unwrap();
+    let other_id = body_json(&who)["user_id"].as_str().unwrap().to_string();
+
+    let create = post(
+        port,
+        "/_matrix/client/v3/createRoom",
+        r#"{"name":"ignore-room"}"#,
+        Some(&viewer),
+    ).unwrap();
+    let room_id = body_json(&create)["room_id"].as_str().unwrap().to_string();
+
+    post(
+        port,
+        &format!("/_matrix/client/v3/rooms/{room_id}/invite"),
+        &format!(r#"{{"user_id":"{other_id}"}}"#),
+        Some(&viewer),
+    ).unwrap();
+    post(
+        port,
+        &format!("/_matrix/client/v3/rooms/{room_id}/join"),
+        "{}",
+        Some(&other),
+    ).unwrap();
+
+    send_message(port, &other, &room_id, "from-ignored");
+
+    let ignore_path = format!(
+        "/_matrix/client/v3/user/{viewer_id}/account_data/m.ignored_user_list"
+    );
+    put(
+        port,
+        &ignore_path,
+        &format!(r#"{{"ignored_users":["{other_id}"]}}"#),
+        Some(&viewer),
+    ).unwrap();
+
+    let hidden = get(port, "/_matrix/client/v3/sync?timeout=0", Some(&viewer)).unwrap();
+    assert!(
+        !hidden.contains("from-ignored"),
+        "ignored sender's event must be withheld; response: {hidden}"
+    );
+
+    put(
+        port,
+        &ignore_path,
+        r#"{"ignored_users":[]}"#,
+        Some(&viewer),
+    ).unwrap();
+
+    let restored = get(port, "/_matrix/client/v3/sync?timeout=0", Some(&viewer)).unwrap();
+    assert!(
+        restored.contains("from-ignored"),
+        "event must return after the ignore is lifted; response: {restored}"
+    );
+}
