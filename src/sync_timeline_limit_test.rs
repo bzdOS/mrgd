@@ -472,3 +472,86 @@ fn ignored_user_hidden_then_restored() {
         "a lenient array form must also hide the sender; response: {lenient}"
     );
 }
+
+// state_minimum_keeps_card_fields_drops_bulky:start
+//   purpose: A filtered initial /sync keeps name/topic/avatar/canonical_alias
+//            and space.* state, plus members of timeline senders, and omits
+//            create/power_levels/join_rules/history_visibility.
+//   input:  none (loopback matrix-hs on a free port with a room carrying all types)
+//   output: the card fields present, the four bulky types absent from state.events
+//   sideEffects: spawns matrix-hs on loopback; child killed and reaped on drop
+// state_minimum_keeps_card_fields_drops_bulky:end
+#[test]
+fn state_minimum_keeps_card_fields_drops_bulky() {
+    let server = TestServer::spawn("state-min", "sync-state-min-token");
+    let port = server.port;
+    let token = register_user_token(port, "statemin", "sync-state-min-token");
+
+    let create = post(
+        port,
+        "/_matrix/client/v3/createRoom",
+        r#"{"name":"card-room"}"#,
+        Some(&token),
+    ).unwrap();
+    let room_id = body_json(&create)["room_id"].as_str().unwrap().to_string();
+
+    for (kind, body) in [
+        ("m.room.name", r#"{"name":"card-room"}"#),
+        ("m.room.topic", r#"{"topic":"card topic"}"#),
+        ("m.room.avatar", r#"{"url":"mxc://hubd/avatar"}"#),
+        ("m.room.canonical_alias", r##"{"alias":"#card:localhost"}"##),
+    ] {
+        put(
+            port,
+            &format!("/_matrix/client/v3/rooms/{room_id}/state/{kind}/"),
+            body,
+            Some(&token),
+        ).unwrap();
+    }
+    put(
+        port,
+        &format!("/_matrix/client/v3/rooms/{room_id}/state/m.space.child/!child:localhost"),
+        r#"{"via":[]}"#,
+        Some(&token),
+    ).unwrap();
+    send_message(port, &token, &room_id, "card-msg");
+
+    let filter = serde_json::json!({
+        "room": {
+            "timeline": { "limit": 1 },
+            "state": { "lazy_load_members": true }
+        }
+    });
+    let filter_str = filter.to_string();
+    let sync = get(
+        port,
+        &format!("/_matrix/client/v3/sync?filter={}", urlencoding_encode(&filter_str)),
+        Some(&token),
+    ).unwrap();
+    let resp = body_json(&sync);
+    let state = &resp["rooms"]["join"][&room_id]["state"]["events"];
+    let types: Vec<&str> = state
+        .as_array()
+        .unwrap_or_else(|| panic!("no state.events; response: {sync}"))
+        .iter()
+        .filter_map(|ev| ev.get("type").and_then(|v| v.as_str()))
+        .collect();
+
+    for keep in [
+        "m.room.name",
+        "m.room.topic",
+        "m.room.avatar",
+        "m.room.canonical_alias",
+        "m.space.child",
+    ] {
+        assert!(types.contains(&keep), "state minimum must keep {keep}; got {types:?}");
+    }
+    for drop in [
+        "m.room.create",
+        "m.room.power_levels",
+        "m.room.join_rules",
+        "m.room.history_visibility",
+    ] {
+        assert!(!types.contains(&drop), "state minimum must drop {drop}; got {types:?}");
+    }
+}

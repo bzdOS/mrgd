@@ -345,6 +345,23 @@ fn event_from_ignored_user(ev: &Value, ignored: &HashSet<String>, caller: &str) 
         .is_some_and(|s| s != caller && ignored.contains(s))
 }
 
+// state_minimum_type:start
+//   purpose: The non-member state-event types a filtered initial /sync keeps:
+//            the room-card fields a client renders from the snapshot (name,
+//            topic, avatar, canonical alias, space relations). The bulky
+//            create / power_levels / join_rules / history_visibility events —
+//            and any other state — are withheld from this snapshot.
+//   input:  et — the state event's "type"
+//   output: bool — keep this non-member state event
+//   sideEffects: none
+// state_minimum_type:end
+fn state_minimum_type(et: &str) -> bool {
+    matches!(
+        et,
+        "m.room.name" | "m.room.topic" | "m.room.avatar" | "m.room.canonical_alias"
+    ) || et.starts_with("m.space.")
+}
+
 // build_join_rooms:start
 //   purpose: Build the rooms.join map for the sync response.
 //            For each room: state events in state.events, message events in timeline.events.
@@ -468,9 +485,11 @@ fn build_join_rooms(
                 };
 
                 let state_evs: Vec<Value> = if sync_filter.lazy_load_members {
-                    // Lazy-load members (initial sync only): keep every non-member
-                    // state event as before, but only m.room.member events whose
-                    // state_key is a sender of one of the returned timeline events.
+                    // Lazy-load members (initial sync only): keep the state
+                    // minimum — room-card fields (name/topic/avatar/alias/space)
+                    // and m.room.member events for senders of the returned
+                    // timeline. The bulky create / power_levels / join_rules /
+                    // history_visibility events no longer ride on this snapshot.
                     // Invite/knock/leave rooms use the full-state path elsewhere
                     // and are unaffected.
                     let senders: std::collections::HashSet<String> = msgs
@@ -483,11 +502,13 @@ fn build_join_rooms(
                         .map(state_event_to_json)
                         .filter(|ev| {
                             let et = ev.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                            if et != "m.room.member" {
-                                return true;
+                            if et == "m.room.member" {
+                                let sk =
+                                    ev.get("state_key").and_then(|v| v.as_str()).unwrap_or("");
+                                senders.contains(sk)
+                            } else {
+                                state_minimum_type(et)
                             }
-                            let sk = ev.get("state_key").and_then(|v| v.as_str()).unwrap_or("");
-                            senders.contains(sk)
                         })
                         .collect()
                 } else {
