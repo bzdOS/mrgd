@@ -11,6 +11,17 @@
 //              May a user see a room they are NOT joined to in /sync and
 //              sliding_sync? Default false (standard Matrix membership).
 //              Used e.g. to give a monitoring account visibility into all rooms.
+//            on_message(user_id, room_id, body) -> bool
+//            on_command(user_id, room_id, command, args) -> bool
+//            on_timer(now_ms) -> bool
+//              DC-hub message/command/timer callbacks. Every one enters through
+//              with_hook, which re-arms the sandbox clock first; a denied global,
+//              a ceiling breach or a Lua error is returned to the host as mlua::Error.
+//
+//          Outgoing surface (host API only, no Lua network globals):
+//            hub_send(room_id, text)
+//              Queues an outgoing message in the host outbox. Lua has no socket
+//              global; the host drains the outbox with take_sends().
 //
 //          Read-only hub data surface (no writes, no plugin storage of its own):
 //            hub_rooms() -> {{id, name}, ...}          project rooms of the hub dir
@@ -43,7 +54,7 @@ use mlua::{Function, Lua, Value as LuaValue};
 #[cfg(feature = "scripting")]
 use std::path::{Path, PathBuf};
 #[cfg(feature = "scripting")]
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 #[cfg(feature = "scripting")]
 use crate::manifest::{parse_manifest, EntryPoint};
@@ -61,7 +72,8 @@ const HUB_JOURNAL_TAIL_DEFAULT: usize = 20;
 /// swapped atomically so scripts can be hot-reloaded without rebuilding the
 /// server. `hub_dir` binds the read-only `hub_*` globals to a hub directory. Every
 /// loaded state is sandboxed (globals locked down, memory ceiling, time hook); `clock`
-/// re-arms that time budget before each top-level Lua entry point.
+/// re-arms that time budget before each top-level Lua entry point. `outbox` collects
+/// sends made from Lua through the host API, never through a network global.
 #[cfg(feature = "scripting")]
 pub struct Scripting {
     lua: RwLock<Option<Arc<Lua>>>,
@@ -70,6 +82,8 @@ pub struct Scripting {
     hub_dir: Arc<RwLock<Option<PathBuf>>>,
     /// Widget-vocabulary file the hub_widgets_vocab surface serves; None = empty answer.
     vocab_path: Arc<RwLock<Option<PathBuf>>>,
+    /// Outgoing messages queued by the Lua hub_send native; drained by the host.
+    outbox: Arc<Mutex<Vec<(String, String)>>>,
 }
 
 #[cfg(feature = "scripting")]
@@ -80,6 +94,7 @@ impl Default for Scripting {
             clock: RwLock::new(None),
             hub_dir: Arc::new(RwLock::new(None)),
             vocab_path: Arc::new(RwLock::new(None)),
+            outbox: Arc::new(Mutex::new(Vec::new())),
         }
     }
 }
@@ -131,6 +146,7 @@ impl Scripting {
             &lua,
             Arc::clone(&self.hub_dir),
             Arc::clone(&self.vocab_path),
+            Arc::clone(&self.outbox),
         )?;
         clock.arm();
         load_scripts_into(&lua, dir)?;
@@ -208,6 +224,69 @@ impl Scripting {
             f.call::<bool>((user_id, room_id)).unwrap_or(false)
         })
         .unwrap_or(false)
+    }
+
+    // on_message:start
+    //   purpose: Run the Lua on_message callback in the persistent sandboxed state.
+    //            It enters through with_hook, which re-arms the shared clock first,
+    //            so an expired earlier call cannot poison this one.
+    //   input:  user id, room id, message body.
+    //   output: None when scripting is off / no state / no such hook; Some(Ok(bool))
+    //           for a normal answer; Some(Err(mlua::Error)) for a denied global,
+    //           a memory/time ceiling breach or a Lua error — never a host panic.
+    //   sideEffects: re-arms the sandbox clock; the script may call hub_send, which
+    //                appends to the host outbox.
+    // on_message:end
+    pub fn on_message(
+        &self,
+        user_id: &str,
+        room_id: &str,
+        body: &str,
+    ) -> Option<mlua::Result<bool>> {
+        self.with_hook("on_message", |f| f.call::<bool>((user_id, room_id, body)))
+    }
+
+    // on_command:start
+    //   purpose: Run the Lua on_command callback under the same re-armed sandbox.
+    //   input:  user id, room id, command name, command arguments.
+    //   output: None when no hook; Some(Ok(bool)) or Some(Err(mlua::Error)) as for
+    //           on_message; errors reach the host instead of panicking it.
+    //   sideEffects: re-arms the sandbox clock; hub_send from Lua fills the outbox.
+    // on_command:end
+    pub fn on_command(
+        &self,
+        user_id: &str,
+        room_id: &str,
+        command: &str,
+        args: &str,
+    ) -> Option<mlua::Result<bool>> {
+        self.with_hook("on_command", |f| {
+            f.call::<bool>((user_id, room_id, command, args))
+        })
+    }
+
+    // on_timer:start
+    //   purpose: Run the Lua on_timer callback under the same re-armed sandbox.
+    //   input:  the timer's value in milliseconds.
+    //   output: None when no hook; Some(Ok(bool)) or Some(Err(mlua::Error)) as for
+    //           on_message; errors reach the host instead of panicking it.
+    //   sideEffects: re-arms the sandbox clock; hub_send from Lua fills the outbox.
+    // on_timer:end
+    pub fn on_timer(&self, now_ms: i64) -> Option<mlua::Result<bool>> {
+        self.with_hook("on_timer", |f| f.call::<bool>((now_ms,)))
+    }
+
+    // take_sends:start
+    //   purpose: Drain the outgoing messages queued by Lua's hub_send native.
+    //   input:  none.
+    //   output: (room id, text) pairs in call order; empty when nothing was sent.
+    //   sideEffects: empties the host outbox.
+    // take_sends:end
+    pub fn take_sends(&self) -> Vec<(String, String)> {
+        self.outbox
+            .lock()
+            .map(|mut guard| std::mem::take(&mut *guard))
+            .unwrap_or_default()
     }
 
     // hub_view_package:start
@@ -327,16 +406,20 @@ fn load_package(lua: &Lua, pkg: &Path) -> mlua::Result<()> {
 //            through the shared handles, so set_hub_dir, set_widgets_vocab and
 //            hot-reload take effect without re-registration. All four only
 //            read hub files; none of them writes.
-//   input:  Lua state, shared hub-directory handle, shared vocab-path handle
+//   input:  Lua state, shared hub-directory handle, shared vocab-path handle,
+//           shared host outbox handle
 //   output: Ok(()) when hub_rooms, hub_room_events, hub_journal_tail,
-//           hub_tasks, hub_presence, hub_laws and hub_widgets_vocab are set
-//   sideEffects: adds four globals; file reads happen only when Lua calls them
+//           hub_tasks, hub_presence, hub_laws, hub_widgets_vocab and the native
+//           hub_send are set
+//   sideEffects: adds the globals; file reads happen only when Lua calls them;
+//                hub_send appends to the host outbox, never to a network
 // register_hub_surface:end
 #[cfg(feature = "scripting")]
 fn register_hub_surface(
     lua: &Lua,
     hub: Arc<RwLock<Option<PathBuf>>>,
     vocab: Arc<RwLock<Option<PathBuf>>>,
+    outbox: Arc<Mutex<Vec<(String, String)>>>,
 ) -> mlua::Result<()> {
     let globals = lua.globals();
 
@@ -584,6 +667,28 @@ fn register_hub_surface(
         Ok(outer)
     })?;
     globals.set("hub_widgets_vocab", widgets)?;
+
+    // hub_send_surface:start
+    //   purpose: Bind the outgoing send native: scripts hand (room id, text) to
+    //            the host, which queues it. Lua keeps no socket/http global —
+    //            there is nothing in the state that can open a connection.
+    //   input:  Lua state, shared host outbox handle.
+    //   output: the hub_send global is set; the native returns Ok(()) on success.
+    //   sideEffects: adds one global; a call appends one pair to the host outbox.
+    // hub_send_surface:end
+    let out = Arc::clone(&outbox);
+    let send = lua.create_function(move |_lua, (room, text): (String, String)| {
+        match out.lock() {
+            Ok(mut guard) => {
+                guard.push((room, text));
+                Ok(())
+            }
+            Err(_) => Err(mlua::Error::RuntimeError(
+                "hub_send: host outbox lock poisoned".to_string(),
+            )),
+        }
+    })?;
+    globals.set("hub_send", send)?;
 
     Ok(())
 }
@@ -1611,5 +1716,95 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // test:script_callbacks_run_under_sandbox:start
+    //   purpose: Guard the D7 callback seam: os.time() and a busy loop used from
+    //            on_message/on_timer return mlua::Error to the host instead of a
+    //            panic, and a normal callback delivers an outgoing send through
+    //            the host API (no Lua network global).
+    //   input:  temp dirs with the three Lua sources, written by the test.
+    //   output: Err for the two violations; normal hooks answer and the outbox
+    //           holds the three delivered (room, text) pairs; no panic anywhere.
+    //   sideEffects: creates and removes temp dirs; no hub, no network, no env changes.
+    // test:script_callbacks_run_under_sandbox:end
+    #[test]
+    fn script_callbacks_run_under_sandbox() {
+        let base =
+            std::env::temp_dir().join(format!("mhs_callbacks_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+
+        let denied = base.join("denied_time");
+        std::fs::create_dir_all(&denied).unwrap();
+        std::fs::write(
+            denied.join("hook.lua"),
+            "function on_message(u, r, b) return os.time() > 0 end\n",
+        )
+        .unwrap();
+        let denied_host = Scripting::default();
+        denied_host
+            .load_dir(denied.to_str().unwrap())
+            .expect("denied-time script must still load");
+        let res = denied_host
+            .on_message("@a:localhost", "!r:localhost", "ping")
+            .expect("on_message hook exists");
+        assert!(res.is_err(), "os.time() in a callback must error to the host: {res:?}");
+
+        let runaway = base.join("runaway");
+        std::fs::create_dir_all(&runaway).unwrap();
+        std::fs::write(
+            runaway.join("hook.lua"),
+            "function on_timer(now) while true do end end\n",
+        )
+        .unwrap();
+        let runaway_host = Scripting::default();
+        runaway_host
+            .load_dir(runaway.to_str().unwrap())
+            .expect("runaway script must still load");
+        let res = runaway_host.on_timer(0).expect("on_timer hook exists");
+        let err = res.expect_err("busy loop in a callback must error to the host");
+        assert!(err.to_string().contains("time limit"), "expected time-limit error: {err}");
+
+        let good = base.join("good");
+        std::fs::create_dir_all(&good).unwrap();
+        std::fs::write(
+            good.join("hook.lua"),
+            "function on_message(u, r, b) hub_send(r, 'msg:'..b) return true end\n\
+             function on_command(u, r, c, a) hub_send(r, 'cmd:'..c) return true end\n\
+             function on_timer(now) hub_send('timer', tostring(now)) return true end\n",
+        )
+        .unwrap();
+        let good_host = Scripting::default();
+        good_host
+            .load_dir(good.to_str().unwrap())
+            .expect("normal script must load under the sandbox");
+        assert_eq!(
+            good_host
+                .on_message("@a:localhost", "!r:localhost", "hi")
+                .expect("on_message hook exists")
+                .expect("on_message must not error"),
+            true
+        );
+        assert_eq!(
+            good_host
+                .on_command("@a:localhost", "!r:localhost", "join", "x")
+                .expect("on_command hook exists")
+                .expect("on_command must not error"),
+            true
+        );
+        assert_eq!(
+            good_host
+                .on_timer(42)
+                .expect("on_timer hook exists")
+                .expect("on_timer must not error"),
+            true
+        );
+        let sends = good_host.take_sends();
+        assert_eq!(sends.len(), 3, "three callbacks must deliver three sends: {sends:?}");
+        assert_eq!(sends[0], ("!r:localhost".to_string(), "msg:hi".to_string()));
+        assert_eq!(sends[1], ("!r:localhost".to_string(), "cmd:join".to_string()));
+        assert_eq!(sends[2], ("timer".to_string(), "42".to_string()));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
