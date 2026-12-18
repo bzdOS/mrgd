@@ -157,6 +157,35 @@ impl HubHost for HubState {
         })
     }
 
+    fn publish_state<'a>(
+        &'a self,
+        event: &'a HubStateEvent,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        #[cfg(not(feature = "cluster"))]
+        {
+            let _ = event;
+            Box::pin(async {})
+        }
+        #[cfg(feature = "cluster")]
+        {
+            let state = self.state.clone();
+            let ev = crate::state::StateEvent {
+                event_type: event.event_type.clone(),
+                state_key: event.state_key.clone(),
+                sender: event.sender.clone(),
+                content: event.content.clone(),
+                event_id: event.event_id.clone(),
+                room_id: event.room_id.clone(),
+                origin_server_ts: event.origin_server_ts,
+            };
+            Box::pin(async move {
+                if let Err(e) = crate::routes::room_state::publish_state_event(&state, &ev).await {
+                    eprintln!("[matrix-hs] hub-replic: publish state {}: {e}", ev.event_id);
+                }
+            })
+        }
+    }
+
     fn room_state(&self, room_id: &str) -> Vec<HubStateEvent> {
         self.state
             .room_state
@@ -306,13 +335,20 @@ impl HubHost for HubState {
         Box::pin(async move { crate::hubd_bridge::drain_cluster(&state).await })
     }
 
-    fn subscribe_hub(&self) {
+    fn subscribe_hub<'a>(
+        &'a self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        #[cfg(not(feature = "cluster"))]
+        {
+            Box::pin(async {})
+        }
         #[cfg(feature = "cluster")]
-        if let Some(cluster) = self.state.cluster.as_ref() {
-            let room = runtime::hub::hub_room_id();
-            let cluster = cluster.clone();
+        {
+            let cluster = self.state.cluster.clone();
             let node = self.state.server_name.clone();
-            tokio::spawn(async move {
+            Box::pin(async move {
+                let Some(cluster) = cluster else { return };
+                let room = runtime::hub::hub_room_id();
                 if std::env::var("MATRIX_HS_DBG").is_ok() {
                     eprintln!("[matrix-hs] DBG subscribe_hub node={} room={} start", node, room);
                 }
@@ -326,7 +362,7 @@ impl HubHost for HubState {
                         eprintln!("[matrix-hs] hub-host: subscribe failed: {e}");
                     }
                 }
-            });
+            })
         }
     }
 

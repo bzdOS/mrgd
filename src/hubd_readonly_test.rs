@@ -169,6 +169,25 @@ mod tests {
             .unwrap_or_default()
     }
 
+    // CONTRACT: Did the room ingest a typed card state event? Sections are
+    //    state events now, so they land in room_timeline, not in the message
+    //    log room_msgs reads.
+    fn room_has_card_state(state: &Arc<AppState>, room_id: &str) -> bool {
+        state
+            .room_timeline
+            .lock()
+            .map(|rt| {
+                rt.get(room_id)
+                    .map(|v| {
+                        v.iter().any(|(_, ev)| {
+                            ev.get("type").and_then(|t| t.as_str()) == Some("net.hubd.card")
+                        })
+                    })
+                    .unwrap_or(false)
+            })
+            .unwrap_or(false)
+    }
+
     // CONTRACT: Poll a condition every 50 ms for up to 10 s; returns its final value.
     async fn wait_until(mut f: impl FnMut() -> bool) -> bool {
         for _ in 0..200 {
@@ -263,7 +282,7 @@ mod tests {
         let rid = queue_room_id("sec");
         assert!(
             wait_until(|| !room_msgs(&state, &rid).is_empty()
-                && !room_msgs(&state, &runtime::hub::hub_room_id()).is_empty())
+                && room_has_card_state(&state, &runtime::hub::hub_room_id()))
             .await,
             "ingest must work on a read-only hub"
         );
