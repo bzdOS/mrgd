@@ -210,6 +210,10 @@ pub const HUB_ROOM_ID: &str = "!hubd-hub:hubd";
 /// append chunks are bounded by how much a poll interval can add).
 const MAX_EVENT_BODY_BYTES: usize = 4 * 1024 * 1024;
 
+/// A service-batch notice body is capped at this many bytes: the head
+/// lines plus one overflow marker line.
+const NOTICE_BATCH_MAX_BYTES: usize = 2048;
+
 /// The journal kinds pushed into a project room as m.text (rooms law, the
 /// quiet half of it): task events, closures, decisions (hubd files a law as
 /// kind 'decision' carrying a law field — 'law' is kept for lines stamped by
@@ -4027,6 +4031,40 @@ impl NoticeWatermark {
     }
 }
 
+// cap_notice_batch_body:start
+//   purpose: Cap a service-batch notice body at NOTICE_BATCH_MAX_BYTES:
+//            the head lines, then one overflow marker line with the
+//            number of dropped lines.
+//   input:  joined — the deduped batch bodies joined by "\n"
+//   output: a body of at most NOTICE_BATCH_MAX_BYTES bytes
+//   sideEffects: none
+// cap_notice_batch_body:end
+fn cap_notice_batch_body(joined: &str) -> String {
+    if joined.len() <= NOTICE_BATCH_MAX_BYTES {
+        return joined.to_string();
+    }
+    // Slack for the overflow marker line ("…+N строк").
+    const SLACK: usize = 32;
+    let lines: Vec<&str> = joined.split('\n').collect();
+    let mut kept: Vec<&str> = Vec::new();
+    let mut used = 0usize;
+    for line in &lines {
+        let extra = if kept.is_empty() { 0 } else { 1 };
+        if used + extra + line.len() + SLACK > NOTICE_BATCH_MAX_BYTES {
+            break;
+        }
+        used += extra + line.len();
+        kept.push(line);
+    }
+    let dropped = lines.len() - kept.len();
+    let mut out = kept.join("\n");
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    out.push_str(&format!("…+{} строк", dropped));
+    out
+}
+
 // notice_flush_room:start
 //   purpose: Flush ONE day-group of the room's pending service batch as a
 //            single m.notice in that day's thread — only when the gap since
@@ -4083,6 +4121,7 @@ pub async fn notice_flush_room(
             .join("\n")
     };
     let joined = redact_secrets(&joined);
+    let joined = cap_notice_batch_body(&joined);
     let mentions = entry.pending[..split].iter().any(|p| p.mentions);
     let sender = entry.pending[split - 1].sender.clone();
     let mut content = json!({
@@ -4932,6 +4971,27 @@ async fn publish_line_pdu(
 // journal_line_ts lives in the shared policy crate (hub_rooms); the replay
 // clock's source stamp is the same for the server and a client core.
 
+// strip_reflect_tail:start
+//   purpose: Cut a journal line's text at its REFLECT tail: " · REFLECT ·"
+//            or " REFLECT " ends the body; a text that starts with REFLECT
+//            has no body at all.
+//   input:  text
+//   output: the trimmed text before the tail
+//   sideEffects: none
+// strip_reflect_tail:end
+fn strip_reflect_tail(text: &str) -> String {
+    let cut = if let Some(p) = text.find(" · REFLECT ·") {
+        p
+    } else if text.starts_with("REFLECT") {
+        0
+    } else if let Some(p) = text.find(" REFLECT ") {
+        p
+    } else {
+        text.len()
+    };
+    text[..cut].trim().to_string()
+}
+
 async fn publish_journal_line(
     host: &dyn HubHost,
     roles: &HashSet<String>,
@@ -5025,14 +5085,7 @@ async fn publish_journal_line(
         display.as_ref().map(|(n, a)| (*n, a.as_str())),
     );
     let body = {
-        let mut t = text.to_string();
-        if let Some(p) = t.find(" · REFLECT ·") {
-            t.truncate(p);
-        }
-        if let Some(p) = t.find(" REFLECT ") {
-            t.truncate(p);
-        }
-        let t = t.trim().to_string();
+        let t = strip_reflect_tail(text);
         // Secrets never reach the room, whatever the kind: tokens, bearer
         // strings and intranet addresses are cut before any rendering path.
         redact_secrets(&t)
@@ -6517,6 +6570,73 @@ mod journal_cursor_rewrite_tests {
         std::fs::write(dir.join("hubrep-journals.json"), "{\"11\":128}").unwrap();
         let c = JournalCursors::load(&dir);
         assert_eq!(c.get(11), Some(128), "the old bare map is still readable");
+    }
+}
+
+// service_batch_cap_tests:start
+//   purpose: The REFLECT tail cut (a text that starts with REFLECT has no
+//            body) and the service-batch body cap (head lines plus one
+//            overflow marker line "…+N строк").
+// service_batch_cap_tests:end
+#[cfg(test)]
+mod service_batch_cap_tests {
+    use super::{cap_notice_batch_body, strip_reflect_tail, NOTICE_BATCH_MAX_BYTES};
+
+    #[test]
+    fn reflect_tail_cut() {
+        assert_eq!(
+            strip_reflect_tail("hello world · REFLECT · goal: x result: done"),
+            "hello world"
+        );
+        assert_eq!(strip_reflect_tail("hello world REFLECT tail"), "hello world");
+        assert_eq!(strip_reflect_tail("REFLECT · goal: x"), "");
+        assert_eq!(strip_reflect_tail("plain line"), "plain line");
+    }
+
+    #[test]
+    fn batch_body_under_cap_is_unchanged() {
+        assert_eq!(cap_notice_batch_body("a\nb"), "a\nb");
+    }
+
+    #[test]
+    fn batch_body_over_cap_keeps_head_lines_plus_overflow_marker() {
+        let lines: Vec<String> = (0..74)
+            .map(|i| format!("svc line {i} {}", "x".repeat(80)))
+            .collect();
+        let joined = lines.join("\n");
+        assert!(
+            joined.len() > NOTICE_BATCH_MAX_BYTES,
+            "fixture must exceed the cap: {} bytes",
+            joined.len()
+        );
+        let body = cap_notice_batch_body(&joined);
+        assert!(
+            body.len() <= NOTICE_BATCH_MAX_BYTES,
+            "body {} bytes over cap",
+            body.len()
+        );
+        let body_lines: Vec<&str> = body.split('\n').collect();
+        let marker = *body_lines
+            .last()
+            .expect("capped body has a marker line");
+        assert!(
+            marker.starts_with("…+") && marker.ends_with("строк"),
+            "overflow marker {marker:?} must be «…+N строк»"
+        );
+        let count_text = marker
+            .trim_start_matches('…')
+            .trim_start_matches('+')
+            .trim_end_matches(" строк");
+        assert!(
+            !count_text.is_empty(),
+            "marker must carry the dropped count: {marker:?}"
+        );
+        for line in &body_lines[..body_lines.len() - 1] {
+            assert!(
+                lines.iter().any(|l| l.as_str() == *line),
+                "kept line {line:?} is not a head line of the fixture"
+            );
+        }
     }
 }
 
