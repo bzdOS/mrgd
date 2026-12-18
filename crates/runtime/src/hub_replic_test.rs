@@ -557,7 +557,7 @@ mod tests {
             2,
             2,
         );
-        std::fs::remove_file(dir.join(".mxstate/hubrep-cursor")).unwrap();
+        let _ = std::fs::remove_file(dir.join(".mxstate/hubrep-cursor"));
         materialise_for_test(&hub, &c).await;
         let text = std::fs::read_to_string(dir.join("projects/demo.md")).unwrap();
         assert!(
