@@ -405,6 +405,8 @@ mod ephemeral_cluster_test;
 #[cfg(test)]
 mod ephemeral_member_gate_test;
 #[cfg(test)]
+mod report_event_test;
+#[cfg(test)]
 mod ephemeral_test;
 #[cfg(test)]
 mod hubd_bridge_test;
@@ -912,6 +914,10 @@ fn cs_api_routes() -> Router<Arc<AppState>> {
         .route(
             "/rooms/{room_id}/read_markers",
             post(routes::ephemeral::post_read_markers),
+        )
+        .route(
+            "/rooms/{room_id}/report/{event_id}",
+            post(routes::report::post_room_report),
         )
         .route(
             "/rooms/{room_id}/receipt/{receipt_type}/{event_id}",

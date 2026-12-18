@@ -32,6 +32,7 @@ pub mod push;
 pub mod pushers;
 pub mod redact;
 pub mod register;
+pub mod report;
 pub mod room_keys;
 pub mod to_device;
 pub mod voip;

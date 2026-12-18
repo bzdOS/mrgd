@@ -2257,6 +2257,12 @@ pub struct AccountData {
     /// (typically {"order": <f64>}). Surfaced as a synthetic "m.tag"
     /// account_data event in that room's account_data.events block.
     pub room_tags: Mutex<AccountDataRoomMap>,
+    /// Client event reports (POST /rooms/{roomId}/report/{eventId}), node-local
+    /// moderation queue: room_id -> report objects {reporter, event_id, reason,
+    /// score, ts}. Reason/score text lives ONLY here, never in a server log line;
+    /// the operator reads the queue via the moderator account_data_global inbox
+    /// (m.room_reports) with the moderator account's own token.
+    pub room_reports: Mutex<HashMap<String, Vec<Value>>>,
 }
 
 // AppServiceConfigType:start
