@@ -368,6 +368,8 @@ pub(crate) mod test_util {
 #[cfg(test)]
 mod alloc_bound_test;
 #[cfg(test)]
+mod seam_bus_guard_test;
+#[cfg(test)]
 mod sweep_alloc_test;
 #[cfg(test)]
 mod test_child;
