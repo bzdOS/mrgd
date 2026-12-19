@@ -1561,6 +1561,155 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // test:hub_view_package_vocab_roles:start
+    //   purpose: The package path emits an rfw view whose widget names for every
+    //            listed role come only from the vocabulary: hub_view_package on
+    //            a fixture hub dir with a synthetic per-role dictionary returns
+    //            bytes whose widgets carry the role's vocabulary name and its
+    //            full composition when a data source exists, HubFallback when
+    //            not. No widget name is invented by the view.
+    //   input:  fixture hub dir + synthetic per-role vocab written by the test;
+    //           real plugin manifest for the widget-set version.
+    //   output: assertions pass; the named test finishes green.
+    //   sideEffects: creates/removes a temp dir; reads the package + manifest;
+    //                no hub, no network, no env changes.
+    // test:hub_view_package_vocab_roles:end
+    #[test]
+    fn hub_view_package_vocab_roles() {
+        let dir = std::env::temp_dir().join(format!("mhs_vocabroles_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let hub = dir.join("hub");
+        std::fs::create_dir_all(hub.join("projects")).unwrap();
+        std::fs::write(hub.join("projects").join("alpha.md"), "# Alpha Project\n").unwrap();
+        std::fs::write(
+            hub.join("tasks.nodeone.events.jsonl"),
+            [
+                r#"{"ev":"add","id":"t1","project":"alpha"}"#,
+                r#"{"ev":"close","id":"t1","project":"alpha"}"#,
+                r#"{"ev":"add","id":"t2","project":"alpha"}"#,
+            ]
+            .join("\n")
+                + "\n",
+        )
+        .unwrap();
+        std::fs::write(
+            hub.join("journal.nodeone.jsonl"),
+            [
+                r#"{"ts":100,"project":"alpha","kind":"note","text":"a1"}"#,
+                r#"{"ts":101,"project":"alpha","kind":"done","text":"a2"}"#,
+            ]
+            .join("\n")
+                + "\n",
+        )
+        .unwrap();
+        let vocab = dir.join("VOCAB.md");
+        std::fs::write(
+            &vocab,
+            "# Synthetic per-role widget vocabulary\n\
+             Board: `FakeKanbanCol` — kanban\n\
+             Mesh: `FakeGraphView` — graph\n\
+             Strip: `FakePresenceStrip` and `FakePresencePill` — presence\n\
+             Code: `FakeLawsCard` — laws\n\
+             Lines: `FakeJournalRow` — journal\n\
+             Tries: `FakeStatusChip` and `FakeTaskStepper` — attempts\n\
+             Digest: `FakeDigestRow` and `FakeMetricSpark` — morning\n\
+             Fresh: `FakeFreshRow` and `FakeFreshSpark` — whatsnew\n\
+             Fallback: `HubFallback`\n",
+        )
+        .unwrap();
+
+        let pkg = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/hub");
+        let s = Scripting::default();
+        s.load_dir(pkg.to_str().expect("utf-8 package path"))
+            .expect("test package must load under the sandbox");
+        s.set_hub_dir(&hub);
+        s.set_widgets_vocab(&vocab);
+
+        let manifest_text =
+            std::fs::read_to_string(pkg.join("manifest.toml")).expect("read hub manifest");
+        let manifest =
+            crate::manifest::parse_manifest(&manifest_text).expect("hub manifest parses");
+        let version = manifest.min_widget_set.version.clone();
+
+        let (bytes, _pointer) = s
+            .hub_view_package("!hub-alpha:hubd", &version, "HubFallback")
+            .expect("hub_widget_view hook exists")
+            .expect("package builds");
+
+        let pkg_json: serde_json::Value =
+            serde_json::from_slice(&bytes).expect("package bytes are JSON");
+        let widgets = pkg_json
+            .get("widgets")
+            .and_then(|w| w.as_array())
+            .expect("package has a widgets array");
+
+        let mut allowed: std::collections::HashSet<String> = std::collections::HashSet::new();
+        allowed.insert("HubFallback".to_string());
+        let mut by_role: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
+        for (name, role) in read_widgets_vocab(&vocab) {
+            allowed.insert(name.clone());
+            by_role.entry(role).or_default().push(name);
+        }
+        for w in widgets {
+            let ty = w.get("type").and_then(|t| t.as_str()).unwrap_or("");
+            assert!(
+                allowed.contains(ty),
+                "widget name not in the vocabulary: {ty}"
+            );
+            if let Some(comp) = w.get("composition").and_then(|c| c.as_array()) {
+                for n in comp {
+                    let n = n.as_str().unwrap_or("");
+                    assert!(
+                        allowed.contains(n),
+                        "composition name not in the vocabulary: {n}"
+                    );
+                }
+            }
+        }
+
+        let listed = [
+            "kanban", "graph", "presence", "laws", "journal", "attempts", "morning", "whatsnew",
+        ];
+        for role in listed {
+            let names = by_role.get(role).expect("listed role is in the vocabulary");
+            let w = widgets
+                .iter()
+                .find(|w| w.get("role").and_then(|r| r.as_str()) == Some(role))
+                .unwrap_or_else(|| panic!("{role} widget present"));
+            let ty = w.get("type").and_then(|t| t.as_str()).unwrap_or("");
+            assert_eq!(
+                ty,
+                names[0].as_str(),
+                "{role} uses its first vocabulary name"
+            );
+            assert_ne!(ty, "HubFallback", "{role} has vocabulary + data");
+            assert!(w.get("data").is_some(), "{role} widget carries data");
+            let comp = w
+                .get("composition")
+                .and_then(|c| c.as_array())
+                .unwrap_or_else(|| panic!("{role} composition present"));
+            let got: Vec<&str> = comp.iter().map(|n| n.as_str().unwrap_or("")).collect();
+            let want: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
+            assert_eq!(
+                got, want,
+                "{role} composition is the role's vocabulary names"
+            );
+        }
+
+        let fallback = widgets
+            .iter()
+            .find(|w| w.get("role").and_then(|r| r.as_str()) == Some("thread"))
+            .expect("thread widget present");
+        assert_eq!(
+            fallback.get("type").and_then(|t| t.as_str()),
+            Some("HubFallback"),
+            "role without vocabulary names falls back"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     // test:hub_plugin_view_conformance_real_vocab:start
     //   purpose: Conformance against the REAL vocabulary file, run only when
     //            MATRIX_HS_WIDGETS_VOCAB points at it (acceptance checklist):
