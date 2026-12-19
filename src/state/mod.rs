@@ -2918,7 +2918,7 @@ impl AppState {
             push: PushState::default(),
             account_data: AccountData::default(),
             scripting: runtime::scripting::Scripting::default(),
-            hub_dir: Mutex::new(None),
+            hub_dir: Mutex::new(hub_dir_from_env()),
             hub_sync: Mutex::new(None),
             timeline_max_events: timeline_max_events_from_env(),
             roomlog_max_events: roomlog_max_events_from_env(),
