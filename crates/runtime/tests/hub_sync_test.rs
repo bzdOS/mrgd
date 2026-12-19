@@ -1,5 +1,5 @@
 // START_AI_HEADER
-// MODULE: matrix-hs/src/hub_sync_test.rs
+// MODULE: crates/runtime/tests/hub_sync_test.rs
 // PURPOSE: Contract test of the client-facing hub sync surface
 //          (GET/POST /_mrgd/hub_sync) on a fixture hub catalog: the three
 //          status values offline -> synced(time) -> syncing, the call's effect
@@ -9,9 +9,8 @@
 // DEPENDENCIES: axum-test, serde_json, mrgd::{auth, router, AppState}
 // END_AI_HEADER
 
-#[cfg(test)]
 mod tests {
-    use crate::{auth, router, AppState};
+    use mrgd::{auth, router, AppState};
     use axum::http::{HeaderName, HeaderValue};
     use axum_test::TestServer;
     use serde_json::Value;

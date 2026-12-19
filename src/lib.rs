@@ -159,11 +159,12 @@ pub(crate) fn matrix_hs_bin() -> std::path::PathBuf {
 // test_util:end
 // Gated on `cluster` as well as `test`: every caller is a cluster-only test, so in a
 // default-feature test build the static has no users and trips dead_code.
-#[cfg(all(test, feature = "cluster"))]
-pub(crate) mod test_util {
+#[cfg(feature = "cluster")]
+#[allow(dead_code)]
+pub mod test_util {
     use std::sync::atomic::{AtomicU32, Ordering};
 
-    pub(crate) static ZENOH_TEST_LOCK: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    pub static ZENOH_TEST_LOCK: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
     // unique_prefix:start
     //   purpose: A key prefix that cannot collide with any other Zenoh participant —
@@ -176,7 +177,7 @@ pub(crate) mod test_util {
     //   output: base + "/run<pid>-<n>", n unique within this process
     //   sideEffects: bumps a process-local counter
     // unique_prefix:end
-    pub(crate) fn unique_prefix(base: &str) -> String {
+    pub fn unique_prefix(base: &str) -> String {
         static COUNTER: AtomicU32 = AtomicU32::new(0);
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
         format!("{base}/run{}-{}", std::process::id(), n)
@@ -198,7 +199,7 @@ pub(crate) mod test_util {
     //   sideEffects: drains cluster deltas into the node's state; queries the peers'
     //                legacy state leaves for the room (first ~40 loop iterations)
     // wait_for_join_rules:end
-    pub(crate) async fn wait_for_join_rules(state: &std::sync::Arc<crate::AppState>, room_id: &str) {
+    pub async fn wait_for_join_rules(state: &std::sync::Arc<crate::AppState>, room_id: &str) {
         for i in 0..200 {
             let _ = crate::routes::sync::drain_all_cluster(state).await;
             let seen = state
@@ -263,7 +264,7 @@ pub(crate) mod test_util {
     //   output: "tcp/127.0.0.1:<free port>"
     //   sideEffects: binds and immediately releases a loopback port
     // free_loopback_addr:end
-    pub(crate) fn free_loopback_addr() -> String {
+    pub fn free_loopback_addr() -> String {
         // The window before zenoh re-binds is negligible: every caller holds
         // ZENOH_TEST_LOCK, so nothing else in this process races for it.
         format!("tcp/127.0.0.1:{}", free_loopback_port())
@@ -283,7 +284,7 @@ pub(crate) mod test_util {
     //   in between. Callers that bind for real must therefore be prepared for "already in
     //   use" and retry; see the obfs listener in cluster_test.rs.
     // free_loopback_port:end
-    pub(crate) fn free_loopback_port() -> u16 {
+    pub fn free_loopback_port() -> u16 {
         std::net::TcpListener::bind("127.0.0.1:0")
             .expect("probe loopback port")
             .local_addr()
@@ -301,7 +302,7 @@ pub(crate) mod test_util {
     //   output: the session
     //   sideEffects: binds the loopback port for the session's lifetime
     // open_at:end
-    pub(crate) async fn open_at(listen: &str, connect: &[String]) -> zenoh::Session {
+    pub async fn open_at(listen: &str, connect: &[String]) -> zenoh::Session {
         assert_loopback_endpoint(listen);
         connect.iter().for_each(|c| assert_loopback_endpoint(c));
         let mut cfg = zenoh::Config::default();
@@ -328,7 +329,7 @@ pub(crate) mod test_util {
     //   output: nothing; panics on a non-loopback host
     //   sideEffects: none
     // assert_loopback_endpoint:end
-    pub(crate) fn assert_loopback_endpoint(ep: &str) {
+    pub fn assert_loopback_endpoint(ep: &str) {
         let host_port = ep.split_once('/').map(|(_, r)| r).unwrap_or("");
         let host_port = host_port.split('#').next().unwrap_or("");
         let ok = host_port.starts_with("127.0.0.1:");
@@ -351,7 +352,7 @@ pub(crate) mod test_util {
         }
     }
 
-    pub(crate) async fn open_mesh<const N: usize>() -> [zenoh::Session; N] {
+    pub async fn open_mesh<const N: usize>() -> [zenoh::Session; N] {
         let mut addrs: Vec<String> = Vec::with_capacity(N);
         let mut sessions: Vec<zenoh::Session> = Vec::with_capacity(N);
         for _ in 0..N {
@@ -411,24 +412,9 @@ mod report_event_test;
 #[cfg(test)]
 mod ephemeral_test;
 #[cfg(test)]
-mod hubd_bridge_test;
-#[cfg(test)]
 mod private_rooms_test;
 #[cfg(test)]
 mod hubd_readonly_test;
-#[cfg(all(test, feature = "cluster"))]
-mod hub_replic_test;
-#[cfg(all(test, feature = "cluster"))]
-mod hub_sync_loopback_test;
-mod hub_state_test;
-#[cfg(test)]
-mod hub_sync_test;
-#[cfg(test)]
-mod hub_project_rooms_test;
-#[cfg(test)]
-mod hub_project_reply_test;
-#[cfg(test)]
-mod hub_room_curation_test;
 #[cfg(all(test, feature = "cluster"))]
 mod keys_cluster_test;
 #[cfg(all(test, feature = "cluster"))]

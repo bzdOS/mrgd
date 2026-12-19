@@ -1,5 +1,5 @@
 // START_AI_HEADER
-// MODULE: matrix-hs/src/hub_state_test.rs
+// MODULE: crates/runtime/tests/hub_state_test.rs
 // PURPOSE: Golden test of GET /_mrgd/hub_state: the endpoint's JSON equals the
 //          hub-rooms state model built from the same mirror, AND equals a
 //          literal expected document; the card key comes from the crate; the
@@ -9,9 +9,8 @@
 //          hub_rooms, runtime (no cluster)
 // END_AI_HEADER
 
-#[cfg(test)]
 mod tests {
-    use crate::{auth, router, AppState};
+    use mrgd::{auth, router, AppState};
     use axum::http::{HeaderName, HeaderValue};
     use axum_test::TestServer;
     use hub_rooms::{build_hub_state, task_root_key, HubStateInput};

@@ -1,5 +1,5 @@
 // START_AI_HEADER
-// MODULE: matrix-hs/src/hub_project_rooms_test.rs
+// MODULE: crates/runtime/tests/hub_project_rooms_test.rs
 // PURPOSE: Mesh-free tests of the per-project journal rooms mode
 //          (MATRIX_HS_HUBD_HUB_ROOMS=per-project, src/hub_replic.rs):
 //            - journal lines from every journal.<node>.jsonl route into
@@ -17,7 +17,6 @@
 //   DEPENDENCIES: mrgd::{AppState, hub_replic}, serde_json, tokio (no cluster)
 // END_AI_HEADER
 
-#[cfg(test)]
 mod project_rooms_tests {
     use runtime::hub::{
         ensure_project_room_with_hub, fleet_space_room_id, hub_room_id, owner_room_id,
@@ -26,8 +25,8 @@ mod project_rooms_tests {
         FLEET_SPACE_ALIAS, HUB_ROOM_DOMAIN,
     };
     use hub_rooms::HubProjection as _;
-    use crate::router;
-    use crate::AppState;
+    use mrgd::router;
+    use mrgd::AppState;
     use axum_test::TestServer;
     use serde_json::{json, Value};
     use std::path::{Path, PathBuf};
@@ -309,7 +308,7 @@ mod project_rooms_tests {
             .unwrap();
         }
 
-        assert!(spawn_with(std::sync::Arc::new(crate::hub_host::HubState::new(state.clone())), cfg_fast_flush(&dir, true)));
+        assert!(spawn_with(std::sync::Arc::new(mrgd::hub_host::HubState::new(state.clone())), cfg_fast_flush(&dir, true)));
 
         let alpha = project_room_id("alpha");
         let beta = project_room_id("beta");
@@ -500,7 +499,7 @@ mod project_rooms_tests {
         let state = AppState::with_server_name("hubtest".to_string());
         journal_line(&dir, "journal.me.jsonl", "solo", "agent-x", "NOTE", "legacy line");
 
-        assert!(spawn_with(std::sync::Arc::new(crate::hub_host::HubState::new(state.clone())), cfg(&dir, false)));
+        assert!(spawn_with(std::sync::Arc::new(mrgd::hub_host::HubState::new(state.clone())), cfg(&dir, false)));
 
         let hub_room = runtime::hub::hub_room_id();
         let expected = std::fs::read_to_string(dir.join("journal.me.jsonl")).unwrap();
@@ -546,7 +545,7 @@ mod project_rooms_tests {
         // No card for this name: the owner-class case.
         journal_line(&dir, "journal.alpha.jsonl", "alpha", "owner-ish", "FACT", "data line");
 
-        assert!(spawn_with(std::sync::Arc::new(crate::hub_host::HubState::new(state.clone())), cfg_fast_flush(&dir, true)));
+        assert!(spawn_with(std::sync::Arc::new(mrgd::hub_host::HubState::new(state.clone())), cfg_fast_flush(&dir, true)));
 
         let alpha = project_room_id("alpha");
         assert!(
@@ -589,13 +588,13 @@ mod project_rooms_tests {
         let state = AppState::with_server_name("hubtest".to_string());
         role_card(&dir, "agent-known", "alpha");
         project_card(&dir, "alpha");
-        let hash = crate::auth::hash_password("owner-pw").expect("hash");
+        let hash = mrgd::auth::hash_password("owner-pw").expect("hash");
         state
             .register_user("agent-known", &hash, "OWNERDEV", false)
             .expect("seed real account");
         journal_line(&dir, "journal.alpha.jsonl", "alpha", "agent-known", "FACT", "line for a real account");
 
-        assert!(spawn_with(std::sync::Arc::new(crate::hub_host::HubState::new(state.clone())), cfg_fast_flush(&dir, true)));
+        assert!(spawn_with(std::sync::Arc::new(mrgd::hub_host::HubState::new(state.clone())), cfg_fast_flush(&dir, true)));
 
         let alpha = project_room_id("alpha");
         assert!(
@@ -621,7 +620,7 @@ mod project_rooms_tests {
         // (The guard above MUST be dropped first: profile_lookup locks the
         // same map, and a std Mutex held across those calls deadlocks the
         // test thread.)
-        let body = crate::routes::account::get_profile(
+        let body = mrgd::routes::account::get_profile(
             axum::extract::State(state.clone()),
             axum::extract::Path("@agent-known:hubtest".to_string()),
         )
@@ -696,7 +695,7 @@ mod project_rooms_tests {
             1_742_000_000_000,
         );
 
-        assert!(spawn_with(std::sync::Arc::new(crate::hub_host::HubState::new(state.clone())), cfg_fast_flush(&dir, true)));
+        assert!(spawn_with(std::sync::Arc::new(mrgd::hub_host::HubState::new(state.clone())), cfg_fast_flush(&dir, true)));
 
         let alpha = project_room_id("alpha");
         // (a) ≥2 distinct senders, each with member state in the room. The
@@ -767,7 +766,7 @@ mod project_rooms_tests {
             ("agent-one", "Первый агент", "@agent-one:hubtest"),
             ("agent-two", "Второй агент", "@agent-two:hubtest"),
         ] {
-            let body = crate::routes::account::get_profile(
+            let body = mrgd::routes::account::get_profile(
                 axum::extract::State(state.clone()),
                 axum::extract::Path(sender.to_string()),
             )
@@ -781,7 +780,7 @@ mod project_rooms_tests {
                 state.get_media(media_id).is_some(),
                 "profile avatar stored under its own media id"
             );
-            let sub = crate::routes::account::get_displayname(
+            let sub = mrgd::routes::account::get_displayname(
                 axum::extract::State(state.clone()),
                 axum::extract::Path(sender.to_string()),
             )
@@ -816,7 +815,7 @@ mod project_rooms_tests {
     async fn avatar_retrofit_existing_members() {
         let dir = tmp("avatarretrofit");
         let state = AppState::with_server_name("hubtest".to_string());
-        let hub = crate::hub_host::HubState::new(state.clone());
+        let hub = mrgd::hub_host::HubState::new(state.clone());
 
         // Role cards put andre and hubd in the synthetic-account allow-list.
         role_card_named(&dir, "andre", "alpha", "worker", "Andre");
@@ -830,8 +829,8 @@ mod project_rooms_tests {
         let room = "!test:hubtest";
 
         // Предсуществующие member-события БЕЗ avatar_url (как на старом стенде).
-        let mk_member = |sender: &str, displayname: &str| -> crate::state::StateEvent {
-            crate::state::StateEvent {
+        let mk_member = |sender: &str, displayname: &str| -> mrgd::state::StateEvent {
+            mrgd::state::StateEvent {
                 event_type: "m.room.member".to_string(),
                 state_key: sender.to_string(),
                 sender: sender.to_string(),
@@ -911,7 +910,7 @@ mod project_rooms_tests {
 
         // Профили тоже несут avatar_url.
         for (sender, localpart) in [(andre, "andre"), (hubd_user, "hubd")] {
-            let body = crate::routes::account::get_profile(
+            let body = mrgd::routes::account::get_profile(
                 axum::extract::State(state.clone()),
                 axum::extract::Path(sender.to_string()),
             )
@@ -991,7 +990,7 @@ mod project_rooms_tests {
             "hello world · REFLECT · goal: x result: done obstacle: none instead: none rule: none",
         );
 
-        assert!(spawn_with(std::sync::Arc::new(crate::hub_host::HubState::new(state.clone())), cfg_fast_flush(&dir, true)));
+        assert!(spawn_with(std::sync::Arc::new(mrgd::hub_host::HubState::new(state.clone())), cfg_fast_flush(&dir, true)));
 
         let room = project_room_id("myproj");
         assert!(
@@ -1062,7 +1061,7 @@ mod project_rooms_tests {
         journal_line(&dir, "journal.myproj.jsonl", "myproj", "writer", "note", "hello");
 
         assert!(spawn_with(
-            std::sync::Arc::new(crate::hub_host::HubState::new(state.clone())),
+            std::sync::Arc::new(mrgd::hub_host::HubState::new(state.clone())),
             cfg_fast_flush(&dir, true)
         ));
 
@@ -1107,7 +1106,7 @@ mod project_rooms_tests {
             journal_line(&dir, "journal.alpha.jsonl", "alpha", "agent-one", kind, &format!("S-{kind}"));
         }
 
-        assert!(spawn_with(std::sync::Arc::new(crate::hub_host::HubState::new(state.clone())), cfg_fast_flush(&dir, true)));
+        assert!(spawn_with(std::sync::Arc::new(mrgd::hub_host::HubState::new(state.clone())), cfg_fast_flush(&dir, true)));
 
         let alpha = project_room_id("alpha");
         let batch_body = "S-note\nS-fact\nS-decide\nS-broken\nS-next\nS-law";
@@ -1174,7 +1173,7 @@ mod project_rooms_tests {
         journal_line_ts(&dir, "journal.alpha.jsonl", "alpha", "agent-one", "broken", "n3", day1);
         journal_line_ts(&dir, "journal.alpha.jsonl", "alpha", "agent-one", "note", "n4", day2);
 
-        assert!(spawn_with(std::sync::Arc::new(crate::hub_host::HubState::new(state.clone())), cfg_fast_flush(&dir, true)));
+        assert!(spawn_with(std::sync::Arc::new(mrgd::hub_host::HubState::new(state.clone())), cfg_fast_flush(&dir, true)));
 
         let alpha = project_room_id("alpha");
         assert!(
@@ -1279,7 +1278,7 @@ mod project_rooms_tests {
             "<script>alert(1)</script> and <b>bold stays</b>", "job-44", t + 4_000,
         );
 
-        assert!(spawn_with(std::sync::Arc::new(crate::hub_host::HubState::new(state.clone())), cfg(&dir, true)));
+        assert!(spawn_with(std::sync::Arc::new(mrgd::hub_host::HubState::new(state.clone())), cfg(&dir, true)));
 
         let alpha = project_room_id("alpha");
         assert!(
@@ -1450,7 +1449,7 @@ mod project_rooms_tests {
             "vm1 runs_on hubd",
         );
 
-        assert!(spawn_with(std::sync::Arc::new(crate::hub_host::HubState::new(state.clone())), cfg_fast_flush(&dir, true)));
+        assert!(spawn_with(std::sync::Arc::new(mrgd::hub_host::HubState::new(state.clone())), cfg_fast_flush(&dir, true)));
 
         let infra = project_room_id("fleet-infra");
         let alpha = project_room_id("alpha");
@@ -1497,7 +1496,7 @@ mod project_rooms_tests {
         project_card_named(&dir, "beta", "Beta Quiet", "quiet digest");
         project_card_named(&dir, "gamma", "Gamma Quiet", "other digest");
 
-        assert!(spawn_with(std::sync::Arc::new(crate::hub_host::HubState::new(state.clone())), cfg(&dir, true)));
+        assert!(spawn_with(std::sync::Arc::new(mrgd::hub_host::HubState::new(state.clone())), cfg(&dir, true)));
 
         let beta = project_room_id("beta");
         let gamma = project_room_id("gamma");
@@ -1574,7 +1573,7 @@ mod project_rooms_tests {
             "stateless room starts with no state"
         );
 
-        ensure_project_room_with_hub(&crate::hub_host::HubState::new(state.clone()), "barechat", Some(&dir), &[]);
+        ensure_project_room_with_hub(&mrgd::hub_host::HubState::new(state.clone()), "barechat", Some(&dir), &[]);
 
         let create = room_state_content(&state, &room, "m.room.create").expect("create backfilled");
         assert_eq!(create.get("creator").and_then(|v| v.as_str()), Some("@hubd:hubd"));
@@ -1601,7 +1600,7 @@ mod project_rooms_tests {
             .get(&room)
             .unwrap()
             .len();
-        ensure_project_room_with_hub(&crate::hub_host::HubState::new(state.clone()), "barechat", Some(&dir), &[]);
+        ensure_project_room_with_hub(&mrgd::hub_host::HubState::new(state.clone()), "barechat", Some(&dir), &[]);
         let after = state
             .room_state
             .lock()
@@ -1640,7 +1639,7 @@ mod project_rooms_tests {
             );
         }
 
-        assert!(spawn_with(std::sync::Arc::new(crate::hub_host::HubState::new(state.clone())), cfg(&dir, true)));
+        assert!(spawn_with(std::sync::Arc::new(mrgd::hub_host::HubState::new(state.clone())), cfg(&dir, true)));
 
         let alpha = project_room_id("alpha");
         // The counter grows through the buffering: the root's edit names 10.
@@ -1739,7 +1738,7 @@ mod project_rooms_tests {
             "keeps bc_SECRET00ALIVE hidden",
         );
 
-        assert!(spawn_with(std::sync::Arc::new(crate::hub_host::HubState::new(state.clone())), cfg_fast_flush(&dir, true)));
+        assert!(spawn_with(std::sync::Arc::new(mrgd::hub_host::HubState::new(state.clone())), cfg_fast_flush(&dir, true)));
 
         let alpha = project_room_id("alpha");
         assert!(
@@ -1802,7 +1801,7 @@ mod project_rooms_tests {
             source_ts,
         );
 
-        assert!(spawn_with(std::sync::Arc::new(crate::hub_host::HubState::new(state.clone())), cfg_fast_flush(&dir, true)));
+        assert!(spawn_with(std::sync::Arc::new(mrgd::hub_host::HubState::new(state.clone())), cfg_fast_flush(&dir, true)));
 
         let alpha = project_room_id("alpha");
         assert!(
@@ -1884,7 +1883,7 @@ mod project_rooms_tests {
 
         let mut fast = cfg_owner(&dir, true);
         fast.notice_gap_ms = 200;
-        assert!(spawn_with(std::sync::Arc::new(crate::hub_host::HubState::new(state.clone())), fast));
+        assert!(spawn_with(std::sync::Arc::new(mrgd::hub_host::HubState::new(state.clone())), fast));
 
         let alpha = project_room_id("alpha");
         assert!(
@@ -2008,7 +2007,7 @@ mod project_rooms_tests {
         project_card(&dir, "alpha");
         project_card(&dir, "beta");
 
-        assert!(spawn_with(std::sync::Arc::new(crate::hub_host::HubState::new(state.clone())), cfg(&dir, true)));
+        assert!(spawn_with(std::sync::Arc::new(mrgd::hub_host::HubState::new(state.clone())), cfg(&dir, true)));
 
         let space = runtime::hub::fleet_space_room_id();
         let owner = runtime::hub::owner_room_id();
@@ -2100,7 +2099,7 @@ mod project_rooms_tests {
         let owner_before = space_state_len(&state, &owner);
         let aliases_before = state.aliases.lock().unwrap().len();
         runtime::hub::ensure_fleet_space(
-            &crate::hub_host::HubState::new(state.clone()),
+            &mrgd::hub_host::HubState::new(state.clone()),
             &[alpha.clone(), beta.clone(), owner.clone()],
             &[],
         );
@@ -2129,7 +2128,7 @@ mod project_rooms_tests {
         let state = AppState::with_server_name("hubtest".to_string());
         project_card(&dir, "alpha");
 
-        assert!(spawn_with(std::sync::Arc::new(crate::hub_host::HubState::new(state.clone())), conf));
+        assert!(spawn_with(std::sync::Arc::new(mrgd::hub_host::HubState::new(state.clone())), conf));
 
         let space = runtime::hub::fleet_space_room_id();
         let viewer = "@space-viewer:hubtest";
@@ -2163,7 +2162,7 @@ mod project_rooms_tests {
         assert!(joined, "space ensure never wrote the operator a member join");
         let joins_seeded = joins_of();
         assert_eq!(joins_seeded, 1, "the operator join must be written once");
-        runtime::hub::ensure_fleet_space(&crate::hub_host::HubState::new(state.clone()), &[], &operators);
+        runtime::hub::ensure_fleet_space(&mrgd::hub_host::HubState::new(state.clone()), &[], &operators);
         let joins_repeated = joins_of();
         assert_eq!(
             joins_repeated, 1,
@@ -2207,7 +2206,7 @@ mod project_rooms_tests {
         conf.operators = operators.clone();
         let state = AppState::with_server_name("hubtest".to_string());
         project_card(&dir, "alpha");
-        assert!(spawn_with(std::sync::Arc::new(crate::hub_host::HubState::new(state.clone())), conf));
+        assert!(spawn_with(std::sync::Arc::new(mrgd::hub_host::HubState::new(state.clone())), conf));
 
         let space = runtime::hub::fleet_space_room_id();
         let members_of = |mxid: &str| -> usize {
@@ -2254,7 +2253,7 @@ mod project_rooms_tests {
         let state = AppState::with_server_name("hubtest".to_string());
         project_card(&dir, "alpha");
 
-        assert!(spawn_with(std::sync::Arc::new(crate::hub_host::HubState::new(state.clone())), cfg(&dir, true)));
+        assert!(spawn_with(std::sync::Arc::new(mrgd::hub_host::HubState::new(state.clone())), cfg(&dir, true)));
 
         let alpha = project_room_id("alpha");
         assert!(
@@ -2295,7 +2294,7 @@ mod project_rooms_tests {
         let dir = tmp("diralias");
         let state = AppState::with_server_name("hubtest".to_string());
         project_card(&dir, "alpha");
-        let room_id = ensure_project_room_with_hub(&crate::hub_host::HubState::new(state.clone()), "alpha", Some(&dir), &[]);
+        let room_id = ensure_project_room_with_hub(&mrgd::hub_host::HubState::new(state.clone()), "alpha", Some(&dir), &[]);
 
         let server = TestServer::new(router(state.clone()));
 
@@ -2349,7 +2348,7 @@ mod project_rooms_tests {
         let state = AppState::with_server_name("hubtest".to_string());
         project_card(&dir, "alpha");
 
-        assert!(spawn_with(std::sync::Arc::new(crate::hub_host::HubState::new(state.clone())), cfg(&dir, true)));
+        assert!(spawn_with(std::sync::Arc::new(mrgd::hub_host::HubState::new(state.clone())), cfg(&dir, true)));
 
         let alpha = project_room_id("alpha");
         let space = runtime::hub::fleet_space_room_id();
@@ -2445,7 +2444,7 @@ mod project_rooms_tests {
 
         let mut c = cfg_owner(&dir, true);
         c.notice_gap_ms = 200;
-        assert!(spawn_with(std::sync::Arc::new(crate::hub_host::HubState::new(state.clone())), c));
+        assert!(spawn_with(std::sync::Arc::new(mrgd::hub_host::HubState::new(state.clone())), c));
 
         let owner = runtime::hub::owner_room_id();
         let alpha = project_room_id("alpha");
@@ -2542,7 +2541,7 @@ mod project_rooms_tests {
             &format!("{long_title}\nshort body"), "t-cut", 1_742_000_000_000u64,
         );
 
-        assert!(spawn_with(std::sync::Arc::new(crate::hub_host::HubState::new(state.clone())), cfg_fast_flush(&dir, true)));
+        assert!(spawn_with(std::sync::Arc::new(mrgd::hub_host::HubState::new(state.clone())), cfg_fast_flush(&dir, true)));
 
         let alpha = project_room_id("alpha");
         assert!(
@@ -2634,7 +2633,7 @@ mod project_rooms_tests {
             "waiting item one", "t-wlive", t + 1000,
         );
 
-        assert!(spawn_with(std::sync::Arc::new(crate::hub_host::HubState::new(state.clone())), cfg_fast_flush(&dir, true)));
+        assert!(spawn_with(std::sync::Arc::new(mrgd::hub_host::HubState::new(state.clone())), cfg_fast_flush(&dir, true)));
 
         let alpha = project_room_id("alpha");
         // Wait long enough for both roots to settle.
@@ -2740,7 +2739,7 @@ mod project_rooms_tests {
             body_bounded, "t-b1", t + 1000,
         );
 
-        assert!(spawn_with(std::sync::Arc::new(crate::hub_host::HubState::new(state.clone())), cfg_fast_flush(&dir, true)));
+        assert!(spawn_with(std::sync::Arc::new(mrgd::hub_host::HubState::new(state.clone())), cfg_fast_flush(&dir, true)));
 
         let alpha = project_room_id("alpha");
         assert!(
@@ -2781,7 +2780,7 @@ mod project_rooms_tests {
         let state = AppState::with_server_name("hubtest".to_string());
         project_card(&dir, "alpha");
 
-        assert!(spawn_with(std::sync::Arc::new(crate::hub_host::HubState::new(state.clone())), cfg(&dir, true)));
+        assert!(spawn_with(std::sync::Arc::new(mrgd::hub_host::HubState::new(state.clone())), cfg(&dir, true)));
 
         let hub_room = runtime::hub::hub_room_id();
         let alpha = project_room_id("alpha");
@@ -2834,7 +2833,7 @@ mod project_rooms_tests {
             "open the valve", "job-color", 1_742_000_000_000u64,
         );
 
-        assert!(spawn_with(std::sync::Arc::new(crate::hub_host::HubState::new(state.clone())), cfg_fast_flush(&dir, true)));
+        assert!(spawn_with(std::sync::Arc::new(mrgd::hub_host::HubState::new(state.clone())), cfg_fast_flush(&dir, true)));
 
         let alpha = project_room_id("alpha");
         assert!(
@@ -2874,7 +2873,7 @@ mod project_rooms_tests {
             long_body, "job-long", 1_742_000_000_000u64,
         );
 
-        assert!(spawn_with(std::sync::Arc::new(crate::hub_host::HubState::new(state.clone())), cfg_fast_flush(&dir, true)));
+        assert!(spawn_with(std::sync::Arc::new(mrgd::hub_host::HubState::new(state.clone())), cfg_fast_flush(&dir, true)));
 
         let alpha = project_room_id("alpha");
         assert!(

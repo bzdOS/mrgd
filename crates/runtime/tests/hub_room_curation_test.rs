@@ -1,5 +1,5 @@
 // START_AI_HEADER
-// MODULE: matrix-hs/src/hub_room_curation_test.rs
+// MODULE: crates/runtime/tests/hub_room_curation_test.rs
 // PURPOSE: Room curation — the liveness gate and the keep-list:
 //            - (в) the tick's ensure step creates NO room for a queue entity whose
 //              file mtime is older than the 7-day threshold, and the room returns
@@ -14,13 +14,12 @@
 // DEPENDENCIES: mrgd::{AppState, hubd_bridge, hub_replic}, tokio (no cluster)
 // END_AI_HEADER
 
-#[cfg(test)]
 mod room_curation_tests {
-    use crate::hubd_bridge::{
+    use mrgd::hubd_bridge::{
         prune_dead_rooms, prune_dead_rooms_for_operators, queue_room_id, spawn_with, BridgeConfig,
     };
-    use runtime::hub::{self, project_room_id, spawn_with as hub_spawn_with, HubReplicConfig};
-    use crate::AppState;
+    use runtime::hub::{project_room_id, spawn_with as hub_spawn_with, HubReplicConfig};
+    use mrgd::AppState;
     use serde_json::{json, Value};
     use std::collections::{HashMap, HashSet};
     use std::path::{Path, PathBuf};
@@ -249,7 +248,7 @@ mod room_curation_tests {
         .unwrap();
 
         let state = AppState::with_server_name("hubtest".to_string());
-        assert!(hub_spawn_with(std::sync::Arc::new(crate::hub_host::HubState::new(state.clone())), replic_cfg(&root, "")));
+        assert!(hub_spawn_with(std::sync::Arc::new(mrgd::hub_host::HubState::new(state.clone())), replic_cfg(&root, "")));
 
         let live_room = project_room_id("liveproj");
         let dead_room = project_room_id("deadproj");
@@ -313,7 +312,7 @@ mod room_curation_tests {
         let room = project_room_id("ghostproj");
         state.ensure_room_state(&room);
         assert!(hub_spawn_with(
-            std::sync::Arc::new(crate::hub_host::HubState::new(state.clone())),
+            std::sync::Arc::new(mrgd::hub_host::HubState::new(state.clone())),
             replic_cfg(&root, "")
         ));
 
@@ -348,7 +347,7 @@ mod room_curation_tests {
         use std::io::Write as _;
         let path = data_dir
             .join("rooms")
-            .join(format!("{}.jsonl", crate::persist::sanitize_filename(room_id)));
+            .join(format!("{}.jsonl", mrgd::persist::sanitize_filename(room_id)));
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&path).unwrap();
         for ev in events {
@@ -391,7 +390,7 @@ mod room_curation_tests {
     fn journal_member(data_dir: &Path, room_id: &str, user: &str) -> Option<String> {
         let path = data_dir
             .join("rooms")
-            .join(format!("{}.jsonl", crate::persist::sanitize_filename(room_id)));
+            .join(format!("{}.jsonl", mrgd::persist::sanitize_filename(room_id)));
         let text = std::fs::read_to_string(path).ok()?;
         let mut out = None;
         for line in text.lines().filter(|l| !l.trim().is_empty()) {
@@ -471,7 +470,7 @@ mod room_curation_tests {
         assert_eq!(journal_member(&data, &live_room, owner).as_deref(), Some("join"));
         assert!(
             std::fs::read_to_string(
-                data.join("rooms").join(format!("{}.jsonl", crate::persist::sanitize_filename(&dead_room)))
+                data.join("rooms").join(format!("{}.jsonl", mrgd::persist::sanitize_filename(&dead_room)))
             )
             .unwrap()
             .contains("history line"),
@@ -480,7 +479,7 @@ mod room_curation_tests {
 
         // Replay = the state a restarted server would hold.
         let state = AppState::with_server_name("hubtest".to_string());
-        crate::persist::replay_from_dir(&state, &data).expect("replay");
+        mrgd::persist::replay_from_dir(&state, &data).expect("replay");
         assert_eq!(replayed_member(&state, &dead_room, owner).as_deref(), Some("leave"));
         assert_eq!(
             replayed_member(&state, &dead_room, other).as_deref(),
@@ -490,10 +489,10 @@ mod room_curation_tests {
 
         // The other participant reads the dead room's history over the CS-API.
         state
-            .register_user("other", &crate::auth::hash_password("pw-other").expect("hash"), "DEV1", false)
+            .register_user("other", &mrgd::auth::hash_password("pw-other").expect("hash"), "DEV1", false)
             .expect("register reader");
-        let token = crate::auth::sign_token(&state.token_secret, other, "DEV1", 0);
-        let server = axum_test::TestServer::new(crate::router(state.clone()));
+        let token = mrgd::auth::sign_token(&state.token_secret, other, "DEV1", 0);
+        let server = axum_test::TestServer::new(mrgd::router(state.clone()));
         let resp = server
             .get(&format!("/_matrix/client/v3/rooms/{dead_room}/messages?dir=b&limit=10"))
             .add_header(
@@ -581,7 +580,7 @@ mod room_curation_tests {
         );
 
         state
-            .apply_remote_state_event(crate::state::StateEvent {
+            .apply_remote_state_event(mrgd::state::StateEvent {
                 event_type: "m.room.member".to_string(),
                 state_key: "@owner:hubtest".to_string(),
                 sender: "@owner:hubtest".to_string(),
@@ -598,10 +597,10 @@ mod room_curation_tests {
 
         // The owner's /sync holds only the live room.
         state
-            .register_user("owner", &crate::auth::hash_password("pw-owner").expect("hash"), "OWNDEV", false)
+            .register_user("owner", &mrgd::auth::hash_password("pw-owner").expect("hash"), "OWNDEV", false)
             .expect("register owner");
-        let token = crate::auth::sign_token(&state.token_secret, "@owner:hubtest", "OWNDEV", 0);
-        let server = axum_test::TestServer::new(crate::router(state.clone()));
+        let token = mrgd::auth::sign_token(&state.token_secret, "@owner:hubtest", "OWNDEV", 0);
+        let server = axum_test::TestServer::new(mrgd::router(state.clone()));
         let resp = server
             .get("/_matrix/client/v3/sync")
             .add_header(
@@ -678,7 +677,7 @@ mod room_curation_tests {
             );
         }
         let text = std::fs::read_to_string(
-            data.join("rooms").join(format!("{}.jsonl", crate::persist::sanitize_filename(&room))),
+            data.join("rooms").join(format!("{}.jsonl", mrgd::persist::sanitize_filename(&room))),
         )
         .unwrap();
         assert_eq!(

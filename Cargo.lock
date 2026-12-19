@@ -2956,12 +2956,16 @@ checksum = "afab94fb28594581f62d981211a9a4d53cc8130bbcbbb89a0440d9b8e81a7746"
 name = "runtime"
 version = "0.1.0"
 dependencies = [
+ "axum",
+ "axum-test",
  "base64",
  "bus",
  "hub-contract",
+ "hub-rooms",
  "image",
  "jsonrpsee",
  "mlua",
+ "mrgd",
  "rand 0.9.5",
  "serde",
  "serde_json",
@@ -2970,6 +2974,7 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "toml",
+ "zenoh",
 ]
 
 [[package]]

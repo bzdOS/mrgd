@@ -35,3 +35,12 @@ sha2 = "0.10"
 base64 = "0.22"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
 rand = "0.9"
+
+[dev-dependencies]
+# The seam tests live with the runtime (the owner of the hub rules); the server
+# crate is only their harness, so the moved tests can still drive AppState.
+mrgd = { path = "../..", features = ["cluster"] }
+hub-rooms = { path = "../../plugins/hub/hub-rooms" }
+axum-test = "21"
+axum = "0.8"
+zenoh = { version = "1", default-features = false, features = ["transport_tcp", "unstable"] }

@@ -1,5 +1,5 @@
 // START_AI_HEADER
-// MODULE: matrix-hs/src/hub_sync_loopback_test.rs
+// MODULE: crates/runtime/tests/hub_sync_loopback_test.rs
 // PURPOSE: The two-node hub-sync loopback scenario for the node's own protocol
 //          ("sync the hub" over the mesh), as a cargo test:
 //            - a project card, a journal line and a task-event line written on
@@ -17,11 +17,11 @@
 //               serde_json, sha2, zenoh
 // END_AI_HEADER
 
-#[cfg(all(test, feature = "cluster"))]
+#[cfg(feature = "cluster")]
 mod tests {
-    use crate::hub_host::HubState;
-    use crate::state::ClusterConfig;
-    use crate::AppState;
+    use mrgd::hub_host::HubState;
+    use mrgd::state::ClusterConfig;
+    use mrgd::AppState;
     use runtime::hub::{project_room_id, spawn_with, HubHost, HubReplicConfig};
     use serde_json::json;
     use sha2::{Digest, Sha256};
@@ -263,9 +263,9 @@ mod tests {
     // test:hub_sync_loopback_two_nodes:end
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn hub_sync_loopback_two_nodes() {
-        let _zg = crate::test_util::ZENOH_TEST_LOCK.acquire().await.unwrap();
-        let [sess_a, sess_b] = crate::test_util::open_mesh().await;
-        let shared_prefix = crate::test_util::unique_prefix("mrgd/matrix/room/hubsync");
+        let _zg = mrgd::test_util::ZENOH_TEST_LOCK.acquire().await.unwrap();
+        let [sess_a, sess_b] = mrgd::test_util::open_mesh().await;
+        let shared_prefix = mrgd::test_util::unique_prefix("mrgd/matrix/room/hubsync");
         let root = tmp("two");
         let (dir_a, dir_b) = (root.join("hub-a"), root.join("hub-b"));
         for d in [&dir_a, &dir_b] {
@@ -288,11 +288,11 @@ mod tests {
         // node-b has a peer that can answer its catch-up query. Guard lives to
         // the end of the test.
         let sess_a_q = state_a.cluster.as_ref().expect("node-a has a cluster").session();
-        let (_qa, qa_err) = crate::catchup::serve_queryables(
+        let (_qa, qa_err) = mrgd::catchup::serve_queryables(
             &state_a,
             &sess_a_q,
             &shared_prefix,
-            crate::catchup_policy::CATCHUP_MAX_RESPONSE_BYTES_DEFAULT,
+            mrgd::catchup_policy::CATCHUP_MAX_RESPONSE_BYTES_DEFAULT,
         )
         .await;
         assert!(qa_err.is_none(), "node-a queryables: {qa_err:?}");
@@ -425,7 +425,7 @@ mod tests {
         };
         let mut caught = false;
         for attempt in 1..=6 {
-            let answered = crate::catchup::catchup_room(
+            let answered = mrgd::catchup::catchup_room(
                 &state_b2,
                 &sess_b2,
                 &shared_prefix,
@@ -433,7 +433,7 @@ mod tests {
                 &hub_room,
                 std::time::Duration::from_secs(2),
                 "loopback restart catch-up",
-                crate::catchup_policy::CATCHUP_MAX_RESPONSE_BYTES_DEFAULT,
+                mrgd::catchup_policy::CATCHUP_MAX_RESPONSE_BYTES_DEFAULT,
             )
             .await;
             eprintln!("[loopback] restart catch-up attempt {attempt} answered: {answered:?}");

@@ -1,9 +1,9 @@
 // START_AI_HEADER
-// MODULE: src/hub_project_reply_test.rs
+// MODULE: crates/runtime/tests/hub_project_reply_test.rs
 // PURPOSE: Per-project reply path (readonly return half, crates/runtime/src/hub.rs) — one
 //          test per claim of the reply contract:
 //            - head_role_map reads <hub_dir>/resources/*.md: type: role + rank: head
-//              + project: <slug> maps slug → file stem; non-head, malformed and
+//              + project: <slug> maps slug → file stem; cards not ranked head, malformed and
 //              non-role cards are excluded; missing resources/ yields an empty map;
 //            - an operator message in !hub-<project>:hubd reaches the project head
 //              role exactly once (`<cmd> <role> <body> --from <localpart>`), cursor
@@ -14,16 +14,15 @@
 //            - a project room without a head card delivers nothing;
 //            - no SEND_CMD configured delivers nothing.
 //          Runs entirely against temp-dir "hub" copies (never a live hub directory).
-// DEPENDENCIES: crate::{hub_host::HubState, AppState}, runtime::hub::{...}, serde_json, tokio
+// DEPENDENCIES: mrgd::{hub_host::HubState, AppState}, runtime::hub::{...}, serde_json, tokio
 // END_AI_HEADER
 
-#[cfg(test)]
 mod tests {
     use runtime::hub::{
         ensure_project_room, head_role_map, project_room_id, send_project_messages,
         HubReplicConfig,
     };
-    use crate::{hub_host::HubState, AppState};
+    use mrgd::{hub_host::HubState, AppState};
     use serde_json::json;
     use std::collections::{HashMap, HashSet};
     use std::path::{Path, PathBuf};
@@ -118,7 +117,7 @@ mod tests {
 
     // CONTRACT: Insert a locally-signed room message the way the CS-API send route does.
     async fn send_as(state: &std::sync::Arc<AppState>, room: &str, sender: &str, content: serde_json::Value) {
-        crate::routes::send::insert_pdu(
+        mrgd::routes::send::insert_pdu(
             state,
             room,
             sender.to_string(),

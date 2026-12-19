@@ -1,5 +1,5 @@
 // START_AI_HEADER
-// MODULE: src/hubd_bridge_test.rs
+// MODULE: crates/runtime/tests/hubd_bridge_test.rs
 // PURPOSE: Tests for the hubd queue bridge. Two groups:
 //          (1) pure — block parse/render round-trip, well-known room determinism,
 //              origin routing, timestamp formatting;
@@ -14,10 +14,9 @@
 // DEPENDENCIES: serde_json, mrgd::{hubd_bridge, AppState}
 // END_AI_HEADER
 
-#[cfg(test)]
 mod tests {
-    use crate::hubd_bridge::*;
-    use crate::AppState;
+    use mrgd::hubd_bridge::*;
+    use mrgd::AppState;
     use serde_json::{json, Value};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -235,7 +234,7 @@ mod tests {
         }
 
         // And a passing stranger must not be able to reshape the room.
-        let intruder = crate::state::StateEvent {
+        let intruder = mrgd::state::StateEvent {
             event_type: "m.room.name".to_string(),
             state_key: String::new(),
             sender: "@mallory:example.org".to_string(),
@@ -752,7 +751,7 @@ mod tests {
         let room_id = ensure_queue_room(&state, "sec").await;
 
         // A message with no hubd metadata — what the CS-API send path produces.
-        crate::routes::send::insert_pdu(
+        mrgd::routes::send::insert_pdu(
             &state,
             &room_id,
             format!("@andrey:{}", state.server_name),
@@ -830,7 +829,7 @@ mod tests {
         // started: the cache is an optimisation, and the dedup itself comes from
         // scanning the room, so every call must stand on its own.
         let mut seen = std::collections::HashMap::new();
-        crate::hubd_bridge::ingest_role(state, cfg, role, &mut seen).await
+        mrgd::hubd_bridge::ingest_role(state, cfg, role, &mut seen).await
     }
 
     fn materialize_role_for_test(
@@ -839,6 +838,6 @@ mod tests {
         role: &str,
         counts: &mut std::collections::HashMap<PathBuf, (u64, usize)>,
     ) -> usize {
-        crate::hubd_bridge::materialize_role(state, cfg, role, counts)
+        mrgd::hubd_bridge::materialize_role(state, cfg, role, counts)
     }
 }

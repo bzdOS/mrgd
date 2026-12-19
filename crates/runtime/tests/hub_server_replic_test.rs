@@ -1,5 +1,5 @@
 // START_AI_HEADER
-// MODULE: matrix-hs/src/hub_replic_test.rs
+// MODULE: crates/runtime/tests/hub_server_replic_test.rs
 //          each with its own temp hub dir. Proves:
 //            - node A's journal/task-log appends land on node B's disk
 //            - project cards converge both ways (A→B and B→A), LWW
@@ -10,10 +10,10 @@
 // DEPENDENCIES: axum-test, zenoh, matrix_hs::{AppState, state::ClusterConfig, hub_host::HubState}
 // END_AI_HEADER
 
-#[cfg(all(test, feature = "cluster"))]
+#[cfg(feature = "cluster")]
 mod tests {
-    use crate::state::{AppServiceConfig, ClusterConfig};
-    use crate::{hub_host::HubState, AppState};
+    use mrgd::state::{AppServiceConfig, ClusterConfig};
+    use mrgd::{hub_host::HubState, AppState};
     use runtime::hub::{
         ensure_project_room_with_hub, hub_room_id, project_room_id, spawn_with, HubHost,
         HubReplicConfig, CONFLICT_CONTENT_KEY, HUB_CONTENT_KEY,
@@ -127,11 +127,11 @@ mod tests {
     // test:hub_replic_journals_cards_converge:end
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn hub_replic_journals_cards_converge() {
-        let _zg = crate::test_util::ZENOH_TEST_LOCK.acquire().await.unwrap();
-        let [sess_a, sess_b] = crate::test_util::open_mesh().await;
+        let _zg = mrgd::test_util::ZENOH_TEST_LOCK.acquire().await.unwrap();
+        let [sess_a, sess_b] = mrgd::test_util::open_mesh().await;
         // ONE shared key prefix for both nodes — two calls would mint two
         // disjoint key-spaces and the peers would never hear each other.
-        let shared_prefix = crate::test_util::unique_prefix("mrgd/matrix/room/hubreplic");
+        let shared_prefix = mrgd::test_util::unique_prefix("mrgd/matrix/room/hubreplic");
         let (state_a, dir_a) = mk_node("poola", sess_a, shared_prefix.clone());
         let (state_b, dir_b) = mk_node("beta", sess_b, shared_prefix);
 
@@ -308,9 +308,9 @@ mod tests {
     // test:hub_replic_concurrent_task_edits_converge:end
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn hub_replic_concurrent_task_edits_converge() {
-        let _zg = crate::test_util::ZENOH_TEST_LOCK.acquire().await.unwrap();
-        let [sess_a, sess_b] = crate::test_util::open_mesh().await;
-        let shared_prefix = crate::test_util::unique_prefix("mrgd/matrix/room/hubreplic_task");
+        let _zg = mrgd::test_util::ZENOH_TEST_LOCK.acquire().await.unwrap();
+        let [sess_a, sess_b] = mrgd::test_util::open_mesh().await;
+        let shared_prefix = mrgd::test_util::unique_prefix("mrgd/matrix/room/hubreplic_task");
         let (state_a, dir_a) = mk_node("poola", sess_a, shared_prefix.clone());
         let (state_b, dir_b) = mk_node("beta", sess_b, shared_prefix);
 
@@ -636,11 +636,11 @@ mod tests {
             .to_json()
         }
 
-        let _zg = crate::test_util::ZENOH_TEST_LOCK.acquire().await.unwrap();
-        let [sess_a, sess_b] = crate::test_util::open_mesh().await;
+        let _zg = mrgd::test_util::ZENOH_TEST_LOCK.acquire().await.unwrap();
+        let [sess_a, sess_b] = mrgd::test_util::open_mesh().await;
         // ONE shared key prefix — two calls would mint two disjoint key-spaces.
         let shared_prefix =
-            crate::test_util::unique_prefix("mrgd/matrix/room/hubreplic_task_edits");
+            mrgd::test_util::unique_prefix("mrgd/matrix/room/hubreplic_task_edits");
         let (state_a, dir_a) = mk_node("statea", sess_a, shared_prefix.clone());
         let (state_b, dir_b) = mk_node("stateb", sess_b, shared_prefix);
 
@@ -916,9 +916,9 @@ mod tests {
     // the assembled cards are byte-identical. `reverse` swaps who writes
     // first, so the reverse arrival order must give the same result.
     async fn card_section_scenario(reverse: bool) {
-        let _zg = crate::test_util::ZENOH_TEST_LOCK.acquire().await.unwrap();
-        let [sess_a, sess_b] = crate::test_util::open_mesh().await;
-        let shared_prefix = crate::test_util::unique_prefix("mrgd/matrix/room/hubreplic_sections");
+        let _zg = mrgd::test_util::ZENOH_TEST_LOCK.acquire().await.unwrap();
+        let [sess_a, sess_b] = mrgd::test_util::open_mesh().await;
+        let shared_prefix = mrgd::test_util::unique_prefix("mrgd/matrix/room/hubreplic_sections");
         let (state_a, dir_a) = mk_node("poola", sess_a, shared_prefix.clone());
         let (state_b, dir_b) = mk_node("beta", sess_b, shared_prefix);
         for dir in [&dir_a, &dir_b] {
@@ -1043,9 +1043,9 @@ mod tests {
     // sender, so it is not doubled. Returns the two hub dirs so the card race
     // reproducer below can assert on what each node assembled.
     async fn conflict_notice_scenario() -> (PathBuf, PathBuf) {
-        let _zg = crate::test_util::ZENOH_TEST_LOCK.acquire().await.unwrap();
-        let [sess_a, sess_b] = crate::test_util::open_mesh().await;
-        let shared_prefix = crate::test_util::unique_prefix("mrgd/matrix/room/hubreplic_conflict");
+        let _zg = mrgd::test_util::ZENOH_TEST_LOCK.acquire().await.unwrap();
+        let [sess_a, sess_b] = mrgd::test_util::open_mesh().await;
+        let shared_prefix = mrgd::test_util::unique_prefix("mrgd/matrix/room/hubreplic_conflict");
         let (state_a, dir_a) = mk_node("poola", sess_a, shared_prefix.clone());
         let (state_b, dir_b) = mk_node("beta", sess_b, shared_prefix);
         for dir in [&dir_a, &dir_b] {

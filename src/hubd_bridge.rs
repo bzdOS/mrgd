@@ -2019,7 +2019,7 @@ fn room_block_ids(state: &Arc<AppState>, room_id: &str) -> HashSet<String> {
 //   sideEffects: inserts PDUs (which persist, notify and, in cluster mode, publish);
 //                advances the persisted byte offset
 // ingest_role:end
-pub(crate) async fn ingest_role(
+pub async fn ingest_role(
     state: &Arc<AppState>,
     cfg: &BridgeConfig,
     role: &str,
@@ -2145,7 +2145,7 @@ pub(crate) async fn ingest_role(
 //   output: number of blocks appended
 //   sideEffects: appends to queue files; creates the queues directory
 // materialize_role:end
-pub(crate) fn materialize_role(
+pub fn materialize_role(
     state: &Arc<AppState>,
     cfg: &BridgeConfig,
     role: &str,
