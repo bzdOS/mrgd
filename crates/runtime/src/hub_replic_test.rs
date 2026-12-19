@@ -18,7 +18,7 @@ mod tests {
         hub_room_id, materialise_for_test, project_room_id, spawn_with, HubHost, HubReplicConfig,
         StateEvent as HubStateEvent, TestHub, HUB_CONTENT_KEY,
     };
-    use serde_json::json;
+    use serde_json::{json, Value};
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::time::Duration;
@@ -78,6 +78,7 @@ mod tests {
     // room_has_body:end
     fn room_has_body(hub: &TestHub, room: &str, marker: &str) -> bool {
         hub.room_events(room).iter().any(|ev| {
+            let ev: Value = serde_json::from_slice(ev).unwrap_or(Value::Null);
             ev.get("content")
                 .and_then(|c| c.get("body"))
                 .and_then(|b| b.as_str())
@@ -139,7 +140,7 @@ mod tests {
                     },
                 }))
                 .unwrap(),
-                json!({}),
+                b"{}".to_vec(),
                 None,
             )
             .await
@@ -166,7 +167,7 @@ mod tests {
                 },
             }))
             .unwrap(),
-            json!({}),
+            b"{}".to_vec(),
             None,
         )
         .await
@@ -191,7 +192,7 @@ mod tests {
                 "body": body,
             }))
             .unwrap(),
-            json!({}),
+            b"{}".to_vec(),
             None,
         )
         .await
@@ -444,7 +445,7 @@ mod tests {
             event_type: "net.hubd.card".to_string(),
             state_key: heading.to_string(),
             sender: "@hubd:hubtest".to_string(),
-            content: json!({
+            content: serde_json::to_vec(&json!({
                 HUB_CONTENT_KEY: {
                     "kind": "section",
                     "path": path,
@@ -457,7 +458,8 @@ mod tests {
                     "fallback_text": "digest",
                     "body": body,
                 }
-            }),
+            }))
+            .unwrap(),
             event_id: id.to_string(),
             room_id: hub_room_id(),
             origin_server_ts: ts,
@@ -479,7 +481,7 @@ mod tests {
             "@hubd:hubtest",
             "m.room.message",
             b"{}".to_vec(),
-            json!({}),
+            b"{}".to_vec(),
             None,
         )
         .await

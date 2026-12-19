@@ -118,6 +118,10 @@ fn json_value(bytes: &[u8]) -> Value {
 
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(test)]
+use std::future::Future;
+#[cfg(test)]
+use std::pin::Pin;
 
 /// Content key for hub-replication events. Mirrors hubd_bridge's
 /// net.hubd.queue — a vendor-namespaced bag inside m.room.message content.
@@ -7146,13 +7150,13 @@ impl HubHost for TestHub {
             .cloned()
             .unwrap_or_default()
     }
-    fn room_events(&self, room_id: &str) -> Vec<Value> {
+    fn room_events(&self, room_id: &str) -> Vec<Vec<u8>> {
         self.inner
             .lock()
             .expect("test hub lock")
             .timeline
             .get(room_id)
-            .map(|v| v.iter().map(|(_, ev)| ev.clone()).collect())
+            .map(|v| v.iter().map(|(_, ev)| json_bytes(ev)).collect())
             .unwrap_or_default()
     }
     fn event_id(&self, room_id: &str, kind: &str, sender: &str) -> String {
@@ -7235,7 +7239,7 @@ impl HubHost for TestHub {
             .get(room_id)
             .cloned()
     }
-    fn member_state(&self, room_id: &str, user_id: &str) -> Option<Value> {
+    fn member_state(&self, room_id: &str, user_id: &str) -> Option<Vec<u8>> {
         self.room_state(room_id)
             .into_iter()
             .find(|e| e.event_type == "m.room.member" && e.state_key == user_id)
@@ -7261,7 +7265,7 @@ impl HubHost for TestHub {
         sender: &'a str,
         kind: &'a str,
         content: Vec<u8>,
-        _extra_fields: Value,
+        _extra_fields: Vec<u8>,
         origin_server_ts: Option<u64>,
     ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
         Box::pin(async move {
@@ -7312,7 +7316,7 @@ mod notice_flush_dedupe_tests {
         now_ms, HubHost, NoticeRate, NoticeWatermark, PendingNotice, PROJECT_CONTENT_KEY, RateState,
         SERVICE_ROOT_PREFIX, ServiceThreads, TaskRoots, TEST_FAIL_NOTICE_FLUSH,
         TEST_FAIL_ROOT_EDIT, TestHub, fleet_roles, ensure_project_room_with_hub, publish_journal_line,
-        notice_flush_room, role_display_map, sha1_hex,
+        notice_flush_room, role_display_map, sha1_hex, json_bytes,
     };
     use serde_json::{json, Value};
     use std::collections::HashSet;
@@ -7937,14 +7941,14 @@ mod notice_flush_dedupe_tests {
 // member_localpart_tests:end
 #[cfg(test)]
 mod member_localpart_tests {
-    use super::{ensure_member_localpart, hub_event_id, HubHost, StateEvent, TestHub};
+    use super::{ensure_member_localpart, hub_event_id, json_bytes, json_value, HubHost, StateEvent, TestHub};
     use serde_json::json;
 
     fn member(host: &dyn HubHost, room_id: &str, sender: &str) -> Option<serde_json::Value> {
         host.room_state(room_id)
             .into_iter()
             .find(|e| e.event_type == "m.room.member" && e.state_key == sender)
-            .map(|e| e.content)
+            .map(|e| json_value(&e.content))
     }
 
     fn member_count(host: &dyn HubHost, room_id: &str, sender: &str) -> usize {
@@ -7995,7 +7999,7 @@ mod member_localpart_tests {
             event_type: "m.room.member".to_string(),
             state_key: sender.to_string(),
             sender: sender.to_string(),
-            content: json!({ "membership": "join", "displayname": "old name" }),
+            content: json_bytes(&json!({ "membership": "join", "displayname": "old name" })),
             event_id: hub_event_id(room, "m.room.member", sender),
             room_id: room.to_string(),
             origin_server_ts: 0,
