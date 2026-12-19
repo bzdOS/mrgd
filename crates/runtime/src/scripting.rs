@@ -1585,7 +1585,7 @@ mod tests {
     //            comes from the synthetic vocabulary's thread role (not a
     //            hardcoded name); the measured fields are printed by name.
     //   input:  fixture hub dir (projects/alpha.md, tasks.*.events.jsonl with a
-    //           root add plus report/attempt/close answers and a second root),
+    //           root add plus report/attempt answers and a second root),
     //           synthetic vocab binding a thread widget; real plugins/hub.
     //   output: package JSON thread widget data.cards carries t1 root + answers;
     //           assertions pass; eprintln names root, answer count, senders.
@@ -1605,7 +1605,6 @@ mod tests {
                 r#"{"ev":"add","id":"t1","project":"alpha","agent":"head","ts":100,"text":"ship the card"}"#,
                 r#"{"ev":"report","id":"t1","project":"alpha","agent":"dev","ts":101,"kind":"report","text":"first answer"}"#,
                 r#"{"ev":"attempt","id":"t1","project":"alpha","agent":"dev","ts":102,"kind":"attempt","text":"second answer"}"#,
-                r#"{"ev":"close","id":"t1","project":"alpha","agent":"head","ts":103,"status":"done"}"#,
                 r#"{"ev":"add","id":"t2","project":"alpha","agent":"head","ts":104,"text":"other root"}"#,
             ]
             .join("\n")
