@@ -1611,7 +1611,7 @@ fn private_event_id(event_type: &str, room_id: &str, state_key: &str) -> String 
 
 // CONTRACT: Switch a managed room to join_rule=invite / history_visibility=joined; true when state changed.
 //    Full contract: the PRIVATE_TS block above.
-pub(crate) fn harden_room(state: &Arc<AppState>, room_id: &str) -> bool {
+pub fn harden_room(state: &Arc<AppState>, room_id: &str) -> bool {
     let want = [
         ("m.room.join_rules", json!({ "join_rule": "invite" })),
         ("m.room.history_visibility", json!({ "history_visibility": "joined" })),
@@ -1693,7 +1693,7 @@ pub fn operators_from_lookup(get: &dyn Fn(&str) -> Option<String>) -> Vec<String
 //    ts-1 invite on every node's LWW, and its deterministic id is decorated with the
 //    membership, so an invite and a join for the same user never collapse into one
 //    content-addressed event. Full contract: the PRIVATE_TS block above.
-pub(crate) fn invite_operators(
+pub fn invite_operators(
     state: &Arc<AppState>,
     room_id: &str,
     operators: &[String],
@@ -1744,7 +1744,7 @@ pub(crate) fn invite_operators(
 //    input: state, user_id, operators — full MXIDs
 //    output: none
 //    sideEffects: apply_remote_state_event on each invited room; a log line on failure
-pub(crate) fn accept_operator_invites(state: &Arc<AppState>, user_id: &str, operators: &[String]) {
+pub fn accept_operator_invites(state: &Arc<AppState>, user_id: &str, operators: &[String]) {
     if !operators.iter().any(|op| op == user_id) {
         return;
     }
@@ -2273,7 +2273,7 @@ const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 // CONTRACT: Readonly return path: hand client messages of a role to the external send command exactly once.
 //    Full contract: the send_role block above.
-pub(crate) fn send_role(
+pub fn send_role(
     state: &Arc<AppState>,
     cfg: &BridgeConfig,
     role: &str,

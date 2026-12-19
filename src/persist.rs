@@ -227,7 +227,6 @@ pub(crate) fn off_executor<R>(f: impl FnOnce() -> R) -> R {
 //   output: none (errors logged to stderr, not propagated)
 //   sideEffects: opens/creates file (cached), appends one line, calls fsync
 fn append_line_blocking(path: &Path, value: &Value) {
-    #[cfg(test)]
     append_test_hook(path);
     let line = match serde_json::to_string(value) {
         Ok(mut s) => {
@@ -367,13 +366,10 @@ fn append_files(
 //   output: none
 //   sideEffects: runs and removes the registered hook for that path
 // compaction_test_hook:end
-#[cfg(test)]
-type CompactionHook = Box<dyn FnOnce() + Send>;
-#[cfg(test)]
-pub(crate) static COMPACTION_HOOKS: std::sync::Mutex<Vec<(PathBuf, CompactionHook)>> =
+pub type CompactionHook = Box<dyn FnOnce() + Send>;
+pub static COMPACTION_HOOKS: std::sync::Mutex<Vec<(PathBuf, CompactionHook)>> =
     std::sync::Mutex::new(Vec::new());
 // CONTRACT: Test-only: run and remove the hook registered for this path, if any, before compaction proceeds.
-#[cfg(test)]
 fn compaction_test_hook(path: &Path) {
     let hook = {
         let mut g = COMPACTION_HOOKS.lock().unwrap();
@@ -390,11 +386,9 @@ fn compaction_test_hook(path: &Path) {
 //            (e.g. the in-memory timeline) at the instant the journal line lands,
 //            to pin the write-order invariant compaction relies on.
 // append_test_hook:end
-#[cfg(test)]
-pub(crate) static APPEND_HOOKS: std::sync::Mutex<Vec<(PathBuf, CompactionHook)>> =
+pub static APPEND_HOOKS: std::sync::Mutex<Vec<(PathBuf, CompactionHook)>> =
     std::sync::Mutex::new(Vec::new());
 // CONTRACT: Test-only: run and remove the hook registered for this path, if any, before an append proceeds.
-#[cfg(test)]
 fn append_test_hook(path: &Path) {
     let hook = {
         let mut g = APPEND_HOOKS.lock().unwrap();
@@ -594,7 +588,6 @@ pub fn compact_room_at(dir: &Path, room_id: &str, events: &[Value], snapshot_len
         tmp.sync_data()?;
         drop(tmp);
 
-        #[cfg(test)]
         compaction_test_hook(&final_path);
 
         // Atomically swap AND drop the stale cached handle in one critical
@@ -762,7 +755,6 @@ pub fn compact_room_pdumeta(dir: &Path, room_id: &str, event_ids_kept: &HashSet<
         tmp.sync_data()?;
         drop(tmp);
 
-        #[cfg(test)]
         compaction_test_hook(&final_path);
 
         // RACE GUARD 2 (append between read EOF and rename): the swap carries
@@ -983,7 +975,6 @@ pub fn prune_room_journal(dir: &Path, room_id: &str, event_ids_kept: &HashSet<St
         // so the next append_line writes into a file nobody reads — the event
         // exists in the pdumeta sidecar and in the RoomLog, but never reaches the
         // journal. compact_room/compact_room_pdumeta already go through it.
-        #[cfg(test)]
         compaction_test_hook(&final_path);
         // Lines appended after our read hit EOF are carried over, not dropped.
         swap_journal_file_carry(&tmp_path, &final_path, Some(consumed))?;
@@ -1088,8 +1079,7 @@ pub fn compact_to_device_journal(dir: &Path, keep_msg_ids: &HashSet<String>) {
 }
 
 // CONTRACT: Test-only wrapper exposing read_room_journal_events.
-#[cfg(test)]
-pub(crate) fn read_room_journal_events_for_test(path: &Path) -> Vec<Value> {
+pub fn read_room_journal_events_for_test(path: &Path) -> Vec<Value> {
     read_room_journal_events(path)
 }
 

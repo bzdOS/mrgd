@@ -101,7 +101,7 @@ struct Device {
 //   output: Ok(config) or Err naming the missing/unreadable/bad item
 //   sideEffects: reads one file from disk
 // config:end
-pub(crate) struct GatewayConfig {
+pub struct GatewayConfig {
     key: Arc<SigningKey>,
     key_id: String,
     team_id: String,
@@ -133,7 +133,7 @@ impl GatewayConfig {
     //   output: Result<GatewayConfig, String>
     //   sideEffects: reads one file; no network, no env
     // from_key_file:end
-    pub(crate) fn from_key_file(
+    pub fn from_key_file(
         path: &str,
         key_id: String,
         team_id: String,
@@ -188,7 +188,7 @@ fn optional_env(name: &str, default: &str) -> String {
 // Gateway — everything one running gateway holds: the parsed key config, the
 // shared reqwest client (5 s timeout, no proxy — same as routes/push.rs) and the
 // JWT cache (a token is reused until JWT_TTL_SECS - JWT_REFRESH_MARGIN_SECS).
-pub(crate) struct Gateway {
+pub struct Gateway {
     cfg: GatewayConfig,
     client: reqwest::Client,
     jwt: Mutex<JwtCache>,
@@ -208,7 +208,7 @@ impl Gateway {
     //           a panic
     //   sideEffects: none (no I/O)
     // gateway_new:end
-    pub(crate) fn new(cfg: GatewayConfig) -> Result<Self, String> {
+    pub fn new(cfg: GatewayConfig) -> Result<Self, String> {
         let client = reqwest::Client::builder()
             .timeout(APNS_TIMEOUT)
             .no_proxy()
@@ -367,7 +367,7 @@ async fn notify(
 //   output: Router serving POST /_matrix/push/v1/notify
 //   sideEffects: none
 // router:end
-pub(crate) fn router(gateway: Arc<Gateway>) -> Router {
+pub fn router(gateway: Arc<Gateway>) -> Router {
     Router::new()
         .route("/_matrix/push/v1/notify", post(notify))
         .with_state(gateway)
