@@ -21,6 +21,14 @@ use runtime::hub::{HubHost, LogEvent, StateEvent as HubStateEvent};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
+fn jbytes(value: &Value) -> Vec<u8> {
+    serde_json::to_vec(value).unwrap_or_default()
+}
+
+fn jvalue(bytes: &[u8]) -> Value {
+    serde_json::from_slice(bytes).unwrap_or(Value::Null)
+}
+
 // HubState:start
 //   purpose: AppState dressed as the hub projection's host. Every method is a
 //            thin forwarding of one effect the projection asks for; no policy
@@ -65,7 +73,7 @@ fn hub_state_snapshot(
                             event_type: e.event_type.clone(),
                             state_key: e.state_key.clone(),
                             sender: e.sender.clone(),
-                            content: e.content.clone(),
+                            content: jbytes(&e.content),
                             event_id: e.event_id.clone(),
                             room_id: e.room_id.clone(),
                             origin_server_ts: e.origin_server_ts,
@@ -150,7 +158,7 @@ impl HubHost for HubState {
             event_type: event.event_type,
             state_key: event.state_key,
             sender: event.sender,
-            content: event.content,
+            content: jvalue(&event.content),
             event_id: event.event_id,
             room_id: event.room_id,
             origin_server_ts: event.origin_server_ts,
@@ -173,7 +181,7 @@ impl HubHost for HubState {
                 event_type: event.event_type.clone(),
                 state_key: event.state_key.clone(),
                 sender: event.sender.clone(),
-                content: event.content.clone(),
+                content: jvalue(&event.content),
                 event_id: event.event_id.clone(),
                 room_id: event.room_id.clone(),
                 origin_server_ts: event.origin_server_ts,
@@ -198,7 +206,7 @@ impl HubHost for HubState {
                                 event_type: e.event_type.clone(),
                                 state_key: e.state_key.clone(),
                                 sender: e.sender.clone(),
-                                content: e.content.clone(),
+                                content: jbytes(&e.content),
                                 event_id: e.event_id.clone(),
                                 room_id: e.room_id.clone(),
                                 origin_server_ts: e.origin_server_ts,
@@ -210,22 +218,10 @@ impl HubHost for HubState {
             .unwrap_or_default()
     }
 
-    fn room_events(&self, room_id: &str) -> Vec<Value> {
-        let rooms = self.state.lock_rooms();
-        let Some(log) = rooms.get(room_id) else {
-            return Vec::new();
-        };
-        log.ordered()
+    fn room_events(&self, room_id: &str) -> Vec<Vec<u8>> {
+        hub_room_events(&self.state, room_id)
             .iter()
-            .filter_map(|p| {
-                let mut ev: Value = serde_json::from_slice(&p.content).ok()?;
-                if let Some(obj) = ev.as_object_mut() {
-                    obj.insert("event_id".to_string(), Value::String(p.event_id.clone()));
-                    obj.insert("sender".to_string(), Value::String(p.sender.clone()));
-                    obj.insert("ts".to_string(), Value::from(p.ts));
-                }
-                Some(ev)
-            })
+            .map(jbytes)
             .collect()
     }
 
@@ -308,7 +304,7 @@ impl HubHost for HubState {
         )
     }
 
-    fn member_state(&self, room_id: &str, user_id: &str) -> Option<Value> {
+    fn member_state(&self, room_id: &str, user_id: &str) -> Option<Vec<u8>> {
         self.room_state(room_id)
             .into_iter()
             .find(|e| e.event_type == "m.room.member" && e.state_key == user_id)
@@ -335,7 +331,7 @@ impl HubHost for HubState {
         Box::pin(async move { crate::hubd_bridge::drain_cluster(&state).await })
     }
 
-    fn subscribe_hub<'a>(
+    fn subscribe_inbound<'a>(
         &'a self,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
         #[cfg(not(feature = "cluster"))]
@@ -350,12 +346,12 @@ impl HubHost for HubState {
                 let Some(cluster) = cluster else { return };
                 let room = runtime::hub::hub_room_id();
                 if std::env::var("MATRIX_HS_DBG").is_ok() {
-                    eprintln!("[matrix-hs] DBG subscribe_hub node={} room={} start", node, room);
+                    eprintln!("[matrix-hs] DBG subscribe_inbound node={} room={} start", node, room);
                 }
                 match cluster.sink_for(&room).await {
                     Ok(_) => {
                         if std::env::var("MATRIX_HS_DBG").is_ok() {
-                            eprintln!("[matrix-hs] DBG subscribe_hub node={} room={} done (sink ready)", node, room);
+                            eprintln!("[matrix-hs] DBG subscribe_inbound node={} room={} done (sink ready)", node, room);
                         }
                     }
                     Err(e) => {
@@ -372,13 +368,13 @@ impl HubHost for HubState {
         sender: &'a str,
         kind: &'a str,
         content: Vec<u8>,
-        extra_fields: Value,
+        extra_fields: Vec<u8>,
         origin_server_ts: Option<u64>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send + 'a>>
     {
         let state = self.state.clone();
         Box::pin(async move {
-            insert_pdu(&state, room_id, sender.to_string(), kind.to_string(), content, extra_fields, origin_server_ts)
+            insert_pdu(&state, room_id, sender.to_string(), kind.to_string(), content, jvalue(&extra_fields), origin_server_ts)
                 .await
                 .map(|(id, _)| id)
                 .map_err(|e| e.to_string())

@@ -1121,7 +1121,8 @@ mod tests {
         // in room state, not a top-level message body.
         let has_body = |host: &HubState, marker: &str| -> bool {
             host.room_state(&hub).iter().any(|e| {
-                e.content
+                serde_json::from_slice::<serde_json::Value>(&e.content)
+                    .unwrap_or_default()
                     .get(HUB_CONTENT_KEY)
                     .and_then(|m| m.get("body"))
                     .and_then(|b| b.as_str())

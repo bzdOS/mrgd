@@ -9,10 +9,12 @@
 //          the inward one.
 // DEPENDENCIES: none (std only)
 // PUBLIC_API: Bus, BusSubscription, RoomId, RoomEvent, EventId, RoomFilter,
-//             BusError, MediaStore, MxcUri, MediaObject
+//             BusError, MediaStore, MxcUri, MediaObject, StateEvent, LogEvent
 // END_AI_HEADER
 
 use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
 
 /// A room on the bus. Opaque id; the bus does not parse room semantics.
 #[derive(Clone, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
@@ -159,25 +161,157 @@ pub struct MediaObject {
     pub data: Vec<u8>,
 }
 
-/// The bus seam: rooms, events, rights, sync, replication between nodes,
-/// store-and-forward. No vocabulary above "room/event" exists here.
-///
-/// Rights are checked at this trait boundary; the bus knows no event semantics
-/// above "room/event".
-pub trait Bus: Send + Sync {
-    type Sub: BusSubscription;
+// bus_event_types:start
+//   purpose: The event shapes that cross the seam, owned by neither side.
+//   input:  none
+//   output: two plain data types
+//   sideEffects: none
+// bus_event_types:end
 
+/// One room-host event as a projection builds it.
+#[derive(Clone, Debug)]
+pub struct StateEvent {
+    pub event_type: String,
+    pub state_key: String,
+    pub sender: String,
+    pub content: Vec<u8>,
+    pub event_id: String,
+    pub room_id: String,
+    pub origin_server_ts: u64,
+}
+
+/// One event as a room log stores it: identity, sender, kind, opaque bytes,
+/// the clock it was ordered by, and the signer.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct LogEvent {
+    pub event_id: String,
+    pub sender: String,
+    pub kind: String,
+    pub content: Vec<u8>,
+    pub ts: u64,
+    pub signer_node: String,
+}
+
+struct ClosedMedia;
+
+impl MediaStore for ClosedMedia {
+    fn put(&self, _data: Vec<u8>, _content_type: &str) -> Result<MxcUri, BusError> {
+        Err(BusError::Closed)
+    }
+
+    fn get(&self, _uri: &MxcUri) -> Result<MediaObject, BusError> {
+        Err(BusError::Closed)
+    }
+}
+
+static CLOSED_MEDIA: ClosedMedia = ClosedMedia;
+
+/// The single inward seam: room/event operations plus the host effects a
+/// projection asks for. Implementations own the effects; this crate owns only
+/// the signatures. No implementation vocabulary lives here.
+///
+/// Rights are checked at the trait boundary; no event semantics above
+/// "room/event" are interpreted here.
+// bus_contract:start
+//   purpose: One trait crossing the seam, so a runtime depends on a single
+//            contract and a server implements that same contract.
+//   input:  the projection's requested effects
+//   output: their results, as contract types
+//   sideEffects: none (the implementation performs them)
+// bus_contract:end
+pub trait Bus: Send + Sync {
     /// Room events matching the filter, as a live subscription.
-    fn subscribe(&self, filter: RoomFilter) -> Result<Self::Sub, BusError>;
+    fn subscribe(&self, _filter: RoomFilter) -> Result<Box<dyn BusSubscription>, BusError> {
+        Err(BusError::Closed)
+    }
 
     /// Put one event into a room; returns the id minted by the bus.
-    fn send(&self, room: &RoomId, event: RoomEvent) -> Result<EventId, BusError>;
+    fn send(&self, _room: &RoomId, _event: RoomEvent) -> Result<EventId, BusError> {
+        Err(BusError::Closed)
+    }
 
     /// Snapshot of the room's current state matching the filter.
-    fn state(&self, room: &RoomId, filter: RoomFilter) -> Result<Vec<RoomEvent>, BusError>;
+    fn state(&self, _room: &RoomId, _filter: RoomFilter) -> Result<Vec<RoomEvent>, BusError> {
+        Err(BusError::Closed)
+    }
 
     /// Attachment upload/serve (mxc).
-    fn media(&self) -> &dyn MediaStore;
+    fn media(&self) -> &dyn MediaStore {
+        &CLOSED_MEDIA
+    }
+
+    /// This node's server name (the domain of every local event).
+    fn server_name(&self) -> &str;
+    /// This node's name, normalised.
+    fn node_name(&self) -> String;
+    /// Next hybrid-logical-clock value for a local write.
+    fn hlc_now(&self) -> u64;
+    /// Apply a remote room-host event by LWW; Err carries the reason.
+    fn apply_state_event(&self, event: StateEvent) -> Result<bool, String>;
+    /// Ship one locally applied state event to peers (no-op without a cluster).
+    fn publish_state<'a>(
+        &'a self,
+        _event: &'a StateEvent,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async {})
+    }
+    /// The current host events of one room.
+    fn room_state(&self, room_id: &str) -> Vec<StateEvent>;
+    /// The room's timeline as client-event JSON bytes, newest DAG order.
+    fn room_events(&self, room_id: &str) -> Vec<Vec<u8>>;
+    /// Mint the local event id a projection names an event by.
+    fn event_id(&self, room_id: &str, kind: &str, sender: &str) -> String;
+    /// Store attachment bytes under an id; returns the uri the id addresses.
+    fn store_media(&self, media_id: &str, data: Vec<u8>, content_type: &str) -> String;
+    /// Fetch an attachment by uri.
+    fn get_media(&self, uri: &str) -> Option<(String, Vec<u8>)>;
+    /// Register a room's canonical alias.
+    fn register_alias(&self, alias: &str, room_id: &str);
+    /// Upsert the standard low-priority tag on an account.
+    fn set_lowpriority_tag(&self, room_id: &str);
+    /// Create a room's host container if missing.
+    fn ensure_room(&self, room_id: &str);
+    /// Set an account's profile.
+    fn set_agent_profile(&self, localpart: &str, displayname: &str, avatar_url: &str);
+    /// Ensure a user account exists.
+    fn register_user(&self, localpart: &str, password: &str, display: &str);
+    /// Hash a password the way accounts store it.
+    fn hash_password(&self, password: &str) -> Option<String>;
+    /// A user's device id, None when the account does not exist.
+    fn user_device_id(&self, localpart: &str) -> Option<String>;
+    /// Every room id with a live log.
+    fn room_ids(&self) -> Vec<String>;
+    /// One room's log in DAG order, or None when the room has no log.
+    fn room_log(&self, room_id: &str) -> Option<Vec<LogEvent>>;
+    /// A member's current join state content in a room, if any.
+    fn member_state(&self, room_id: &str, user_id: &str) -> Option<Vec<u8>>;
+    /// Senders seen in room timelines, as (room_id, sender) pairs.
+    fn timeline_senders(&self) -> Vec<(String, String)>;
+    /// Kick off queued inbound work (no-op without a cluster).
+    fn drain_cluster(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async {})
+    }
+    /// Subscribe the room before the first tick (no-op without a cluster).
+    fn subscribe_inbound<'a>(&'a self) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async {})
+    }
+    /// Insert one room event the way the server's send path does.
+    fn insert_event<'a>(
+        &'a self,
+        room_id: &'a str,
+        sender: &'a str,
+        kind: &'a str,
+        content: Vec<u8>,
+        extra_fields: Vec<u8>,
+        origin_server_ts: Option<u64>,
+    ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>>;
+    // persist_room_secret:start
+    //   purpose: Persist the room's replication secret sidecar beside its journal.
+    //   input:  room_id, secret (32 bytes)
+    //   output: none (best-effort; failure only logged)
+    //   sideEffects: writes the 0600 sidecar, updates the in-memory map
+    // persist_room_secret:end
+    fn persist_room_secret(&self, room_id: &str, secret: &[u8]);
 }
 
 #[cfg(test)]
@@ -218,9 +352,10 @@ mod tests {
     }
 
     impl Bus for MockBus {
-        type Sub = MockSub;
-
-        fn subscribe(&self, filter: RoomFilter) -> Result<Self::Sub, BusError> {
+        fn subscribe(
+            &self,
+            filter: RoomFilter,
+        ) -> Result<Box<dyn BusSubscription>, BusError> {
             let events: Vec<RoomEvent> = self
                 .log
                 .lock()
@@ -229,10 +364,10 @@ mod tests {
                 .filter(|ev| filter.matches(ev))
                 .cloned()
                 .collect();
-            Ok(MockSub {
+            Ok(Box::new(MockSub {
                 cursor: 0,
                 events,
-            })
+            }))
         }
 
         fn send(&self, room: &RoomId, mut event: RoomEvent) -> Result<EventId, BusError> {

@@ -30,9 +30,7 @@ use serde_json::{json, Value};
 use sha1::{Digest as Sha1Digest, Sha1};
 use sha2::Sha256;
 use std::collections::{HashMap, HashSet};
-use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::{LazyLock, Mutex};
 
@@ -86,116 +84,17 @@ pub struct HubCard {
     pub pairs: Vec<(String, String)>,
 }
 
-/// One event as a room log stores it: sender, kind, opaque content, the clock
-/// the log ordered it by, and the node that signed it. Enough for the
-/// projection to read a timeline back without knowing how the log persists it.
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct LogEvent {
-    pub event_id: String,
-    pub sender: String,
-    pub kind: String,
-    pub content: Vec<u8>,
-    pub ts: u64,
-    pub signer_node: String,
+// The single inward contract lives in the bus crate; the old name stays as an
+// alias so the projection's call sites keep their wording.
+pub use bus::{Bus as HubHost, LogEvent, StateEvent};
+
+// The bus carries opaque JSON bytes; the projection reads them as Values.
+fn json_bytes(value: &Value) -> Vec<u8> {
+    serde_json::to_vec(value).unwrap_or_default()
 }
 
-/// The server-side services the hub projection needs, behind one trait so the
-/// rules live in this crate and the Matrix server supplies the effects.
-pub trait HubHost: Send + Sync {
-    /// This node's Matrix server name (the domain of every local event).
-    fn server_name(&self) -> &str;
-    /// The hubd node name (journal file prefix), normalised.
-    fn node_name(&self) -> String;
-    /// Next hybrid-logical-clock value: the LWW timestamp for a host write.
-    fn hlc_now(&self) -> u64;
-    /// Apply a remote room-host event by LWW; Err carries the reason.
-    fn apply_state_event(&self, event: StateEvent) -> Result<bool, String>;
-    /// Ship one locally applied state event to the cluster, so peers merge it
-    /// into their room state (a no-op without a cluster).
-    fn publish_state<'a>(
-        &'a self,
-        _event: &'a StateEvent,
-    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
-        Box::pin(async {})
-    }
-    /// The current host events of one room.
-    fn room_state(&self, room_id: &str) -> Vec<StateEvent>;
-    /// The hub room's timeline as client-event JSON, newest DAG order.
-    fn room_events(&self, room_id: &str) -> Vec<serde_json::Value>;
-    /// Mint the local event id the projection names an event by.
-    fn event_id(&self, room_id: &str, kind: &str, sender: &str) -> String;
-    /// Put an attachment; returns its mxc uri.
-    /// Store attachment bytes under `media_id`; returns the mxc uri the id
-    /// addresses ("" when the store refused).
-    fn store_media(&self, media_id: &str, data: Vec<u8>, content_type: &str) -> String;
-    /// Fetch an attachment by mxc uri.
-    fn get_media(&self, uri: &str) -> Option<(String, Vec<u8>)>;
-    /// Register a room's canonical alias.
-    fn register_alias(&self, alias: &str, room_id: &str);
-    /// Upsert the m.lowpriority tag on the hub account.
-    fn set_lowpriority_tag(&self, room_id: &str);
-    /// Create a room's host container if missing.
-    fn ensure_room(&self, room_id: &str);
-    /// Set the hub account's profile.
-    fn set_agent_profile(&self, localpart: &str, displayname: &str, avatar_url: &str);
-    /// Ensure a user account exists.
-    fn register_user(&self, localpart: &str, password: &str, display: &str);
-    /// Hash a password the way accounts store it.
-    fn hash_password(&self, password: &str) -> Option<String>;
-    /// A user's device id, None when the account does not exist (Some("") for a
-    /// synthetic placeholder, non-empty for a real registration).
-    fn user_device_id(&self, localpart: &str) -> Option<String>;
-    /// Every room id with a live log.
-    fn room_ids(&self) -> Vec<String>;
-    /// One room's log in DAG order, or None when the room has no log.
-    fn room_log(&self, room_id: &str) -> Option<Vec<LogEvent>>;
-    /// A member's current join state content in a room, if any.
-    fn member_state(&self, room_id: &str, user_id: &str) -> Option<Value>;
-    /// Senders seen in room timelines, as (room_id, sender) pairs.
-    fn timeline_senders(&self) -> Vec<(String, String)>;
-    /// Kick off any queued inbound cluster work (a no-op without a cluster).
-    fn drain_cluster(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
-        Box::pin(async {})
-    }
-    /// Subscribe the hub room before the first tick, so nothing published in the
-    /// first seconds is lost (a no-op without a cluster). Awaited by the driver:
-    /// a detached subscription races the first publish and loses it for good
-    /// (the state channel has no replay).
-    fn subscribe_hub<'a>(&'a self) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
-        Box::pin(async {})
-    }
-    /// Insert one room event the way the server's send path does (persist,
-    /// timeline, replication); resolves to the minted event id.
-    fn insert_event<'a>(
-        &'a self,
-        room_id: &'a str,
-        sender: &'a str,
-        kind: &'a str,
-        content: Vec<u8>,
-        extra_fields: Value,
-        origin_server_ts: Option<u64>,
-    ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>>;
-// persist_room_secret:start
-//   purpose: Persist the room's selective-replication secret sidecar (32 bytes, 0600)
-//            beside the room journal so a restart resubscribes before the first catch-up.
-//   input:  room_id, secret (32 bytes)
-//   output: none (best-effort; failure only logged)
-//   sideEffects: writes <data_dir>/rooms/<sanitized>.secret (0600); updates room_secrets map;
-//                calls cluster.set_room_secret
-// persist_room_secret:end
-    fn persist_room_secret(&self, room_id: &str, secret: &[u8]);
-}
-
-/// One room-host event as the projection builds it.
-#[derive(Clone, Debug)]
-pub struct StateEvent {
-    pub event_type: String,
-    pub state_key: String,
-    pub sender: String,
-    pub content: Value,
-    pub event_id: String,
-    pub room_id: String,
-    pub origin_server_ts: u64,
+fn json_value(bytes: &[u8]) -> Value {
+    serde_json::from_slice(bytes).unwrap_or(Value::Null)
 }
 
 #[cfg(test)]
@@ -370,7 +269,7 @@ pub fn hub_state_events() -> Vec<StateEvent> {
         event_type: event_type.to_string(),
         state_key: state_key.to_string(),
         sender: HUB_USER.to_string(),
-        content,
+        content: json_bytes(&content),
         event_id: hub_event_id(HUB_ROOM_ID, event_type, state_key),
         room_id: HUB_ROOM_ID.to_string(),
         // Fixed, not a clock — see queue_state_events.
@@ -479,7 +378,7 @@ pub fn ensure_hub_room(host: &dyn HubHost, operators: &[String]) -> String {
             event_type: "m.room.member".to_string(),
             state_key: user.clone(),
             sender: HUB_USER.to_string(),
-            content: json!({ "membership": "invite" }),
+            content: json_bytes(&json!({ "membership": "invite" })),
             event_id: hub_event_id(&room_id, "m.room.member", user),
             room_id: room_id.clone(),
             origin_server_ts: host.hlc_now(),
@@ -1501,7 +1400,7 @@ async fn publish_event(
         eprintln!("[matrix-hs] hub-replic: encode {path}");
         return false;
     };
-    match host.insert_event(room_id, &sender, "m.room.message", bytes, json!({}), None).await {
+    match host.insert_event(room_id, &sender, "m.room.message", bytes, json_bytes(&json!({})), None).await {
         Ok(_) => true,
         Err(e) => {
             eprintln!("[matrix-hs] hub-replic: publish {path}: {e}");
@@ -1650,7 +1549,7 @@ fn section_state_events(host: &dyn HubHost) -> Vec<(String, HubEventView)> {
         if st.event_type != CARD_STATE_EVENT_TYPE {
             continue;
         }
-        let mut ev = st.content.clone();
+        let mut ev = json_value(&st.content);
         if let Some(obj) = ev.as_object_mut() {
             obj.insert("event_id".to_string(), Value::String(st.event_id.clone()));
             obj.insert("sender".to_string(), Value::String(st.sender.clone()));
@@ -1708,7 +1607,7 @@ async fn publish_section_event(
         .into_iter()
         .find(|e| e.event_type == ty && e.state_key == heading);
     if let Some(e) = cur.as_ref() {
-        if e.content == content {
+        if e.content == json_bytes(&content) {
             return Some(e.event_id.clone());
         }
     }
@@ -1723,7 +1622,7 @@ async fn publish_section_event(
         event_type: ty.to_string(),
         state_key: heading.to_string(),
         sender: HUB_USER.to_string(),
-        content,
+        content: json_bytes(&content),
         event_id: event_id.clone(),
         room_id: room_id.to_string(),
         origin_server_ts: ts,
@@ -2268,7 +2167,7 @@ pub fn project_state_events(slug: &str) -> Vec<StateEvent> {
         event_type: event_type.to_string(),
         state_key: state_key.to_string(),
         sender: HUB_USER.to_string(),
-        content,
+        content: json_bytes(&content),
         event_id: hub_event_id(&room_id, event_type, state_key),
         room_id: room_id.clone(),
         origin_server_ts: 0,
@@ -2496,7 +2395,7 @@ fn upsert_room_state_event(
         .into_iter()
         .find(|e| e.event_type == ty && e.state_key == state_key)
         .map(|e| e.content);
-    if cur.as_ref() == Some(content) {
+    if cur.as_ref() == Some(&json_bytes(content)) {
         return;
     }
     // First write of this state slot (no current event yet) keeps the stable
@@ -2514,7 +2413,7 @@ fn upsert_room_state_event(
         event_type: ty.to_string(),
         state_key: state_key.to_string(),
         sender: HUB_USER.to_string(),
-        content: content.clone(),
+        content: json_bytes(content),
         event_id,
         room_id: room_id.to_string(),
         origin_server_ts: ts,
@@ -2747,7 +2646,7 @@ impl hub_rooms::RoomSink for AppRoomSink<'_> {
                 event_type: "m.room.member".to_string(),
                 state_key: user.clone(),
                 sender: HUB_USER.to_string(),
-                content: json!({ "membership": membership }),
+                content: json_bytes(&json!({ "membership": membership })),
                 event_id: hub_event_id(room_id, "m.room.member", user),
                 room_id: room_id.to_string(),
                 origin_server_ts: self.host.hlc_now(),
@@ -2801,7 +2700,7 @@ fn owner_state_events() -> Vec<StateEvent> {
         event_type: event_type.to_string(),
         state_key: state_key.to_string(),
         sender: HUB_USER.to_string(),
-        content,
+        content: json_bytes(&content),
         event_id: hub_event_id(&room_id, event_type, state_key),
         room_id: room_id.clone(),
         origin_server_ts: 0,
@@ -2873,7 +2772,7 @@ fn space_state_events() -> Vec<StateEvent> {
         event_type: event_type.to_string(),
         state_key: state_key.to_string(),
         sender: HUB_USER.to_string(),
-        content,
+        content: json_bytes(&content),
         event_id: hub_event_id(&room_id, event_type, state_key),
         room_id: room_id.clone(),
         origin_server_ts: 0,
@@ -3310,7 +3209,8 @@ pub fn ensure_room_member(
     let existing = host.member_state(room_id, sender);
     let has_avatar = existing
         .as_ref()
-        .and_then(|c| c.get("avatar_url").and_then(|v| v.as_str()))
+        .map(|c| json_value(c))
+        .and_then(|v| v.get("avatar_url").and_then(|a| a.as_str()).map(str::to_string))
         .is_some();
     if has_avatar {
         return;
@@ -3320,6 +3220,7 @@ pub fn ensure_room_member(
     // update id or the join-seed event_id dedupes the new avatar/displayname.
     let is_retrofit = existing.is_some();
     let content = json!({ "membership": "join", "displayname": name, "avatar_url": avatar });
+    let content_bytes = json_bytes(&content);
     let ts = host.hlc_now();
     let event_id = if is_retrofit {
         hub_update_event_id(room_id, "m.room.member", sender, &content, ts)
@@ -3330,7 +3231,7 @@ pub fn ensure_room_member(
         event_type: "m.room.member".to_string(),
         state_key: sender.to_string(),
         sender: sender.to_string(),
-        content,
+        content: content_bytes,
         event_id,
         room_id: room_id.to_string(),
         origin_server_ts: ts,
@@ -3365,10 +3266,10 @@ pub fn ensure_member_localpart(
         event_type: "m.room.member".to_string(),
         state_key: sender.to_string(),
         sender: sender.to_string(),
-        content: json!({
+        content: json_bytes(&json!({
             "membership": "join",
             "displayname": localpart(sender),
-        }),
+        })),
         event_id: hub_event_id(room_id, "m.room.member", sender),
         room_id: room_id.to_string(),
         origin_server_ts: host.hlc_now(),
@@ -4841,7 +4742,7 @@ async fn publish_task_pdu(
         &sender,
         "m.room.message",
         bytes,
-        json!({}),
+        json_bytes(&json!({})),
         Some(origin_server_ts),
     )
     .await
@@ -5231,7 +5132,7 @@ async fn publish_service_root(
         &sender,
         "m.room.message",
         bytes,
-        json!({}),
+        json_bytes(&json!({})),
         Some(origin_server_ts),
     )
     .await
@@ -5291,7 +5192,7 @@ async fn publish_line_pdu(
         &sender,
         "m.room.message",
         bytes,
-        json!({}),
+        json_bytes(&json!({})),
         Some(origin_server_ts),
     )
     .await
@@ -6323,7 +6224,7 @@ async fn notify_conflicts(host: &dyn HubHost, cfg: &HubReplicConfig, events: &[V
         });
         let Some(bytes) = serde_json::to_vec(&content).ok() else { continue };
         let sender = format!("@hubd:{}", host.server_name());
-        match host.insert_event(&room, &sender, "m.room.message", bytes, json!({}), None).await {
+        match host.insert_event(&room, &sender, "m.room.message", bytes, json_bytes(&json!({})), None).await {
             Ok(_) => {
                 if let Err(e) = append(&seen_path, &format!("{key}\n")) {
                     eprintln!(
@@ -6547,7 +6448,7 @@ async fn notify_state_conflicts(host: &dyn HubHost, cfg: &HubReplicConfig, confl
         });
         let Some(bytes) = serde_json::to_vec(&content).ok() else { continue };
         let sender = format!("@hubd:{}", host.server_name());
-        match host.insert_event(&room, &sender, "m.room.message", bytes, json!({}), None).await {
+        match host.insert_event(&room, &sender, "m.room.message", bytes, json_bytes(&json!({})), None).await {
             Ok(_) => {
                 if append(&seen_path, &format!("{key}\n")).is_ok() {
                     seen.insert(key);
@@ -7007,7 +6908,7 @@ pub fn spawn_with(host: Arc<dyn HubHost>, cfg: HubReplicConfig) -> bool {
         // the integration test flaky and would make a freshly joined node
         // miss whatever shipped during its first seconds.
         #[cfg(feature = "cluster")]
-        host.subscribe_hub().await;
+        host.subscribe_inbound().await;
         let mut mem = load_card_mem(&cfg.state_dir);
         let mut smem = load_section_mem(&cfg.state_dir);
         // The room→head-role map is read ONCE at startup (frontmatter of the hub's
@@ -8113,7 +8014,7 @@ mod notice_flush_dedupe_tests {
             &format!("@hubd:{}", host.server_name()),
             "m.room.message",
             serde_json::to_vec(&content).unwrap(),
-            json!({}),
+            json_bytes(&json!({})),
             Some(TS),
         )
         .await
