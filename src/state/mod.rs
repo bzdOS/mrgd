@@ -2993,7 +2993,7 @@ impl AppState {
             push: PushState::default(),
             account_data: AccountData::default(),
             scripting: runtime::scripting::Scripting::default(),
-            hub_dir: Mutex::new(None),
+            hub_dir: Mutex::new(hub_dir_from_env()),
             hub_sync: Mutex::new(None),
             timeline_max_events: timeline_max_events_from_env(),
             roomlog_max_events: roomlog_max_events_from_env(),
@@ -5870,6 +5870,121 @@ pub fn now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(all(test, feature = "cluster"))]
+mod hub_dir_env_test {
+    use super::*;
+    use std::sync::{Mutex, MutexGuard};
+
+    const HUB_DIR_ENV: &str = "MATRIX_HS_HUBD_HUB_DIR";
+
+    // Serializes mutation of the process-global MATRIX_HS_HUBD_HUB_DIR between
+    // the two tests in this module. The drop guard restores the previous value
+    // (or removes the variable when it was unset) even if an assert panics.
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct EnvGuard {
+        key: &'static str,
+        prev: Option<String>,
+        _lock: MutexGuard<'static, ()>,
+    }
+
+    impl EnvGuard {
+        fn set(key: &'static str, value: &str) -> Self {
+            let lock = ENV_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let prev = std::env::var(key).ok();
+            std::env::set_var(key, value);
+            Self {
+                key,
+                prev,
+                _lock: lock,
+            }
+        }
+
+        fn unset(key: &'static str) -> Self {
+            let lock = ENV_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let prev = std::env::var(key).ok();
+            std::env::remove_var(key);
+            Self {
+                key,
+                prev,
+                _lock: lock,
+            }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.prev {
+                Some(value) => std::env::set_var(self.key, value),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    // with_cluster_reads_hub_dir_env:start
+    //   purpose: The cluster startup constructor seeds hub_dir from
+    //            MATRIX_HS_HUBD_HUB_DIR instead of hardcoding None, so the node
+    //            env is not lost on the cluster binary's startup path.
+    //   input:  MATRIX_HS_HUBD_HUB_DIR set to a tmpdir; one isolated zenoh session
+    //   output: AppState::hub_dir() == that tmpdir
+    //   sideEffects: mutates one process env var under ENV_LOCK, restored on drop;
+    //                opens one loopback-only zenoh session under ZENOH_TEST_LOCK
+    // with_cluster_reads_hub_dir_env:end
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn with_cluster_reads_hub_dir_env() {
+        let _zenoh = crate::test_util::ZENOH_TEST_LOCK
+            .acquire()
+            .await
+            .unwrap();
+        let addr = crate::test_util::free_loopback_addr();
+        let session = crate::test_util::open_at(&addr, &[]).await;
+        let prefix = crate::test_util::unique_prefix("mrgd/hub-dir-env");
+        let cfg = ClusterConfig::new(session, prefix, "node-hubdir-a".to_string());
+
+        let state = {
+            let _env = EnvGuard::set(HUB_DIR_ENV, "/tmp/mrgd-hub-dir-env-test");
+            AppState::with_cluster(cfg)
+        };
+
+        assert_eq!(
+            state.hub_dir(),
+            Some(PathBuf::from("/tmp/mrgd-hub-dir-env-test")),
+            "with_cluster must read MATRIX_HS_HUBD_HUB_DIR into hub_dir"
+        );
+    }
+
+    // with_cluster_hub_dir_none_without_env:start
+    //   purpose: With MATRIX_HS_HUBD_HUB_DIR unset, the cluster constructor leaves
+    //            hub_dir empty (None), the pre-fix default.
+    //   input:  MATRIX_HS_HUBD_HUB_DIR removed for the constructor call; isolated session
+    //   output: AppState::hub_dir() == None
+    //   sideEffects: removes one process env var under ENV_LOCK, restored on drop;
+    //                opens one loopback-only zenoh session under ZENOH_TEST_LOCK
+    // with_cluster_hub_dir_none_without_env:end
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn with_cluster_hub_dir_none_without_env() {
+        let _zenoh = crate::test_util::ZENOH_TEST_LOCK
+            .acquire()
+            .await
+            .unwrap();
+        let addr = crate::test_util::free_loopback_addr();
+        let session = crate::test_util::open_at(&addr, &[]).await;
+        let prefix = crate::test_util::unique_prefix("mrgd/hub-dir-env");
+        let cfg = ClusterConfig::new(session, prefix, "node-hubdir-b".to_string());
+
+        let state = {
+            let _env = EnvGuard::unset(HUB_DIR_ENV);
+            AppState::with_cluster(cfg)
+        };
+
+        assert_eq!(state.hub_dir(), None);
+    }
 }
 
 #[cfg(test)]
