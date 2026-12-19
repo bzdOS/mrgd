@@ -911,6 +911,50 @@ impl HubReplicConfig {
     }
 }
 
+// git_transport_state_dir_from_lookup:start
+//   purpose: Node-owned directory that holds the git transport's catalog clone and
+//            bare peer. MATRIX_HS_GIT_STATE_DIR is its on-switch. Refuses (None) when
+//            unset or when it would sit inside the hub dir, its parent or the queues
+//            dir: writing there would make the node a second writer of a hub path.
+//            The same fail-closed shape as the readonly cursor dir above.
+//   input:  hub dir, env lookup
+//   output: Option<state dir path> (None = git transport off)
+//   sideEffects: none (does not create the directory)
+// git_transport_state_dir_from_lookup:end
+pub fn git_transport_state_dir_from_lookup(
+    hub_dir: &Path,
+    get: &dyn Fn(&str) -> Option<String>,
+) -> Option<PathBuf> {
+    let raw = get("MATRIX_HS_GIT_STATE_DIR").filter(|s| !s.trim().is_empty())?;
+    let dir = PathBuf::from(raw.trim());
+    let mut forbidden = vec![hub_dir.to_path_buf()];
+    if let Some(parent) = hub_dir.parent() {
+        forbidden.push(parent.to_path_buf());
+    }
+    if let Some(queues) = get("MATRIX_HS_HUBD_QUEUES_DIR").filter(|s| !s.trim().is_empty()) {
+        forbidden.push(PathBuf::from(queues));
+    }
+    let resolved = resolve_lenient(&dir);
+    if forbidden.iter().any(|f| resolved.starts_with(resolve_lenient(f))) {
+        eprintln!(
+            "[matrix-hs] hub-replic: git state dir {} lies inside a hub path; git transport disabled",
+            dir.display()
+        );
+        return None;
+    }
+    Some(dir)
+}
+
+// git_transport_state_dir_from_env:start
+//   purpose: Production wrapper of the lookup above over the process environment.
+//   input:  hub dir
+//   output: Option<state dir path>
+//   sideEffects: reads the environment
+// git_transport_state_dir_from_env:end
+pub fn git_transport_state_dir_from_env(hub_dir: &Path) -> Option<PathBuf> {
+    git_transport_state_dir_from_lookup(hub_dir, &|key| std::env::var(key).ok())
+}
+
 // decisions_from_lookup:start
 //   purpose: MATRIX_HS_HUB_DECISIONS — the operator-decision append switch.
 //            Unset, empty or "0" (the default) keeps the path inactive; any

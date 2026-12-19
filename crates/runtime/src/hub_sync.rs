@@ -24,7 +24,7 @@ use std::sync::Mutex;
 use std::time::SystemTime;
 
 use crate::git_sync::{fetch, push, run_git};
-use crate::hub_git::ensure_hub_git;
+use crate::hub_git::{ensure_bare_git, ensure_hub_git};
 
 // HubSyncStatus:start
 //   purpose: The three-value replication status the client kernel reads.
@@ -89,25 +89,69 @@ impl HubSyncStatus {
 // HubSync:end
 pub struct HubSync {
     hub_dir: PathBuf,
+    /// Node-owned bare peer: fetch/push go here, never to a live hub path.
+    bare_dir: Option<PathBuf>,
     syncing: AtomicBool,
     last_failed: AtomicBool,
     last_ok: Mutex<Option<SystemTime>>,
+    last_transport: Mutex<Option<String>>,
 }
 
 // HubSync::new:start
-//   purpose: Bind the surface to one hub directory.
+//   purpose: Bind the surface to one hub directory without a dedicated bare peer.
 //   input:  hub_dir
 //   output: HubSync
 //   sideEffects: none
 // HubSync::new:end
 impl HubSync {
     pub fn new(hub_dir: impl Into<PathBuf>) -> Self {
+        Self::with_bare(hub_dir, None)
+    }
+
+    // HubSync::with_bare:start
+    //   purpose: Bind the surface to a node-owned catalog directory and its bare
+    //            peer. The bare peer is bootstrapped and registered on the first
+    //            call; fetch/push then run through the git_sync primitives. The
+    //            live hub path is never a target.
+    //   input:  catalog directory, optional node-owned bare peer directory
+    //   output: HubSync
+    //   sideEffects: none on construction
+    // HubSync::with_bare:end
+    pub fn with_bare(hub_dir: impl Into<PathBuf>, bare_dir: Option<PathBuf>) -> Self {
         HubSync {
             hub_dir: hub_dir.into(),
+            bare_dir,
             syncing: AtomicBool::new(false),
             last_failed: AtomicBool::new(false),
             last_ok: Mutex::new(None),
+            last_transport: Mutex::new(None),
         }
+    }
+
+    // HubSync::bare_dir:start
+    //   purpose: The dedicated bare peer this handle drives, when configured.
+    //   input:  none
+    //   output: Option<&Path>
+    //   sideEffects: none
+    // HubSync::bare_dir:end
+    pub fn bare_dir(&self) -> Option<&Path> {
+        self.bare_dir.as_deref()
+    }
+
+    // HubSync::transport_summary:start
+    //   purpose: One line describing the last call's transport: carrier and how
+    //            many peers were reconciled. Surfaced in the trigger response so
+    //            the caller sees the sync outcome, not only the three-value status.
+    //   input:  none
+    //   output: String ("hub/0" before the first call)
+    //   sideEffects: none
+    // HubSync::transport_summary:end
+    pub fn transport_summary(&self) -> String {
+        self.last_transport
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+            .unwrap_or_else(|| "hub/0".to_string())
     }
 
     // HubSync::hub_dir:start
@@ -191,22 +235,32 @@ impl HubSync {
             return Ok(HubSyncStatus::Syncing);
         }
         let _in_flight = InFlight(&self.syncing);
+        let carrier = if self.bare_dir.is_some() { "bare" } else { "hub" };
         match self.sync_peers() {
             // At least one peer reconciled: remember the moment as a success.
-            Ok(true) => {
+            Ok((true, peers)) => {
                 if let Ok(mut slot) = self.last_ok.lock() {
                     *slot = Some(SystemTime::now());
                 }
                 self.last_failed.store(false, Ordering::Release);
+                if let Ok(mut slot) = self.last_transport.lock() {
+                    *slot = Some(format!("{carrier}/{peers}"));
+                }
                 Ok(self.status_when_idle())
             }
             // No peer configured: nothing was synced, so nothing succeeded.
-            Ok(false) => {
+            Ok((false, peers)) => {
                 self.last_failed.store(true, Ordering::Release);
+                if let Ok(mut slot) = self.last_transport.lock() {
+                    *slot = Some(format!("{carrier}/{peers}"));
+                }
                 Ok(HubSyncStatus::Offline)
             }
             Err(reason) => {
                 self.last_failed.store(true, Ordering::Release);
+                if let Ok(mut slot) = self.last_transport.lock() {
+                    *slot = Some(format!("{carrier}/err"));
+                }
                 Err(reason)
             }
         }
@@ -222,18 +276,32 @@ impl HubSync {
     //           one peer failed (after every peer was attempted)
     //   sideEffects: as sync
     // HubSync::sync_peers:end
-    fn sync_peers(&self) -> Result<bool, String> {
+    fn sync_peers(&self) -> Result<(bool, usize), String> {
         ensure_hub_git(&self.hub_dir)?;
+        let branch = run_git(&self.hub_dir, &["symbolic-ref", "--short", "HEAD"])?;
+        if let Some(bare) = &self.bare_dir {
+            // The dedicated bare peer is bootstrapped here and registered once;
+            // fetch/push below go through the same git_sync primitives as any
+            // other remote. A live hub path is never registered or written.
+            ensure_bare_git(bare, &branch)?;
+            let existing = run_git(&self.hub_dir, &["remote"])?;
+            if !existing.lines().any(|line| line.trim() == "node-bare") {
+                let target = bare
+                    .to_str()
+                    .ok_or_else(|| "bare dir path is not UTF-8".to_string())?;
+                run_git(&self.hub_dir, &["remote", "add", "node-bare", target])?;
+            }
+        }
         let remotes = run_git(&self.hub_dir, &["remote"])?;
         let peers: Vec<&str> = remotes
             .lines()
             .map(str::trim)
             .filter(|line| !line.is_empty())
             .collect();
+        let peer_count = peers.len();
         if peers.is_empty() {
-            return Ok(false);
+            return Ok((false, 0));
         }
-        let branch = run_git(&self.hub_dir, &["symbolic-ref", "--short", "HEAD"])?;
         let mut reconciled = false;
         let mut failures: Vec<String> = Vec::new();
         for peer in peers {
@@ -253,7 +321,7 @@ impl HubSync {
         if !failures.is_empty() {
             return Err(failures.join("; "));
         }
-        Ok(reconciled)
+        Ok((reconciled, peer_count))
     }
 
     // HubSync::reconcile:start
@@ -578,6 +646,118 @@ mod hub_sync_tests {
         // With the dead peer gone the same catalog syncs again.
         ok(&hub, &["remote", "remove", "dead"]);
         assert_eq!(sync.sync().unwrap().state(), "synced");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // hub_sync_bare_roundtrip:start
+    //   purpose: The trigger drives git_sync fetch+push against a node-owned bare
+    //            peer in a temp dir: a commit in the bare arrives in the catalog
+    //            and a catalog commit reaches the bare, by the trigger alone.
+    //   input:   none (temp catalog and bare peer under the temp dir)
+    //   output:  assertions on status, transport summary and content both ways
+    //   sideEffects: creates local repos/files in a temp dir only
+    // hub_sync_bare_roundtrip:end
+    #[test]
+    fn hub_sync_bare_roundtrip() {
+        let root = tmp("bare_rt");
+        let catalog = root.join("catalog");
+        fs::create_dir_all(catalog.join("projects")).unwrap();
+        fs::write(catalog.join("projects").join("card.md"), "v1").unwrap();
+        let bare = root.join("peer.git");
+
+        // The trigger owns one peer: the configured node-owned bare repo.
+        let sync = HubSync::with_bare(&catalog, Some(bare.clone()));
+        let first = sync.sync().expect("first trigger must bootstrap and publish");
+        assert_eq!(first.state(), "synced");
+        assert_eq!(sync.transport_summary(), "bare/1");
+        let branch = ok(&catalog, &["symbolic-ref", "--short", "HEAD"]);
+        assert_eq!(
+            ok(&bare, &["show", &format!("{branch}:projects/card.md")]),
+            "v1",
+            "the first trigger must publish the catalog to the bare peer"
+        );
+        ok(&catalog, &["config", "user.name", "node"]);
+        ok(&catalog, &["config", "user.email", "node@example.com"]);
+
+        // A commit made in the bare peer arrives in the catalog on the trigger.
+        let work = root.join("peer-work");
+        ok(
+            &root,
+            &["clone", "-q", bare.to_str().unwrap(), work.to_str().unwrap()],
+        );
+        ok(&work, &["config", "user.name", "peer"]);
+        ok(&work, &["config", "user.email", "peer@example.com"]);
+        fs::write(work.join("projects").join("card.md"), "v2-peer").unwrap();
+        ok(&work, &["add", "-A"]);
+        ok(&work, &["commit", "-q", "-m", "peer: v2"]);
+        ok(&work, &["push", "-q", "origin", &branch]);
+        assert_eq!(sync.sync().unwrap().state(), "synced");
+        assert_eq!(
+            fs::read_to_string(catalog.join("projects").join("card.md")).unwrap(),
+            "v2-peer",
+            "the trigger must fetch the bare peer's commit into the catalog"
+        );
+
+        // A catalog commit is published back to the bare on the trigger.
+        fs::write(catalog.join("projects").join("card.md"), "v3-local").unwrap();
+        ok(&catalog, &["add", "-A"]);
+        ok(&catalog, &["commit", "-q", "-m", "node: v3"]);
+        assert_eq!(sync.sync().unwrap().state(), "synced");
+        assert_eq!(
+            ok(&bare, &["show", &format!("{branch}:projects/card.md")]),
+            "v3-local",
+            "the trigger must push the catalog's commit to the bare peer"
+        );
+        assert!(bare.join("HEAD").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // hub_sync_bare_readonly:start
+    //   purpose: A bare target that is not node-owned is refused without a write:
+    //            the env config rejects a target inside the hub, and a foreign
+    //            (read-only/occupied) path refuses bootstrap, so no bare appears.
+    //   input:   none (temp hub, a path inside it, and a foreign occupied path)
+    //   output:  assertions that both are refused and the foreign bytes are intact
+    //   sideEffects: creates local repos/files in a temp dir only
+    // hub_sync_bare_readonly:end
+    #[test]
+    fn hub_sync_bare_readonly() {
+        use crate::hub::git_transport_state_dir_from_lookup;
+        let root = tmp("bare_ro");
+        let hub = root.join("hub");
+        fs::create_dir_all(hub.join("projects")).unwrap();
+        fs::write(hub.join("projects").join("card.md"), "v1").unwrap();
+
+        // A bare dir inside the hub is fail-closed, as a readonly cursor dir is:
+        // the node must never become a second writer of a live hub path.
+        let mut env = std::collections::HashMap::new();
+        env.insert(
+            "MATRIX_HS_GIT_STATE_DIR".to_string(),
+            hub.join("git-state").to_string_lossy().to_string(),
+        );
+        assert!(
+            git_transport_state_dir_from_lookup(&hub, &|key| env.get(key).cloned()).is_none(),
+            "a bare dir inside the hub must be refused"
+        );
+
+        // A foreign, occupied path cannot host the bare peer: bootstrap refuses
+        // and the bytes already there are not touched.
+        let foreign = root.join("foreign-target");
+        fs::write(&foreign, "not node-owned").unwrap();
+        let before = fs::read_to_string(&foreign).unwrap();
+        let sync = HubSync::with_bare(&hub, Some(foreign.clone()));
+        assert!(
+            sync.sync().is_err(),
+            "a foreign bare target must be refused"
+        );
+        assert_eq!(
+            fs::read_to_string(&foreign).unwrap(),
+            before,
+            "the foreign target must not be written"
+        );
+        assert_eq!(sync.transport_summary(), "bare/err");
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -80,7 +80,8 @@ pub async fn get_hub_sync(
 //            A failed attempt answers offline: the client contract has three
 //            values and no error state; the reason stays in the node log.
 //   input:  headers (Authorization), AppState
-//   output: Json<Value> as get_hub_sync
+//   output: Json<Value> as get_hub_sync plus one `transport` field naming the
+//           carrier and how many peers the call reconciled
 //   sideEffects: reconciles the hub catalog with its peers (moves refs in the
 //                catalog and its peers; see runtime::hub_sync)
 // post_hub_sync:end
@@ -92,7 +93,8 @@ pub async fn post_hub_sync(
     let Some(sync) = state.hub_sync() else {
         return Ok(Json(status_json(HubSyncStatus::Offline)));
     };
-    let outcome = tokio::task::spawn_blocking(move || sync.sync())
+    let worker = sync.clone();
+    let outcome = tokio::task::spawn_blocking(move || worker.sync())
         .await
         .map_err(|e| HsError::Internal(format!("hub sync: {e}")))?;
     let status = match outcome {
@@ -102,5 +104,10 @@ pub async fn post_hub_sync(
             HubSyncStatus::Offline
         }
     };
-    Ok(Json(status_json(status)))
+    let transport = sync.transport_summary();
+    let mut body = status_json(status);
+    if let Value::Object(map) = &mut body {
+        map.insert("transport".to_string(), json!(transport));
+    }
+    Ok(Json(body))
 }

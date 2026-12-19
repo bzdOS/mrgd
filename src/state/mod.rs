@@ -361,20 +361,26 @@ impl AppState {
     //   purpose: The one replication handle for the configured hub directory:
     //            created on first use and kept, so the background loop and the
     //            HTTP surface share the in-flight flag and the last-success
-    //            time. A different directory gets a fresh handle.
+    //            time. A configured node-owned git state dir moves the catalog
+    //            clone and its bare peer out of the live hub path; the handle
+    //            then works on those instead. A different directory gets a new handle.
     //   input:  none
     //   output: Option<Arc<HubSync>> (None without a hub directory)
     //   sideEffects: may create the handle
     // AppState::hub_sync:end
     pub fn hub_sync(&self) -> Option<Arc<runtime::hub_sync::HubSync>> {
         let dir = self.hub_dir()?;
+        let (catalog, bare) = match runtime::hub::git_transport_state_dir_from_env(&dir) {
+            Some(state) => (state.join("catalog"), Some(state.join("peer.git"))),
+            None => (dir.clone(), None),
+        };
         let mut slot = self.hub_sync.lock().ok()?;
         if let Some(sync) = slot.as_ref() {
-            if sync.hub_dir() == dir.as_path() {
+            if sync.hub_dir() == catalog.as_path() && sync.bare_dir() == bare.as_deref() {
                 return Some(sync.clone());
             }
         }
-        let sync = Arc::new(runtime::hub_sync::HubSync::new(dir));
+        let sync = Arc::new(runtime::hub_sync::HubSync::with_bare(catalog, bare));
         *slot = Some(sync.clone());
         Some(sync)
     }

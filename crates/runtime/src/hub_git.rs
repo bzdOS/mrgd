@@ -53,6 +53,28 @@ pub(crate) fn ensure_hub_git(hub_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+// ensure_bare_git:start
+//   purpose: Make `bare_dir` a bare git repository with HEAD on `branch`, idempotently.
+//            A bare peer has no worktree and holds no commits of its own: it is a
+//            fetch/push target for the node's catalog, never a live hub path.
+//   input:  bare_dir path, branch name
+//   output: Ok(()) when the peer is usable, Err with the git reason
+//   sideEffects: may create the parent dir and run git init --bare in bare_dir
+// ensure_bare_git:end
+pub(crate) fn ensure_bare_git(bare_dir: &Path, branch: &str) -> Result<(), String> {
+    if bare_dir.join("HEAD").exists() {
+        return Ok(());
+    }
+    let parent = bare_dir.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)
+        .map_err(|e| format!("create {}: {e}", parent.display()))?;
+    let name = bare_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("bare dir {} has no name", bare_dir.display()))?;
+    run_git(parent, &["init", "--bare", "--quiet", "-b", branch, name]).map(|_| ())
+}
+
 // reconcile_peer_remotes:start
 //   purpose: Give the catalog one remote per mesh peer: `remote add <node>
 //            mrgd://<node>`, idempotently. A remote that already exists (an
