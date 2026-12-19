@@ -16,6 +16,11 @@
 //          is exactly when the backoff must not hold us back — but the backoff then
 //          keeps the FOLLOWING passes from repeating at full rate.
 //
+//          FullRoundBackoff paces the clock-driven full pass by what it moves: a
+//          round that asked keys but answered and merged nothing doubles the wait
+//          (cap base × 5), any answer or merge resets it; FullRoundLogThrottle keeps
+//          that round's progress line to one per 10 minutes.
+//
 // DEPENDENCIES: none (std only)
 // END_AI_HEADER
 
@@ -33,11 +38,29 @@ pub struct CatchupStats {
     pub state_skipped: usize,
     /// State events the applier could not use (parse or store error).
     pub state_denied: usize,
+    /// Rooms in this node's catch-up set this pass.
+    pub rooms: usize,
+    /// Query keys the pass sent, across every channel.
+    pub asked: usize,
+    /// Replies received, summed over rooms.
+    pub answered: usize,
+    /// Rooms whose reply was merged into local state.
+    pub merged: usize,
 }
 
 impl CatchupStats {
     pub fn reset(&mut self) {
         *self = CatchupStats::default();
+    }
+
+    /// The pass as the full-round backoff and the log throttle see it.
+    pub fn round(&self) -> RoundAggregate {
+        RoundAggregate {
+            rooms: self.rooms,
+            asked: self.asked,
+            answered: self.answered,
+            merged: self.merged,
+        }
     }
 
     /// A pass that rejected something and applied nothing is the "systematic reject"
@@ -141,7 +164,8 @@ pub struct PollTick<'a> {
     pub poll: std::time::Duration,
     /// A peer appeared since the previous poll.
     pub peer_grew: bool,
-    /// Current backstop delay; zero means no periodic pacing is configured.
+    /// Current backstop delay: the interval the full pass waits right now, which the
+    /// zero-progress backoff stretches. Zero means no periodic pacing is configured.
     pub backstop_delay: std::time::Duration,
     /// Rooms whose fingerprint moved since the last completed pass.
     pub dirty: &'a [String],
@@ -193,12 +217,27 @@ impl PassPlanner {
         }
     }
 
+    // plan:start
+    //   purpose: Advance every clock by one poll and decide what this poll does. The
+    //            full-pass interval is the backstop delay handed in (the zero-progress
+    //            backoff), falling back to the constructed interval when it is zero.
+    //   input:  self; tick (poll, peer_grew, backstop_delay, dirty)
+    //   output: PassPlan (scope, execute, report_skip, full_due)
+    //   sideEffects: advances since_pass / since_full / since_report
+    // plan:end
     /// Advance every clock by exactly one poll, then decide. Call once per poll.
     pub fn plan(&mut self, tick: PollTick<'_>) -> PassPlan {
         self.since_pass = self.since_pass.saturating_add(tick.poll);
         self.since_full = self.since_full.saturating_add(tick.poll);
         self.since_report = self.since_report.saturating_add(tick.poll);
-        let full_due = full_pass_due(tick.peer_grew, self.since_full, self.full_interval);
+        // The full-round backoff arrives as the backstop delay: it is the interval to
+        // use now, and the constructed interval is the floor when none is set.
+        let full_interval = if tick.backstop_delay.is_zero() {
+            self.full_interval
+        } else {
+            tick.backstop_delay
+        };
+        let full_due = full_pass_due(tick.peer_grew, self.since_full, full_interval);
         let scope = decide_scope(full_due, tick.dirty);
         let skip = matches!(scope, PassScope::Skip);
         // The [skip] line needs a floor of its own: a switched-off clock trigger leaves
@@ -409,6 +448,159 @@ impl RequeryBackoff {
     /// Seconds the loop must wait before the next backstop-triggered pass.
     pub fn delay_secs(&self) -> u64 {
         self.current_secs
+    }
+}
+
+/// Ceiling for the zero-progress backoff of full rounds, as a multiple of the base.
+pub const FULL_ROUND_MAX_MULTIPLE: u64 = 5;
+
+/// How often the full-round progress line may repeat while a round moves nothing.
+pub const FULL_ROUND_LOG_WINDOW_SECS: u64 = 600;
+
+// RoundAggregate:start
+//   purpose: What one full round carries into the progress line and the backoff: the
+//            rooms in the set, the keys asked, the replies answered and the rooms
+//            merged.
+//   input:  none
+//   output: is_zero_progress() — asked keys with no answer and no merge
+//   sideEffects: none
+// RoundAggregate:end
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RoundAggregate {
+    pub rooms: usize,
+    pub asked: usize,
+    pub answered: usize,
+    pub merged: usize,
+}
+
+impl RoundAggregate {
+    /// A round that asked keys but answered and merged nothing: the one whose log
+    /// line repeats for hours under host pressure.
+    pub fn is_zero_progress(&self) -> bool {
+        self.asked > 0 && self.answered == 0 && self.merged == 0
+    }
+
+    fn absorb(&mut self, other: RoundAggregate) {
+        self.rooms += other.rooms;
+        self.asked += other.asked;
+        self.answered += other.answered;
+        self.merged += other.merged;
+    }
+}
+
+// FullRoundBackoff:start
+//   purpose: Slow the clock-driven full pass down while it moves nothing. A full
+//            round that asked at least one key and got no answer and no merge
+//            doubles the wait, up to base × FULL_ROUND_MAX_MULTIPLE; a round that
+//            answered or merged anything is back to the base at once. A round that
+//            asked nothing says nothing about the peer, so it leaves the schedule
+//            alone.
+//   input:  base_secs; then the RoundAggregate of each finished full round
+//   output: delay_secs() — the interval the next full pass waits
+//   sideEffects: none
+// FullRoundBackoff:end
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FullRoundBackoff {
+    base_secs: u64,
+    current_secs: u64,
+}
+
+impl FullRoundBackoff {
+    /// `base_secs` is MATRIX_HS_CATCHUP_INTERVAL_SECS. Zero is clamped to 1 s so the
+    /// delay is always positive.
+    pub fn new(base_secs: u64) -> Self {
+        let base = base_secs.max(1);
+        FullRoundBackoff { base_secs: base, current_secs: base }
+    }
+
+    /// Feed one finished full round.
+    pub fn note_round(&mut self, round: RoundAggregate) {
+        if round.answered > 0 || round.merged > 0 {
+            self.current_secs = self.base_secs;
+        } else if round.asked > 0 {
+            let cap = self.base_secs.saturating_mul(FULL_ROUND_MAX_MULTIPLE);
+            self.current_secs = self
+                .current_secs
+                .saturating_mul(2)
+                .min(cap)
+                .max(self.base_secs);
+        }
+    }
+
+    /// Interval the next full pass waits.
+    pub fn delay_secs(&self) -> u64 {
+        self.current_secs
+    }
+}
+
+// FullRoundLogThrottle:start
+//   purpose: Keep the full-round lines from repeating while a round moves nothing.
+//            With zero progress they print at most once per FULL_ROUND_LOG_WINDOW_SECS;
+//            a round with progress prints every time and restarts the window. What
+//            is held back is not lost: the aggregate (rooms / asked / answered /
+//            merged) accumulates and rides on the next printed line. printed() is
+//            the decision of the last round, so the caller's [751-RQ] line can obey
+//            the same one.
+//   input:  now (time since an arbitrary origin) and the round's RoundAggregate
+//   output: Some(aggregate to print), or None when this round's line is throttled
+//   sideEffects: remembers the last printed line and the held-back aggregate
+// FullRoundLogThrottle:end
+#[derive(Debug)]
+pub struct FullRoundLogThrottle {
+    origin: std::time::Instant,
+    last: Option<std::time::Duration>,
+    pending: RoundAggregate,
+    printed: bool,
+}
+
+impl Default for FullRoundLogThrottle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FullRoundLogThrottle {
+    pub fn new() -> Self {
+        FullRoundLogThrottle {
+            origin: std::time::Instant::now(),
+            last: None,
+            pending: RoundAggregate::default(),
+            printed: true,
+        }
+    }
+
+    /// Decide at an explicit time, so a test can drive it over simulated minutes.
+    pub fn allow_at(
+        &mut self,
+        now: std::time::Duration,
+        round: RoundAggregate,
+    ) -> Option<RoundAggregate> {
+        let window = std::time::Duration::from_secs(FULL_ROUND_LOG_WINDOW_SECS);
+        let due = match self.last {
+            Some(t) if now < t + window => false,
+            _ => true,
+        };
+        if round.is_zero_progress() && !due {
+            self.pending.absorb(round);
+            self.printed = false;
+            return None;
+        }
+        self.last = Some(now);
+        self.printed = true;
+        let mut out = round;
+        out.absorb(self.pending);
+        self.pending = RoundAggregate::default();
+        Some(out)
+    }
+
+    /// Decide at wall time since this throttle was made.
+    pub fn allow(&mut self, round: RoundAggregate) -> Option<RoundAggregate> {
+        self.allow_at(self.origin.elapsed(), round)
+    }
+
+    /// Did the last round's line print?
+    pub fn printed(&self) -> bool {
+        self.printed
     }
 }
 
@@ -839,6 +1031,180 @@ mod tests {
     fn zero_base_is_clamped_so_the_loop_cannot_spin() {
         let b = RequeryBackoff::new(0);
         assert_eq!(b.delay_secs(), 1);
+    }
+
+    // zero_progress_full_rounds_reach_the_cap_and_stop_growing:start
+    //   purpose: A full round that asked keys but moved nothing doubles the interval
+    //            until base × FULL_ROUND_MAX_MULTIPLE, and further rounds keep it there.
+    //   input:  none
+    //   output: ()
+    //   sideEffects: none
+    // zero_progress_full_rounds_reach_the_cap_and_stop_growing:end
+    fn agg(rooms: usize, asked: usize, answered: usize, merged: usize) -> RoundAggregate {
+        RoundAggregate { rooms, asked, answered, merged }
+    }
+
+    #[test]
+    fn zero_progress_full_rounds_reach_the_cap_and_stop_growing() {
+        let mut b = FullRoundBackoff::new(300);
+        assert_eq!(b.delay_secs(), 300, "the base interval is the first wait");
+        let mut seen = vec![b.delay_secs()];
+        for _ in 0..10 {
+            b.note_round(agg(221, 880, 0, 0));
+            seen.push(b.delay_secs());
+        }
+        assert_eq!(
+            seen,
+            vec![300, 600, 1200, 1500, 1500, 1500, 1500, 1500, 1500, 1500, 1500],
+            "doubles per empty round, capped at base × {FULL_ROUND_MAX_MULTIPLE}"
+        );
+        assert_eq!(b.delay_secs(), 300 * FULL_ROUND_MAX_MULTIPLE);
+    }
+
+    // progress_resets_the_full_round_backoff:start
+    //   purpose: Any answer or merge puts the full round back at the base interval,
+    //            from any point of the schedule.
+    //   input:  none
+    //   output: ()
+    //   sideEffects: none
+    // progress_resets_the_full_round_backoff:end
+    #[test]
+    fn progress_resets_the_full_round_backoff() {
+        let mut b = FullRoundBackoff::new(300);
+        b.note_round(agg(221, 880, 0, 0));
+        b.note_round(agg(221, 880, 0, 0));
+        b.note_round(agg(221, 880, 0, 0));
+        assert_eq!(b.delay_secs(), 1500);
+        b.note_round(agg(221, 880, 1, 0));
+        assert_eq!(b.delay_secs(), 300, "one answered round resets the wait");
+        b.note_round(agg(221, 880, 0, 0));
+        b.note_round(agg(221, 880, 0, 0));
+        assert_eq!(b.delay_secs(), 1200);
+        b.note_round(agg(221, 880, 0, 2));
+        assert_eq!(b.delay_secs(), 300, "one merged round resets the wait");
+    }
+
+    // a_full_round_that_asked_nothing_leaves_the_backoff_alone:start
+    //   purpose: Zero asked is not evidence about the peer: an empty room set must not
+    //            stretch the interval, and must not reset one either.
+    //   input:  none
+    //   output: ()
+    //   sideEffects: none
+    // a_full_round_that_asked_nothing_leaves_the_backoff_alone:end
+    #[test]
+    fn a_full_round_that_asked_nothing_leaves_the_backoff_alone() {
+        let mut b = FullRoundBackoff::new(300);
+        b.note_round(agg(0, 0, 0, 0));
+        assert_eq!(b.delay_secs(), 300);
+        b.note_round(agg(221, 10, 0, 0));
+        b.note_round(agg(221, 10, 0, 0));
+        assert_eq!(b.delay_secs(), 1200);
+        b.note_round(agg(0, 0, 0, 0));
+        assert_eq!(b.delay_secs(), 1200, "an empty round neither doubles nor resets");
+    }
+
+    // zero_progress_full_round_log_is_throttled_to_once_per_ten_minutes:start
+    //   purpose: The progress line of a full round that moves nothing prints at most
+    //            once per FULL_ROUND_LOG_WINDOW_SECS, not once per round.
+    //   input:  none
+    //   output: ()
+    //   sideEffects: none
+    // zero_progress_full_round_log_is_throttled_to_once_per_ten_minutes:end
+    #[test]
+    fn zero_progress_full_round_log_is_throttled_to_once_per_ten_minutes() {
+        let mut t = FullRoundLogThrottle::default();
+        assert_eq!(
+            t.allow_at(s(0), agg(221, 880, 0, 0)),
+            Some(agg(221, 880, 0, 0)),
+            "the first empty round prints"
+        );
+        assert_eq!(t.allow_at(s(299), agg(221, 880, 0, 0)), None);
+        assert_eq!(
+            t.allow_at(s(599), agg(221, 880, 0, 0)),
+            None,
+            "still inside the ten minutes"
+        );
+        assert_eq!(
+            t.allow_at(s(600), agg(221, 880, 0, 0)),
+            Some(agg(663, 2640, 0, 0)),
+            "ten minutes later it prints, carrying the held-back aggregate"
+        );
+        assert_eq!(t.allow_at(s(900), agg(221, 880, 0, 0)), None);
+        assert_eq!(
+            t.allow_at(s(1200), agg(221, 880, 0, 0)),
+            Some(agg(442, 1760, 0, 0))
+        );
+    }
+
+    // a_progressing_full_round_always_prints_and_restarts_the_window:start
+    //   purpose: A round that answered or merged is never throttled, and it restarts
+    //            the window of the empty ones that follow it.
+    //   input:  none
+    //   output: ()
+    //   sideEffects: none
+    // a_progressing_full_round_always_prints_and_restarts_the_window:end
+    #[test]
+    fn a_progressing_full_round_always_prints_and_restarts_the_window() {
+        let mut t = FullRoundLogThrottle::default();
+        assert!(t.allow_at(s(0), agg(221, 880, 0, 0)).is_some());
+        assert!(t.allow_at(s(60), agg(221, 880, 0, 0)).is_none());
+        assert_eq!(
+            t.allow_at(s(120), agg(221, 880, 2, 1)),
+            Some(agg(442, 1760, 2, 1)),
+            "progress is never throttled; the held-back aggregate rides with it"
+        );
+        assert!(
+            t.allow_at(s(300), agg(221, 880, 0, 0)).is_none(),
+            "the window restarts at the progress line"
+        );
+        assert!(t.allow_at(s(720), agg(221, 880, 0, 0)).is_some());
+    }
+
+    // the_throttle_reports_the_last_rounds_decision:start
+    //   purpose: The caller's other per-round line ([751-RQ]) can obey the same decision.
+    //   input:  none
+    //   output: ()
+    //   sideEffects: none
+    // the_throttle_reports_the_last_rounds_decision:end
+    #[test]
+    fn the_throttle_reports_the_last_rounds_decision() {
+        let mut t = FullRoundLogThrottle::default();
+        assert!(t.printed(), "nothing held back yet");
+        assert!(t.allow_at(s(0), agg(221, 880, 0, 0)).is_some());
+        assert!(t.printed());
+        assert!(t.allow_at(s(60), agg(221, 880, 0, 0)).is_none());
+        assert!(!t.printed());
+        assert!(t.allow_at(s(600), agg(221, 880, 0, 0)).is_some());
+        assert!(t.printed());
+    }
+
+    // the_full_clock_follows_the_backstop_delay:start
+    //   purpose: The planner uses the backstop delay it is handed as the full-pass
+    //            interval, so a stretched backoff really spaces the wildcards out.
+    //   input:  none
+    //   output: ()
+    //   sideEffects: none
+    // the_full_clock_follows_the_backstop_delay:end
+    #[test]
+    fn the_full_clock_follows_the_backstop_delay() {
+        let mut p = PassPlanner::new(s(300));
+        let tick = |backstop| PollTick {
+            poll: s(5),
+            peer_grew: false,
+            backstop_delay: backstop,
+            dirty: &[],
+        };
+        let mut fulls = 0;
+        for i in 1..=120u32 {
+            let plan = p.plan(tick(s(600)));
+            if plan.full_due {
+                fulls += 1;
+                assert_eq!(i, 120, "a 600 s backstop waits 600 s, not the constructed 300");
+                p.note_executed(true);
+            }
+        }
+        assert_eq!(fulls, 1);
+        assert_eq!(p.fulls(), 1);
     }
 
     #[test]

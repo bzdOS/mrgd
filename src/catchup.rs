@@ -278,7 +278,8 @@ fn merge_catchup_reply(
 //
 //   input:  state; session — Zenoh session to query over; prefix — cluster key
 //           prefix; data_dir — persistence directory or None; timeout — per-receive
-//           budget; label — how this pass names itself in log lines
+//           budget; label — how this pass names itself in log lines; progress_log —
+//           throttle of the progress line for full rounds, or None to always print
 //   output: the set of room_ids that answered. A room answering does not mean it
 //           changed — a pass over already-converged rooms returns them all and
 //           merges nothing.
@@ -295,6 +296,7 @@ pub async fn catchup_pass(
     label: &str,
     stats: &mut crate::requery_backoff::CatchupStats,
     scope: &crate::requery_backoff::PassScope,
+    progress_log: Option<&mut crate::requery_backoff::FullRoundLogThrottle>,
     max_response_bytes: usize,
 ) -> std::collections::HashSet<String> {
     let mut converged: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -618,10 +620,9 @@ pub async fn catchup_pass(
         let mut parts: Vec<String> = Vec::new();
         for (room_id, hash) in &set {
             let one = vec![(room_id.clone(), hash.clone())];
-            let named = crate::requery_backoff::PassScope::Targeted(vec![room_id.clone()]);
             let asked: usize = ["history", "state", "catchup"]
                 .iter()
-                .map(|leaf| crate::requery_backoff::query_keys(prefix, leaf, &named, &one).len())
+                .map(|leaf| crate::requery_backoff::query_keys(prefix, leaf, scope, &one).len())
                 .sum();
             asked_total += asked;
             let ans = answered.get(room_id).copied().unwrap_or(0);
@@ -632,13 +633,41 @@ pub async fn catchup_pass(
                 ));
             }
         }
-        eprintln!(
-            "[matrix-hs] replic progress [{label}]: rooms={} asked={asked_total} answered={} merged={} {}",
-            set.len(),
-            answered.values().sum::<usize>(),
-            converged.len(),
-            parts.join(" ")
-        );
+        let answered_total = answered.values().sum::<usize>();
+        let merged_total = converged.len();
+        let round = crate::requery_backoff::RoundAggregate {
+            rooms: set.len(),
+            asked: asked_total,
+            answered: answered_total,
+            merged: merged_total,
+        };
+        stats.rooms = round.rooms;
+        stats.asked = round.asked;
+        stats.answered = round.answered;
+        stats.merged = round.merged;
+        // A full round that asked keys but moved nothing repeats for hours under
+        // host pressure: its line is throttled and the held-back aggregate rides on
+        // the next one. A round with progress prints every time.
+        let printed = match progress_log {
+            Some(throttle) if matches!(scope, crate::requery_backoff::PassScope::Full) => {
+                throttle.allow(round)
+            }
+            _ => Some(round),
+        };
+        if let Some(agg) = printed {
+            eprintln!(
+                "[matrix-hs] replic progress [{label}]: rooms={} asked={} answered={} merged={} {}",
+                agg.rooms,
+                agg.asked,
+                agg.answered,
+                agg.merged,
+                if agg == round {
+                    parts.join(" ")
+                } else {
+                    String::new()
+                }
+            );
+        }
     }
     converged
 }
@@ -676,6 +705,7 @@ pub async fn catchup_room(
         label,
         &mut stats,
         &crate::requery_backoff::PassScope::Targeted(vec![room_id.to_string()]),
+        None,
         max_response_bytes,
     )
     .await
@@ -1931,6 +1961,7 @@ pub async fn startup_pass(
         // Startup asks for everything on purpose: it is the one moment where
         // the set of rooms is genuinely unknown to us, and it runs once.
         &crate::requery_backoff::PassScope::Full,
+        None,
         cfg.max_response_bytes,
     )
     .await;
@@ -2260,6 +2291,7 @@ pub fn spawn_requery_loop(
                         "re-query (peer appeared)",
                         &mut stats,
                         &crate::requery_backoff::PassScope::Full,
+                        None,
                         cfg.max_response_bytes,
                     )
                     .await;
@@ -2361,7 +2393,8 @@ pub fn spawn_requery_loop(
                 .map(|z| z.to_string())
                 .collect();
             let _ = &server_name_bg;
-            let mut backoff = crate::requery_backoff::RequeryBackoff::new(backstop_secs);
+            let mut backoff = crate::requery_backoff::FullRoundBackoff::new(backstop_secs);
+            let mut progress_log = crate::requery_backoff::FullRoundLogThrottle::new();
             let mut stats = crate::requery_backoff::CatchupStats::default();
             let mut dirty_tracker = crate::requery_backoff::DirtyTracker::default();
             // Baseline: the startup pass has just filled the state.
@@ -2462,23 +2495,33 @@ pub fn spawn_requery_loop(
                     label,
                     &mut stats,
                     &plan.scope,
+                    Some(&mut progress_log),
                     cfg.max_response_bytes,
                 )
                 .await;
+                let round = stats.round();
                 // 751-RQ: one line per executed pass with what the pass actually moved.
-                eprintln!(
-                    "[751-RQ] node={server_name_bg} round=exec full_due={} rooms_answered={} applied={} rejected={}",
-                    plan.full_due,
-                    converged.len(),
-                    stats.applied,
-                    stats.rejected
-                );
-                backoff.note_pass(stats);
+                // A full round with zero progress obeys the same throttle as its
+                // progress line: both lines print, or neither does.
+                if !plan.full_due || !round.is_zero_progress() || progress_log.printed() {
+                    eprintln!(
+                        "[751-RQ] node={server_name_bg} round=exec full_due={} rooms_answered={} applied={} rejected={}",
+                        plan.full_due,
+                        converged.len(),
+                        stats.applied,
+                        stats.rejected
+                    );
+                }
+                // Only a full round says something about the peer's usefulness: a
+                // targeted pass asks about rooms that moved locally.
+                if plan.full_due {
+                    backoff.note_round(round);
+                }
                 planner.note_executed(plan.full_due);
                 let _ = dirty_tracker.update(room_fingerprints(&state_bg));
                 if backstop_secs > 0 && backoff.delay_secs() > backstop_secs {
                     println!(
-                        "cluster mode: {label}: systematic reject, next re-query in {} s",
+                        "cluster mode: {label}: no progress in full re-query, next in {} s",
                         backoff.delay_secs()
                     );
                 }
