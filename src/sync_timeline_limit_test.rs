@@ -33,7 +33,7 @@ fn free_port() -> u16 {
 
 fn get(port: u16, path: &str, token: Option<&str>) -> Option<String> {
     let mut s = TcpStream::connect(("127.0.0.1", port)).ok()?;
-    s.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
+    s.set_read_timeout(Some(Duration::from_secs(60))).ok()?;
     let mut req = format!("GET {path} HTTP/1.1\r\nHost: x\r\n");
     if let Some(t) = token {
         req.push_str(&format!("Authorization: Bearer {t}\r\n"));
@@ -41,13 +41,15 @@ fn get(port: u16, path: &str, token: Option<&str>) -> Option<String> {
     req.push_str("Connection: close\r\n\r\n");
     s.write_all(req.as_bytes()).ok()?;
     let mut b = String::new();
-    let _ = s.read_to_string(&mut b);
+    if let Err(e) = s.read_to_string(&mut b) {
+        panic!("GET {path}: read failed after {} bytes: {e}", b.len());
+    }
     Some(b)
 }
 
 fn post(port: u16, path: &str, body: &str, token: Option<&str>) -> Option<String> {
     let mut s = TcpStream::connect(("127.0.0.1", port)).ok()?;
-    s.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+    s.set_read_timeout(Some(Duration::from_secs(60))).ok()?;
     let mut req = format!(
         "POST {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
         body.len()
@@ -59,14 +61,16 @@ fn post(port: u16, path: &str, body: &str, token: Option<&str>) -> Option<String
     req.push_str(body);
     s.write_all(req.as_bytes()).ok()?;
     let mut b = String::new();
-    let _ = s.read_to_string(&mut b);
+    if let Err(e) = s.read_to_string(&mut b) {
+        panic!("POST {path}: read failed after {} bytes: {e}", b.len());
+    }
     Some(b)
 }
 
 /// PUT helper (same as POST but with PUT method).
 fn put(port: u16, path: &str, body: &str, token: Option<&str>) -> Option<String> {
     let mut s = TcpStream::connect(("127.0.0.1", port)).ok()?;
-    s.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+    s.set_read_timeout(Some(Duration::from_secs(60))).ok()?;
     let mut req = format!(
         "PUT {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
         body.len()
@@ -78,13 +82,29 @@ fn put(port: u16, path: &str, body: &str, token: Option<&str>) -> Option<String>
     req.push_str(body);
     s.write_all(req.as_bytes()).ok()?;
     let mut b = String::new();
-    let _ = s.read_to_string(&mut b);
+    if let Err(e) = s.read_to_string(&mut b) {
+        panic!("PUT {path}: read failed after {} bytes: {e}", b.len());
+    }
     Some(b)
 }
 
 fn body_json(raw: &str) -> serde_json::Value {
     let body = raw.split("\r\n\r\n").nth(1).unwrap_or(raw);
     serde_json::from_str(body).unwrap_or(serde_json::Value::Null)
+}
+
+// json_str:start
+//   purpose: One string field of an HTTP JSON response, or a panic that carries the raw response.
+//   input:  raw — the HTTP response text; field — the JSON key to read.
+//   output: the field as a String; panics with `raw` when the body is not JSON or the field is absent or not a string.
+//   sideEffects: none.
+// json_str:end
+fn json_str(raw: &str, field: &str) -> String {
+    body_json(raw)
+        .get(field)
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| panic!("no {field} in response; raw HTTP response:\n{raw}"))
 }
 
 // register_user_token:start
@@ -255,7 +275,7 @@ fn sync_initial_respects_filter_limit() {
         r#"{"name":"filter-test-room"}"#,
         Some(&token),
     ).unwrap();
-    let room_id = body_json(&create)["room_id"].as_str().unwrap().to_string();
+    let room_id = json_str(&create, "room_id");
 
     // Send 5 messages.
     for i in 1..=5 {
@@ -318,7 +338,7 @@ fn sync_initial_no_filter_returns_full() {
         r#"{"name":"full-snapshot-room"}"#,
         Some(&token),
     ).unwrap();
-    let room_id = body_json(&create)["room_id"].as_str().unwrap().to_string();
+    let room_id = json_str(&create, "room_id");
     for i in 1..=3 {
         send_message(port, &token, &room_id, &format!("full-msg-{i}"));
     }
@@ -355,7 +375,7 @@ fn sync_incremental_no_duplicates() {
         r#"{"name":"incr-no-dup-room"}"#,
         Some(&token),
     ).unwrap();
-    let room_id = body_json(&create)["room_id"].as_str().unwrap().to_string();
+    let room_id = json_str(&create, "room_id");
 
     // Initial sync to get since token.
     let s0 = get(port, "/_matrix/client/v3/sync?timeout=0", Some(&token)).unwrap();
@@ -395,9 +415,9 @@ fn ignored_user_hidden_then_restored() {
     let other = register_user_token(port, "ignoreother", "sync-ignore-test-token-2");
 
     let who = get(port, "/_matrix/client/v3/account/whoami", Some(&viewer)).unwrap();
-    let viewer_id = body_json(&who)["user_id"].as_str().unwrap().to_string();
+    let viewer_id = json_str(&who, "user_id");
     let who = get(port, "/_matrix/client/v3/account/whoami", Some(&other)).unwrap();
-    let other_id = body_json(&who)["user_id"].as_str().unwrap().to_string();
+    let other_id = json_str(&who, "user_id");
 
     let create = post(
         port,
@@ -405,7 +425,7 @@ fn ignored_user_hidden_then_restored() {
         r#"{"name":"ignore-room"}"#,
         Some(&viewer),
     ).unwrap();
-    let room_id = body_json(&create)["room_id"].as_str().unwrap().to_string();
+    let room_id = json_str(&create, "room_id");
 
     post(
         port,
@@ -493,7 +513,7 @@ fn state_minimum_keeps_card_fields_drops_bulky() {
         r#"{"name":"card-room"}"#,
         Some(&token),
     ).unwrap();
-    let room_id = body_json(&create)["room_id"].as_str().unwrap().to_string();
+    let room_id = json_str(&create, "room_id");
 
     for (kind, body) in [
         ("m.room.name", r#"{"name":"card-room"}"#),
