@@ -87,7 +87,7 @@ pub fn owner_room_id(domain: &str) -> String {
 //   sideEffects: none
 // space_alias:end
 pub fn space_alias(domain: &str) -> String {
-    format!("#{}:{domain}", crate::dressing::FLEET_SPACE_ALIAS)
+    format!("#{}:{domain}", crate::face::FLEET_SPACE_ALIAS)
 }
 
 // owner_alias:start
@@ -133,4 +133,26 @@ mod tests {
         assert_eq!(space_alias("hubd"), "#Флот:hubd");
         assert_eq!(owner_alias("hubd"), "#owner-decisions:hubd");
     }
+}
+
+// hub_event_id:start
+//   purpose: Deterministic event_id for a seed host event (sha256 over the
+//            room + type + state_key) — identical on every node so
+//            concurrent seeding converges to a tie, same trick as the queue
+//            rooms' state_event_id.
+//   input:  room_id, event_type, state_key
+//   output: "$" + base64url(sha256)
+//   sideEffects: none
+// hub_event_id:end
+pub fn hub_event_id(room_id: &str, event_type: &str, state_key: &str) -> String {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"hubd-hub-host\0");
+    h.update(event_type.as_bytes());
+    h.update([0u8]);
+    h.update(room_id.as_bytes());
+    h.update([0u8]);
+    h.update(state_key.as_bytes());
+    format!("${}", URL_SAFE_NO_PAD.encode(h.finalize()))
 }

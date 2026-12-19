@@ -1,5 +1,5 @@
 // START_AI_HEADER
-// MODULE: crates/hub-rooms/src/effects.rs
+// MODULE: plugins/hub/hub-rooms/src/effects.rs
 // PURPOSE: The room-dressing decisions as drivers over a tiny sink trait. The
 //          crate decides WHAT each hub room must look like and in what order
 //          (seed, name/topic, avatar, operators, aliases, canonical alias,
@@ -7,12 +7,14 @@
 //          effect (state store, alias directory, media, invites, logging). The
 //          server and a chat-client core therefore share one implementation of
 //          the policy and only differ in the sink.
-// DEPENDENCIES: std
+// DEPENDENCIES: std, hub-contract (RoomSink, StateEvent)
 // PUBLIC_API: RoomSink, ensure_project_room, ensure_project_avatar,
 //             ensure_owner_room, ensure_fleet_space
 // END_AI_HEADER
 
 use std::collections::HashSet;
+
+use hub_contract::RoomSink;
 
 use crate::dressing::{
     project_avatar, project_face, FLEET_SPACE_NAME, FLEET_SPACE_TOPIC, OWNER_AVATAR_KIND,
@@ -23,46 +25,6 @@ use crate::identity::{
     project_room_id, space_alias,
 };
 use crate::seed::OPERATOR_MEMBERSHIP;
-
-/// Everything a room-dressing decision needs from the host: a state store, a
-/// card source and the effect primitives. All methods are read/write on the
-/// host; the crate never stores anything itself.
-pub trait RoomSink {
-    /// Make sure the room exists in the local store.
-    fn ensure_room_state(&self, room_id: &str);
-    /// Whether the room already carries m.room.create (idempotent seed guard).
-    fn room_has_create(&self, room_id: &str) -> bool;
-    /// Whether the room exists (used to avoid seeding a stray space child).
-    fn room_exists(&self, room_id: &str) -> bool;
-    /// Card text for a project slug. None means "no hub dir configured" (leave
-    /// the name/topic untouched); Some("") means the dir exists but the card is
-    /// missing/empty (dress with the slug fallback).
-    fn project_card(&self, slug: &str) -> Option<String>;
-    /// Seed the project room's state burst.
-    fn seed_project_room(&self, room_id: &str, slug: &str);
-    /// Seed the owner decisions room's state burst.
-    fn seed_owner_room(&self, room_id: &str);
-    /// Seed the fleet space room's state burst.
-    fn seed_fleet_space(&self, room_id: &str);
-    /// Upsert m.room.name.
-    fn upsert_name(&self, room_id: &str, name: &str);
-    /// Upsert m.room.topic.
-    fn upsert_topic(&self, room_id: &str, topic: &str);
-    /// Ensure m.room.avatar for (kind, name).
-    fn ensure_avatar(&self, room_id: &str, kind: &str, name: &str);
-    /// Ensure hubd's own member face in the room.
-    fn bridge_member_face(&self, room_id: &str);
-    /// Invite the configured operators with the given membership.
-    fn invite_operators(&self, room_id: &str, membership: &str);
-    /// Register a managed directory alias.
-    fn register_alias(&self, alias: &str, room_id: &str);
-    /// Upsert m.room.canonical_alias.
-    fn set_canonical_alias(&self, room_id: &str, alias: &str);
-    /// Set the standard m.lowpriority room tag.
-    fn set_lowpriority(&self, room_id: &str);
-    /// Link a child room under the space (m.space.child + mirror parent).
-    fn link_space_child(&self, space_id: &str, child_id: &str);
-}
 
 // ensure_project_room:start
 //   purpose: Find-or-seed one project room and keep its face up to date:
@@ -75,8 +37,8 @@ pub trait RoomSink {
 //   output: the room id
 //   sideEffects: delegated to the sink
 // ensure_project_room:end
-pub fn ensure_project_room<S: RoomSink>(
-    sink: &S,
+pub fn ensure_project_room(
+    sink: &dyn RoomSink,
     slug: &str,
     room_id_override: Option<&str>,
     server_name: &str,
@@ -87,7 +49,7 @@ pub fn ensure_project_room<S: RoomSink>(
         .unwrap_or_else(|| project_room_id(slug, domain));
     sink.ensure_room_state(&room_id);
     if !sink.room_has_create(&room_id) {
-        sink.seed_project_room(&room_id, slug);
+        sink.seed_room(&room_id, crate::seeds::project_state_events(slug));
     }
     let card = sink.project_card(slug);
     let face = project_face(slug, card.as_deref());
@@ -124,7 +86,7 @@ pub fn ensure_project_room<S: RoomSink>(
 //   output: none
 //   sideEffects: delegated (may write one avatar event + one media entry)
 // ensure_project_avatar:end
-pub fn ensure_project_avatar<S: RoomSink>(sink: &S, slug: &str, room_id: &str) {
+pub fn ensure_project_avatar(sink: &dyn RoomSink, slug: &str, room_id: &str) {
     let card = sink.project_card(slug);
     let face = project_face(slug, card.as_deref());
     let avatar = project_avatar(&face.name);
@@ -140,11 +102,11 @@ pub fn ensure_project_avatar<S: RoomSink>(sink: &S, slug: &str, room_id: &str) {
 //   output: the room id
 //   sideEffects: delegated to the sink
 // ensure_owner_room:end
-pub fn ensure_owner_room<S: RoomSink>(sink: &S, domain: &str) -> String {
+pub fn ensure_owner_room(sink: &dyn RoomSink, domain: &str) -> String {
     let room_id = owner_room_id(domain);
     sink.ensure_room_state(&room_id);
     if !sink.room_has_create(&room_id) {
-        sink.seed_owner_room(&room_id);
+        sink.seed_room(&room_id, crate::seeds::owner_state_events());
     }
     sink.upsert_name(&room_id, OWNER_ROOM_NAME);
     sink.upsert_topic(&room_id, OWNER_ROOM_TOPIC);
@@ -171,8 +133,8 @@ pub fn ensure_owner_room<S: RoomSink>(sink: &S, domain: &str) -> String {
 //   output: the space room id
 //   sideEffects: delegated to the sink
 // ensure_fleet_space:end
-pub fn ensure_fleet_space<S: RoomSink>(
-    sink: &S,
+pub fn ensure_fleet_space(
+    sink: &dyn RoomSink,
     children: &[String],
     server_name: &str,
     domain: &str,
@@ -180,7 +142,7 @@ pub fn ensure_fleet_space<S: RoomSink>(
     let room_id = fleet_space_room_id(domain);
     sink.ensure_room_state(&room_id);
     if !sink.room_has_create(&room_id) {
-        sink.seed_fleet_space(&room_id);
+        sink.seed_room(&room_id, crate::seeds::space_state_events());
     }
     sink.upsert_name(&room_id, FLEET_SPACE_NAME);
     sink.upsert_topic(&room_id, FLEET_SPACE_TOPIC);
@@ -256,14 +218,8 @@ mod tests {
         fn project_card(&self, _slug: &str) -> Option<String> {
             self.card.clone()
         }
-        fn seed_project_room(&self, room_id: &str, _slug: &str) {
-            self.record(format!("seed_project_room {room_id}"));
-        }
-        fn seed_owner_room(&self, room_id: &str) {
-            self.record(format!("seed_owner_room {room_id}"));
-        }
-        fn seed_fleet_space(&self, room_id: &str) {
-            self.record(format!("seed_fleet_space {room_id}"));
+        fn seed_room(&self, room_id: &str, events: Vec<hub_contract::StateEvent>) {
+            self.record(format!("seed_room {room_id} {}", events.len()));
         }
         fn upsert_name(&self, room_id: &str, name: &str) {
             self.record(format!("upsert_name {room_id} {name}"));
@@ -314,7 +270,7 @@ mod tests {
         let room = ensure_project_room(&sink, "alpha", None, "node", "hubd");
         assert_eq!(room, "!hub-alpha:hubd");
         let calls = sink.calls();
-        assert!(calls.contains(&"seed_project_room !hub-alpha:hubd".to_string()));
+        assert!(calls.contains(&"seed_room !hub-alpha:hubd 5".to_string()));
         assert!(calls.contains(&"upsert_name !hub-alpha:hubd Alpha".to_string()));
         assert!(calls.contains(&"upsert_topic !hub-alpha:hubd First line.".to_string()));
         assert!(calls.contains(&"ensure_avatar !hub-alpha:hubd project Alpha".to_string()));

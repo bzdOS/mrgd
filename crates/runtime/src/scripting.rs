@@ -1707,12 +1707,33 @@ mod tests {
             .iter()
             .map(|a| a.get("sender").and_then(|s| s.as_str()).unwrap_or("?"))
             .collect();
+        assert_eq!(answers.len(), 2, "t1 carries exactly the report and the attempt");
+        assert_eq!(senders, vec!["dev", "dev"], "every answer keeps its writer's signature");
+        let t2 = cards
+            .iter()
+            .find(|c| c.get("id").and_then(|i| i.as_str()) == Some("t2"))
+            .expect("t2 card present");
+        assert_eq!(
+            t2.get("root").and_then(|r| r.get("sender")).and_then(|s| s.as_str()),
+            Some("head"),
+            "t2 root keeps its writer's signature"
+        );
+        assert_eq!(
+            t2.get("n_answers").and_then(|n| n.as_i64()),
+            Some(0),
+            "t2 has no answers"
+        );
+        let sha = crate::hub::sha256_hex(&bytes);
         eprintln!(
-            "CARD_OK widget={} root=t1 root_sender={} answers={} answer_senders={:?}",
+            "CARD_OK widget={} cards={} root=t1 root_sender={} answers={} answer_senders={:?} \
+             t2_root_sender=head t2_answers=0 package_bytes={} package_sha256={}",
             thread.get("type").and_then(|t| t.as_str()).unwrap_or("?"),
+            cards.len(),
             root_sender,
             answers.len(),
-            senders
+            senders,
+            bytes.len(),
+            sha
         );
 
         let _ = std::fs::remove_dir_all(&dir);

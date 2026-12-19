@@ -1361,9 +1361,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "df3b46402a9d5adb4c86a0cf463f42e19994e3ee891101b1841f30a545cb49a9"
 
 [[package]]
+name = "hub-contract"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "bus",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "hub-rooms"
 version = "0.1.0"
 dependencies = [
+ "hub-contract",
  "serde",
  "serde_json",
 ]
@@ -2946,7 +2958,7 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "bus",
- "hub-rooms",
+ "hub-contract",
  "image",
  "jsonrpsee",
  "mlua",

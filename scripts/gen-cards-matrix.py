@@ -3,7 +3,7 @@
 
 The schema (docs/cards-matrix.schema.json) is the single source of truth for
 the card data format; this script turns it into
-crates/hub-rooms/src/cards_matrix.rs. The build (crates/hub-rooms/build.rs)
+crates/hub-contract/src/cards_matrix.rs. The build (crates/hub-contract/build.rs)
 checks that the generated file still belongs to the schema: it compares the
 FNV-1a hash embedded here with the schema file, and runs this script with
 --check when python3 is available.
@@ -20,7 +20,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SCHEMA = ROOT / "docs" / "cards-matrix.schema.json"
-OUTPUT = ROOT / "crates" / "hub-rooms" / "src" / "cards_matrix.rs"
+OUTPUT = ROOT / "crates" / "hub-contract" / "src" / "cards_matrix.rs"
 
 
 def fnv1a64(data: bytes) -> int:
@@ -92,7 +92,7 @@ def generate(schema_bytes: bytes, schema: dict) -> str:
     out.append("// Check:      python3 scripts/gen-cards-matrix.py --check")
     out.append("")
     out.append("// START_AI_HEADER")
-    out.append("// MODULE: crates/hub-rooms/src/cards_matrix.rs")
+    out.append("// MODULE: crates/hub-contract/src/cards_matrix.rs")
     out.append("// PURPOSE: The data format of hubd cards over Matrix, generated from")
     out.append("//          docs/cards-matrix.schema.json: identifiers, event kinds and one")
     out.append("//          typed payload per event kind. The hubd plugin and a client core")

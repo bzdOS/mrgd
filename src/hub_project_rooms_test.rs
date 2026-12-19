@@ -25,6 +25,7 @@ mod project_rooms_tests {
         spawn_with, task_root_parts, HubReplicConfig, PROJECT_CONTENT_KEY, PROJECT_ROOM_PREFIX,
         FLEET_SPACE_ALIAS, HUB_ROOM_DOMAIN,
     };
+    use hub_rooms::HubProjection as _;
     use crate::router;
     use crate::AppState;
     use axum_test::TestServer;
@@ -468,9 +469,9 @@ mod project_rooms_tests {
     // test:project_seed_is_deterministic:end
     #[test]
     fn project_seed_is_deterministic() {
-        let a1 = seed_json(project_state_events("alpha").as_slice());
-        let a2 = seed_json(project_state_events("alpha").as_slice());
-        let b = seed_json(project_state_events("beta").as_slice());
+        let a1 = seed_json(hub_rooms::HubRoomsProjection.project_state_events("alpha").as_slice());
+        let a2 = seed_json(hub_rooms::HubRoomsProjection.project_state_events("alpha").as_slice());
+        let b = seed_json(hub_rooms::HubRoomsProjection.project_state_events("beta").as_slice());
         assert_eq!(a1, a2, "seed burst must be byte-identical per project");
         assert_ne!(a1, b, "different projects must seed different rooms");
 

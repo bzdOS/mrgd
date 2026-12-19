@@ -1,5 +1,5 @@
 // START_AI_HEADER
-// MODULE: crates/hub-rooms/build.rs
+// MODULE: crates/hub-contract/build.rs
 // PURPOSE: The build gate that keeps the card data types equal to their
 //          schema. The generated file embeds an FNV-1a hash of the schema
 //          bytes it was made from; this check compares that hash with the

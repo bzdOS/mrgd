@@ -2,7 +2,7 @@
 # hub-rooms is the one home for hub-room dressing policy; the server tree and a
 # client core both consume it. The sibling crates under crates/ keep their own
 # standalone workspaces and stay out of this one.
-members = ["crates/hub-rooms", "crates/bus", "crates/runtime"]
+members = ["plugins/hub/hub-rooms", "crates/bus", "crates/runtime"]
 exclude = ["crates/couplingd", "crates/hubd-queue-repl"]
 
 [package]
@@ -26,7 +26,7 @@ path = "src/lib.rs"
 crate-type = ["lib", "cdylib", "staticlib"]
 
 [dependencies]
-hub-rooms     = { path = "crates/hub-rooms" }
+hub-rooms     = { path = "plugins/hub/hub-rooms" }
 runtime       = { path = "crates/runtime" }
 thiserror     = "1"
 serde         = { version = "1", features = ["derive"] }

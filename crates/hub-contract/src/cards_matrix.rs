@@ -4,7 +4,7 @@
 // Check:      python3 scripts/gen-cards-matrix.py --check
 
 // START_AI_HEADER
-// MODULE: crates/hub-rooms/src/cards_matrix.rs
+// MODULE: crates/hub-contract/src/cards_matrix.rs
 // PURPOSE: The data format of hubd cards over Matrix, generated from
 //          docs/cards-matrix.schema.json: identifiers, event kinds and one
 //          typed payload per event kind. The hubd plugin and a client core

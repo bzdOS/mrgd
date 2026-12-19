@@ -18,7 +18,8 @@
 //          the interim. This module is the second consumer of that intent
 //          after the queue bridge — same wire semantics (content-addressed
 //          events, signatures, catch-up after downtime) inherited for free.
-// DEPENDENCIES: bus (Bus seam), hub_rooms (room policy), serde_json, sha1,
+// DEPENDENCIES: bus (Bus seam), hub-contract (shared card/identity data
+//          and the projection/sink traits), serde_json, sha1,
 //          sha2, base64
 // PUBLIC_API: HubHost (trait), HubReplicConfig, HubEventView, spawn,
 //             hub_room_id, hub_state_events, HUB_CONTENT_KEY,
@@ -35,10 +36,11 @@ use std::sync::Arc;
 use std::sync::{LazyLock, Mutex};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use hub_rooms::cards_matrix::{
+use hub_contract::cards_matrix::{
     kind as card_kind, ProjectSection, SectionPointer, MAX_EVENT_BYTES as CARD_EVENT_MAX_BYTES,
     STATE_EVENT_TYPE as CARD_STATE_EVENT_TYPE,
 };
+use hub_contract::{HubProjection, RoomSink};
 
 /// Wall clock in epoch milliseconds (the projection's fallback timestamp).
 fn now_ms() -> u64 {
@@ -87,6 +89,23 @@ pub struct HubCard {
 // The single inward contract lives in the bus crate; the old name stays as an
 // alias so the projection's call sites keep their wording.
 pub use bus::{Bus as HubHost, LogEvent, StateEvent};
+
+static PROJECTION: std::sync::OnceLock<Box<dyn HubProjection>> = std::sync::OnceLock::new();
+
+/// Install the hub plugin's projection. Called once by the node host; a
+/// second call is ignored (the first implementation wins).
+pub fn install_projection(p: Box<dyn HubProjection>) {
+    let _ = PROJECTION.set(p);
+}
+
+/// The installed projection. The host installs it at startup; calling a
+/// projection entry point without one is a host wiring bug, not a Lua error.
+fn projection() -> &'static dyn HubProjection {
+    PROJECTION
+        .get()
+        .expect("hub projection not installed: the node host must call install_projection")
+        .as_ref()
+}
 
 // The bus carries opaque JSON bytes; the projection reads them as Values.
 fn json_bytes(value: &Value) -> Vec<u8> {
@@ -150,7 +169,7 @@ const SERVICE_ROOT_PREFIX: &str = "Служебное";
 /// and flush later as ONE joined thread notice.
 /// MATRIX_HS_HUBD_NOTICE_MIN_INTERVAL_MS overrides the default (tests use a
 /// short gap so the flush path runs inside the poll budget).
-const NOTICE_GAP_MS_DEFAULT: u64 = hub_rooms::NOTICE_GAP_MS_DEFAULT;
+const NOTICE_GAP_MS_DEFAULT: u64 = hub_contract::throttle::NOTICE_GAP_MS_DEFAULT;
 
 // set_lowpriority_tag:start
 //   purpose: hubd sets the standard m.lowpriority room tag on its own account
@@ -201,25 +220,7 @@ pub(crate) fn sha1_hex(bytes: &[u8]) -> String {
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
-// hub_event_id:start
-//   purpose: Deterministic event_id for a seed host event (sha256 over the
-//            room + type + state_key) — identical on every node so
-//            concurrent seeding converges to a tie, same trick as the queue
-//            rooms' state_event_id.
-//   input:  event_type, state_key
-//   output: "$" + base64url(sha256)
-//   sideEffects: none
-// hub_event_id:end
-pub fn hub_event_id(room_id: &str, event_type: &str, state_key: &str) -> String {
-    let mut h = Sha256::new();
-    h.update(b"hubd-hub-host\0");
-    h.update(event_type.as_bytes());
-    h.update([0u8]);
-    h.update(room_id.as_bytes());
-    h.update([0u8]);
-    h.update(state_key.as_bytes());
-    format!("${}", URL_SAFE_NO_PAD.encode(h.finalize()))
-}
+pub use hub_contract::identity::hub_event_id;
 
 // hub_update_event_id:start
 //   purpose: Event id for a reconcile UPDATE to an existing state slot. The
@@ -308,7 +309,7 @@ pub fn hub_state_events() -> Vec<StateEvent> {
                 "ban": 50, "kick": 50, "redact": 50, "invite": 50
             }),
         ),
-        mk("m.room.join_rules", "", hub_rooms::join_rule_content()),
+        mk("m.room.join_rules", "", hub_contract::seed::join_rule_content()),
         mk("m.room.history_visibility", "", json!({ "history_visibility": "joined" })),
     ]
 }
@@ -2082,24 +2083,24 @@ fn ingest_replies(
 
 // ───────────────── per-project journal rooms (MATRIX_HS_HUBD_HUB_ROOMS) ──────
 
-// hub-room identity and face constants live in the shared policy crate; kept
-// re-exported here so the server API and its tests are unchanged.
+// hub-room identity and face constants live in the shared contract crate;
+// kept re-exported here so the server API and its tests are unchanged.
 // hub_rooms_reexport:start
-//   purpose: One source for the room identity/face constants: the policy crate
-//            owns them and this module re-exports them under the old names.
+//   purpose: One source for the room identity/face constants: the contract
+//            crate owns them and this module re-exports them under the old names.
 //   input:  none
 //   output: the same public items as before the extraction
 //   sideEffects: none
 // hub_rooms_reexport:end
-pub use hub_rooms::{
+pub use hub_contract::face::{
     FLEET_SPACE_ALIAS, FLEET_SPACE_NAME, FLEET_SPACE_TOPIC, OWNER_ROOM_NAME, OWNER_ROOM_TOPIC,
-    PROJECT_ROOM_PREFIX,
 };
+pub use hub_contract::identity::PROJECT_ROOM_PREFIX;
 
 /// Content key of a journal-line event inside a project room (same vendor bag
 /// as the hub room, distinct `kind` so nothing can mistake it for a replica
 /// append/full payload).
-pub use hub_rooms::PROJECT_CONTENT_KEY;
+pub use hub_contract::card::PROJECT_CONTENT_KEY;
 
 /// fleet_space_room_id:start
 ///   purpose: Deterministic room id of the fleet space room. The `!fleet-space`
@@ -2110,7 +2111,7 @@ pub use hub_rooms::PROJECT_CONTENT_KEY;
 ///   sideEffects: none
 /// fleet_space_room_id:end
 pub fn fleet_space_room_id() -> String {
-    hub_rooms::fleet_space_room_id(HUB_ROOM_DOMAIN)
+    hub_contract::identity::fleet_space_room_id(HUB_ROOM_DOMAIN)
 }
 
 /// owner_room_id:start
@@ -2122,7 +2123,7 @@ pub fn fleet_space_room_id() -> String {
 ///   sideEffects: none
 /// owner_room_id:end
 pub fn owner_room_id() -> String {
-    hub_rooms::owner_room_id(HUB_ROOM_DOMAIN)
+    hub_contract::identity::owner_room_id(HUB_ROOM_DOMAIN)
 }
 
 // per_project_from_lookup:start
@@ -2146,7 +2147,7 @@ pub fn per_project_from_lookup(get: &dyn Fn(&str) -> Option<String>) -> bool {
 //   sideEffects: none
 // project_room_id:end
 pub fn project_room_id(slug: &str) -> String {
-    hub_rooms::project_room_id(slug, HUB_ROOM_DOMAIN)
+    hub_contract::identity::project_room_id(slug, HUB_ROOM_DOMAIN)
 }
 
 // project_state_events:start
@@ -2162,45 +2163,7 @@ pub fn project_room_id(slug: &str) -> String {
 //   sideEffects: none
 // project_state_events:end
 pub fn project_state_events(slug: &str) -> Vec<StateEvent> {
-    let room_id = project_room_id(slug);
-    let mk = |event_type: &str, state_key: &str, content: Value| StateEvent {
-        event_type: event_type.to_string(),
-        state_key: state_key.to_string(),
-        sender: HUB_USER.to_string(),
-        content: json_bytes(&content),
-        event_id: hub_event_id(&room_id, event_type, state_key),
-        room_id: room_id.clone(),
-        origin_server_ts: 0,
-    };
-    vec![
-        mk(
-            "m.room.create",
-            "",
-            json!({
-                "creator": HUB_USER,
-                "room_version": "10",
-                HUB_CONTENT_KEY: { "kind": "hub-project", "project": slug }
-            }),
-        ),
-        mk(
-            "m.room.member",
-            HUB_USER,
-            json!({ "membership": "join", "displayname": "hubd project journal" }),
-        ),
-        mk(
-            "m.room.power_levels",
-            "",
-            json!({
-                "users": { HUB_USER: 100 },
-                "users_default": 0,
-                "state_default": 50,
-                "events_default": 0,
-                "ban": 50, "kick": 50, "redact": 50, "invite": 50
-            }),
-        ),
-        mk("m.room.join_rules", "", hub_rooms::join_rule_content()),
-        mk("m.room.history_visibility", "", hub_rooms::history_visibility_content()),
-    ]
+    projection().project_state_events(slug)
 }
 
 /// 5x7 pixel glyphs for the room-avatar letter, one row per bit (A-Z, 0-9).
@@ -2479,7 +2442,7 @@ pub fn ensure_project_room_with_hub(
     operators: &[String],
 ) -> String {
     let sink = AppRoomSink { host, hub_dir, operators };
-    hub_rooms::ensure_project_room(&sink, slug, None, host.server_name(), HUB_ROOM_DOMAIN)
+    projection().ensure_project_room(&sink, slug, None, host.server_name(), HUB_ROOM_DOMAIN)
 }
 
 // ensure_project_room_with_hub_room:start
@@ -2498,7 +2461,7 @@ pub fn ensure_project_room_with_hub_room(
     operators: &[String],
 ) -> String {
     let sink = AppRoomSink { host, hub_dir, operators };
-    hub_rooms::ensure_project_room(&sink, slug, Some(room_id), host.server_name(), HUB_ROOM_DOMAIN)
+    projection().ensure_project_room(&sink, slug, Some(room_id), host.server_name(), HUB_ROOM_DOMAIN)
 }
 
 // ensure_project_avatar_with_hub:start
@@ -2507,7 +2470,7 @@ pub fn ensure_project_room_with_hub_room(
 //            alias/name/topic is written, only the face a client cannot miss.
 //   input:  host, project slug, existing room id, optional hub card dir
 //   output: none
-//   sideEffects: as hub_rooms::ensure_project_avatar
+//   sideEffects: as the projection's ensure_project_avatar
 // ensure_project_avatar_with_hub:end
 pub fn ensure_project_avatar_with_hub(
     host: &dyn HubHost,
@@ -2520,14 +2483,14 @@ pub fn ensure_project_avatar_with_hub(
         hub_dir,
         operators: &[],
     };
-    hub_rooms::ensure_project_avatar(&sink, slug, room_id);
+    projection().ensure_project_avatar(&sink, slug, room_id);
 }
 
 // app_room_sink:start
 //   purpose: The server's implementation of the shared policy's RoomSink: every
 //            side effect (host store, aliases, media, invites, logging) happens
 //            here, while WHAT to dress and in what order is decided by
-//            hub_rooms. One implementation, also usable by a client core with
+//            the hub plugin. One implementation, also usable by a client core with
 //            its own sink.
 //   input:  AppState reference, optional hub card dir, the operator mxids
 //           invited into every hub room
@@ -2540,7 +2503,7 @@ struct AppRoomSink<'a> {
     operators: &'a [String],
 }
 
-impl hub_rooms::RoomSink for AppRoomSink<'_> {
+impl RoomSink for AppRoomSink<'_> {
     fn ensure_room_state(&self, room_id: &str) {
         self.host.ensure_room(room_id);
     }
@@ -2564,40 +2527,16 @@ impl hub_rooms::RoomSink for AppRoomSink<'_> {
         Some(std::fs::read_to_string(&p).unwrap_or_default())
     }
 
-    fn seed_project_room(&self, room_id: &str, slug: &str) {
-        for ev in project_state_events(slug) {
+    fn seed_room(&self, room_id: &str, events: Vec<StateEvent>) {
+        for ev in events {
             if let Err(e) = self.host.apply_state_event(ev) {
-                eprintln!("[matrix-hs] hub-replic: seed project room {room_id}: {e}");
+                eprintln!("[matrix-hs] hub-replic: seed room {room_id}: {e}");
             }
         }
-        // selective_secret_persist for project room: generate and store room secret
+        // selective_secret_persist: generate and store the room secret once
         let room_secret: Vec<u8> = (0..32).map(|_| rand::random::<u8>()).collect();
         self.host.persist_room_secret(room_id, &room_secret);
-        eprintln!("[matrix-hs] hub-replic: seeded project room {room_id}");
-    }
-
-    fn seed_owner_room(&self, room_id: &str) {
-        for ev in owner_state_events() {
-            if let Err(e) = self.host.apply_state_event(ev) {
-                eprintln!("[matrix-hs] hub-replic: seed owner room {room_id}: {e}");
-            }
-        }
-        // selective_secret_persist for owner room: generate and store room secret
-        let room_secret: Vec<u8> = (0..32).map(|_| rand::random::<u8>()).collect();
-        self.host.persist_room_secret(room_id, &room_secret);
-        eprintln!("[matrix-hs] hub-replic: seeded owner room {room_id}");
-    }
-
-    fn seed_fleet_space(&self, room_id: &str) {
-        for ev in space_state_events() {
-            if let Err(e) = self.host.apply_state_event(ev) {
-                eprintln!("[matrix-hs] hub-replic: seed fleet space {room_id}: {e}");
-            }
-        }
-        // selective_secret_persist for fleet space: generate and store room secret
-        let room_secret: Vec<u8> = (0..32).map(|_| rand::random::<u8>()).collect();
-        self.host.persist_room_secret(room_id, &room_secret);
-        eprintln!("[matrix-hs] hub-replic: seeded fleet space {room_id}");
+        eprintln!("[matrix-hs] hub-replic: seeded room {room_id}");
     }
 
     fn upsert_name(&self, room_id: &str, name: &str) {
@@ -2683,59 +2622,6 @@ impl hub_rooms::RoomSink for AppRoomSink<'_> {
     }
 }
 
-// owner_state_events:start
-//   purpose: Seed burst of the owner decisions room — byte-identical on every
-//            node for the same (empty) key (fixed sender HUB_USER, ts 0,
-//            sha256 ids over the room id), so concurrent seeding converges to
-//            an LWW tie. Same shape as project_state_events: invite rule,
-//            shared history (the owner reads decisions without joining first
-//            through an invited operator window), no harden pass.
-//   input:  —
-//   output: the seed burst
-//   sideEffects: none
-// owner_state_events:end
-fn owner_state_events() -> Vec<StateEvent> {
-    let room_id = owner_room_id();
-    let mk = |event_type: &str, state_key: &str, content: Value| StateEvent {
-        event_type: event_type.to_string(),
-        state_key: state_key.to_string(),
-        sender: HUB_USER.to_string(),
-        content: json_bytes(&content),
-        event_id: hub_event_id(&room_id, event_type, state_key),
-        room_id: room_id.clone(),
-        origin_server_ts: 0,
-    };
-    vec![
-        mk(
-            "m.room.create",
-            "",
-            json!({
-                "creator": HUB_USER,
-                "room_version": "10",
-                HUB_CONTENT_KEY: { "kind": "hub-owner" }
-            }),
-        ),
-        mk(
-            "m.room.member",
-            HUB_USER,
-            json!({ "membership": "join", "displayname": "hubd owner journal" }),
-        ),
-        mk(
-            "m.room.power_levels",
-            "",
-            json!({
-                "users": { HUB_USER: 100 },
-                "users_default": 0,
-                "state_default": 50,
-                "events_default": 0,
-                "ban": 50, "kick": 50, "redact": 50, "invite": 50
-            }),
-        ),
-        mk("m.room.join_rules", "", hub_rooms::join_rule_content()),
-        mk("m.room.history_visibility", "", hub_rooms::history_visibility_content()),
-    ]
-}
-
 // ensure_owner_room:start
 //   purpose: Find-or-seed the owner decisions room and keep its fixed face up
 //            to date: name/topic/avatar per ensure call (content-compare
@@ -2754,59 +2640,7 @@ pub fn ensure_owner_room(host: &dyn HubHost, operators: &[String]) -> String {
         hub_dir: None,
         operators,
     };
-    hub_rooms::ensure_owner_room(&sink, HUB_ROOM_DOMAIN)
-}
-
-// space_state_events:start
-//   purpose: Seed burst of the fleet space room. The m.room.create content
-//            carries "type": "m.space" (the spec's space marker a client
-//            reads) plus the vendor kind tag; the rest mirrors the project
-//            seed so seeding stays convergent.
-//   input:  —
-//   output: the seed burst
-//   sideEffects: none
-// space_state_events:end
-fn space_state_events() -> Vec<StateEvent> {
-    let room_id = fleet_space_room_id();
-    let mk = |event_type: &str, state_key: &str, content: Value| StateEvent {
-        event_type: event_type.to_string(),
-        state_key: state_key.to_string(),
-        sender: HUB_USER.to_string(),
-        content: json_bytes(&content),
-        event_id: hub_event_id(&room_id, event_type, state_key),
-        room_id: room_id.clone(),
-        origin_server_ts: 0,
-    };
-    vec![
-        mk(
-            "m.room.create",
-            "",
-            json!({
-                "creator": HUB_USER,
-                "room_version": "10",
-                "type": "m.space",
-                HUB_CONTENT_KEY: { "kind": "hub-space" }
-            }),
-        ),
-        mk(
-            "m.room.member",
-            HUB_USER,
-            json!({ "membership": "join", "displayname": "hubd space" }),
-        ),
-        mk(
-            "m.room.power_levels",
-            "",
-            json!({
-                "users": { HUB_USER: 100 },
-                "users_default": 0,
-                "state_default": 50,
-                "events_default": 0,
-                "ban": 50, "kick": 50, "redact": 50, "invite": 50
-            }),
-        ),
-        mk("m.room.join_rules", "", hub_rooms::join_rule_content()),
-        mk("m.room.history_visibility", "", hub_rooms::history_visibility_content()),
-    ]
+    projection().ensure_owner_room(&sink, HUB_ROOM_DOMAIN)
 }
 
 // ensure_fleet_space:start
@@ -2831,7 +2665,7 @@ pub fn ensure_fleet_space(host: &dyn HubHost, children: &[String], operators: &[
         hub_dir: None,
         operators,
     };
-    hub_rooms::ensure_fleet_space(&sink, children, host.server_name(), HUB_ROOM_DOMAIN)
+    projection().ensure_fleet_space(&sink, children, host.server_name(), HUB_ROOM_DOMAIN)
 }
 
 // ───────────── per-project reply path (readonly return half) ─────────────
@@ -4193,7 +4027,7 @@ struct PendingNotice {
 /// service root counts — it is one) and the service lines buffered since.
 #[derive(Default)]
 pub struct RateState {
-    throttle: hub_rooms::NoticeThrottle,
+    throttle: hub_contract::throttle::NoticeThrottle,
     pending: Vec<PendingNotice>,
 }
 
@@ -4800,7 +4634,7 @@ async fn publish_task_root(
                 "body": plain,
                 "format": "org.matrix.custom.html",
                 "formatted_body": html,
-                PROJECT_CONTENT_KEY: hub_rooms::task_root_key(slug, task_id, 0, None),
+                PROJECT_CONTENT_KEY: hub_contract::card::task_root_key(slug, task_id, 0, None),
             }),
             mentions,
             owner_mxid,
@@ -4827,7 +4661,7 @@ async fn publish_task_root(
                 "format": "org.matrix.custom.html",
                 "formatted_body": html,
             },
-            PROJECT_CONTENT_KEY: hub_rooms::task_root_key(slug, task_id, 1, Some(&event_id)),
+            PROJECT_CONTENT_KEY: hub_contract::card::task_root_key(slug, task_id, 1, Some(&event_id)),
         }),
         origin_server_ts,
     )
@@ -4888,7 +4722,7 @@ async fn publish_task_edit(
                 "formatted_body": html,
                 "m.relates_to": { "rel_type": "m.replace", "event_id": root },
                 "m.new_content": rendered,
-                PROJECT_CONTENT_KEY: hub_rooms::task_root_key(slug, task_id, version, Some(root)),
+                PROJECT_CONTENT_KEY: hub_contract::card::task_root_key(slug, task_id, version, Some(root)),
             }),
             mentions,
             owner_mxid,
@@ -5256,7 +5090,7 @@ async fn publish_line_pdu(
 //   sideEffects: inserts 0-4 PDUs (batch notice, line, root, root edit); may
 //           seed a room and a synthetic user
 // publish_journal_line:end
-// journal_line_ts lives in the shared policy crate (hub_rooms); the replay
+// journal_line_ts lives in the shared contract crate (hub-contract); the replay
 // clock's source stamp is the same for the server and a client core.
 
 // strip_reflect_tail:start
@@ -5392,7 +5226,7 @@ async fn publish_journal_line(
     // Replayed journal lines keep the source ts from the hub journal so the
     // timeline's clock is the journal's clock, not the replay clock.
     let now = now_ms();
-    let line_ts = hub_rooms::journal_line_ts(&parsed).unwrap_or(now);
+    let line_ts = hub_contract::timestamps::journal_line_ts(&parsed).unwrap_or(now);
     let meta = json!({
         "kind": "journal-line",
         "project": slug,
@@ -5422,7 +5256,7 @@ async fn publish_journal_line(
     // by law, whatever id they mention.
     if kind_lc != "law" {
         if let Some(task_id) = journal_task_id(&parsed, &body) {
-            let ts = hub_rooms::journal_line_ts(&parsed);
+            let ts = hub_contract::timestamps::journal_line_ts(&parsed);
             let importance = parsed.get("importance").and_then(|v| v.as_str());
             return publish_task_line(
                 host,
@@ -5467,7 +5301,7 @@ async fn publish_journal_line(
     if watermark.contains(room_id.as_str(), body_sha1.as_str()) {
         return Ok(false);
     }
-    let day = journal_day_stamp(hub_rooms::journal_line_ts(&parsed), now_ms());
+    let day = journal_day_stamp(hub_contract::timestamps::journal_line_ts(&parsed), now_ms());
     let existing = match threads.map.get(&room_id) {
         Some((d, r, c)) if d == &day => Some((r.clone(), *c)),
         _ => find_service_root(host, &room_id, &day),
@@ -7068,7 +6902,7 @@ pub(crate) async fn materialise_for_test(host: &dyn HubHost, cfg: &HubReplicConf
 // journal_line_ts_tests:end
 #[cfg(test)]
 mod journal_line_ts_tests {
-    use hub_rooms::journal_line_ts;
+    use hub_contract::timestamps::journal_line_ts;
 
     #[test]
     fn string_stamp_resolves_to_journal_clock() {
@@ -7500,8 +7334,61 @@ mod notice_flush_dedupe_tests {
 
     const TS: u64 = 1_742_000_000_000; // 15.03 UTC
 
+    // A minimal projection for tests that only need the project room to
+    // exist: the real policy is the plugin package's and is exercised where
+    // that package is available, not from the runtime crate.
+    struct TestProjection;
+    impl super::HubProjection for TestProjection {
+        fn ensure_project_room(
+            &self,
+            sink: &dyn super::RoomSink,
+            slug: &str,
+            room_id_override: Option<&str>,
+            _server_name: &str,
+            domain: &str,
+        ) -> String {
+            let id = room_id_override
+                .map(str::to_string)
+                .unwrap_or_else(|| hub_contract::identity::project_room_id(slug, domain));
+            sink.ensure_room_state(&id);
+            id
+        }
+        fn ensure_project_avatar(&self, _sink: &dyn super::RoomSink, _slug: &str, _room_id: &str) {}
+        fn ensure_owner_room(&self, sink: &dyn super::RoomSink, domain: &str) -> String {
+            let id = hub_contract::identity::owner_room_id(domain);
+            sink.ensure_room_state(&id);
+            id
+        }
+        fn ensure_fleet_space(
+            &self,
+            sink: &dyn super::RoomSink,
+            _children: &[String],
+            _server_name: &str,
+            domain: &str,
+        ) -> String {
+            let id = hub_contract::identity::fleet_space_room_id(domain);
+            sink.ensure_room_state(&id);
+            id
+        }
+        fn project_state_events(&self, _slug: &str) -> Vec<super::StateEvent> {
+            Vec::new()
+        }
+        fn owner_state_events(&self) -> Vec<super::StateEvent> {
+            Vec::new()
+        }
+        fn space_state_events(&self) -> Vec<super::StateEvent> {
+            Vec::new()
+        }
+    }
+
+    fn install_test_projection() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| super::install_projection(Box::new(TestProjection)));
+    }
+
     // CONTRACT: Fresh per-test temp dir with projects/ and resources/.
     fn tmp(tag: &str) -> PathBuf {
+        install_test_projection();
         let d = std::env::temp_dir().join(format!("mhs_notdedup_{tag}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(d.join("projects")).unwrap();

@@ -153,4 +153,125 @@ mod tests {
 
         let _ = fs::remove_dir_all("/tmp/mhs_scripting_itest_localhost");
     }
+
+    // test:hub_view_package_card_guard:start
+    //   purpose: Guard for the hub view card after the projection moved into
+    //            the plugin package: the shipped plugins/hub package, loaded by
+    //            the real scripting host over a fixture hub, gives one card per
+    //            task root with the root event, every answer and a sender
+    //            signature on each. The numbers are asserted by name (not just
+    //            "non-empty"), so a drift in the card shape fails here.
+    //   input:  temp fixture hub (projects/alpha.md, tasks.nodeone.events.jsonl
+    //           with t1 add + report + attempt + close and t2 add) and a
+    //           synthetic vocabulary binding the thread role.
+    //   output: thread widget data: cards=2, t1 root sender=head, answers=2,
+    //           answer senders [dev, dev], t2 root sender=head, t2 answers=0;
+    //           package byte length and sha256 printed by name.
+    //   sideEffects: creates/removes the fixture temp dir; no env changes.
+    // test:hub_view_package_card_guard:end
+    #[test]
+    fn hub_view_package_card_guard() {
+        use std::path::Path;
+
+        let dir = std::env::temp_dir().join(format!("mhs_cardguard_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let hub = dir.join("hub");
+        fs::create_dir_all(hub.join("projects")).unwrap();
+        fs::write(hub.join("projects").join("alpha.md"), "# Alpha Project\n").unwrap();
+        fs::write(
+            hub.join("tasks.nodeone.events.jsonl"),
+            [
+                r#"{"ev":"add","id":"t1","project":"alpha","agent":"head","ts":100,"text":"ship the card"}"#,
+                r#"{"ev":"report","id":"t1","project":"alpha","agent":"dev","ts":101,"kind":"report","text":"first answer"}"#,
+                r#"{"ev":"attempt","id":"t1","project":"alpha","agent":"dev","ts":102,"kind":"attempt","text":"second answer"}"#,
+                r#"{"ev":"close","id":"t1","project":"alpha","agent":"head","ts":103,"status":"done"}"#,
+                r#"{"ev":"add","id":"t2","project":"alpha","agent":"head","ts":104,"text":"other root"}"#,
+            ]
+            .join("\n")
+                + "\n",
+        )
+        .unwrap();
+        let vocab = dir.join("VOCAB.md");
+        fs::write(
+            &vocab,
+            "# Synthetic widget vocabulary (card guard)\n\
+             Thread: `FakeThreadCard` and `FakeThreadReply` — thread\n\
+             Board: `FakeBoard` — kanban\n\
+             Fallback: `HubFallback`\n",
+        )
+        .unwrap();
+
+        let pkg = Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/hub");
+        let s = Scripting::default();
+        s.load_dir(pkg.to_str().expect("utf-8 package path"))
+            .expect("hub package must load under the sandbox");
+        s.set_hub_dir(&hub);
+        s.set_widgets_vocab(&vocab);
+
+        let manifest_text =
+            fs::read_to_string(pkg.join("manifest.toml")).expect("read hub manifest");
+        let manifest = runtime::manifest::parse_manifest(&manifest_text)
+            .expect("hub manifest parses");
+        let version = manifest.min_widget_set.version.clone();
+
+        let (bytes, pointer) = s
+            .hub_view_package("!hub-alpha:hubd", &version, "HubFallback")
+            .expect("hub_widget_view hook exists")
+            .expect("package builds");
+        let pkg_json: Value = serde_json::from_slice(&bytes).expect("package bytes are JSON");
+        let thread = pkg_json
+            .get("widgets")
+            .and_then(|w| w.as_array())
+            .and_then(|ws| {
+                ws.iter()
+                    .find(|w| w.get("role").and_then(|r| r.as_str()) == Some("thread"))
+            })
+            .expect("a thread role widget is present");
+        assert_eq!(
+            thread.get("type").and_then(|t| t.as_str()),
+            Some("FakeThreadCard"),
+            "thread widget name comes from the vocabulary"
+        );
+        let data = thread.get("data").expect("thread carries card data");
+        let cards = data.get("cards").and_then(|c| c.as_array()).expect("cards array");
+        assert_eq!(data.get("n").and_then(|n| n.as_i64()), Some(2), "two task roots");
+        assert_eq!(cards.len(), 2, "one card per task root");
+
+        let t1 = cards
+            .iter()
+            .find(|c| c.get("id").and_then(|i| i.as_str()) == Some("t1"))
+            .expect("t1 card present");
+        let root_sender = t1
+            .get("root")
+            .and_then(|r| r.get("sender"))
+            .and_then(|s| s.as_str())
+            .expect("t1 root carries a sender signature");
+        assert_eq!(root_sender, "head");
+        let answers = t1.get("answers").and_then(|a| a.as_array()).expect("answers");
+        let senders: Vec<&str> = answers
+            .iter()
+            .map(|a| a.get("sender").and_then(|s| s.as_str()).unwrap_or("?"))
+            .collect();
+        assert_eq!(answers.len(), 3, "t1 carries the report, the attempt and the close");
+        assert_eq!(senders, vec!["dev", "dev", "head"], "answers keep their writer's signature");
+
+        let t2 = cards
+            .iter()
+            .find(|c| c.get("id").and_then(|i| i.as_str()) == Some("t2"))
+            .expect("t2 card present");
+        assert_eq!(
+            t2.get("root").and_then(|r| r.get("sender")).and_then(|s| s.as_str()),
+            Some("head")
+        );
+        assert_eq!(t2.get("n_answers").and_then(|n| n.as_i64()), Some(0));
+
+        eprintln!(
+            "CARD_GUARD widget=FakeThreadCard cards=2 t1_root_sender=head t1_answers=3 \
+             t1_answer_senders={senders:?} t2_root_sender=head t2_answers=0 \
+             package_bytes={} package_sha256={}",
+            bytes.len(),
+            pointer.sha256
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

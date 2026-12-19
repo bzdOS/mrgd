@@ -41,8 +41,24 @@ pub struct HubState {
     state: Arc<AppState>,
 }
 
+// ensure_hub_projection:start
+//   purpose: Install the hub plugin's projection once per process. The
+//            runtime host calls it by name; this node (the hubd host here)
+//            provides the plugin package's implementation.
+//   input:  none
+//   output: none
+//   sideEffects: sets the runtime's projection registry (first call wins)
+// ensure_hub_projection:end
+fn ensure_hub_projection() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        runtime::hub::install_projection(Box::new(hub_rooms::HubRoomsProjection));
+    });
+}
+
 impl HubState {
     pub fn new(state: Arc<AppState>) -> Self {
+        ensure_hub_projection();
         HubState { state }
     }
 
