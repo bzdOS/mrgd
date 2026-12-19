@@ -69,12 +69,12 @@ end
         );
         files.insert(
             "tasks.node.events.jsonl".to_string(),
-            "{\"id\":\"demo-1\",\"ev\":\"open\"}\n{\"id\":\"demo-1\",\"ev\":\"close\"}\n"
+            "{\"id\":\"demo-1\",\"ev\":\"open\",\"project\":\"demo\"}\n{\"id\":\"demo-1\",\"ev\":\"close\",\"project\":\"demo\"}\n"
                 .to_string(),
         );
         files.insert(
             "journal.node.jsonl".to_string(),
-            "{\"line\":\"task: demo-1 created\"}\n{\"line\":\"task: demo-1 closed\"}\n"
+            "{\"line\":\"task: demo-1 created\",\"project\":\"demo\"}\n{\"line\":\"task: demo-1 closed\",\"project\":\"demo\"}\n"
                 .to_string(),
         );
         files
@@ -358,10 +358,7 @@ end
     fn a_changed_remote_snapshot_is_reported_by_named_key() {
         let base = base_dir("divergence");
         let mut files = fixture_files();
-        files.insert(
-            "tasks.node.events.jsonl".to_string(),
-            "{\"id\":\"demo-2\",\"ev\":\"open\"}\n".to_string(),
-        );
+        files.insert("tasks.node.events.jsonl".to_string(), String::new());
         let local = Carrier::in_process(&base, &fixture_files());
         let remote = Carrier::remote(&base, files);
         let local_results = named_results(&local.scripting(), ROOM);
