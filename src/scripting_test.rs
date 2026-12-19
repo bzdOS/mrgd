@@ -274,4 +274,242 @@ mod tests {
         );
         let _ = fs::remove_dir_all(&dir);
     }
+
+    // ───────────── C2 plugin outbox → hub journal ─────────────
+    // Fixture hub directory + real plugins/hub plugin + the hub replicator
+    // tick: the plugin queues typed writes through hub_send, the tick drains
+    // them after materialise under MATRIX_HS_HUB_DECISIONS and appends them
+    // to journal.<node>.jsonl via the ingest_* append class. No network, no
+    // stand, only a temp hub fixture.
+
+    fn c2_tmp(tag: &str) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static N: AtomicU32 = AtomicU32::new(0);
+        let d = std::env::temp_dir().join(format!(
+            "mhs_c2_{tag}_{}_{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join(".mxstate")).unwrap();
+        fs::create_dir_all(d.join("projects")).unwrap();
+        fs::write(d.join("projects").join("alpha.md"), "# Alpha\n").unwrap();
+        d
+    }
+
+    fn c2_cfg(dir: &std::path::Path, decisions: bool) -> runtime::hub::HubReplicConfig {
+        runtime::hub::HubReplicConfig {
+            hub_dir: dir.to_path_buf(),
+            node: "hubtest".to_string(),
+            poll_ms: 40,
+            state_dir: dir.join(".mxstate"),
+            readonly: false,
+            per_project: false,
+            send_cmd: None,
+            owner_mxid: None,
+            owner_name: None,
+            notice_gap_ms: 60_000,
+            operators: vec!["@role:hubtest".to_string()],
+            keep: Default::default(),
+            decisions,
+        }
+    }
+
+    fn c2_plugin(dir: &std::path::Path) -> Scripting {
+        let pkg = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/hub");
+        let s = Scripting::default();
+        s.load_dir(pkg.to_str().expect("utf-8 plugin path"))
+            .expect("hub plugin must load under the sandbox");
+        s.set_hub_dir(dir);
+        s
+    }
+
+    async fn c2_wait_for(mut pred: impl FnMut() -> bool) -> bool {
+        for _ in 0..100 {
+            if pred() {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        }
+        pred()
+    }
+
+    fn c2_has(path: &std::path::Path, marker: &str) -> bool {
+        fs::read_to_string(path)
+            .map(|s| s.contains(marker))
+            .unwrap_or(false)
+    }
+
+    // test:c2_plugin_outbox_answer_is_applied_after_materialise:start
+    //   purpose: A role-chat answer queued by plugins/hub through hub_send as
+    //            {kind="answer", card, value="yes"} is drained by the hub tick
+    //            after materialise and appended to this node's journal through
+    //            the ingest append class.
+    //   input:  temp fixture hub dir, real plugins/hub, driver decisions=true.
+    //   output: journal.hubtest.jsonl holds one decision: yes line for the card.
+    //   sideEffects: temp fixture dir; spawned driver task.
+    // test:c2_plugin_outbox_answer_is_applied_after_materialise:end
+    #[tokio::test]
+    async fn c2_plugin_outbox_answer_is_applied_after_materialise() {
+        let dir = c2_tmp("answer");
+        let state = AppState::with_server_name("hubtest".to_string());
+        let plugin = c2_plugin(&dir);
+        let queued = plugin
+            .on_message("@role:hubtest", "!hub-alpha:hubd", "answer card-z yes")
+            .expect("on_message hook exists")
+            .expect("on_message must not error");
+        assert!(queued, "the answer form must queue a plugin outbox write");
+
+        assert!(runtime::hub::spawn_with(
+            std::sync::Arc::new(crate::hub_host::HubState::new(state.clone())),
+            c2_cfg(&dir, true),
+        ));
+        let journal = dir.join("journal.hubtest.jsonl");
+        assert!(
+            c2_wait_for(|| c2_has(&journal, "decision: yes ref=card-z from=plugin:answer")).await,
+            "plugin answer write must reach the journal: {:?}",
+            fs::read_to_string(&journal).ok()
+        );
+        let text = fs::read_to_string(&journal).unwrap_or_default();
+        assert_eq!(
+            text.lines().filter(|l| l.starts_with("decision:")).count(),
+            1,
+            "one answer write files exactly one line: {text}"
+        );
+    }
+
+    // test:c2_plugin_outbox_reaction_maps_to_no:start
+    //   purpose: A ❌ reaction delivered to plugins/hub on_reaction maps to
+    //            value=no in the typed outbox write and the hub tick appends
+    //            the `decision: no` journal line named after the card.
+    //   input:  temp fixture hub dir, real plugins/hub, driver decisions=true.
+    //   output: journal.hubtest.jsonl holds decision: no ref=card-r from=plugin:reaction.
+    //   sideEffects: temp fixture dir; spawned driver task.
+    // test:c2_plugin_outbox_reaction_maps_to_no:end
+    #[tokio::test]
+    async fn c2_plugin_outbox_reaction_maps_to_no() {
+        let dir = c2_tmp("reaction");
+        let state = AppState::with_server_name("hubtest".to_string());
+        let plugin = c2_plugin(&dir);
+        let queued = plugin
+            .on_reaction("@role:hubtest", "!hub-alpha:hubd", "card-r", "❌")
+            .expect("on_reaction hook exists")
+            .expect("on_reaction must not error");
+        assert!(queued, "❌ must queue a reaction outbox write");
+
+        assert!(runtime::hub::spawn_with(
+            std::sync::Arc::new(crate::hub_host::HubState::new(state.clone())),
+            c2_cfg(&dir, true),
+        ));
+        let journal = dir.join("journal.hubtest.jsonl");
+        assert!(
+            c2_wait_for(|| c2_has(&journal, "decision: no ref=card-r from=plugin:reaction")).await,
+            "❌ reaction must file decision: no: {:?}",
+            fs::read_to_string(&journal).ok()
+        );
+        let text = fs::read_to_string(&journal).unwrap_or_default();
+        assert!(
+            !text.contains("decision: yes"),
+            "❌ must not file a yes line: {text}"
+        );
+    }
+
+    // test:c2_outbox_skipped_when_switch_off:start
+    //   purpose: With MATRIX_HS_HUB_DECISIONS off (decisions=false) a queued
+    //            plugin answer write is drained but never appended: the switch
+    //            is the only write authority. Liveness: the tick seeded the hub
+    //            room in AppState before the assertion.
+    //   input:  temp fixture hub dir, real plugins/hub, driver decisions=false.
+    //   output: no decision: line in journal.hubtest.jsonl after several ticks.
+    //   sideEffects: temp fixture dir; spawned driver task.
+    // test:c2_outbox_skipped_when_switch_off:end
+    #[tokio::test]
+    async fn c2_outbox_skipped_when_switch_off() {
+        let dir = c2_tmp("off");
+        let state = AppState::with_server_name("hubtest".to_string());
+        let plugin = c2_plugin(&dir);
+        assert!(
+            plugin
+                .on_message("@role:hubtest", "!hub-alpha:hubd", "answer card-off yes")
+                .expect("on_message hook exists")
+                .expect("on_message must not error")
+        );
+        assert!(runtime::hub::spawn_with(
+            std::sync::Arc::new(crate::hub_host::HubState::new(state.clone())),
+            c2_cfg(&dir, false),
+        ));
+        let ticked = c2_wait_for(|| {
+            state
+                .room_state
+                .lock()
+                .map(|rs| rs.contains_key("!hubd-hub:hubd"))
+                .unwrap_or(false)
+        })
+        .await;
+        assert!(ticked, "the driver must run at least one tick");
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let journal = dir.join("journal.hubtest.jsonl");
+        let text = fs::read_to_string(&journal).unwrap_or_default();
+        assert!(
+            !text.contains("decision:"),
+            "switch off must skip the plugin outbox append: {text}"
+        );
+    }
+
+    // test:c2_outbox_cursor_does_not_duplicate:start
+    //   purpose: A repeated plugin delivery of the same write (queued twice
+    //            before the tick and again after it) appends exactly one journal
+    //            line, and the hubrep-outbox.seen cursor records the key once.
+    //   input:  temp fixture hub dir, real plugins/hub, driver decisions=true.
+    //   output: one decision: yes line; one non-empty line in hubrep-outbox.seen.
+    //   sideEffects: temp fixture hub dir; spawned driver task.
+    // test:c2_outbox_cursor_does_not_duplicate:end
+    #[tokio::test]
+    async fn c2_outbox_cursor_does_not_duplicate() {
+        let dir = c2_tmp("dedup");
+        let state = AppState::with_server_name("hubtest".to_string());
+        let plugin = c2_plugin(&dir);
+        for _ in 0..2 {
+            assert!(
+                plugin
+                    .on_message("@role:hubtest", "!hub-alpha:hubd", "answer card-dup yes")
+                    .expect("on_message hook exists")
+                    .expect("on_message must not error")
+            );
+        }
+        assert!(runtime::hub::spawn_with(
+            std::sync::Arc::new(crate::hub_host::HubState::new(state.clone())),
+            c2_cfg(&dir, true),
+        ));
+        let journal = dir.join("journal.hubtest.jsonl");
+        assert!(
+            c2_wait_for(|| c2_has(&journal, "decision: yes ref=card-dup from=plugin:answer")).await,
+            "first delivery must reach the journal"
+        );
+        // Redeliver the same write after the cursor was written.
+        assert!(
+            plugin
+                .on_message("@role:hubtest", "!hub-alpha:hubd", "answer card-dup yes")
+                .expect("on_message hook exists")
+                .expect("on_message must not error")
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        let text = fs::read_to_string(&journal).unwrap_or_default();
+        assert_eq!(
+            text.lines().filter(|l| l.starts_with("decision:")).count(),
+            1,
+            "duplicate delivery must not append twice: {text}"
+        );
+        let seen = fs::read_to_string(dir.join(".mxstate").join("hubrep-outbox.seen"))
+            .unwrap_or_default();
+        assert_eq!(
+            seen.lines().filter(|l| !l.trim().is_empty()).count(),
+            1,
+            "cursor must advance exactly once, seen: {seen:?}"
+        );
+        assert!(
+            seen.contains("answer:card-dup:yes"),
+            "cursor keeps the stable write key: {seen:?}"
+        );
+    }
 }

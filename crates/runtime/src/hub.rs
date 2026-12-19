@@ -2085,6 +2085,84 @@ fn ingest_replies(
     filed
 }
 
+// apply_plugin_outbox:start
+//   purpose: Apply typed writes drained from the hub plugin's outbox (scripting
+//            hub_send payload {kind: answer|reaction, card, value yes|no}) to
+//            this node's journal through the same append class and owner-gated
+//            switch as ingest_decisions/ingest_replies. kind answer carries the
+//            role's chat answer, reaction carries the ✅/❌ mapping (yes/no);
+//            the line is `decision: <value> ref=<card> from=plugin:<kind>`.
+//            Each unique write is filed once: its stable key (kind:card:value)
+//            lives in state_dir/hubrep-outbox.seen, loaded by the driver at
+//            start, so a repeated delivery cannot duplicate the append.
+//   input:  cfg (hub_dir, node, state_dir, decisions), seen set, drained writes
+//   output: number of decision lines appended
+//   sideEffects: appends to journal.<node>.jsonl and hubrep-outbox.seen
+// apply_plugin_outbox:end
+fn apply_plugin_outbox(
+    cfg: &HubReplicConfig,
+    seen: &mut HashSet<String>,
+    writes: Vec<crate::scripting::HubWrite>,
+) -> usize {
+    if !cfg.decisions {
+        return 0;
+    }
+    let mut filed = 0usize;
+    for write in writes {
+        if write.kind != "answer" && write.kind != "reaction" {
+            continue;
+        }
+        if write.value != "yes" && write.value != "no" {
+            continue;
+        }
+        let card: String = write
+            .card
+            .chars()
+            .map(|c| if c == '\n' || c == '\r' || c == '\t' { ' ' } else { c })
+            .collect();
+        let card = card.trim();
+        if card.is_empty() {
+            continue;
+        }
+        let key = format!("{}:{}:{}", write.kind, card, write.value);
+        if seen.contains(&key) {
+            continue;
+        }
+        let view = HubEventView {
+            kind: "append".into(),
+            path: format!("journal.{}.jsonl", cfg.node),
+            node: cfg.node.clone(),
+            hash: String::new(),
+            body: format!(
+                "decision: {} ref={} from=plugin:{}\n",
+                write.value, card, write.kind
+            ),
+            section: None,
+            order: 0,
+            gone: false,
+            version: 0,
+            base: String::new(),
+            fallback_text: String::new(),
+            pointer: None,
+        };
+        if let Err(e) = apply_event_to_disk(&cfg.hub_dir, &view) {
+            eprintln!("[matrix-hs] hub-replic: plugin outbox append: {e}");
+            continue; // not recorded — retried next tick
+        }
+        seen.insert(key.clone());
+        let _ = std::fs::create_dir_all(&cfg.state_dir);
+        let _ = append(
+            &cfg.state_dir.join("hubrep-outbox.seen"),
+            &format!("{key}\n"),
+        );
+        filed += 1;
+    }
+    if filed > 0 {
+        eprintln!("[matrix-hs] hub-replic: filed {filed} plugin outbox line(s)");
+    }
+    filed
+}
+
 // ───────────────── per-project journal rooms (MATRIX_HS_HUBD_HUB_ROOMS) ──────
 
 // hub-room identity and face constants live in the shared contract crate;
@@ -6811,6 +6889,15 @@ pub fn spawn_with(host: Arc<dyn HubHost>, cfg: HubReplicConfig) -> bool {
         } else {
             HashSet::new()
         };
+        // Plugin-outbox write keys already filed (see apply_plugin_outbox):
+        // loaded once at start so a redelivered write cannot duplicate a line.
+        let mut outbox_seen: HashSet<String> = if cfg.decisions {
+            std::fs::read_to_string(cfg.state_dir.join("hubrep-outbox.seen"))
+                .map(|s| s.lines().map(str::to_string).collect())
+                .unwrap_or_default()
+        } else {
+            HashSet::new()
+        };
         // One-time retrofit: dress existing senders in rooms that have no member
         // event yet (quiet historical senders never reach the publication path).
         let host: &dyn HubHost = host.as_ref();
@@ -6833,6 +6920,12 @@ pub fn spawn_with(host: Arc<dyn HubHost>, cfg: HubReplicConfig) -> bool {
             if !cfg.readonly {
                 materialise(host, &cfg, &mut mem, &mut smem).await;
             }
+            // Plugin outbox: drained AFTER materialise so a card a peer just
+            // shipped is on disk first. Like ingest_decisions/ingest_replies
+            // this is under its own switch (MATRIX_HS_HUB_DECISIONS) and NOT
+            // behind MATRIX_HS_HUBD_READONLY; switch off discards the writes.
+            let plugin_writes = crate::scripting::take_hub_writes_for(&cfg.hub_dir);
+            apply_plugin_outbox(&cfg, &mut outbox_seen, plugin_writes);
             // Operator decisions: its own switch (MATRIX_HS_HUB_DECISIONS),
             // deliberately NOT behind MATRIX_HS_HUBD_READONLY — see
             // ingest_decisions. Runs before the journal ingest so a line filed

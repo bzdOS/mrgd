@@ -65,6 +65,110 @@ use crate::sandbox::{new_sandboxed_lua, SandboxClock, SandboxLimits};
 #[cfg(feature = "scripting")]
 const HUB_JOURNAL_TAIL_DEFAULT: usize = 20;
 
+// HubWrite:start
+//   purpose: One typed hub write queued by the Lua plugin through hub_send as
+//            the payload table {kind, card, value}: kind is answer|reaction
+//            and value is yes|no. The hub replicator drains these after
+//            materialise and applies them under MATRIX_HS_HUB_DECISIONS.
+//   input:  none (plain data)
+//   output: plain struct
+//   sideEffects: none
+// HubWrite:end
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HubWrite {
+    pub kind: String,
+    pub card: String,
+    pub value: String,
+}
+
+/// One entry in the scripting host outbox: plain outgoing chat text from the
+/// original hub_send(room, text) form, or a typed hub write from the table
+/// payload form {kind, card, value}.
+#[cfg(feature = "scripting")]
+#[derive(Clone, Debug)]
+enum OutboxItem {
+    Text { room: String, text: String },
+    Write(HubWrite),
+}
+
+// hub_outboxes:start
+//   purpose: Route the plugin's typed hub writes to the hub replicator: the
+//            per-Scripting outbox handle is registered under the hub directory
+//            it serves, so the tick binds to the same hub dir and drains only
+//            writes meant for it (tests use distinct fixture dirs in parallel).
+//   input:  none (process-local registry)
+//   output: none
+//   sideEffects: registry entries hold Arc handles to Scripting outboxes
+// hub_outboxes:end
+#[cfg(feature = "scripting")]
+static HUB_OUTBOXES: std::sync::LazyLock<
+    Mutex<std::collections::HashMap<PathBuf, Arc<Mutex<Vec<OutboxItem>>>>>,
+> = std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+// register_outbox_for:start
+//   purpose: Publish one Scripting outbox handle under its current hub_dir so
+//            take_hub_writes_for can drain typed writes for that hub without
+//            adding a method to the bus host trait.
+//   input:  shared hub-dir handle, shared outbox handle
+//   output: none
+//   sideEffects: inserts or replaces the registry entry for that directory
+// register_outbox_for:end
+#[cfg(feature = "scripting")]
+fn register_outbox_for(
+    hub: &Arc<RwLock<Option<PathBuf>>>,
+    outbox: &Arc<Mutex<Vec<OutboxItem>>>,
+) {
+    let Some(dir) = hub_dir_path(hub) else {
+        return;
+    };
+    if let Ok(mut map) = HUB_OUTBOXES.lock() {
+        map.insert(dir, Arc::clone(outbox));
+    }
+}
+
+// take_hub_writes_for:start
+//   purpose: Drain only the typed hub writes queued for one hub directory,
+//            leaving plain text sends in the Scripting outbox for take_sends.
+//   input:  hub directory the replicator tick serves
+//   output: typed HubWrite entries in send order; empty when none / scripting off
+//   sideEffects: removes the drained Write entries from the registered outbox
+// take_hub_writes_for:end
+#[cfg(feature = "scripting")]
+pub fn take_hub_writes_for(hub_dir: &Path) -> Vec<HubWrite> {
+    let handle = HUB_OUTBOXES
+        .lock()
+        .ok()
+        .and_then(|map| map.get(hub_dir).cloned());
+    let Some(outbox) = handle else {
+        return Vec::new();
+    };
+    let Ok(mut guard) = outbox.lock() else {
+        return Vec::new();
+    };
+    let mut writes = Vec::new();
+    let mut keep = Vec::new();
+    for item in guard.drain(..) {
+        match item {
+            OutboxItem::Write(write) => writes.push(write),
+            other => keep.push(other),
+        }
+    }
+    *guard = keep;
+    writes
+}
+
+// take_hub_writes_for_stub:start
+//   purpose: Stub when the scripting feature is off (there is no Lua plugin
+//            and therefore no outbox writes to drain).
+//   input:  hub directory
+//   output: empty vector
+//   sideEffects: none
+// take_hub_writes_for_stub:end
+#[cfg(not(feature = "scripting"))]
+pub fn take_hub_writes_for(_hub_dir: &std::path::Path) -> Vec<HubWrite> {
+    Vec::new()
+}
+
 /// Server-side Lua scripting engine. Lives inside AppState.
 ///
 /// Empty by default (no hooks → standard Matrix behaviour). `load_dir` populates
@@ -82,8 +186,9 @@ pub struct Scripting {
     hub_dir: Arc<RwLock<Option<PathBuf>>>,
     /// Widget-vocabulary file the hub_widgets_vocab surface serves; None = empty answer.
     vocab_path: Arc<RwLock<Option<PathBuf>>>,
-    /// Outgoing messages queued by the Lua hub_send native; drained by the host.
-    outbox: Arc<Mutex<Vec<(String, String)>>>,
+    /// Outgoing messages and typed hub writes queued by the Lua hub_send
+    /// native; drained by the host (take_sends / take_hub_writes).
+    outbox: Arc<Mutex<Vec<OutboxItem>>>,
 }
 
 #[cfg(feature = "scripting")]
@@ -125,6 +230,7 @@ impl Scripting {
                 }
             }
         }
+        register_outbox_for(&self.hub_dir, &self.outbox);
         // vocab_env:start
         //   purpose: Bind the hub_widgets_vocab surface's file from the process
         //            env (MATRIX_HS_WIDGETS_VOCAB); unset/empty leaves None so
@@ -187,6 +293,7 @@ impl Scripting {
         if let Ok(mut guard) = self.hub_dir.write() {
             *guard = Some(dir.to_path_buf());
         }
+        register_outbox_for(&self.hub_dir, &self.outbox);
     }
 
     // set_widgets_vocab:start
@@ -246,6 +353,27 @@ impl Scripting {
         self.with_hook("on_message", |f| f.call::<bool>((user_id, room_id, body)))
     }
 
+    // on_reaction:start
+    //   purpose: Run the Lua on_reaction callback (user, room, card, key) in
+    //            the persistent sandboxed state, re-arming the shared clock.
+    //            The hub plugin maps ✅/❌ to an outbox write via hub_send.
+    //   input:  user id, room id, card/task id, reaction key emoji.
+    //   output: None when scripting is off / no state / no hook; Some(Ok(bool))
+    //           or Some(Err(mlua::Error)) as for on_message.
+    //   sideEffects: re-arms the sandbox clock; hub_send from Lua fills the outbox.
+    // on_reaction:end
+    pub fn on_reaction(
+        &self,
+        user_id: &str,
+        room_id: &str,
+        card: &str,
+        key: &str,
+    ) -> Option<mlua::Result<bool>> {
+        self.with_hook("on_reaction", |f| {
+            f.call::<bool>((user_id, room_id, card, key))
+        })
+    }
+
     // on_command:start
     //   purpose: Run the Lua on_command callback under the same re-armed sandbox.
     //   input:  user id, room id, command name, command arguments.
@@ -277,16 +405,50 @@ impl Scripting {
     }
 
     // take_sends:start
-    //   purpose: Drain the outgoing messages queued by Lua's hub_send native.
+    //   purpose: Drain the outgoing chat messages queued by Lua's hub_send
+    //            native in its text form; typed hub writes stay for the hub tick.
     //   input:  none.
     //   output: (room id, text) pairs in call order; empty when nothing was sent.
-    //   sideEffects: empties the host outbox.
+    //   sideEffects: empties the text entries of the host outbox.
     // take_sends:end
     pub fn take_sends(&self) -> Vec<(String, String)> {
-        self.outbox
-            .lock()
-            .map(|mut guard| std::mem::take(&mut *guard))
-            .unwrap_or_default()
+        let Ok(mut guard) = self.outbox.lock() else {
+            return Vec::new();
+        };
+        let mut sends = Vec::new();
+        let mut keep = Vec::new();
+        for item in guard.drain(..) {
+            match item {
+                OutboxItem::Text { room, text } => sends.push((room, text)),
+                other => keep.push(other),
+            }
+        }
+        *guard = keep;
+        sends
+    }
+
+    // take_hub_writes:start
+    //   purpose: Drain the typed hub writes queued by Lua's hub_send table
+    //            payload form on this Scripting instance (tests / direct
+    //            callers); text sends stay in the outbox.
+    //   input:  none.
+    //   output: HubWrite entries in call order.
+    //   sideEffects: removes the typed writes from this instance's outbox.
+    // take_hub_writes:end
+    pub fn take_hub_writes(&self) -> Vec<HubWrite> {
+        let Ok(mut guard) = self.outbox.lock() else {
+            return Vec::new();
+        };
+        let mut writes = Vec::new();
+        let mut keep = Vec::new();
+        for item in guard.drain(..) {
+            match item {
+                OutboxItem::Write(write) => writes.push(write),
+                other => keep.push(other),
+            }
+        }
+        *guard = keep;
+        writes
     }
 
     // hub_view_package:start
@@ -419,7 +581,7 @@ fn register_hub_surface(
     lua: &Lua,
     hub: Arc<RwLock<Option<PathBuf>>>,
     vocab: Arc<RwLock<Option<PathBuf>>>,
-    outbox: Arc<Mutex<Vec<(String, String)>>>,
+    outbox: Arc<Mutex<Vec<OutboxItem>>>,
 ) -> mlua::Result<()> {
     let globals = lua.globals();
 
@@ -669,24 +831,47 @@ fn register_hub_surface(
     globals.set("hub_widgets_vocab", widgets)?;
 
     // hub_send_surface:start
-    //   purpose: Bind the outgoing send native: scripts hand (room id, text) to
-    //            the host, which queues it. Lua keeps no socket/http global —
-    //            there is nothing in the state that can open a connection.
+    //   purpose: Bind the outgoing send native: scripts hand either (room id,
+    //            text) for a chat message or (room id, {kind, card, value})
+    //            for a typed hub write (answer|reaction, yes|no). The host
+    //            queues it; Lua keeps no socket/http global — nothing in the
+    //            state can open a connection.
     //   input:  Lua state, shared host outbox handle.
     //   output: the hub_send global is set; the native returns Ok(()) on success.
-    //   sideEffects: adds one global; a call appends one pair to the host outbox.
+    //   sideEffects: adds one global; a call appends one entry to the host outbox.
     // hub_send_surface:end
     let out = Arc::clone(&outbox);
-    let send = lua.create_function(move |_lua, (room, text): (String, String)| {
+    let hub_for_send = Arc::clone(&hub);
+    let send = lua.create_function(move |_lua, (room, payload): (String, LuaValue)| {
+        let item = match payload {
+            LuaValue::String(text) => OutboxItem::Text {
+                room,
+                text: text.to_str()?.to_owned(),
+            },
+            LuaValue::Table(t) => {
+                let kind: String = t.get("kind")?;
+                let card: String = t.get("card")?;
+                let value: String = t.get("value")?;
+                OutboxItem::Write(HubWrite { kind, card, value })
+            }
+            _ => {
+                return Err(mlua::Error::RuntimeError(
+                    "hub_send: payload must be text or {kind, card, value}".to_string(),
+                ));
+            }
+        };
         match out.lock() {
             Ok(mut guard) => {
-                guard.push((room, text));
-                Ok(())
+                guard.push(item);
             }
-            Err(_) => Err(mlua::Error::RuntimeError(
-                "hub_send: host outbox lock poisoned".to_string(),
-            )),
+            Err(_) => {
+                return Err(mlua::Error::RuntimeError(
+                    "hub_send: host outbox lock poisoned".to_string(),
+                ));
+            }
         }
+        register_outbox_for(&hub_for_send, &out);
+        Ok(())
     })?;
     globals.set("hub_send", send)?;
 
