@@ -2617,16 +2617,31 @@ fn timeline_max_events_from_env() -> usize {
 }
 
 // hub_dir_from_env:start
-//   purpose: The hub mirror root the node was configured with: the same
-//            MATRIX_HS_HUBD_HUB_DIR the bridge reads. None when unset/blank.
+//   purpose: Read MATRIX_HS_HUBD_HUB_DIR from the process environment and resolve
+//            the hub mirror root the node was configured with: the same directory
+//            the bridge reads. None when unset/blank. The raw value is parsed by
+//            hub_dir_from_var so the mapping is unit-testable without mutating the
+//            process-global environment in a parallel test binary.
 //   input:  none
 //   output: Option<PathBuf>
 //   sideEffects: reads an environment variable
 // hub_dir_from_env:end
 fn hub_dir_from_env() -> Option<PathBuf> {
-    std::env::var("MATRIX_HS_HUBD_HUB_DIR")
-        .ok()
-        .map(|dir| dir.trim().to_string())
+    hub_dir_from_var(std::env::var("MATRIX_HS_HUBD_HUB_DIR").ok())
+}
+
+// hub_dir_from_var:start
+//   purpose: Map the raw MATRIX_HS_HUBD_HUB_DIR value to a hub mirror root: a
+//            trimmed non-empty string becomes a PathBuf; unset, empty or
+//            whitespace-only becomes None. Pure (no environment read) so parallel
+//            tests cover the mapping without set_var/remove_var leaking into other
+//            state constructors in the same test process.
+//   input:  raw environment value (None when the variable is unset)
+//   output: Option<PathBuf>
+//   sideEffects: none
+// hub_dir_from_var:end
+fn hub_dir_from_var(raw: Option<String>) -> Option<PathBuf> {
+    raw.map(|dir| dir.trim().to_string())
         .filter(|dir| !dir.is_empty())
         .map(PathBuf::from)
 }
@@ -5872,118 +5887,50 @@ pub fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-#[cfg(all(test, feature = "cluster"))]
+#[cfg(test)]
 mod hub_dir_env_test {
     use super::*;
-    use std::sync::{Mutex, MutexGuard};
 
-    const HUB_DIR_ENV: &str = "MATRIX_HS_HUBD_HUB_DIR";
+    // The startup constructors (the cluster path with_cluster and the env-reading
+    // Default/from_env path) seed hub_dir from MATRIX_HS_HUBD_HUB_DIR through
+    // hub_dir_from_env -> hub_dir_from_var. The value mapping is tested here as a
+    // PURE function. An earlier revision set the real process-global variable around
+    // a live with_cluster; std::env::set_var is visible to every parallel test in the
+    // binary, including non-zenoh AppState::new()/hub_state readers that do not hold
+    // ZENOH_TEST_LOCK, so the temporary directory leaked into them and produced an
+    // order-dependent red (full gate rc=101). Injecting the raw value — the same
+    // mock-env-map pattern hubd_bridge uses in its tests — removes the mutation and
+    // the leak window entirely.
 
-    // Serializes mutation of the process-global MATRIX_HS_HUBD_HUB_DIR between
-    // the two tests in this module. The drop guard restores the previous value
-    // (or removes the variable when it was unset) even if an assert panics.
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
-
-    struct EnvGuard {
-        key: &'static str,
-        prev: Option<String>,
-        _lock: MutexGuard<'static, ()>,
-    }
-
-    impl EnvGuard {
-        fn set(key: &'static str, value: &str) -> Self {
-            let lock = ENV_LOCK
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let prev = std::env::var(key).ok();
-            std::env::set_var(key, value);
-            Self {
-                key,
-                prev,
-                _lock: lock,
-            }
-        }
-
-        fn unset(key: &'static str) -> Self {
-            let lock = ENV_LOCK
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let prev = std::env::var(key).ok();
-            std::env::remove_var(key);
-            Self {
-                key,
-                prev,
-                _lock: lock,
-            }
-        }
-    }
-
-    impl Drop for EnvGuard {
-        fn drop(&mut self) {
-            match &self.prev {
-                Some(value) => std::env::set_var(self.key, value),
-                None => std::env::remove_var(self.key),
-            }
-        }
-    }
-
-    // with_cluster_reads_hub_dir_env:start
-    //   purpose: The cluster startup constructor seeds hub_dir from
-    //            MATRIX_HS_HUBD_HUB_DIR instead of hardcoding None, so the node
-    //            env is not lost on the cluster binary's startup path.
-    //   input:  MATRIX_HS_HUBD_HUB_DIR set to a tmpdir; one isolated zenoh session
-    //   output: AppState::hub_dir() == that tmpdir
-    //   sideEffects: mutates one process env var under ENV_LOCK, restored on drop;
-    //                opens one loopback-only zenoh session under ZENOH_TEST_LOCK
-    // with_cluster_reads_hub_dir_env:end
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn with_cluster_reads_hub_dir_env() {
-        let _zenoh = crate::test_util::ZENOH_TEST_LOCK
-            .acquire()
-            .await
-            .unwrap();
-        let addr = crate::test_util::free_loopback_addr();
-        let session = crate::test_util::open_at(&addr, &[]).await;
-        let prefix = crate::test_util::unique_prefix("mrgd/hub-dir-env");
-        let cfg = ClusterConfig::new(session, prefix, "node-hubdir-a".to_string());
-
-        let state = {
-            let _env = EnvGuard::set(HUB_DIR_ENV, "/tmp/mrgd-hub-dir-env-test");
-            AppState::with_cluster(cfg)
-        };
-
+    // hub_dir_env_set_seeds_some:start
+    //   purpose: A set, non-empty MATRIX_HS_HUBD_HUB_DIR resolves to that hub mirror
+    //            root, the value the constructors seed into hub_dir at startup.
+    //   input:  raw env value Some("<tmpdir>")
+    //   output: Some(PathBuf("<tmpdir>"))
+    //   sideEffects: none (pure; no process env mutation, no live cluster state)
+    // hub_dir_env_set_seeds_some:end
+    #[test]
+    fn hub_dir_env_set_seeds_some() {
+        let dir = "/tmp/mrgd-hub-dir-env-test";
         assert_eq!(
-            state.hub_dir(),
-            Some(PathBuf::from("/tmp/mrgd-hub-dir-env-test")),
-            "with_cluster must read MATRIX_HS_HUBD_HUB_DIR into hub_dir"
+            hub_dir_from_var(Some(dir.to_string())),
+            Some(PathBuf::from(dir)),
+            "a set MATRIX_HS_HUBD_HUB_DIR must seed hub_dir"
         );
     }
 
-    // with_cluster_hub_dir_none_without_env:start
-    //   purpose: With MATRIX_HS_HUBD_HUB_DIR unset, the cluster constructor leaves
-    //            hub_dir empty (None), the pre-fix default.
-    //   input:  MATRIX_HS_HUBD_HUB_DIR removed for the constructor call; isolated session
-    //   output: AppState::hub_dir() == None
-    //   sideEffects: removes one process env var under ENV_LOCK, restored on drop;
-    //                opens one loopback-only zenoh session under ZENOH_TEST_LOCK
-    // with_cluster_hub_dir_none_without_env:end
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn with_cluster_hub_dir_none_without_env() {
-        let _zenoh = crate::test_util::ZENOH_TEST_LOCK
-            .acquire()
-            .await
-            .unwrap();
-        let addr = crate::test_util::free_loopback_addr();
-        let session = crate::test_util::open_at(&addr, &[]).await;
-        let prefix = crate::test_util::unique_prefix("mrgd/hub-dir-env");
-        let cfg = ClusterConfig::new(session, prefix, "node-hubdir-b".to_string());
-
-        let state = {
-            let _env = EnvGuard::unset(HUB_DIR_ENV);
-            AppState::with_cluster(cfg)
-        };
-
-        assert_eq!(state.hub_dir(), None);
+    // hub_dir_env_unset_or_blank_is_none:start
+    //   purpose: Unset, empty or whitespace-only MATRIX_HS_HUBD_HUB_DIR resolves to no
+    //            hub directory, the pre-fix None default of the constructors.
+    //   input:  None, Some(""), Some("   ")
+    //   output: None in every case
+    //   sideEffects: none (pure; no process env mutation, no live cluster state)
+    // hub_dir_env_unset_or_blank_is_none:end
+    #[test]
+    fn hub_dir_env_unset_or_blank_is_none() {
+        assert_eq!(hub_dir_from_var(None), None);
+        assert_eq!(hub_dir_from_var(Some(String::new())), None);
+        assert_eq!(hub_dir_from_var(Some("   ".to_string())), None);
     }
 }
 
