@@ -396,6 +396,168 @@ mod tests {
         fn media(&self) -> &dyn MediaStore {
             &self.media
         }
+
+        // mock_bus_host_effects:start
+        //   purpose: The host-effect half of the seam, mocked: reads answer from
+        //            the event log, effects the mock has no store for are
+        //            no-ops, and insert_event goes through send.
+        //   input:  the projection's requested effects
+        //   output: events from the log, or benign empty results
+        //   sideEffects: apply_state_event and insert_event append to the log
+        fn server_name(&self) -> &str {
+            "mock"
+        }
+
+        fn node_name(&self) -> String {
+            "mock".to_string()
+        }
+
+        fn hlc_now(&self) -> u64 {
+            self.log.lock().expect("log lock").len() as u64
+        }
+
+        fn apply_state_event(&self, event: StateEvent) -> Result<bool, String> {
+            let room_event = RoomEvent {
+                id: EventId::new(event.event_id),
+                room: RoomId::new(event.room_id),
+                kind: event.event_type,
+                sender: event.sender,
+                payload: event.content,
+            };
+            self.log.lock().map_err(|e| e.to_string())?.push(room_event);
+            Ok(true)
+        }
+
+        fn room_state(&self, room_id: &str) -> Vec<StateEvent> {
+            self.log
+                .lock()
+                .expect("log lock")
+                .iter()
+                .filter(|ev| ev.room.as_str() == room_id)
+                .map(|ev| StateEvent {
+                    event_type: ev.kind.clone(),
+                    state_key: String::new(),
+                    sender: ev.sender.clone(),
+                    content: ev.payload.clone(),
+                    event_id: ev.id.as_str().to_string(),
+                    room_id: ev.room.as_str().to_string(),
+                    origin_server_ts: 0,
+                })
+                .collect()
+        }
+
+        fn room_events(&self, room_id: &str) -> Vec<Vec<u8>> {
+            self.log
+                .lock()
+                .expect("log lock")
+                .iter()
+                .filter(|ev| ev.room.as_str() == room_id)
+                .map(|ev| ev.payload.clone())
+                .collect()
+        }
+
+        fn event_id(&self, _room_id: &str, _kind: &str, _sender: &str) -> String {
+            format!("e{}", self.log.lock().expect("log lock").len())
+        }
+
+        fn store_media(&self, media_id: &str, _data: Vec<u8>, _content_type: &str) -> String {
+            format!("mxc://mock/{media_id}")
+        }
+
+        fn get_media(&self, _uri: &str) -> Option<(String, Vec<u8>)> {
+            None
+        }
+
+        fn register_alias(&self, _alias: &str, _room_id: &str) {}
+
+        fn set_lowpriority_tag(&self, _room_id: &str) {}
+
+        fn ensure_room(&self, _room_id: &str) {}
+
+        fn set_agent_profile(&self, _localpart: &str, _displayname: &str, _avatar_url: &str) {}
+
+        fn register_user(&self, _localpart: &str, _password: &str, _display: &str) {}
+
+        fn hash_password(&self, password: &str) -> Option<String> {
+            Some(format!("mock:{password}"))
+        }
+
+        fn user_device_id(&self, _localpart: &str) -> Option<String> {
+            None
+        }
+
+        fn room_ids(&self) -> Vec<String> {
+            let log = self.log.lock().expect("log lock");
+            let mut ids: Vec<String> = log.iter().map(|ev| ev.room.as_str().to_string()).collect();
+            ids.sort();
+            ids.dedup();
+            ids
+        }
+
+        fn room_log(&self, room_id: &str) -> Option<Vec<LogEvent>> {
+            let events: Vec<LogEvent> = self
+                .log
+                .lock()
+                .expect("log lock")
+                .iter()
+                .filter(|ev| ev.room.as_str() == room_id)
+                .map(|ev| LogEvent {
+                    event_id: ev.id.as_str().to_string(),
+                    sender: ev.sender.clone(),
+                    kind: ev.kind.clone(),
+                    content: ev.payload.clone(),
+                    ts: 0,
+                    signer_node: "mock".to_string(),
+                })
+                .collect();
+            if events.is_empty() {
+                None
+            } else {
+                Some(events)
+            }
+        }
+
+        fn member_state(&self, _room_id: &str, _user_id: &str) -> Option<Vec<u8>> {
+            None
+        }
+
+        fn timeline_senders(&self) -> Vec<(String, String)> {
+            let log = self.log.lock().expect("log lock");
+            let mut pairs: Vec<(String, String)> = log
+                .iter()
+                .map(|ev| (ev.room.as_str().to_string(), ev.sender.clone()))
+                .collect();
+            pairs.sort();
+            pairs.dedup();
+            pairs
+        }
+
+        fn insert_event<'a>(
+            &'a self,
+            room_id: &'a str,
+            sender: &'a str,
+            kind: &'a str,
+            content: Vec<u8>,
+            _extra_fields: Vec<u8>,
+            _origin_server_ts: Option<u64>,
+        ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
+            Box::pin(async move {
+                let room = RoomId::new(room_id);
+                let event = RoomEvent {
+                    id: EventId::new("pending"),
+                    room: room.clone(),
+                    kind: kind.to_string(),
+                    sender: sender.to_string(),
+                    payload: content,
+                };
+                self.send(&room, event)
+                    .map(|id| id.as_str().to_string())
+                    .map_err(|e| e.to_string())
+            })
+        }
+
+        fn persist_room_secret(&self, _room_id: &str, _secret: &[u8]) {}
+        // mock_bus_host_effects:end
     }
 
     fn event(room: &str, kind: &str) -> RoomEvent {

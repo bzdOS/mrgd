@@ -19,7 +19,7 @@ mod tests {
     use std::fs;
 
     use runtime::scripting::Scripting;
-    use mrgd::{router, AppState};
+    use mrgd::{hub_host, router, AppState};
 
     // ---- unit: the Scripting engine itself ----
 
@@ -360,7 +360,7 @@ mod tests {
         assert!(queued, "the answer form must queue a plugin outbox write");
 
         assert!(runtime::hub::spawn_with(
-            std::sync::Arc::new(crate::hub_host::HubState::new(state.clone())),
+            std::sync::Arc::new(hub_host::HubState::new(state.clone())),
             c2_cfg(&dir, true),
         ));
         let journal = dir.join("journal.hubtest.jsonl");
@@ -397,7 +397,7 @@ mod tests {
         assert!(queued, "❌ must queue a reaction outbox write");
 
         assert!(runtime::hub::spawn_with(
-            std::sync::Arc::new(crate::hub_host::HubState::new(state.clone())),
+            std::sync::Arc::new(hub_host::HubState::new(state.clone())),
             c2_cfg(&dir, true),
         ));
         let journal = dir.join("journal.hubtest.jsonl");
@@ -434,7 +434,7 @@ mod tests {
                 .expect("on_message must not error")
         );
         assert!(runtime::hub::spawn_with(
-            std::sync::Arc::new(crate::hub_host::HubState::new(state.clone())),
+            std::sync::Arc::new(hub_host::HubState::new(state.clone())),
             c2_cfg(&dir, false),
         ));
         let ticked = c2_wait_for(|| {
@@ -477,7 +477,7 @@ mod tests {
             );
         }
         assert!(runtime::hub::spawn_with(
-            std::sync::Arc::new(crate::hub_host::HubState::new(state.clone())),
+            std::sync::Arc::new(hub_host::HubState::new(state.clone())),
             c2_cfg(&dir, true),
         ));
         let journal = dir.join("journal.hubtest.jsonl");
