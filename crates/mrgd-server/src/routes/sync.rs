@@ -762,7 +762,7 @@ fn ephemeral_events_for_room(state: &Arc<AppState>, room_id: &str) -> Vec<Value>
 //   sideEffects: see each individual drain_* fn's sideEffects; runs them in sequence
 // drain_all_cluster:end
 #[cfg(feature = "cluster")]
-pub(crate) async fn drain_all_cluster(state: &Arc<AppState>) -> Result<(), HsError> {
+pub async fn drain_all_cluster(state: &Arc<AppState>) -> Result<(), HsError> {
     // cluster: drain incoming deltas for every known room before building the response.
     drain_cluster_deltas(state).await?;
     // cluster: drain any to-device gossip received from other nodes before this device's
@@ -773,7 +773,7 @@ pub(crate) async fn drain_all_cluster(state: &Arc<AppState>) -> Result<(), HsErr
     // membership / PUT state on a different node) — see routes/room_state.rs
     // drain_cluster_state. Must run before device_lists.changed is computed below
     // (users_sharing_room_with reads room_state).
-    crate::routes::room_state::drain_cluster_state(state).await?;
+    crate::catchup::drain_cluster_state(state).await?;
     // cluster: drain any device-list-change gossip received from other nodes (a
     // keys/upload, register, or deactivate that happened on a different node) — see
     // routes/keys.rs::drain_device_list_gossip.

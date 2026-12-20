@@ -12,12 +12,12 @@
 // DEPENDENCIES: serde, serde_json, base64, tokio, std::time, substrate::keyexpr (node_id_hash),
 //               substrate::node_auth (NodeSigner::sign, NodeKeyStore::verify), AppState,
 //               state::{ClusterState, PendingInvite}, catchup::catchup_room,
-//               routes::room_state (selective_note_invite, selective_in_set, is_local_user)
+//               state (selective_note_invite, selective_in_set, is_local_user)
 // PUBLIC_API: deliver_invite, handle_invite_sample, restore_pending_invites,
 //             build_startup_set, join_prepare, leave_cleanup, InviteBody, InviteEnvelope
 // END_AI_HEADER
 
-use crate::routes::room_state;
+use crate::state;
 use crate::state::PendingInvite;
 use crate::AppState;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -34,7 +34,7 @@ use std::time::Duration;
 //   output: 800
 //   sideEffects: none
 // JOIN_CATCHUP_BUDGET_MS:end
-pub(crate) const JOIN_CATCHUP_BUDGET_MS: u64 = 800;
+pub const JOIN_CATCHUP_BUDGET_MS: u64 = 800;
 
 // INVITE_TTL_MS:start
 //   purpose: Upper bound on a received invite's age (Q8: pending-invite lifetime bound).
@@ -130,7 +130,7 @@ fn invite_log(line: &str) {
 //                cold carrier start is covered); the receiver is idempotent, a repeat
 //                is a no-op merge, and the retries stop once the invitee joined
 // deliver_invite:end
-pub(crate) fn deliver_invite(
+pub fn deliver_invite(
     state: &Arc<AppState>,
     ev: &crate::state::StateEvent,
     invited_user: &str,
@@ -294,7 +294,7 @@ pub async fn handle_invite_sample(
         invite_log(&format!("stale invite for {} dropped", body.room_id));
         return false;
     }
-    if !room_state::is_local_user(state, &body.invited_user) {
+    if !state::is_local_user(state, &body.invited_user) {
         invite_log(&format!(
             "invite for non-local {} dropped",
             body.invited_user
@@ -388,7 +388,7 @@ pub async fn handle_invite_sample(
             }
         }
     };
-    if !room_state::selective_note_invite(state, &body.room_id, &secret, &body.invited_user) {
+    if !state::selective_note_invite(state, &body.room_id, &secret, &body.invited_user) {
         invite_log(&format!(
             "could not record invite for {} to {}",
             body.invited_user, body.room_id
@@ -524,11 +524,11 @@ pub fn restore_pending_invites(state: &Arc<AppState>, dir: &std::path::Path) {
     };
     let mut restored = 0usize;
     for (room_id, invite) in map {
-        if invite.room_secret.len() != 32 || !room_state::is_local_user(state, &invite.invited_user)
+        if invite.room_secret.len() != 32 || !state::is_local_user(state, &invite.invited_user)
         {
             continue;
         }
-        if !room_state::selective_note_invite(
+        if !state::selective_note_invite(
             state,
             &room_id,
             &invite.room_secret,
@@ -561,7 +561,7 @@ fn has_local_member(state: &Arc<AppState>, room_id: &str) -> bool {
         events.iter().any(|ev| {
             ev.event_type == "m.room.member"
                 && ev.content.get("membership").and_then(|m| m.as_str()) == Some("join")
-                && room_state::is_local_user(state, &ev.state_key)
+                && state::is_local_user(state, &ev.state_key)
         })
     })
 }
@@ -590,7 +590,7 @@ pub(crate) fn has_local_pending_invite(state: &Arc<AppState>, room_id: &str) -> 
         events.iter().any(|ev| {
             ev.event_type == "m.room.member"
                 && ev.content.get("membership").and_then(|m| m.as_str()) == Some("invite")
-                && room_state::is_local_user(state, &ev.state_key)
+                && state::is_local_user(state, &ev.state_key)
         })
     })
 }
@@ -701,7 +701,7 @@ pub async fn build_startup_set(state: &Arc<AppState>) {
 //   sideEffects: may register the sidecar secret, opens a subscriber, issues one concrete
 //                catch-up GET, rewrites pending_invites.json
 // join_prepare:end
-pub(crate) async fn join_prepare(state: &Arc<AppState>, room_id: &str) {
+pub async fn join_prepare(state: &Arc<AppState>, room_id: &str) {
     let Some(cluster) = state.cluster.clone() else {
         return;
     };
@@ -752,7 +752,7 @@ pub(crate) async fn join_prepare(state: &Arc<AppState>, room_id: &str) {
 //   output: none
 //   sideEffects: may drop the sink and hash/secret mappings, rewrite pending_invites.json
 // leave_cleanup:end
-pub(crate) fn leave_cleanup(state: &Arc<AppState>, room_id: &str) {
+pub fn leave_cleanup(state: &Arc<AppState>, room_id: &str) {
     let Some(cluster) = state.cluster.clone() else {
         return;
     };

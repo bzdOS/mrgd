@@ -2116,6 +2116,8 @@ dependencies = [
  "image",
  "libc",
  "mrgd-core",
+ "mrgd-repl",
+ "mrgd-server",
  "p256",
  "rand 0.8.6",
  "reqwest",
@@ -2149,6 +2151,65 @@ dependencies = [
  "sha2",
  "thiserror 1.0.69",
  "tokio",
+ "zenoh",
+]
+
+[[package]]
+name = "mrgd-repl"
+version = "0.1.0"
+dependencies = [
+ "argon2",
+ "axum",
+ "base64",
+ "chacha20poly1305",
+ "ed25519-dalek",
+ "hmac",
+ "libc",
+ "mrgd-core",
+ "rand 0.8.6",
+ "reqwest",
+ "runtime",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2",
+ "thiserror 1.0.69",
+ "tokio",
+ "tracing",
+ "zenoh",
+]
+
+[[package]]
+name = "mrgd-server"
+version = "0.1.0"
+dependencies = [
+ "argon2",
+ "axum",
+ "axum-test",
+ "base64",
+ "chacha20poly1305",
+ "ed25519-dalek",
+ "hmac",
+ "hub-rooms",
+ "image",
+ "libc",
+ "mrgd-core",
+ "mrgd-repl",
+ "p256",
+ "rand 0.8.6",
+ "reqwest",
+ "runtime",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2",
+ "thiserror 1.0.69",
+ "tokio",
+ "tower",
+ "tower-http",
+ "tracing",
+ "tracing-subscriber",
+ "walkdir",
  "zenoh",
 ]
 

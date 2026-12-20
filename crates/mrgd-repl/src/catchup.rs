@@ -10,8 +10,9 @@
 //             announce_presence, announce_when_ready, drive_fronts, presence_key
 // END_AI_HEADER
 
+use crate::error::HsError;
 use crate::persist::compact_room_pdumeta;
-use crate::state::ClusterState;
+use crate::state::{ClusterState, StateDeltaMsg, StateEvent};
 use crate::substrate::matrix_events::{delta_from_bytes, delta_to_bytes};
 use crate::AppState;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -117,11 +118,11 @@ enum CatchupReplyOutcome {
 // state_events_from_plain:end
 #[cfg(feature = "cluster")]
 fn state_events_from_plain(plain: &[u8]) -> Vec<crate::state::StateEvent> {
-    use crate::routes::room_state::StateCatchupMsg;
+    use crate::state::StateCatchupMsg;
     if let Ok(msg) = serde_json::from_slice::<StateCatchupMsg>(plain) {
         return msg.into_events();
     }
-    crate::routes::room_state::state_event_from_wire(plain)
+    crate::state::state_event_from_wire(plain)
         .into_iter()
         .collect()
 }
@@ -137,7 +138,7 @@ fn merge_catchup_reply(
     label: &str,
     reply_key: &str,
 ) -> CatchupReplyOutcome {
-    use crate::routes::room_state::StateCatchupMsg;
+    use crate::state::StateCatchupMsg;
     use crate::substrate::matrix_events::RoomLogDelta;
 
     // Relay catch-up payload: length-prefixed sealed envelopes.
@@ -174,7 +175,7 @@ fn merge_catchup_reply(
                     return CatchupReplyOutcome::Merged;
                 }
             }
-            if !pdus.is_empty() && crate::routes::room_state::selective_in_set(state, room_id) {
+            if !pdus.is_empty() && crate::state::selective_in_set(state, room_id) {
                 merge_catchup_delta(
                     state,
                     room_id,
@@ -212,7 +213,7 @@ fn merge_catchup_reply(
         }
         // If the room was learned via wildcard (room_from_key), promote it first
         // if the delta carries an invite for a local user with a room_secret.
-        let mut in_set = crate::routes::room_state::selective_in_set(state, room_id);
+        let mut in_set = crate::state::selective_in_set(state, room_id);
         if !in_set {
             in_set = try_promote_room_from_pdu_delta(state, room_id, &delta);
         }
@@ -349,7 +350,7 @@ pub async fn catchup_pass(
     known.dedup();
     let set: Vec<(String, String)> = known
         .into_iter()
-        .filter(|room_id| crate::routes::room_state::selective_in_set(state, room_id))
+        .filter(|room_id| crate::state::selective_in_set(state, room_id))
         .map(|room_id| {
             let hash = state
                 .cluster
@@ -766,7 +767,7 @@ fn try_promote_room_from_pdu_delta(
             Some(k) => k,
             None => continue,
         };
-        if !crate::routes::room_state::is_local_user(state, invited_user) {
+        if !crate::state::is_local_user(state, invited_user) {
             continue;
         }
         let Some(sec_b64) = content_val.get("room_secret").and_then(|s| s.as_str()) else {
@@ -778,7 +779,7 @@ fn try_promote_room_from_pdu_delta(
         if secret.len() != 32 {
             continue;
         }
-        if crate::routes::room_state::selective_note_invite(state, room_id, &secret, invited_user) {
+        if crate::state::selective_note_invite(state, room_id, &secret, invited_user) {
             return true;
         }
     }
@@ -1127,7 +1128,7 @@ pub fn merge_catchup_delta(
 pub fn merge_state_catchup(
     state: &std::sync::Arc<AppState>,
     room_id: &str,
-    msg: crate::routes::room_state::StateCatchupMsg,
+    msg: crate::state::StateCatchupMsg,
 ) -> (usize, usize, usize) {
     let events = msg.into_events();
     // selective_store_gate:start
@@ -1143,19 +1144,19 @@ pub fn merge_state_catchup(
     //   output: none (drops print one line and return)
     //   sideEffects: may record the room secret via selective_note_invite
     // selective_store_gate:end
-    if !crate::routes::room_state::selective_in_set(state, room_id) {
+    if !crate::state::selective_in_set(state, room_id) {
         let mut promoted = false;
         for ev in &events {
             if ev.event_type == "m.room.member"
                 && ev.content.get("membership").and_then(|m| m.as_str()) == Some("invite")
-                && crate::routes::room_state::is_local_user(state, &ev.state_key)
+                && crate::state::is_local_user(state, &ev.state_key)
             {
                 if let Some(sec_b64) =
                     ev.content.get("room_secret").and_then(|s| s.as_str())
                 {
                     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
                     if let Ok(secret) = URL_SAFE_NO_PAD.decode(sec_b64) {
-                        if crate::routes::room_state::selective_note_invite(
+                        if crate::state::selective_note_invite(
                             state,
                             room_id,
                             &secret,
@@ -1175,7 +1176,7 @@ pub fn merge_state_catchup(
         return merge_state_catchup(
             state,
             room_id,
-            crate::routes::room_state::StateCatchupMsg::from_events(events.clone()),
+            crate::state::StateCatchupMsg::from_events(events.clone()),
         );
     }
     let mut applied = 0usize;
@@ -1377,7 +1378,7 @@ pub async fn serve_queryables(
                     let state_bytes: Vec<u8> = match state_clone.room_state.lock() {
                         Ok(rs) => match rs.get(&room_id) {
                             Some(events) => {
-                                let msg: crate::routes::room_state::StateCatchupMsg =
+                                let msg: crate::state::StateCatchupMsg =
                                     events.into();
                                 serde_json::to_vec(&msg).unwrap_or_default()
                             }
@@ -1460,14 +1461,14 @@ pub async fn serve_queryables(
                     let _ = query.reply(query.key_expr().as_str(), vec![0u8; 4]).await;
                 }
                 for (room_id, hash) in wanted {
-                    if !crate::routes::room_state::selective_in_set(&state_clone, &room_id) {
+                    if !crate::state::selective_in_set(&state_clone, &room_id) {
                         continue;
                     }
                     let state_bytes: Vec<u8> = match state_clone.room_state.lock() {
                         Ok(rs) => rs
                             .get(&room_id)
                             .map(|events| {
-                                let msg: crate::routes::room_state::StateCatchupMsg =
+                                let msg: crate::state::StateCatchupMsg =
                                     events.into();
                                 serde_json::to_vec(&msg).unwrap_or_default()
                             })
@@ -1552,7 +1553,7 @@ pub async fn serve_queryables(
                     let _ = query.reply(query.key_expr().as_str(), vec![0u8; 4]).await;
                 }
                 for (room_id, hash) in wanted {
-                    if !crate::routes::room_state::selective_in_set(&state_clone, &room_id) {
+                    if !crate::state::selective_in_set(&state_clone, &room_id) {
                         if std::env::var("MATRIX_HS_DBG").is_ok() {
                             eprintln!("[qable_catchup] NODE skip out-of-set room={room_id} key={qkey}");
                         }
@@ -1601,7 +1602,7 @@ pub async fn serve_queryables(
                         Ok(rs) => rs
                             .get(&room_id)
                             .map(|events| {
-                                let msg: crate::routes::room_state::StateCatchupMsg = events.into();
+                                let msg: crate::state::StateCatchupMsg = events.into();
                                 serde_json::to_vec(&msg).unwrap_or_default()
                             })
                             .unwrap_or_default(),
@@ -2418,7 +2419,7 @@ pub fn spawn_requery_loop(
             loop {
                 tokio::time::sleep(INVITE_DRAIN).await;
                 let Some(st) = state.upgrade() else { return };
-                crate::routes::room_state::drain_pending_invite_catchup(&st).await;
+                drain_pending_invite_catchup(&st).await;
             }
         }));
     }
@@ -2476,7 +2477,7 @@ pub fn spawn_requery_loop(
                 // state_key (a membership that was superseded, e.g. leave, is gone from
                 // it), and a node outside the set answers nothing at all. Drain here so
                 // convergence does not depend on a client being connected.
-                if let Err(e) = crate::routes::room_state::drain_cluster_state(state_bg).await {
+                if let Err(e) = drain_cluster_state(state_bg).await {
                     eprintln!("[matrix-hs] state inbox drain: {e}");
                 }
                 let now: std::collections::HashSet<String> = session_bg
@@ -2609,6 +2610,267 @@ pub fn spawn_requery_loop(
         }));
     }
     RequeryLoop { handles }
+}
+
+// drain_invite_backoff:start
+//   purpose: Per-room idle detector for the drain pending-invite targeted
+//            catch-up. A room whose invite reason never converges would otherwise
+//            be queried on every poll, printing a sweep-alloc summary with
+//            rooms=0 replies=0 each time. The entry counts consecutive empty
+//            passes and stretches the interval exponentially; any progress or a
+//            changed reason resets it.
+//   input:  fails — consecutive empty passes; reason — (pending, invite-member)
+//   output: backoff entry with the next due time
+//   sideEffects: none (pure data, stored in the static map below)
+// drain_invite_backoff:end
+#[cfg(feature = "cluster")]
+struct DrainInviteBackoffEntry {
+    fails: u32,
+    next_due: std::time::Instant,
+    last_pending: bool,
+    last_invite_member: bool,
+}
+
+// drain_invite_delay_secs:start
+//   purpose: Exponential backoff for an unconverged invite room: base 60 s,
+//            doubling per consecutive empty pass, capped at 1800 s.
+//   input:  fails — consecutive empty passes so far
+//   output: delay in seconds before the next targeted catch-up
+//   sideEffects: none
+// drain_invite_delay_secs:end
+#[cfg(feature = "cluster")]
+fn drain_invite_delay_secs(fails: u32) -> u64 {
+    const BASE_SECS: u64 = 60;
+    const MAX_SECS: u64 = 1800;
+    let shift = fails.min(5);
+    BASE_SECS.saturating_mul(1u64 << shift).min(MAX_SECS)
+}
+
+// drain_invite_backoff_map:start
+//   purpose: Live backoff table for drain pending-invite rooms, keyed by room id.
+//   input:  none
+//   output: process-wide map (empty on first use)
+//   sideEffects: one allocation on first call, then locked mutation per drain pass
+// drain_invite_backoff_map:end
+#[cfg(feature = "cluster")]
+fn drain_invite_backoff_map(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, DrainInviteBackoffEntry>> {
+    static MAP: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, DrainInviteBackoffEntry>>,
+    > = std::sync::OnceLock::new();
+    MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+// drain_cluster_state:start
+//   purpose: For every room currently known locally (state.rooms — mirrors
+//            routes/sync.rs::drain_cluster_deltas' room enumeration), drain any
+//            pending "state" blobs from its ZenohCrdtSink and merge each into
+//            room_state via AppState::apply_remote_state_event (LWW by
+//            (origin_server_ts, event_id) per (event_type, state_key) — see module
+//            header for the full convergence design and what it does NOT guarantee).
+//            Called from routes/sync.rs and routes/sliding_sync.rs alongside
+//            drain_cluster_deltas / drain_to_device_gossip / drain_cluster_ephemeral /
+//            drain_device_list_gossip, so state convergence runs on the same cadence
+//            as the room timeline. Malformed blobs (should not happen — only this
+//            module ever publishes on the "state" key) are skipped rather than
+//            treated as a hard error, so one bad message cannot fail a live /sync call.
+//   input:  state — Arc<AppState> with cluster layer active
+//   output: Result<(), HsError>
+//   sideEffects: may mutate room_state / room_timeline / stream_pos (via
+//                apply_remote_state_event); calls state.notify.notify_waiters() once if
+//                any delta was actually applied (batched, not per-delta). The
+//                pending-invite catch-up is NOT here: it is its own deferred task,
+//                drain_pending_invite_catchup.
+// drain_cluster_state:end
+#[cfg(feature = "cluster")]
+pub async fn drain_cluster_state(state: &Arc<AppState>) -> Result<(), HsError> {
+    let cluster = match &state.cluster {
+        Some(c) => c,
+        None => return Ok(()),
+    };
+
+    // Same union as drain_cluster_deltas: rooms learned only via the wildcard discovery
+    // subscriber have a sink but no `rooms` entry, and draining just `state.rooms` would
+    // leave them without membership/name/power_levels. That gap is not hypothetical —
+    // a room created on a peer with no message sent yet publishes on the state channel
+    // ONLY, so without this union such a room would never converge here at all.
+    let mut room_id_set: std::collections::HashSet<String> = {
+        let guard = state
+            .rooms
+            .lock()
+            .map_err(|e| HsError::Internal(e.to_string()))?;
+        guard.keys().cloned().collect()
+    };
+    room_id_set.extend(cluster.list_room_ids());
+    let room_ids: Vec<String> = room_id_set.into_iter().collect();
+
+    let state_key = crate::state::ClusterState::state_crdt_key();
+    let mut any_applied = false;
+
+    for room_id in &room_ids {
+        let blobs = cluster
+            .drain_both(room_id, state_key)
+            .await
+            .map_err(HsError::Internal)?;
+
+        for bytes in blobs {
+            let msg: StateDeltaMsg = match serde_json::from_slice(&bytes) {
+                Ok(m) => m,
+                Err(_) => continue, // malformed sample — skip, never panic on network input
+            };
+            let ev: StateEvent = msg.into();
+            if state
+                .apply_remote_state_event(ev)
+                .map_err(HsError::Internal)?
+            {
+                any_applied = true;
+            }
+        }
+    }
+
+    if any_applied {
+        state.notify.notify_waiters();
+    }
+
+    Ok(())
+}
+
+// drain_pending_invite_catchup:start
+//   purpose: Recover a peer's newer membership state PDU that pub/sub missed for a
+//            room this node was invited to (it was not subscribed when the PDU was
+//            published, and the state channel has no replay), so the invite can
+//            converge to join without waiting for another write. Also covers this
+//            node as inviter: an invite member event it still holds for some user
+//            whose join was published by another node. Runs from its own deferred
+//            task with its own interval (spawn_requery_loop) instead of the 1 s
+//            cluster drain: an unconverged invite must not cost a catch-up pass on
+//            every poll. Only rooms this node holds a secret for can be subscribed
+//            at all, so a room without one is skipped instead of printing
+//            "no room secret" every pass.
+//   input:  state
+//   output: none
+//   sideEffects: may open subscriptions, run targeted catch-up passes and merge
+//                remote state into room_state (never publishes); mutates the
+//                per-room invite backoff map
+// drain_pending_invite_catchup:end
+#[cfg(feature = "cluster")]
+pub(crate) async fn drain_pending_invite_catchup(state: &Arc<AppState>) {
+    let Some(cluster) = state.cluster.as_ref() else {
+        return;
+    };
+    let mut room_id_set: std::collections::HashSet<String> = {
+        let guard = match state.rooms.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        guard.keys().cloned().collect()
+    };
+    room_id_set.extend(cluster.list_room_ids());
+    for room_id in &room_id_set {
+        let has_secret = cluster.room_in_selective_set(room_id);
+        if !has_secret {
+            continue;
+        }
+        let has_pending = crate::node_invite::has_local_pending_invite(state, room_id);
+        let has_invite_member = state
+            .room_state
+            .lock()
+            .ok()
+            .and_then(|rs| {
+                rs.get(room_id).map(|evs| {
+                    evs.iter().any(|ev| {
+                        ev.event_type == "m.room.member"
+                            && ev.content.get("membership").and_then(|m| m.as_str())
+                                == Some("invite")
+                    })
+                })
+            })
+            .unwrap_or(false);
+        if !(has_pending || has_invite_member) {
+            continue;
+        }
+        // Idle detector: an unconverged invite room must not be queried on
+        // every scan — that is the rooms=0 replies=0 spam. Skip silently until
+        // the per-room backoff is due; reset on reason change.
+        let now = std::time::Instant::now();
+        let due = match drain_invite_backoff_map().lock() {
+            Ok(guard) => match guard.get(room_id) {
+                Some(e)
+                    if e.last_pending == has_pending
+                        && e.last_invite_member == has_invite_member =>
+                {
+                    now >= e.next_due
+                }
+                _ => true,
+            },
+            Err(_) => true,
+        };
+        if !due {
+            continue;
+        }
+        // Subscribe first, query second, so nothing falls in the gap.
+        // drain_subscribe_quiet_no_secret:start
+        //   purpose: The no-secret refusal is known and actionable by nobody, yet it
+        //            printed one line per drain tick. Keep it off the log; every
+        //            OTHER Err from ensure_subscribed prints exactly as before.
+        //   input:  cluster, room_id
+        //   output: ()
+        //   sideEffects: may open a subscription (ensure_subscribed unchanged)
+        // drain_subscribe_quiet_no_secret:end
+        if let Err(e) = cluster.ensure_subscribed(room_id).await {
+            let no_secret = e == format!("no room secret for {room_id}");
+            if !no_secret {
+                eprintln!("[matrix-hs] drain subscribe {room_id}: {e}");
+            }
+        }
+        let session = cluster.session();
+        let prefix = cluster.key_prefix().to_string();
+        let data_dir = state.persist.data_dir.as_deref();
+        let cfg = cluster.catchup_config();
+        let converged = crate::catchup::catchup_room(
+            state,
+            &session,
+            &prefix,
+            data_dir,
+            room_id,
+            cfg.timeout,
+            "drain pending-invite state catch-up",
+            cfg.max_response_bytes,
+        )
+        .await;
+        // Progress (a peer answered) clears the backoff; an empty pass
+        // stretches it. A changed reason starts over.
+        let reset = !converged.is_empty();
+        if let Ok(mut guard) = drain_invite_backoff_map().lock() {
+            if reset {
+                guard.remove(room_id);
+            } else {
+                let fails = guard
+                    .get(room_id)
+                    .map(|e| {
+                        if e.last_pending == has_pending
+                            && e.last_invite_member == has_invite_member
+                        {
+                            e.fails.saturating_add(1)
+                        } else {
+                            0
+                        }
+                    })
+                    .unwrap_or(0);
+                let delay = drain_invite_delay_secs(fails);
+                guard.insert(
+                    room_id.clone(),
+                    DrainInviteBackoffEntry {
+                        fails,
+                        next_due: now + std::time::Duration::from_secs(delay),
+                        last_pending: has_pending,
+                        last_invite_member: has_invite_member,
+                    },
+                );
+            }
+        }
+        let _ = converged;
+    }
 }
 
 #[cfg(test)]
@@ -2791,7 +3053,7 @@ mod front_tests {
     // that left a join membership PDU out of room_state).
     #[test]
     fn catchup_reply_state_json_is_merged_not_dropped() {
-        use crate::routes::room_state::StateCatchupMsg;
+        use crate::state::StateCatchupMsg;
         use crate::state::StateEvent;
 
         let state = AppState::new();
@@ -2850,7 +3112,7 @@ mod front_tests {
             origin_server_ts: 5000,
         };
         let plain =
-            crate::routes::room_state::state_delta_wire(&join).expect("state delta wire");
+            crate::state::state_delta_wire(&join).expect("state delta wire");
         assert!(
             delta_from_bytes(&plain).is_none(),
             "precondition: a state delta is not a history delta"

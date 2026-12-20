@@ -262,7 +262,7 @@ fn compute_mac(key: &[u8], msg: &[u8]) -> Vec<u8> {
 //   output: bool
 //   sideEffects: none
 // constant_time_eq:end
-pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }

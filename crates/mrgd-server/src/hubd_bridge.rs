@@ -1449,7 +1449,7 @@ const REACTION_EMOJI_CHECKMARK: &str = "✅";
 //   sideEffects: appends to spool files; writes react offsets; updates sent set
 // process_owner_reactions:end
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn process_owner_reactions(
+pub async fn process_owner_reactions(
     state: &Arc<AppState>,
     cfg: &BridgeConfig,
     heads: &HashMap<String, String>,       // room_slug → head_role (empty in non-per-project)

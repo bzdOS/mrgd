@@ -1334,19 +1334,19 @@ impl ClusterState {
                     //   output: none — drops continue past every sink and store below
                     //   sideEffects: increments old_samples; one log line per drop
                     // selective_old_prefix_filter:end
-                    if !is_internal_key && !crate::routes::room_state::selective_in_set(&app, &room_id) {
+                    if !is_internal_key && !selective_in_set(&app, &room_id) {
                         // Wildcard discovery may surface a room this node should hold (e.g. an
                         // invite for a local user carrying a room_secret). Promote only on that
                         // explicit signal; pure wire discovery must not promote, or a node ends
                         // up holding rooms with no local users (isolation break).
                         let promoted = if crdt_key == Self::state_crdt_key() {
-                            serde_json::from_slice::<crate::routes::room_state::StateCatchupMsg>(&bytes)
+                            serde_json::from_slice::<StateCatchupMsg>(&bytes)
                                 .ok()
                                 .map(|msg| {
                                     msg.into_events().iter().any(|ev| {
                                         ev.event_type == "m.room.member"
                                             && ev.content.get("membership").and_then(|m| m.as_str()) == Some("invite")
-                                            && crate::routes::room_state::is_local_user(&app, &ev.state_key)
+                                            && is_local_user(&app, &ev.state_key)
                                             &&                                             ev.content.get("room_secret").and_then(|s| s.as_str())
                                                  .and_then(|sec_b64| {
                                                      use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -1354,7 +1354,7 @@ impl ClusterState {
                                                  })
                                                 .filter(|secret| secret.len() == 32)
                                                 .map(|secret| {
-                                                    crate::routes::room_state::selective_note_invite(
+                                                    selective_note_invite(
                                                         &app, &room_id, &secret, &ev.state_key,
                                                     )
                                                 })
@@ -1370,17 +1370,17 @@ impl ClusterState {
                                         let Ok(content_val) = serde_json::from_slice::<serde_json::Value>(&pdu.content) else { return false; };
                                         if content_val.get("membership").and_then(|m| m.as_str()) != Some("invite") { return false; }
                                         let Some(invited_user) = content_val.get("state_key").and_then(|k| k.as_str()) else { return false; };
-                                        if !crate::routes::room_state::is_local_user(&app, invited_user) { return false; }
+                                        if !is_local_user(&app, invited_user) { return false; }
                                           let Some(sec_b64) = content_val.get("room_secret").and_then(|s| s.as_str()) else { return false; };
                                           use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
                                           let Ok(secret) = URL_SAFE_NO_PAD.decode(sec_b64) else { return false; };
                                         if secret.len() != 32 { return false; }
-                                        crate::routes::room_state::selective_note_invite(&app, &room_id, &secret, invited_user)
+                                        selective_note_invite(&app, &room_id, &secret, invited_user)
                                     })
                                 })
                                 .unwrap_or(false)
                         };
-                        if !promoted && !crate::routes::room_state::selective_in_set(&app, &room_id) {
+                        if !promoted && !selective_in_set(&app, &room_id) {
                             if old_layout {
                                 let n = this
                                     .old_samples
@@ -5886,6 +5886,243 @@ pub fn now_ms() -> u64 {
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
 }
+
+// StateDeltaMsg:start
+//   purpose: Wire format for one room-state delta broadcast over the room's
+//            ZenohCrdtSink under the "state" routing key (mirrors ToDeviceGossipMsg
+//            in routes/to_device.rs). Serialised with serde_json — a control-plane
+//            message, not a hot loop.
+//   input:  constructed by publish_state_event (From<&StateEvent>)
+//   output: round-trips through serde_json::to_vec / from_slice; converts back to
+//           StateEvent (Into<StateEvent>) for AppState::apply_remote_state_event
+//   sideEffects: none
+// StateDeltaMsg:end
+#[cfg(feature = "cluster")]
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct StateDeltaMsg {
+    event_type: String,
+    state_key: String,
+    sender: String,
+    content: Value,
+    event_id: String,
+    room_id: String,
+    origin_server_ts: u64,
+}
+
+// StateCatchupMsg:start
+//   purpose: Wire format for the FULL current state of one room during catch-up
+//            (Phase 1 P1.1). Contains ALL state events currently known to the
+//            responding node, serialized as Vec<StateDeltaMsg>. The catch-up
+//            receiver applies each via AppState::apply_remote_state_event,
+//            which converges via LWW (origin_server_ts, event_id) per
+//            (event_type, state_key) — the same logic as live replication.
+//   input:  constructed by the state queryable from AppState.room_state
+//   output: round-trips through serde_json; converts back to StateEvent via
+//           Into<StateEvent> for apply_remote_state_event
+//   sideEffects: none
+// StateCatchupMsg:end
+#[cfg(feature = "cluster")]
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct StateCatchupMsg {
+    events: Vec<StateDeltaMsg>,
+}
+
+#[cfg(feature = "cluster")]
+impl From<&Vec<StateEvent>> for StateCatchupMsg {
+    fn from(events: &Vec<StateEvent>) -> Self {
+        StateCatchupMsg {
+            events: events.iter().map(|ev| ev.into()).collect(),
+        }
+    }
+}
+
+#[cfg(feature = "cluster")]
+impl StateCatchupMsg {
+    pub fn from_events(events: Vec<StateEvent>) -> Self {
+        StateCatchupMsg {
+            events: events.into_iter().map(|ev| StateDeltaMsg::from(&ev)).collect(),
+        }
+    }
+
+    pub fn into_events(self) -> Vec<StateEvent> {
+        self.events.into_iter().map(|msg| msg.into()).collect()
+    }
+}
+
+#[cfg(feature = "cluster")]
+impl From<&StateEvent> for StateDeltaMsg {
+    fn from(ev: &StateEvent) -> Self {
+        StateDeltaMsg {
+            event_type: ev.event_type.clone(),
+            state_key: ev.state_key.clone(),
+            sender: ev.sender.clone(),
+            content: ev.content.clone(),
+            event_id: ev.event_id.clone(),
+            room_id: ev.room_id.clone(),
+            origin_server_ts: ev.origin_server_ts,
+        }
+    }
+}
+
+#[cfg(feature = "cluster")]
+impl From<StateDeltaMsg> for StateEvent {
+    fn from(msg: StateDeltaMsg) -> Self {
+        StateEvent {
+            event_type: msg.event_type,
+            state_key: msg.state_key,
+            sender: msg.sender,
+            content: msg.content,
+            event_id: msg.event_id,
+            room_id: msg.room_id,
+            origin_server_ts: msg.origin_server_ts,
+        }
+    }
+}
+
+// state_delta_wire:start
+//   purpose: The ONE encoder of a state delta on the wire: publish_state_event sends
+//            these bytes on the room's live "state" key AND seals the same bytes into the
+//            relay mailbox. A second, differently-shaped encoder for the relay is how
+//            the two sides drifted apart before (the relay branch recognised only the
+//            StateCatchupMsg wrapper while every deposit is a bare StateDeltaMsg, so a
+//            deposited member join unsealed and was then dropped as unparseable).
+//   input:  ev — the StateEvent just written locally
+//   output: Result<Vec<u8>, serde_json::Error> — StateDeltaMsg JSON
+//   sideEffects: none
+// state_delta_wire:end
+#[cfg(feature = "cluster")]
+pub fn state_delta_wire(ev: &StateEvent) -> Result<Vec<u8>, serde_json::Error> {
+    serde_json::to_vec(&StateDeltaMsg::from(ev))
+}
+
+// state_event_from_wire:start
+//   purpose: Decode one state delta as deposited to the relay mailbox (bare
+//            StateDeltaMsg JSON, one event per envelope) back into a StateEvent.
+//            Consumer side of state_delta_wire: a relay catch-up reply carries these
+//            sealed, so recognising them is what lets a member recover a membership
+//            PDU (the join) from the relay when pub/sub missed it.
+//   input:  bytes — one unsealed relay envelope payload
+//   output: Some(StateEvent) when it is a state delta, None for any other payload
+//   sideEffects: none
+// state_event_from_wire:end
+#[cfg(feature = "cluster")]
+pub fn state_event_from_wire(bytes: &[u8]) -> Option<StateEvent> {
+    serde_json::from_slice::<StateDeltaMsg>(bytes).ok().map(Into::into)
+}
+
+
+// selective_in_set:start
+//   purpose: Whether `room_id` is in this node's selective-replication set: the node
+//            holds the room locally (an entry in room_state — creator, ensure_room_state,
+//            join, invite processing, or targeted catch-up acquisition) or holds its
+//            room secret (creator / received invite / persisted secret-only room). Only
+//            set rooms are stored from replication and subscribed on the per-room keys
+//            (docs/selective-replication.md section 4). A room known ONLY from the wire
+//            is NOT in the set — that is the isolation invariant (942f471). This is
+//            loop-free because every wire path is gated BEFORE it could create the
+//            room_state entry: the history-reply gate and the state-reply gate in
+//            catchup_pass, the merge_state_catchup gate, and the wildcard subscriber
+//            filter in ClusterState — all drop out-of-set samples with "selective drop",
+//            so presence in room_state can only come from a deliberate local
+//            acquisition. Discovery of a room a node should hold happens via targeted
+//            catch-up on invite / 404, not by blanket promotion.
+//   input:  state, room_id
+//   output: bool
+//   sideEffects: none — read-only locks, no mutation
+// selective_in_set:end
+pub fn selective_in_set(state: &Arc<AppState>, room_id: &str) -> bool {
+    if selective_secret(state, room_id).is_some() {
+        return true;
+    }
+    state
+        .room_state
+        .lock()
+        .map(|rs| rs.contains_key(room_id))
+        .unwrap_or(false)
+}
+
+// selective_is_local_user:start
+//   purpose: Whether `user_id` names an account registered on this node
+//            (@localpart:server_name with localpart in the users map).
+//   input:  state, user_id
+//   output: bool
+//   sideEffects: none — read-only locks, no mutation
+// selective_is_local_user:end
+pub fn is_local_user(state: &Arc<AppState>, user_id: &str) -> bool {
+    let stripped = match user_id.strip_prefix('@') {
+        Some(s) => s,
+        None => return false,
+    };
+    let (localpart, server) = match stripped.split_once(':') {
+        Some(p) => p,
+        None => return false,
+    };
+    if server != state.server_name {
+        return false;
+    }
+    state.users.lock().map(|u| u.contains_key(localpart)).unwrap_or(false)
+}
+
+// selective_secret:start
+//   purpose: This node's room secret for `room_id`, when the room is in the
+//            selective set AND the secret is known (creator, or learned from a
+//            merged invite). None means old-prefix only.
+//   input:  state, room_id
+//   output: Option<32-byte secret>
+//   sideEffects: none — read-only locks, no mutation
+// selective_secret:end
+pub fn selective_secret(state: &Arc<AppState>, room_id: &str) -> Option<Vec<u8>> {
+    #[cfg(feature = "cluster")]
+    if let Some(c) = state.cluster.as_ref() {
+        if let Some(s) = c.room_secret(room_id) {
+            return Some(s);
+        }
+    }
+    state.room_secrets.lock().ok().and_then(|m| m.get(room_id).cloned())
+}
+
+// selective_note_invite:start
+//   purpose: Record a received invite for a local user: persist the room secret
+//            (sidecar + both maps) so a restart resubscribes before catch-up.
+//            No-op when the invite carries no secret or names no local user.
+//   input:  state, room_id, secret bytes, invited user_id
+//   output: bool — true when recorded
+//   sideEffects: writes the secret sidecar when a data dir is set; mutates maps
+// selective_note_invite:end
+pub fn selective_note_invite(
+    state: &Arc<AppState>,
+    room_id: &str,
+    secret: &[u8],
+    invited_user: &str,
+) -> bool {
+    if secret.len() != 32 || !is_local_user(state, invited_user) {
+        return false;
+    }
+    if let Some(dir) = state.persist.data_dir.as_ref() {
+        let path = dir.join("rooms").join(format!(
+            "{}.secret",
+            crate::persist::sanitize_filename(room_id)
+        ));
+        if std::fs::write(&path, secret).is_err() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+    if let Ok(mut m) = state.room_secrets.lock() {
+        m.insert(room_id.to_string(), secret.to_vec());
+    }
+    #[cfg(feature = "cluster")]
+    if let Some(c) = state.cluster.as_ref() {
+        c.set_room_secret(room_id, secret.to_vec());
+    }
+    true
+}
+
+
 
 #[cfg(test)]
 mod hub_dir_env_test {

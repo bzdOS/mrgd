@@ -187,11 +187,11 @@ mod tests {
     fn fragment_variable_names_match_the_code() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
 
-        let mut source = std::fs::read_to_string(root.join("src/state/mod.rs"))
-            .expect("readable src/state/mod.rs");
+        let mut source = std::fs::read_to_string(root.join("crates/mrgd-repl/src/state/mod.rs"))
+            .expect("readable crates/mrgd-repl/src/state/mod.rs");
         source.push_str(
-            &std::fs::read_to_string(root.join("src/state/roomlog.rs"))
-                .expect("readable src/state/roomlog.rs"),
+            &std::fs::read_to_string(root.join("crates/mrgd-repl/src/state/roomlog.rs"))
+                .expect("readable crates/mrgd-repl/src/state/roomlog.rs"),
         );
         let fragment = std::fs::read_to_string(root.join("deploy/soak-caps.env.example"))
             .expect("readable deploy/soak-caps.env.example");
@@ -230,7 +230,7 @@ mod tests {
 
         assert!(
             !from_code.is_empty(),
-            "no *_MAX_EVENTS / *_MAX_ENTRIES env reads found in src/state.rs — this test is no longer \
+            "no *_MAX_EVENTS / *_MAX_ENTRIES env reads found in crates/mrgd-repl/src/state — this test is no longer \
              looking at what it thinks it is"
         );
         assert_eq!(
