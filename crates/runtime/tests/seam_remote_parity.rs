@@ -60,6 +60,8 @@ end
     //   output: relative path to file text, in the on-disk hub format.
     //   sideEffects: none.
     // fixture_files:end
+// START_mrgd
+// END_mrgd
     fn fixture_files() -> BTreeMap<String, String> {
         let mut files = BTreeMap::new();
         files.insert(
