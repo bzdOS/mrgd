@@ -96,7 +96,7 @@ reproduce.
 
 ### 3.2 Query plane
 
-Four queryables. Every one of them is declared with Zenoh's
+Six queryables. Every one of them is declared with Zenoh's
 `allowed_origin(Locality::Remote)`, and that is a correctness requirement rather
 than tuning: a node declares its queryables on the *same session* it queries
 from, so without `Remote` it answers its own query and concludes it has
@@ -106,6 +106,8 @@ converged with itself.
 |---|---|---|---|
 | `<P>/*/history` | `<P>/*/history` (wildcard) | `<P>/<room_id>/history` | see §7.1 |
 | `<P>/*/state` | `<P>/*/state` (wildcard) | `<P>/<room_id>/state` | see §7.1 |
+| `<P>/r/*/catchup` | `<P>/r/<hash>/catchup` (concrete) or `<P>/r/*/catchup` (wildcard) | `<P>/r/<hash>/catchup` | **silence** for a non-member (outside the selective set) |
+| `<P>/r/*/state` | `<P>/r/<hash>/state` (concrete) or `<P>/r/*/state` (wildcard) | `<P>/r/<hash>/state` | **silence** for a non-member (outside the selective set) |
 | `<P>/media/*` | `<P>/media/<media_id>` (concrete) | same concrete key | **silence** |
 | `<P>/keys/claim/**` | `<P>/keys/claim/<u>/<d>/<a>` (concrete) | same concrete key | **silence** |
 
@@ -373,6 +375,15 @@ Because a reply exists per known room, "I don't have it" is expressed by
   payload. A querier must treat both as "nothing to merge" and must not count
   the room as converged.
 - A node with **no rooms at all** sends no reply.
+
+**Reachability in a star (measured 2026-12-15).** In a peer-mode star with a
+center peer, a leaf's GET to a queryable on a neighboring leaf is not routed
+by the center: under zenoh 1.9.0 peer routing the probe saw `replies=0` through
+the center node `R`, while the same GET over a direct leaf-to-leaf link
+returned `replies=1`. The node-to-node path across NAT is only via a relay; a
+router-centered mesh and direct leaf-to-leaf links are separate later work
+under the NAT epic (1223/E5), and are not designed here. The non-forwarding is
+a property of zenoh peer mode, not a defect in the catch-up responder.
 
 ### 7.2 One-time key claims
 
