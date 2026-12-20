@@ -36,6 +36,10 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
+    /// Bounds a gateway POST that never comes. The waits end on the arrival itself, so this is
+    /// sized for a build host that runs several suites at once, not for the usual latency.
+    const ARRIVAL_DEADLINE: Duration = Duration::from_secs(120);
+
     const KID: &str = "TESTKEYID01";
     const TEAM: &str = "TESTTEAMID01";
     const TOPIC: &str = "im.barechat.ios";
@@ -208,7 +212,7 @@ mod tests {
             "gateway must answer 200 when APNs accepted the device"
         );
 
-        tokio::time::timeout(Duration::from_secs(5), arrived.notified())
+        tokio::time::timeout(ARRIVAL_DEADLINE, arrived.notified())
             .await
             .expect("mock APNs received no request within 5 s");
 
@@ -320,7 +324,7 @@ mod tests {
         assert_eq!(resp.status_code(), StatusCode::OK);
         let body: Value = resp.json();
         assert_eq!(body, json!({}), "200 answer must be an empty object");
-        tokio::time::timeout(Duration::from_secs(5), arrived_ok.notified())
+        tokio::time::timeout(ARRIVAL_DEADLINE, arrived_ok.notified())
             .await
             .expect("mock APNs (200) received no request within 5 s");
 
@@ -337,7 +341,7 @@ mod tests {
             StatusCode::FORBIDDEN,
             "gateway must mirror the APNs error status"
         );
-        tokio::time::timeout(Duration::from_secs(5), arrived_denied.notified())
+        tokio::time::timeout(ARRIVAL_DEADLINE, arrived_denied.notified())
             .await
             .expect("mock APNs (403) received no request within 5 s");
 

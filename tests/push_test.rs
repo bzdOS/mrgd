@@ -297,8 +297,10 @@ mod tests {
             .to_string();
 
         // Wait for the spawned background POST (dispatch_push is non-blocking —
-        // see routes/push.rs) with a 5 s deadline instead of a fixed sleep.
-        tokio::time::timeout(std::time::Duration::from_secs(5), arrived.notified())
+        // see routes/push.rs). The wait ends on the arrival itself; the deadline only
+        // bounds a POST that never comes, so it is sized for a build host that runs
+        // several suites at once (5 s was missed there while the POST was still queued).
+        tokio::time::timeout(std::time::Duration::from_secs(120), arrived.notified())
             .await
             .expect("mock gateway received no notifications within the grace period");
 
