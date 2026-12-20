@@ -1701,10 +1701,10 @@ fn drain_invite_backoff_map(
 //   input:  state — Arc<AppState> with cluster layer active
 //   output: Result<(), HsError>
 //   sideEffects: may mutate room_state / room_timeline / stream_pos (via
-//                apply_remote_state_event); for a room with a pending invite, runs one
-//                targeted catch-up so a membership state PDU published during a restart
-//                gap can still converge; calls state.notify.notify_waiters() once if any
-//                delta was actually applied (batched, not per-delta)
+//                apply_remote_state_event); calls state.notify.notify_waiters() once if
+//                any delta was actually applied (batched, not per-delta). The
+//                pending-invite catch-up is NOT here: it is its own deferred task,
+//                drain_pending_invite_catchup.
 // drain_cluster_state:end
 #[cfg(feature = "cluster")]
 pub(crate) async fn drain_cluster_state(state: &Arc<AppState>) -> Result<(), HsError> {
@@ -1750,35 +1750,51 @@ pub(crate) async fn drain_cluster_state(state: &Arc<AppState>) -> Result<(), HsE
                 any_applied = true;
             }
         }
+    }
 
-        // A pending invite is exactly the case where a peer's newer membership PDU can
-        // be missed by pub/sub across a warm restart: this node was not subscribed when
-        // it was published, and the state channel has no replay. Pull the room's current
-        // state from the peer on the new-layout key so the invite can converge to join
-        // without waiting for another write. Best-effort: a refusal is one log line.
-        // Also covers the case where this node is the inviter and still holds an
-        // invite member event for some user: that user's join published by another node
-        // (e.g. after a warm restart where the invitee's per-node subscription was
-        // recreated later) must be actively pulled, since pub/sub can miss it.
-        // Only rooms this node holds a secret for can be subscribed to at all, so a
-        // room without a secret (not ours) is skipped here instead of printing
-        // "no room secret" on every pass.
-        // drain_pending_invite_state_catchup:start
-        //   purpose: Recover a peer's membership state PDU missed while this node had
-        //            no subscription for a room it was invited to.
-        //   input:  state, room_id, cluster catch-up config
-        //   output: none (one targeted catch-up pass)
-        //   sideEffects: may merge remote state into room_state; never publishes
-        // drain_pending_invite_state_catchup:end
-        let has_secret = state
-            .cluster
-            .as_ref()
-            .map(|c| c.room_in_selective_set(room_id))
-            .unwrap_or(false);
+    if any_applied {
+        state.notify.notify_waiters();
+    }
+
+    Ok(())
+}
+
+// drain_pending_invite_catchup:start
+//   purpose: Recover a peer's newer membership state PDU that pub/sub missed for a
+//            room this node was invited to (it was not subscribed when the PDU was
+//            published, and the state channel has no replay), so the invite can
+//            converge to join without waiting for another write. Also covers this
+//            node as inviter: an invite member event it still holds for some user
+//            whose join was published by another node. Runs from its own deferred
+//            task with its own interval (spawn_requery_loop) instead of the 1 s
+//            cluster drain: an unconverged invite must not cost a catch-up pass on
+//            every poll. Only rooms this node holds a secret for can be subscribed
+//            at all, so a room without one is skipped instead of printing
+//            "no room secret" every pass.
+//   input:  state
+//   output: none
+//   sideEffects: may open subscriptions, run targeted catch-up passes and merge
+//                remote state into room_state (never publishes); mutates the
+//                per-room invite backoff map
+// drain_pending_invite_catchup:end
+#[cfg(feature = "cluster")]
+pub(crate) async fn drain_pending_invite_catchup(state: &Arc<AppState>) {
+    let Some(cluster) = state.cluster.as_ref() else {
+        return;
+    };
+    let mut room_id_set: std::collections::HashSet<String> = {
+        let guard = match state.rooms.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        guard.keys().cloned().collect()
+    };
+    room_id_set.extend(cluster.list_room_ids());
+    for room_id in &room_id_set {
+        let has_secret = cluster.room_in_selective_set(room_id);
         if !has_secret {
             continue;
         }
-
         let has_pending = crate::node_invite::has_local_pending_invite(state, room_id);
         let has_invite_member = state
             .room_state
@@ -1794,99 +1810,91 @@ pub(crate) async fn drain_cluster_state(state: &Arc<AppState>) -> Result<(), HsE
                 })
             })
             .unwrap_or(false);
-        if has_pending || has_invite_member {
-            // Idle detector: an unconverged invite room must not be queried on
-            // every poll — that is the rooms=0 replies=0 spam. Skip silently
-            // until the per-room backoff is due; reset on reason change.
-            let now = std::time::Instant::now();
-            let due = match drain_invite_backoff_map().lock() {
-                Ok(guard) => match guard.get(room_id) {
-                    Some(e)
-                        if e.last_pending == has_pending
-                            && e.last_invite_member == has_invite_member =>
-                    {
-                        now >= e.next_due
-                    }
-                    _ => true,
-                },
-                Err(_) => true,
-            };
-            if !due {
-                continue;
-            }
-            // Subscribe first, query second, so nothing falls in the gap.
-            if let Some(cluster) = state.cluster.as_ref() {
-                // drain_subscribe_quiet_no_secret:start
-                //   purpose: The no-secret refusal is known and actionable by nobody, yet it
-                //            printed one line per drain tick. Keep it off the log; every
-                //            OTHER Err from ensure_subscribed prints exactly as before.
-                //   input:  cluster, room_id
-                //   output: ()
-                //   sideEffects: may open a subscription (ensure_subscribed unchanged)
-                // drain_subscribe_quiet_no_secret:end
-                if let Err(e) = cluster.ensure_subscribed(room_id).await {
-                    let no_secret = e == format!("no room secret for {room_id}");
-                    if !no_secret {
-                        eprintln!("[matrix-hs] drain subscribe {room_id}: {e}");
-                    }
-                }
-            }
-            let session = cluster.session();
-            let prefix = cluster.key_prefix().to_string();
-            let data_dir = state.persist.data_dir.as_deref();
-            let cfg = cluster.catchup_config();
-            let converged = crate::catchup::catchup_room(
-                state,
-                &session,
-                &prefix,
-                data_dir,
-                room_id,
-                cfg.timeout,
-                "drain pending-invite state catch-up",
-                cfg.max_response_bytes,
-            )
-            .await;
-            // Progress (a peer answered) clears the backoff; an empty pass
-            // stretches it. A changed reason starts over.
-            let reset = !converged.is_empty();
-            if let Ok(mut guard) = drain_invite_backoff_map().lock() {
-                if reset {
-                    guard.remove(room_id);
-                } else {
-                    let fails = guard
-                        .get(room_id)
-                        .map(|e| {
-                            if e.last_pending == has_pending
-                                && e.last_invite_member == has_invite_member
-                            {
-                                e.fails.saturating_add(1)
-                            } else {
-                                0
-                            }
-                        })
-                        .unwrap_or(0);
-                    let delay = drain_invite_delay_secs(fails);
-                    guard.insert(
-                        room_id.clone(),
-                        DrainInviteBackoffEntry {
-                            fails,
-                            next_due: now
-                                + std::time::Duration::from_secs(delay),
-                            last_pending: has_pending,
-                            last_invite_member: has_invite_member,
-                        },
-                    );
-                }
-            }
-            let _ = converged;
+        if !(has_pending || has_invite_member) {
+            continue;
         }
+        // Idle detector: an unconverged invite room must not be queried on
+        // every scan — that is the rooms=0 replies=0 spam. Skip silently until
+        // the per-room backoff is due; reset on reason change.
+        let now = std::time::Instant::now();
+        let due = match drain_invite_backoff_map().lock() {
+            Ok(guard) => match guard.get(room_id) {
+                Some(e)
+                    if e.last_pending == has_pending
+                        && e.last_invite_member == has_invite_member =>
+                {
+                    now >= e.next_due
+                }
+                _ => true,
+            },
+            Err(_) => true,
+        };
+        if !due {
+            continue;
+        }
+        // Subscribe first, query second, so nothing falls in the gap.
+        // drain_subscribe_quiet_no_secret:start
+        //   purpose: The no-secret refusal is known and actionable by nobody, yet it
+        //            printed one line per drain tick. Keep it off the log; every
+        //            OTHER Err from ensure_subscribed prints exactly as before.
+        //   input:  cluster, room_id
+        //   output: ()
+        //   sideEffects: may open a subscription (ensure_subscribed unchanged)
+        // drain_subscribe_quiet_no_secret:end
+        if let Err(e) = cluster.ensure_subscribed(room_id).await {
+            let no_secret = e == format!("no room secret for {room_id}");
+            if !no_secret {
+                eprintln!("[matrix-hs] drain subscribe {room_id}: {e}");
+            }
+        }
+        let session = cluster.session();
+        let prefix = cluster.key_prefix().to_string();
+        let data_dir = state.persist.data_dir.as_deref();
+        let cfg = cluster.catchup_config();
+        let converged = crate::catchup::catchup_room(
+            state,
+            &session,
+            &prefix,
+            data_dir,
+            room_id,
+            cfg.timeout,
+            "drain pending-invite state catch-up",
+            cfg.max_response_bytes,
+        )
+        .await;
+        // Progress (a peer answered) clears the backoff; an empty pass
+        // stretches it. A changed reason starts over.
+        let reset = !converged.is_empty();
+        if let Ok(mut guard) = drain_invite_backoff_map().lock() {
+            if reset {
+                guard.remove(room_id);
+            } else {
+                let fails = guard
+                    .get(room_id)
+                    .map(|e| {
+                        if e.last_pending == has_pending
+                            && e.last_invite_member == has_invite_member
+                        {
+                            e.fails.saturating_add(1)
+                        } else {
+                            0
+                        }
+                    })
+                    .unwrap_or(0);
+                let delay = drain_invite_delay_secs(fails);
+                guard.insert(
+                    room_id.clone(),
+                    DrainInviteBackoffEntry {
+                        fails,
+                        next_due: now + std::time::Duration::from_secs(delay),
+                        last_pending: has_pending,
+                        last_invite_member: has_invite_member,
+                    },
+                );
+            }
+        }
+        let _ = converged;
     }
-
-    if any_applied {
-        state.notify.notify_waiters();
-    }
-
-    Ok(())
 }
 
 // selective_in_set:start

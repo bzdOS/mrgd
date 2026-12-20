@@ -317,16 +317,34 @@ pub async fn catchup_pass(
     // Secret-only rooms (selective_room_ids) and persisted pending invites are therefore
     // part of the list; selective_in_set below then drops a replayed secret whose room has
     // neither a member nor an invite (restart, design section 5).
-    let mut known: Vec<String> = room_fingerprints(state)
-        .into_iter()
-        .map(|(room_id, _)| room_id)
-        .collect();
-    if let Some(cluster) = state.cluster.as_ref() {
-        known.extend(cluster.selective_room_ids());
-    }
-    if let Ok(pending) = state.pending_invites.lock() {
-        known.extend(pending.keys().cloned());
-    }
+    //
+    // A targeted pass asks only the rooms it names, so it starts from those names:
+    // enumerating the whole set to filter it away again was the idle pass's cost (a
+    // pending-invite catch-up of one room walked all rooms first). The full pass still
+    // enumerates everything, which is how a never-seen room is found.
+    // targeted_set_shortcut:start
+    //   purpose: Build the set a pass may ask about: the named rooms for Targeted,
+    //            the whole node set for Full.
+    //   input:  state, scope
+    //   output: sorted, deduplicated room ids
+    //   sideEffects: takes the room/state/timeline locks (Full only)
+    // targeted_set_shortcut:end
+    let mut known: Vec<String> = match scope {
+        crate::requery_backoff::PassScope::Targeted(names) => names.clone(),
+        _ => {
+            let mut known: Vec<String> = room_fingerprints(state)
+                .into_iter()
+                .map(|(room_id, _)| room_id)
+                .collect();
+            if let Some(cluster) = state.cluster.as_ref() {
+                known.extend(cluster.selective_room_ids());
+            }
+            if let Ok(pending) = state.pending_invites.lock() {
+                known.extend(pending.keys().cloned());
+            }
+            known
+        }
+    };
     known.sort();
     known.dedup();
     let set: Vec<(String, String)> = known
@@ -2381,6 +2399,30 @@ pub fn spawn_requery_loop(
         }));
     }
 
+    // Pending-invite catch-up: its own deferred task with its own interval. It
+    // used to run inside the per-poll cluster drain, so an unconverged invite could
+    // cost a catch-up pass on every second of the loop. The per-room backoff in
+    // room_state still paces each room; this task only decides how often the scan
+    // happens.
+    // invite_drain_task:start
+    //   purpose: Run drain_pending_invite_catchup on a slow fixed interval, apart
+    //            from the 1 s poll loop.
+    //   input:  state (Weak)
+    //   output: JoinHandle
+    //   sideEffects: none of its own; the drain may subscribe and merge state
+    // invite_drain_task:end
+    {
+        let state = state.clone();
+        handles.push(tokio::spawn(async move {
+            const INVITE_DRAIN: Duration = Duration::from_secs(30);
+            loop {
+                tokio::time::sleep(INVITE_DRAIN).await;
+                let Some(st) = state.upgrade() else { return };
+                crate::routes::room_state::drain_pending_invite_catchup(&st).await;
+            }
+        }));
+    }
+
     // Fallback peer poll (older-build peers) and dirty-room passes.
     {
         let (state_bg, session_bg, prefix_bg, dir_bg, server_name_bg, mut hint_rx) =
@@ -2394,6 +2436,21 @@ pub fn spawn_requery_loop(
                 .collect();
             let _ = &server_name_bg;
             let mut backoff = crate::requery_backoff::FullRoundBackoff::new(backstop_secs);
+            // Its own instance: a targeted round says nothing about the full
+            // round's pacing, and the other way round.
+            // targeted_backoff:start
+            //   purpose: Pace targeted passes by what they move, as the full round
+            //            already is: a round that asked keys and got no answer and no
+            //            merge against an unreachable peer must not repeat every poll.
+            //            Any answer or merge clears it; a peer appearing still runs its
+            //            immediate full pass.
+            //   input:  each executed targeted round
+            //   output: the instant before which no targeted pass runs
+            //   sideEffects: none
+            // targeted_backoff:end
+            let mut targeted_backoff =
+                crate::requery_backoff::FullRoundBackoff::new(backstop_secs);
+            let mut targeted_ready = std::time::Instant::now();
             let mut progress_log = crate::requery_backoff::FullRoundLogThrottle::new();
             let mut stats = crate::requery_backoff::CatchupStats::default();
             let mut dirty_tracker = crate::requery_backoff::DirtyTracker::default();
@@ -2484,6 +2541,14 @@ pub fn spawn_requery_loop(
                     }
                     continue;
                 }
+                // A targeted round that moved nothing holds the next one back: the
+                // dirty rooms stay dirty (the tracker keeps them), so nothing is lost
+                // and the retry runs when the backoff is due.
+                if matches!(plan.scope, crate::requery_backoff::PassScope::Targeted(_))
+                    && std::time::Instant::now() < targeted_ready
+                {
+                    continue;
+                }
                 let _g = pass_lock.lock().await;
                 stats.reset();
                 let converged = catchup_pass(
@@ -2513,9 +2578,21 @@ pub fn spawn_requery_loop(
                     );
                 }
                 // Only a full round says something about the peer's usefulness: a
-                // targeted pass asks about rooms that moved locally.
+                // targeted pass asks about rooms that moved locally. It says it to
+                // its own backoff, which only holds when the round moved nothing.
                 if plan.full_due {
                     backoff.note_round(round);
+                } else {
+                    targeted_backoff.note_round(round);
+                    // No answer and no merge: the peer did not serve this round.
+                    // Hold the next targeted pass; anything that comes back
+                    // (answered / merged) clears the hold.
+                    targeted_ready = if round.answered == 0 && round.merged == 0 {
+                        std::time::Instant::now()
+                            + Duration::from_secs(targeted_backoff.delay_secs())
+                    } else {
+                        std::time::Instant::now()
+                    };
                 }
                 planner.note_executed(plan.full_due);
                 let _ = dirty_tracker.update(room_fingerprints(&state_bg));
