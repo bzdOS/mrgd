@@ -71,7 +71,7 @@ pub(crate) fn mono_millis() -> u64 {
 //   output: u64 seconds since the unix epoch
 //   sideEffects: reads the system clock (std::time::SystemTime); no caching
 // wall_unix_secs:end
-pub(crate) fn wall_unix_secs() -> u64 {
+pub fn wall_unix_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())

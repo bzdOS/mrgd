@@ -2,7 +2,7 @@
 # hub-rooms is the one home for hub-room dressing policy; the server tree and a
 # client core both consume it. The sibling crates under crates/ keep their own
 # standalone workspaces and stay out of this one.
-members = ["plugins/hub/hub-rooms", "crates/bus", "crates/runtime"]
+members = ["plugins/hub/hub-rooms", "crates/bus", "crates/runtime", "crates/mrgd-core"]
 exclude = ["crates/couplingd", "crates/hubd-queue-repl"]
 
 [package]
@@ -30,6 +30,7 @@ crate-type = ["lib", "cdylib", "staticlib"]
 [dependencies]
 hub-rooms     = { path = "plugins/hub/hub-rooms" }
 runtime       = { path = "crates/runtime" }
+mrgd-core     = { path = "crates/mrgd-core" }
 thiserror     = "1"
 serde         = { version = "1", features = ["derive"] }
 serde_json    = "1"
@@ -67,7 +68,7 @@ walkdir     = "2"
 
 [features]
 default  = ["scripting", "http-client"]
-cluster  = ["dep:zenoh", "runtime/cluster"]
+cluster  = ["dep:zenoh", "runtime/cluster", "mrgd-core/cluster"]
 scripting   = ["runtime/scripting"]
 http-client = ["dep:reqwest"]
 
