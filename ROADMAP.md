@@ -278,6 +278,62 @@ runtime side; the bus trait itself is unchanged.
 
 ---
 
+## Progress review 2026-12-20
+
+This file was last edited 2026-12-18 (`0cf7706`). Since then 25 non-merge
+commits have landed on main (`git rev-list --no-merges --count 0cf7706..origin/main`,
+measured 2026-12-20), and three of the lines tracked here moved: the concurrent
+card race, the soak's memory bound, and sync.
+
+### Card race
+
+- ✅ **The concurrent card race converges.** Two nodes editing one card section
+  at the same time assemble the same card and keep exactly one of the two
+  concurrent bodies. The convergence test had been `#[ignore]`d as the
+  reproducer of the fault; it is un-ignored and passing (`b9115ed13c`,
+  `hub_replic_conflict_card_race_converges` in
+  `crates/runtime/tests/hub_server_replic_test.rs`).
+
+### M5 soak
+
+- ✅ **The virtual-size bound held for three windows in a row.** The fix that
+  bounds the server's VSZ kept soak windows 2–4 under the 2 GiB bound; the peak
+  reached in the series was 1 099 587 584 B against 2 147 483 648 B. RSS still
+  grows slowly: the single-node verdict's Theil–Sen slopes are +4.81 / +2.39 /
+  +3.45 MiB/h, and its allocator view was unreadable, so the ~15 MiB/h
+  suspicion is neither confirmed nor refuted at allocator level.
+- **Two-node soak: still in progress** (opened 2026-12-16). No verdict
+  published yet.
+
+### Sync
+
+- ✅ **The sync chain is in trunk, counted by the merges themselves.** Five
+  commits, all reachable from `origin/main`: `f9043be` (withhold events and
+  invites from ignored senders), `d6a7e67` (read the spec-form
+  `ignored_user_list` and still deliver ignored state events), `33d1a98` (the
+  lenient array form of `ignored_users`), `4c4f51c` (trim filtered initial sync
+  to the room-card state minimum), `b30cb4a` (curate operator membership out of
+  dead entity rooms).
+
+### Bus/runtime seam
+
+- ✅ **The callback slice named as next on 2026-12-18 landed** (`02f254b`):
+  `on_message`, `on_command` and `on_timer` enter through the shared sandbox
+  clock, and outgoing sends go through a native `hub_send` into a host outbox
+  drained by `take_sends`. Guard test: `script_callbacks_run_under_sandbox`.
+
+### Next stage
+
+1. **Find the leak, then repeat the soak.** The 2026-12-15 alloc-peak sweep
+   points at allocator-retained freed extents (~443.5 MB retained at the end of
+   the run) from transient replay buffers; locate the holder, fix it, and
+   confirm with a repeat soak rather than one window.
+2. **Close the two-node soak (M5)** and publish its verdict in the same shape
+   as the single-node one. Whether matrix-hs is enabled on the owner's line
+   stays the owner's decision.
+
+---
+
 ## Phase 1 — Make multi-master true
 
 Close the gap between "replicates between live nodes" and "converges, period."
