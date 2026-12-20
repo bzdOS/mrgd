@@ -1710,6 +1710,148 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // test:hub_view_package_kanban_screen:start
+    //   purpose: The acceptance screen of the view slice through the package
+    //            path: hub_view_package on a fixture hub dir returns the rfw
+    //            description; its kanban screen carries the vocabulary's
+    //            kanban widget name and the project's kanban columns. Every
+    //            widget name is a vocabulary name or HubFallback, and each role
+    //            the vocabulary lacks is HubFallback, named one by one.
+    //   input:  fixture hub dir + synthetic vocabulary (only kanban and
+    //           presence named) written by the test; the real package and its
+    //           manifest widget-set version.
+    //   output: JSON assertions pass; the pointer sha256 is the hash of the
+    //           exact bytes and the fallback text is HubFallback.
+    //   sideEffects: creates/removes a temp dir; reads the package + manifest;
+    //                no hub, no network, no env changes.
+    // test:hub_view_package_kanban_screen:end
+    #[test]
+    fn hub_view_package_kanban_screen() {
+        let dir = std::env::temp_dir().join(format!("mhs_kanscreen_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let hub = dir.join("hub");
+        std::fs::create_dir_all(hub.join("projects")).unwrap();
+        std::fs::write(hub.join("projects").join("alpha.md"), "# Alpha Project\n").unwrap();
+        std::fs::write(
+            hub.join("tasks.nodeone.events.jsonl"),
+            [
+                r#"{"ev":"add","id":"t1","project":"alpha"}"#,
+                r#"{"ev":"add","id":"t2","project":"alpha"}"#,
+                r#"{"ev":"close","id":"t1","project":"alpha"}"#,
+                r#"{"ev":"add","id":"t3","project":"alpha","depends_on":["t1"]}"#,
+            ]
+            .join("\n")
+                + "\n",
+        )
+        .unwrap();
+        std::fs::write(
+            hub.join("journal.nodeone.jsonl"),
+            r#"{"ts":100,"project":"alpha","kind":"note","text":"a1"}"#.to_string() + "\n",
+        )
+        .unwrap();
+        let vocab = dir.join("VOCAB.md");
+        std::fs::write(
+            &vocab,
+            "# Synthetic widget vocabulary (kanban screen test)\n\
+             Board: `FakeKanbanBoard` and `FakeKanbanLane` — kanban\n\
+             Chip: `FakePresenceChip` — presence\n\
+             Fallback: `HubFallback`\n",
+        )
+        .unwrap();
+
+        let pkg = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/hub");
+        let s = Scripting::default();
+        s.load_dir(pkg.to_str().expect("utf-8 package path"))
+            .expect("test package must load under the sandbox");
+        s.set_hub_dir(&hub);
+        s.set_widgets_vocab(&vocab);
+
+        let manifest_text =
+            std::fs::read_to_string(pkg.join("manifest.toml")).expect("read hub manifest");
+        let manifest =
+            crate::manifest::parse_manifest(&manifest_text).expect("hub manifest parses");
+        let version = manifest.min_widget_set.version.clone();
+
+        let (bytes, pointer) = s
+            .hub_view_package("!hub-alpha:hubd", &version, "HubFallback")
+            .expect("hub_widget_view hook exists")
+            .expect("package builds");
+
+        let pkg_json: serde_json::Value =
+            serde_json::from_slice(&bytes).expect("package bytes are JSON");
+        assert_eq!(
+            pkg_json
+                .get("data")
+                .and_then(|d| d.get("view"))
+                .and_then(|v| v.as_str()),
+            Some("HubWhole"),
+            "view name"
+        );
+        let widgets = pkg_json
+            .get("widgets")
+            .and_then(|w| w.as_array())
+            .expect("package has a widgets array");
+
+        let mut allowed: std::collections::HashSet<String> = std::collections::HashSet::new();
+        allowed.insert("HubFallback".to_string());
+        for (name, _role) in read_widgets_vocab(&vocab) {
+            allowed.insert(name);
+        }
+
+        let kanban = widgets
+            .iter()
+            .find(|w| w.get("role").and_then(|r| r.as_str()) == Some("kanban"))
+            .expect("kanban screen present");
+        assert_eq!(
+            kanban.get("type").and_then(|t| t.as_str()),
+            Some("FakeKanbanBoard"),
+            "kanban screen uses the vocabulary's kanban name"
+        );
+        let data = kanban.get("data").expect("kanban screen carries data");
+        assert_eq!(data.get("tasks").and_then(|t| t.as_i64()), Some(3));
+        let column = |name: &str| -> Vec<String> {
+            data.get("columns")
+                .and_then(|c| c.get(name))
+                .and_then(|c| c.as_array())
+                .map(|a| {
+                    a.iter()
+                        .map(|v| v.as_str().unwrap_or("").to_string())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        assert_eq!(column("open"), ["t2", "t3"], "open column, first-seen order");
+        assert_eq!(column("closed"), ["t1"], "closed column");
+
+        for w in widgets {
+            let ty = w.get("type").and_then(|t| t.as_str()).unwrap_or("");
+            assert!(
+                allowed.contains(ty),
+                "widget name not in the vocabulary: {ty}"
+            );
+        }
+        let mut fallback_roles: Vec<&str> = widgets
+            .iter()
+            .filter(|w| w.get("type").and_then(|t| t.as_str()) == Some("HubFallback"))
+            .filter_map(|w| w.get("role").and_then(|r| r.as_str()))
+            .collect();
+        fallback_roles.sort();
+        assert_eq!(
+            fallback_roles,
+            [
+                "agenda", "attempts", "graph", "journal", "laws", "morning", "thread",
+                "whatsnew"
+            ],
+            "roles without vocabulary are HubFallback, one by one"
+        );
+
+        assert_eq!(pointer.sha256, crate::hub::sha256_hex(&bytes));
+        assert_eq!(pointer.widget_set_version, version);
+        assert_eq!(pointer.fallback_text, "HubFallback");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     // test:hub_plugin_view_conformance_real_vocab:start
     //   purpose: Conformance against the REAL vocabulary file, run only when
     //            MATRIX_HS_WIDGETS_VOCAB points at it (acceptance checklist):
