@@ -507,12 +507,13 @@ fn ignored_user_hidden_then_restored() {
 }
 
 // filtered_initial_sync_is_skeleton_without_timeline:start
-//   purpose: A filtered initial /sync returns the room skeleton only:
-//            create/power_levels/join_rules/history_visibility plus the
-//            caller's membership; name/topic/avatar/canonical_alias/space
-//            state is withheld, the timeline is empty and limited=true.
+//   purpose: A filtered initial /sync returns the room identity only:
+//            name/topic (rooms law) plus the caller's membership; the bulky
+//            create/power_levels/join_rules/history_visibility, avatar,
+//            canonical_alias and space state are withheld, the timeline is
+//            empty and limited=true.
 //   input:  none (loopback matrix-hs on a free port with a room carrying all types)
-//   output: the skeleton types present, the card types absent, empty limited timeline
+//   output: the name/topic types present, the bulky types absent, empty limited timeline
 //   sideEffects: spawns matrix-hs on loopback; child killed and reaped on drop
 // filtered_initial_sync_is_skeleton_without_timeline:end
 #[test]
@@ -572,18 +573,14 @@ fn filtered_initial_sync_is_skeleton_without_timeline() {
         .filter_map(|ev| ev.get("type").and_then(|v| v.as_str()))
         .collect();
 
-    for keep in [
+    for keep in ["m.room.name", "m.room.topic", "m.room.member"] {
+        assert!(types.contains(&keep), "state minimum must keep {keep}; got {types:?}");
+    }
+    for drop in [
         "m.room.create",
         "m.room.power_levels",
         "m.room.join_rules",
         "m.room.history_visibility",
-        "m.room.member",
-    ] {
-        assert!(types.contains(&keep), "state minimum must keep {keep}; got {types:?}");
-    }
-    for drop in [
-        "m.room.name",
-        "m.room.topic",
         "m.room.avatar",
         "m.room.canonical_alias",
         "m.space.child",

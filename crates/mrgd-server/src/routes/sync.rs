@@ -347,23 +347,18 @@ fn event_from_ignored_user(ev: &Value, ignored: &HashSet<String>, caller: &str) 
 
 // state_minimum_type:start
 //   purpose: The non-member state-event types a filtered initial /sync keeps:
-//            the room skeleton a client needs to address the room and read its
-//            permissions (create, power_levels, join_rules, history_visibility).
-//            Card fields (name, topic, avatar, canonical alias) and space
-//            relations are withheld: the room name and topic come from the
-//            hub's own view, history from /messages.
+//            the room's name and topic (rooms law: a hub room keeps its name
+//            and topic). The bulky skeleton events (create, power_levels,
+//            join_rules, history_visibility), avatar, canonical alias and
+//            space relations are withheld: they dominate the wire size, and
+//            the hub's own view carries the room identity and history comes
+//            from /messages.
 //   input:  et — the state event's "type"
 //   output: bool — keep this non-member state event
 //   sideEffects: none
 // state_minimum_type:end
 fn state_minimum_type(et: &str) -> bool {
-    matches!(
-        et,
-        "m.room.create"
-            | "m.room.power_levels"
-            | "m.room.join_rules"
-            | "m.room.history_visibility"
-    )
+    matches!(et, "m.room.name" | "m.room.topic")
 }
 
 // build_join_rooms:start
@@ -491,12 +486,13 @@ fn build_join_rooms(
 
                 if sync_filter.lazy_load_members {
                     // Lazy-load members (initial sync only): the state minimum
-                    // is the room skeleton (create / power_levels / join_rules /
-                    // history_visibility) plus m.room.member events for the
-                    // caller and for senders of the timeline that would have
-                    // been returned. Card fields (name/topic/avatar/alias) and
-                    // space relations are withheld. Invite/knock/leave rooms
-                    // use the full-state path elsewhere and are unaffected.
+                    // keeps the room's name and topic (rooms law) plus
+                    // m.room.member events for the caller and for senders of
+                    // the timeline that would have been returned. The bulky
+                    // skeleton events, avatar, alias and space relations are
+                    // withheld to keep the snapshot small. Invite/knock/leave
+                    // rooms use the full-state path elsewhere and are
+                    // unaffected.
                     let senders: std::collections::HashSet<String> = msgs
                         .iter()
                         .filter_map(|e| e.get("sender").and_then(|v| v.as_str()))
