@@ -1189,15 +1189,12 @@ mod tests {
     // test:hub_replic_conflict_card_race_converges:start
     //   purpose: The card half of the same race: after both nodes merge each
     //            other's section write, they must assemble the same card and
-    //            keep exactly one of the two concurrent bodies. Ignored on
-    //            purpose - the merge currently leaves the nodes with
-    //            different cards, so this test is the reproducer of that
-    //            fault, not a passing check.
+    //            keep exactly one of the two concurrent bodies. A regression
+    //            here means the merge let the nodes keep different bodies.
     //   input:  none
     //   output: assertions
     //   sideEffects: writes two temp hub dirs; spawns two replicators
     // test:hub_replic_conflict_card_race_converges:end
-    #[ignore = "the two nodes assemble different cards after concurrent edits of one section"]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn hub_replic_conflict_card_race_converges() {
         let (dir_a, dir_b) = conflict_notice_scenario().await;
