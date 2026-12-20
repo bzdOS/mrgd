@@ -16,7 +16,8 @@
 
 mod room_curation_tests {
     use mrgd::hubd_bridge::{
-        prune_dead_rooms, prune_dead_rooms_for_operators, queue_room_id, spawn_with, BridgeConfig,
+        prune_dead_rooms, prune_dead_rooms_for_operators, prune_dead_rooms_for_operators_seen,
+        queue_room_id, spawn_with, BridgeConfig,
     };
     use runtime::hub::{project_room_id, spawn_with as hub_spawn_with, HubReplicConfig};
     use mrgd::AppState;
@@ -685,5 +686,108 @@ mod room_curation_tests {
             2,
             "exactly one leave line per operator, no duplicates"
         );
+    }
+
+    // test:tick_reads_a_journal_once_until_it_changes:start
+    //   purpose: The curation tick keeps what it read: a pass over an unchanged
+    //            journal does not open it, yet the entity's liveness is still judged
+    //            on every pass. The journal is swapped for unparseable bytes of the
+    //            same size and mtime — a pass that re-read it would find no room and
+    //            leave nobody; the entity then dies and the operator must be left.
+    //   input:  temp hub copy with one live queue; its room journal joining one operator
+    //   output: pass 1 remaining=1; pass 2 (entity dead, journal unreadable as events,
+    //           stamp unchanged) left=1; pass 3 left=0
+    //   sideEffects: temp dir; one appended leave line
+    // test:tick_reads_a_journal_once_until_it_changes:end
+    #[test]
+    fn tick_reads_a_journal_once_until_it_changes() {
+        let root = tmp("opseen");
+        let qf = queue_file(&root, "seenq", "\n## 2026-12-01 10:00 · from x\nalive\n");
+        let data = root.join("data");
+        let room = queue_room_id("seenq");
+        let ops = ["@op1:hubtest".to_string()];
+        write_journal(&data, &room, &[create_ev(&room), member_ev(&room, &ops[0], "join", 1)]);
+        let queues = hub(&root).join("queues");
+        let journal =
+            data.join("rooms").join(format!("{}.jsonl", mrgd::persist::sanitize_filename(&room)));
+        let mut seen = HashMap::new();
+
+        let first = prune_dead_rooms_for_operators_seen(
+            &data, Some(&queues), None, &ops, &HashSet::new(), &mut seen,
+        )
+        .expect("first pass");
+        assert_eq!((first.left, first.remaining), (0, 1), "live entity: the operator stays");
+
+        let meta = std::fs::metadata(&journal).unwrap();
+        let mut junk = "x".repeat(meta.len() as usize - 1);
+        junk.push('\n');
+        std::fs::write(&journal, junk).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&journal)
+            .unwrap()
+            .set_modified(meta.modified().unwrap())
+            .unwrap();
+        set_age(&qf, 8 * 86_400 + 60);
+
+        let second = prune_dead_rooms_for_operators_seen(
+            &data, Some(&queues), None, &ops, &HashSet::new(), &mut seen,
+        )
+        .expect("second pass");
+        assert_eq!(
+            second.left, 1,
+            "the entity died: the pass must decide from what it read, without re-reading \
+             an unchanged journal"
+        );
+
+        let third = prune_dead_rooms_for_operators_seen(
+            &data, Some(&queues), None, &ops, &HashSet::new(), &mut seen,
+        )
+        .expect("third pass");
+        assert_eq!(third.left, 0, "the appended leave is read back: no second leave");
+        let text = std::fs::read_to_string(&journal).unwrap();
+        let last: serde_json::Value =
+            serde_json::from_str(text.lines().last().unwrap()).expect("appended event");
+        assert_eq!(last["content"]["membership"], "leave");
+        assert_eq!(last["state_key"], ops[0].as_str());
+    }
+
+    // test:tick_never_opens_a_client_room_journal:start
+    //   purpose: Curation concerns entity rooms only, and the journal file is named
+    //            after the room id — a client room's journal is not opened at all.
+    //            The client room here holds bytes that are not UTF-8: opening it as
+    //            text fails the whole pass.
+    //   input:  temp hub copy with one stale queue; a dead entity room and a client
+    //           room whose journal is not valid UTF-8
+    //   output: the pass succeeds, left=1; the client room journal is byte-identical
+    //   sideEffects: temp dir; one appended leave line in the entity room
+    // test:tick_never_opens_a_client_room_journal:end
+    #[test]
+    fn tick_never_opens_a_client_room_journal() {
+        let root = tmp("opclient");
+        set_age(
+            &queue_file(&root, "deadc", "\n## 2026-10-01 10:00 · from x\ndead\n"),
+            8 * 86_400 + 60,
+        );
+        let data = root.join("data");
+        let room = queue_room_id("deadc");
+        let ops = ["@op1:hubtest".to_string()];
+        write_journal(&data, &room, &[create_ev(&room), member_ev(&room, &ops[0], "join", 1)]);
+        let client = data
+            .join("rooms")
+            .join(format!("{}.jsonl", mrgd::persist::sanitize_filename("!room_1_ab:hubtest")));
+        let raw: &[u8] = &[0xff, 0xfe, b'\n'];
+        std::fs::write(&client, raw).unwrap();
+
+        let counts = prune_dead_rooms_for_operators(
+            &data,
+            Some(&hub(&root).join("queues")),
+            None,
+            &ops,
+            &HashSet::new(),
+        )
+        .expect("a client room journal must not be opened by curation");
+        assert_eq!(counts.left, 1);
+        assert_eq!(std::fs::read(&client).unwrap(), raw);
     }
 }
