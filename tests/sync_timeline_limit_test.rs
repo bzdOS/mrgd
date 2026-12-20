@@ -255,15 +255,16 @@ fn next_batch(resp_raw: &str) -> Option<String> {
         .map(String::from)
 }
 
-// sync_initial_respects_filter_limit:start
-//   purpose: initial /sync with room.timeline.limit=1 returns exactly one timeline event per joined room.
+// sync_initial_filtered_returns_no_timeline:start
+//   purpose: initial /sync with lazy_load_members returns the room skeleton with an
+//            empty timeline and limited=true; history is paged through /messages.
 //   input:  none (loopback matrix-hs on a free port; one-time registration token written in-test)
-//   output: timeline_event_count(sync response) == 1
+//   output: timeline_event_count(sync response) == 0 and room.timeline.limited == true
 //   sideEffects: spawns matrix-hs on loopback; the child is killed and reaped before the temp dir is removed
-// sync_initial_respects_filter_limit:end
-/// TEST 1: initial sync with filter limit=1 returns exactly 1 message per room.
+// sync_initial_filtered_returns_no_timeline:end
+/// TEST 1: initial sync with a lazy-load filter returns a skeleton, no timeline.
 #[test]
-fn sync_initial_respects_filter_limit() {
+fn sync_initial_filtered_returns_no_timeline() {
     let server = TestServer::spawn("filter", "sync-filter-test-token");
     let port = server.port;
 
@@ -298,7 +299,17 @@ fn sync_initial_respects_filter_limit() {
         Some(&token),
     ).unwrap();
     let count_with_limit = timeline_event_count(&sync_filtered);
-    assert_eq!(count_with_limit, 1, "with limit=1 expected 1 timeline event, got {count_with_limit}");
+    assert_eq!(
+        count_with_limit, 0,
+        "the filtered initial snapshot must carry no timeline events, got {count_with_limit}"
+    );
+    let resp = body_json(&sync_filtered);
+    let timeline = &resp["rooms"]["join"][&room_id]["timeline"];
+    assert_eq!(
+        timeline["limited"],
+        serde_json::json!(true),
+        "an empty snapshot must tell the client the history is not complete; got {timeline}"
+    );
 }
 
 /// URL-encode a string (minimal subset for JSON filter params).
@@ -495,16 +506,17 @@ fn ignored_user_hidden_then_restored() {
     );
 }
 
-// state_minimum_keeps_card_fields_drops_bulky:start
-//   purpose: A filtered initial /sync keeps name/topic/avatar/canonical_alias
-//            and space.* state, plus members of timeline senders, and omits
-//            create/power_levels/join_rules/history_visibility.
+// filtered_initial_sync_is_skeleton_without_timeline:start
+//   purpose: A filtered initial /sync returns the room skeleton only:
+//            create/power_levels/join_rules/history_visibility plus the
+//            caller's membership; name/topic/avatar/canonical_alias/space
+//            state is withheld, the timeline is empty and limited=true.
 //   input:  none (loopback matrix-hs on a free port with a room carrying all types)
-//   output: the card fields present, the four bulky types absent from state.events
+//   output: the skeleton types present, the card types absent, empty limited timeline
 //   sideEffects: spawns matrix-hs on loopback; child killed and reaped on drop
-// state_minimum_keeps_card_fields_drops_bulky:end
+// filtered_initial_sync_is_skeleton_without_timeline:end
 #[test]
-fn state_minimum_keeps_card_fields_drops_bulky() {
+fn filtered_initial_sync_is_skeleton_without_timeline() {
     let server = TestServer::spawn("state-min", "sync-state-min-token");
     let port = server.port;
     let token = register_user_token(port, "statemin", "sync-state-min-token");
@@ -551,7 +563,8 @@ fn state_minimum_keeps_card_fields_drops_bulky() {
         Some(&token),
     ).unwrap();
     let resp = body_json(&sync);
-    let state = &resp["rooms"]["join"][&room_id]["state"]["events"];
+    let room = &resp["rooms"]["join"][&room_id];
+    let state = &room["state"]["events"];
     let types: Vec<&str> = state
         .as_array()
         .unwrap_or_else(|| panic!("no state.events; response: {sync}"))
@@ -560,20 +573,33 @@ fn state_minimum_keeps_card_fields_drops_bulky() {
         .collect();
 
     for keep in [
+        "m.room.create",
+        "m.room.power_levels",
+        "m.room.join_rules",
+        "m.room.history_visibility",
+        "m.room.member",
+    ] {
+        assert!(types.contains(&keep), "state minimum must keep {keep}; got {types:?}");
+    }
+    for drop in [
         "m.room.name",
         "m.room.topic",
         "m.room.avatar",
         "m.room.canonical_alias",
         "m.space.child",
     ] {
-        assert!(types.contains(&keep), "state minimum must keep {keep}; got {types:?}");
-    }
-    for drop in [
-        "m.room.create",
-        "m.room.power_levels",
-        "m.room.join_rules",
-        "m.room.history_visibility",
-    ] {
         assert!(!types.contains(&drop), "state minimum must drop {drop}; got {types:?}");
     }
+
+    let timeline = &room["timeline"];
+    assert_eq!(
+        timeline["events"].as_array().map(|a| a.len()),
+        Some(0),
+        "the filtered snapshot must carry no timeline events; got {timeline}"
+    );
+    assert_eq!(
+        timeline["limited"],
+        serde_json::json!(true),
+        "an empty snapshot must tell the client the history is not complete; got {timeline}"
+    );
 }

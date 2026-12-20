@@ -347,10 +347,11 @@ fn event_from_ignored_user(ev: &Value, ignored: &HashSet<String>, caller: &str) 
 
 // state_minimum_type:start
 //   purpose: The non-member state-event types a filtered initial /sync keeps:
-//            the room-card fields a client renders from the snapshot (name,
-//            topic, avatar, canonical alias, space relations). The bulky
-//            create / power_levels / join_rules / history_visibility events —
-//            and any other state — are withheld from this snapshot.
+//            the room skeleton a client needs to address the room and read its
+//            permissions (create, power_levels, join_rules, history_visibility).
+//            Card fields (name, topic, avatar, canonical alias) and space
+//            relations are withheld: the room name and topic come from the
+//            hub's own view, history from /messages.
 //   input:  et — the state event's "type"
 //   output: bool — keep this non-member state event
 //   sideEffects: none
@@ -358,8 +359,11 @@ fn event_from_ignored_user(ev: &Value, ignored: &HashSet<String>, caller: &str) 
 fn state_minimum_type(et: &str) -> bool {
     matches!(
         et,
-        "m.room.name" | "m.room.topic" | "m.room.avatar" | "m.room.canonical_alias"
-    ) || et.starts_with("m.space.")
+        "m.room.create"
+            | "m.room.power_levels"
+            | "m.room.join_rules"
+            | "m.room.history_visibility"
+    )
 }
 
 // build_join_rooms:start
@@ -464,9 +468,9 @@ fn build_join_rooms(
             None => {
                 // Initial sync: message events from timeline (filter out state events),
                 // capped to sync_filter.room_timeline_limit (default 10, per Matrix spec).
-                // NOTE: sync_filter.lazy_load_members is applied below — when true,
-                // state.events keeps only m.room.member events for senders of the
-                // returned timeline (plus all non-member state events).
+                // NOTE: with lazy_load_members the snapshot below is a skeleton:
+                // the state minimum plus the caller's and timeline senders' member
+                // events, and no timeline at all (timeline.limited=true).
                 let msgs: Vec<Value> = {
                     let candidates: Vec<Value> = timeline_entries
                         .iter()
@@ -484,20 +488,20 @@ fn build_join_rooms(
                     }
                 };
 
-                let state_evs: Vec<Value> = if sync_filter.lazy_load_members {
-                    // Lazy-load members (initial sync only): keep the state
-                    // minimum — room-card fields (name/topic/avatar/alias/space)
-                    // and m.room.member events for senders of the returned
-                    // timeline. The bulky create / power_levels / join_rules /
-                    // history_visibility events no longer ride on this snapshot.
-                    // Invite/knock/leave rooms use the full-state path elsewhere
-                    // and are unaffected.
+                if sync_filter.lazy_load_members {
+                    // Lazy-load members (initial sync only): the state minimum
+                    // is the room skeleton (create / power_levels / join_rules /
+                    // history_visibility) plus m.room.member events for the
+                    // caller and for senders of the timeline that would have
+                    // been returned. Card fields (name/topic/avatar/alias) and
+                    // space relations are withheld. Invite/knock/leave rooms
+                    // use the full-state path elsewhere and are unaffected.
                     let senders: std::collections::HashSet<String> = msgs
                         .iter()
                         .filter_map(|e| e.get("sender").and_then(|v| v.as_str()))
                         .map(|s| s.to_string())
                         .collect();
-                    state_events
+                    let state_evs: Vec<Value> = state_events
                         .iter()
                         .map(state_event_to_json)
                         .filter(|ev| {
@@ -505,17 +509,19 @@ fn build_join_rooms(
                             if et == "m.room.member" {
                                 let sk =
                                     ev.get("state_key").and_then(|v| v.as_str()).unwrap_or("");
-                                senders.contains(sk)
+                                sk == caller_user_id || senders.contains(sk)
                             } else {
                                 state_minimum_type(et)
                             }
                         })
-                        .collect()
+                        .collect();
+                    // The filtered snapshot carries no timeline at all: it is a
+                    // skeleton, and timeline.limited (set below) tells the
+                    // client there is history to page through /messages.
+                    (Vec::new(), state_evs)
                 } else {
-                    state_events.iter().map(state_event_to_json).collect()
-                };
-
-                (msgs, state_evs)
+                    (msgs, state_events.iter().map(state_event_to_json).collect())
+                }
             }
             Some(n) => {
                 // Incremental sync: events with pos > n.
@@ -633,13 +639,19 @@ fn build_join_rooms(
         } else {
             String::new()
         };
+        // The filtered initial snapshot returns no timeline events at all, so
+        // it is always "limited": there is history the client has not been
+        // given and must page through /messages. A trimmed timeline is limited
+        // for the same reason in every other mode.
+        let skeleton_snapshot = since_pos.is_none() && sync_filter.lazy_load_members;
+        let limited = trimmed || skeleton_snapshot;
 
         join_rooms.insert(
             room_id.clone(),
             json!({
                 "timeline": {
                     "events":     timeline_events,
-                    "limited":    trimmed,
+                    "limited":    limited,
                     "prev_batch": prev_batch
                 },
                 "state":     { "events": state_json_events },
