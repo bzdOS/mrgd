@@ -3122,17 +3122,15 @@ impl BoundedIdSet {
     }
 
     fn seeded_from_timeline(
-        timeline: &std::sync::Mutex<HashMap<String, Vec<(u64, Value)>>>,
+        timeline: &std::sync::Mutex<HashMap<String, Vec<crate::state::TimelineEntry>>>,
         room_id: &str,
         cap: usize,
     ) -> Self {
         let mut out = Self::new(cap);
         if let Ok(rt) = timeline.lock() {
             if let Some(v) = rt.get(room_id) {
-                for (_, ev) in v.iter() {
-                    if let Some(id) = ev.get("event_id").and_then(|id| id.as_str()) {
-                        out.insert(id);
-                    }
+                for e in v.iter() {
+                    out.insert(e.event_id.as_ref());
                 }
             }
         }

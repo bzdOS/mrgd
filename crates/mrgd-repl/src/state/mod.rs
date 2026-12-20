@@ -132,6 +132,105 @@ use std::{
 use crate::substrate::crdt::ZenohCrdtSink;
 
 type RoomKeyDataMap = HashMap<(String, String), HashMap<String, HashMap<String, Value>>>;
+// TimelineEntry:start
+//   purpose: Compact room_timeline record. The high-duplication identity strings are
+//            interned through one global Arc<str> cache (shared across entries/rooms),
+//            content is a single Value, and every other top-level event field rides in
+//            `extra` so the served /sync JSON keeps the exact field set. room_id is the
+//            map key (re-attached at render), unsigned is read-side only.
+//   input:  TimelineEntry::from_json consumes one full client-event Value (move; the
+//           only event clone is the redaction branch in append_room_timeline)
+//   output: TimelineEntry::to_json(room_id) rebuilds the client JSON for readers
+//   sideEffects: the intern cache grows once per distinct identity string
+// TimelineEntry:end
+pub struct TimelineEntry {
+    pub pos: u64,
+    pub event_id: Arc<str>,
+    pub event_type: Arc<str>,
+    pub sender: Arc<str>,
+    pub origin_server_ts: u64,
+    pub state_key: Option<Arc<str>>,
+    pub content: Value,
+    pub extra: Option<serde_json::Map<String, Value>>,
+}
+
+fn intern_timeline_str(s: &str) -> Arc<str> {
+    static INTERN: OnceLock<Mutex<HashMap<Arc<str>, Arc<str>>>> = OnceLock::new();
+    let cache = INTERN.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = cache.lock().unwrap_or_else(|poison| poison.into_inner());
+    if let Some(existing) = map.get(s) {
+        return Arc::clone(existing);
+    }
+    let a: Arc<str> = Arc::from(s);
+    map.insert(Arc::clone(&a), Arc::clone(&a));
+    a
+}
+
+impl TimelineEntry {
+    pub fn from_json(ev: Value) -> Self {
+        let mut map = match ev {
+            Value::Object(m) => m,
+            other => {
+                return TimelineEntry {
+                    pos: 0,
+                    event_id: Arc::from(""),
+                    event_type: Arc::from(""),
+                    sender: Arc::from(""),
+                    origin_server_ts: 0,
+                    state_key: None,
+                    content: other,
+                    extra: None,
+                };
+            }
+        };
+        let as_intern = |v: Option<Value>| match v {
+            Some(Value::String(s)) => Some(intern_timeline_str(&s)),
+            _ => None,
+        };
+        let event_id = as_intern(map.remove("event_id")).unwrap_or_else(|| Arc::from(""));
+        let event_type = as_intern(map.remove("type")).unwrap_or_else(|| Arc::from(""));
+        let sender = as_intern(map.remove("sender")).unwrap_or_else(|| Arc::from(""));
+        let _room_id = map.remove("room_id"); // map key; re-attached at render, not stored
+        let origin_server_ts = map
+            .remove("origin_server_ts")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let state_key = as_intern(map.remove("state_key"));
+        let content = map.remove("content").unwrap_or(Value::Null);
+        map.remove("unsigned"); // read-side redaction mask; never store a second copy
+        let extra = if map.is_empty() { None } else { Some(map) };
+        TimelineEntry {
+            pos: 0,
+            event_id,
+            event_type,
+            sender,
+            origin_server_ts,
+            state_key,
+            content,
+            extra,
+        }
+    }
+
+    pub fn to_json(&self, room_id: &str) -> Value {
+        let mut m = serde_json::Map::new();
+        m.insert("event_id".into(), Value::String(self.event_id.to_string()));
+        m.insert("type".into(), Value::String(self.event_type.to_string()));
+        m.insert("sender".into(), Value::String(self.sender.to_string()));
+        m.insert("room_id".into(), Value::String(room_id.to_string()));
+        m.insert("origin_server_ts".into(), json!(self.origin_server_ts));
+        if let Some(sk) = &self.state_key {
+            m.insert("state_key".into(), Value::String(sk.to_string()));
+        }
+        m.insert("content".into(), self.content.clone());
+        if let Some(extra) = &self.extra {
+            for (k, v) in extra {
+                m.insert(k.clone(), v.clone());
+            }
+        }
+        Value::Object(m)
+    }
+}
+
 type ToDeviceQueue = HashMap<(String, String), Vec<(u64, String, Value)>>;
 type TypingRemoteMap = HashMap<String, HashMap<String, HashMap<String, u64>>>;
 type ReceiptsMap = HashMap<String, HashMap<String, (String, String, u64)>>;
@@ -2365,7 +2464,7 @@ pub struct AppState {
     /// Message events and state events both land here so since-based sync works.
     /// Bounded by `timeline_max_events` (0 = unlimited); trimmed oldest-first
     /// via AppState::append_room_timeline so steady-state memory is capped.
-    pub room_timeline: Mutex<HashMap<String, Vec<(u64, Value)>>>,
+    pub room_timeline: Mutex<HashMap<String, Vec<TimelineEntry>>>,
 
     /// Retention cap for each room's timeline (Phase 1 GC). 0 = unlimited
     /// (preserves the original append-only behaviour and all existing tests).
@@ -5062,7 +5161,9 @@ impl AppState {
         let pos = self.stream_pos.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut rt) = self.room_timeline.lock() {
             let v = rt.entry(room_id.to_string()).or_default();
-            v.push((pos, ev));
+            let mut entry = TimelineEntry::from_json(ev);
+            entry.pos = pos;
+            v.push(entry);
             let cap = self.timeline_max_events;
             if cap > 0 && v.len() > cap {
                 v.drain(0..v.len() - cap);

@@ -886,11 +886,7 @@ pub fn merge_catchup_delta(
                             .get(room_id)
                             .map(|v| {
                                 v.iter()
-                                    .filter_map(|(_, ev)| {
-                                        ev.get("event_id")
-                                            .and_then(|id| id.as_str())
-                                            .map(|s| s.to_string())
-                                    })
+                                    .map(|e| e.event_id.to_string())
                                     .collect()
                             })
                             .unwrap_or_default(),
@@ -1065,7 +1061,9 @@ pub fn merge_catchup_delta(
             pdu.depth,
             &pdu.content,
         );
-        timeline_vec.push((pos, ev));
+        let mut entry = crate::state::TimelineEntry::from_json(ev);
+        entry.pos = pos;
+        timeline_vec.push(entry);
     }
 
     // Phase 1 GC: apply retention cap to the batch just appended.
@@ -1081,7 +1079,7 @@ pub fn merge_catchup_delta(
     // are deduplicated on disk immediately.
     if let Some(dir) = data_dir {
         let events: Vec<serde_json::Value> =
-            timeline_vec.iter().map(|(_, ev)| ev.clone()).collect();
+            timeline_vec.iter().map(|e| e.to_json(room_id)).collect();
         // Journal length at the moment of the snapshot (timeline lock still held:
         // a local send inserts into the timeline BEFORE it journals, so any event
         // missing from `events` journals past this offset). compact_room_at keeps
