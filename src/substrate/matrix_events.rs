@@ -539,6 +539,31 @@ impl RoomLog {
         Some((p.event_id.clone(), p.depth))
     }
 
+    // RoomLog::head:start
+    //   purpose: The event a new local PDU should chain from: the deepest event
+    //            the log HOLDS, whether or not ordered() can place it yet.
+    //            tip() takes the ordered tail instead, and that tail lags the
+    //            real head by a whole catch-up gap while out-of-order events
+    //            wait for an ancestor: a send built on it gets a depth far below
+    //            the log's newest, so the roomlog cap collects it as an old
+    //            event (measured on the stand: a reaction chained to a lagging
+    //            tail was pruned from journal and pdumeta, while a text sent
+    //            five minutes later, after the gap had filled, survived).
+    //            Chaining from the head keeps depth = parent + 1 (the invariant
+    //            ordered() relies on to tell a collected prev from a forward
+    //            reference) and keeps a local send at the top of the depth
+    //            ranking, which is what protects it from collection.
+    //   input:  none
+    //   output: Option<(event_id, depth)> of the (depth, ts, event_id)-greatest PDU
+    //   sideEffects: none
+    // RoomLog::head:end
+    pub fn head(&self) -> Option<(String, u64)> {
+        self.events
+            .values()
+            .max_by(|a, b| (a.depth, a.ts, &a.event_id).cmp(&(b.depth, b.ts, &b.event_id)))
+            .map(|p| (p.event_id.clone(), p.depth))
+    }
+
     // RoomLog::apply_delta:start
     //   purpose: Merge a received RoomLogDelta into this log WITHOUT signature verification.
     //            Suitable for in-process (trusted) paths: local PDUs, test helpers,

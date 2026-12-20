@@ -331,6 +331,23 @@ impl AppState {
                 "content": content,
             }));
         }
+        // ordered() is a topological linearisation, not a clock: concurrent
+        // branches and replayed hub lines interleave, and /messages pages are
+        // specified reverse-chronological (dir=b), so an unsorted head makes
+        // "the newest in this page" jump around between requests. Sort by
+        // (ts, event_id) here; the caller appends the newer timeline projection
+        // after this, and the count (dropped_head_count) is unchanged.
+        out.sort_by(|a, b| {
+            let ka = (
+                a.get("origin_server_ts").and_then(|v| v.as_u64()).unwrap_or(0),
+                a.get("event_id").and_then(|v| v.as_str()).unwrap_or(""),
+            );
+            let kb = (
+                b.get("origin_server_ts").and_then(|v| v.as_u64()).unwrap_or(0),
+                b.get("event_id").and_then(|v| v.as_str()).unwrap_or(""),
+            );
+            ka.cmp(&kb)
+        });
         out
     }
 }

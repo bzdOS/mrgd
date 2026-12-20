@@ -181,12 +181,23 @@ pub async fn insert_pdu(
             .get_mut(room_id)
             .ok_or_else(|| HsError::RoomNotFound(room_id.to_string()))?;
 
-        // Determine prev_events + depth from the current tail of ordered().
-        // tip(): last SIGNED event, so an unsigned synthetic (replay of an event
-        // whose pdumeta was lost) never becomes a prev peers cannot resolve.
-        let (prev_events, depth) = match log.tip() {
-            None => (vec![], 0u64),
+        // Determine prev_events + depth from the current HEAD, not the tail of
+        // ordered(). The ordered tail can lag the head by a whole catch-up gap
+        // (out-of-order events wait for an ancestor), and a send chained to it
+        // gets a depth far below the log's newest: the roomlog cap then collects
+        // it as an old event and it never reaches room_log. head() is the deepest
+        // held event, so depth stays parent + 1 and the new event sits at the top
+        // of the depth ranking. An empty log starts above the GC watermark, never
+        // at 0, so a collected room cannot silently swallow the first new event
+        // (add() refuses anything at or below collected_depth).
+        let (prev_events, depth) = match log.head() {
             Some((id, d)) => (vec![id], d + 1),
+            None => {
+                // Empty log: keep the historical depth 0 unless a watermark is
+                // set, in which case 0 would be silently refused by add().
+                let wm = log.collected_depth();
+                (vec![], if wm == 0 { 0 } else { wm + 1 })
+            }
         };
 
         // Replayed journal lines carry the source ts from the hub journal so the
@@ -395,3 +406,128 @@ pub(crate) async fn deposit_to_relay(
 }
 
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hub_host::HubState;
+    use runtime::hub::HubHost;
+
+    fn state_with_cap(cap: usize) -> Arc<AppState> {
+        AppState::with_server_name_and_caps("hubtest".to_string(), 0, cap, 0, 0)
+    }
+
+    fn seed(state: &Arc<AppState>, room: &str, depth: u64, prev: Vec<String>, body: &str) -> String {
+        let pdu = Pdu::signed(
+            room.to_string(),
+            "@seed:hubtest".to_string(),
+            "m.room.message".to_string(),
+            format!("{{\"body\":\"{body}\"}}").into_bytes(),
+            prev,
+            depth,
+            1000 + depth,
+            &state.signer,
+        );
+        let id = pdu.event_id.clone();
+        state
+            .lock_rooms()
+            .entry(room.to_string())
+            .or_default()
+            .add(pdu);
+        id
+    }
+
+    // test:send_roomlog_survives_watermark_on_empty_log:start
+    //   purpose: A room whose log was fully collected (watermark set, nothing
+    //            held) must still accept a local send: depth 0 is refused by
+    //            RoomLog::add as "already collected", so the event silently
+    //            never reaches room_log while the route still answers 200.
+    //   input:  AppState with an empty room, collected_depth 50, prod send path.
+    //   output: the sent event is in HubState::room_log and its depth is 51.
+    // test:send_roomlog_survives_watermark_on_empty_log:end
+    #[tokio::test]
+    async fn send_roomlog_survives_watermark_on_empty_log() {
+        let state = state_with_cap(0);
+        let room = "!hub-wm:hubtest";
+        state.ensure_room(room);
+        {
+            let mut rooms = state.lock_rooms();
+            rooms.get_mut(room).expect("room").collect_below(50);
+        }
+        let (id, _) = insert_pdu(
+            &state,
+            room,
+            "@op:hubtest".to_string(),
+            "m.reaction".to_string(),
+            br#"{"m.relates_to":{"event_id":"$t","key":"ok"}}"#.to_vec(),
+            json!({}),
+            None,
+        )
+        .await
+        .expect("send");
+        let depth = state
+            .lock_rooms()
+            .get(room)
+            .expect("room")
+            .delta()
+            .pdus
+            .iter()
+            .find(|p| p.event_id == id)
+            .map(|p| p.depth);
+        assert_eq!(depth, Some(51), "send must start above the watermark, not at 0");
+        let hub = HubState::new(state.clone());
+        assert!(
+            hub.room_log(room)
+                .expect("room log")
+                .iter()
+                .any(|e| e.event_id == id),
+            "the sent event must be visible to room_log readers"
+        );
+    }
+
+    // test:send_roomlog_chains_from_head_not_ordered_tail:start
+    //   purpose: During catch-up the ordered tail lags the deepest held event.
+    //            A send must extend the HEAD: chained to the tail it gets a low
+    //            depth and the roomlog cap collects it as an old event in the
+    //            same send, so neither room_log nor any projection sees it.
+    //   input:  cap 5; reachable chain at depths 10..=14; ten deferred events at
+    //           depths 100..=109; prod send path.
+    //   output: the sent event has depth 110 and survives collect_room_log.
+    // test:send_roomlog_chains_from_head_not_ordered_tail:end
+    #[tokio::test]
+    async fn send_roomlog_chains_from_head_not_ordered_tail() {
+        let state = state_with_cap(5);
+        let room = "!hub-gap:hubtest";
+        state.ensure_room(room);
+        let mut prev = Vec::new();
+        for d in 10..=14u64 {
+            prev = vec![seed(&state, room, d, prev, &format!("m{d}"))];
+        }
+        for d in 100..=109u64 {
+            seed(&state, room, d, vec!["$not-yet-here".to_string()], "deep");
+        }
+        let (id, _) = insert_pdu(
+            &state,
+            room,
+            "@op:hubtest".to_string(),
+            "m.room.message".to_string(),
+            br#"{"body":"after-gap"}"#.to_vec(),
+            json!({}),
+            None,
+        )
+        .await
+        .expect("send");
+        let rooms = state.lock_rooms();
+        let log = rooms.get(room).expect("room");
+        let depth = log
+            .delta()
+            .pdus
+            .iter()
+            .find(|p| p.event_id == id)
+            .map(|p| p.depth);
+        assert_eq!(depth, Some(110), "depth must extend the head (109), not the ordered tail (14)");
+        assert!(
+            log.contains_event_id(&id),
+            "the send must not be collected as an old event in the same turn"
+        );
+    }
+}
