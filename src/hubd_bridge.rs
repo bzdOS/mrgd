@@ -570,12 +570,63 @@ pub fn prune_dead_rooms(
     user_id: &str,
     keep: &HashSet<String>,
 ) -> std::io::Result<PruneCounts> {
+    prune_dead_rooms_seen(data_dir, queues_dir, hub_dir, user_id, keep, &mut PruneSeen::new())
+}
+
+// JournalView:start
+//   purpose: What one pass of room curation learned from one room journal for one
+//            user, stamped with the journal's size and mtime. While the stamp still
+//            matches the file, the next pass decides from the view and does not open
+//            the journal: the entity's liveness is re-evaluated every pass, the
+//            journal is re-read only after it changed.
+//   input:  built by prune_dead_rooms_seen
+//   output: JournalView
+//   sideEffects: none
+// JournalView:end
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JournalView {
+    /// Journal size in bytes when it was read.
+    len: u64,
+    /// Journal mtime when it was read (None where the platform has none).
+    mtime: Option<std::time::SystemTime>,
+    /// room_id of the first parseable event; None for a journal without one.
+    room_id: Option<String>,
+    /// The user's membership read "join" or "invite" (last-wins by journal order).
+    member: bool,
+}
+
+/// Per-user memory of the curation tick: journal path → what the last read saw.
+pub type PruneSeen = HashMap<PathBuf, JournalView>;
+
+// prune_dead_rooms_seen:start
+//   purpose: prune_dead_rooms for a caller that repeats the pass (the bridge tick):
+//            same decisions, same appended events, but a journal is opened only when
+//            it is an entity room by its FILE NAME (the journal is named after the
+//            room id, so a client room is never read here, whatever its size) and
+//            its size/mtime differ from the last read kept in `seen`. Without this
+//            the tick re-read and re-parsed every room journal of the node once per
+//            poll interval.
+//   input:  as prune_dead_rooms; seen — the caller's memory for THIS user_id
+//   output: Ok(PruneCounts); Err(io) on an unreadable/unwritable entity room journal
+//   sideEffects: appends one JSON line per pruned room under <data_dir>/rooms/;
+//                updates `seen`
+// prune_dead_rooms_seen:end
+pub fn prune_dead_rooms_seen(
+    data_dir: &Path,
+    queues_dir: Option<&Path>,
+    hub_dir: Option<&Path>,
+    user_id: &str,
+    keep: &HashSet<String>,
+    seen: &mut PruneSeen,
+) -> std::io::Result<PruneCounts> {
     let mut counts = PruneCounts::default();
     let live_queue: Option<HashSet<String>> = queues_dir
         .map(|q| live_queue_roles(q, keep).iter().map(|r| role_slug(r)).collect());
     let live_project: Option<HashSet<String>> = hub_dir.map(|h| live_project_slugs(h, keep));
     let qprefix = format!("!{ROOM_PREFIX}");
     let pprefix = format!("!{}", runtime::hub::PROJECT_ROOM_PREFIX);
+    let qfile = sanitize_filename(&qprefix);
+    let pfile = sanitize_filename(&pprefix);
 
     let Ok(rd) = std::fs::read_dir(data_dir.join("rooms")) else {
         return Ok(counts); // no rooms persisted — nothing to prune
@@ -586,18 +637,48 @@ pub fn prune_dead_rooms(
         if !fname.ends_with(".jsonl") || fname.ends_with(".pdumeta.jsonl") {
             continue;
         }
-        let text = std::fs::read_to_string(entry.path())?;
-        let events: Vec<Value> = text
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .filter_map(|l| serde_json::from_str(l).ok())
-            .collect();
-        let Some(room_id) = events
-            .first()
-            .and_then(|e| e.get("room_id"))
-            .and_then(|v| v.as_str())
-            .map(str::to_string)
-        else {
+        // Only entity rooms are curated, and the journal file is named after the
+        // room id: a room of any other kind is told apart here, unopened.
+        if !fname.starts_with(&qfile) && !fname.starts_with(&pfile) {
+            continue;
+        }
+        let path = entry.path();
+        let meta = entry.metadata()?;
+        let (len, mtime) = (meta.len(), meta.modified().ok());
+        let fresh = seen.get(&path).is_some_and(|v| v.len == len && v.mtime == mtime);
+        if !fresh {
+            let text = std::fs::read_to_string(&path)?;
+            let mut room_id: Option<String> = None;
+            let mut first = true;
+            // The user's current membership — same last-wins-by-journal-order rule
+            // replay uses, so what prune reads is what the next replay will have seen.
+            let mut membership = String::new();
+            for ev in text
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            {
+                if first {
+                    first = false;
+                    room_id = ev.get("room_id").and_then(|v| v.as_str()).map(str::to_string);
+                }
+                if ev.get("type").and_then(|v| v.as_str()) == Some("m.room.member")
+                    && ev.get("state_key").and_then(|v| v.as_str()) == Some(user_id)
+                {
+                    membership = ev
+                        .get("content")
+                        .and_then(|c| c.get("membership"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                }
+            }
+            let member = membership == "join" || membership == "invite";
+            seen.insert(path.clone(), JournalView { len, mtime, room_id, member });
+        }
+        let Some(view) = seen.get(&path) else { continue };
+        let member = view.member;
+        let Some(room_id) = view.room_id.clone() else {
             continue;
         };
         // Entity kind → the live set that classifies it; anything else is not curated.
@@ -614,28 +695,17 @@ pub fn prune_dead_rooms(
         if slug.is_empty() {
             continue;
         }
-        // The user's current membership — same last-wins-by-journal-order rule replay
-        // uses, so what prune reads is what the next replay will have seen.
-        let mut membership = "";
-        for ev in &events {
-            if ev.get("type").and_then(|v| v.as_str()) == Some("m.room.member")
-                && ev.get("state_key").and_then(|v| v.as_str()) == Some(user_id)
-            {
-                membership = ev
-                    .get("content")
-                    .and_then(|c| c.get("membership"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-            }
-        }
-        if membership != "join" && membership != "invite" {
+        if !member {
             continue; // already out (or never in) — neither counter
         }
         if live.contains(&slug) {
             counts.remaining += 1;
             continue;
         }
-        append_leave_event(&entry.path(), &room_id, user_id)?;
+        append_leave_event(&path, &room_id, user_id)?;
+        // The journal just changed under this view: the next pass re-reads it and
+        // finds the leave, whatever the filesystem's mtime granularity.
+        seen.remove(&path);
         counts.left += 1;
     }
     Ok(counts)
@@ -658,9 +728,42 @@ pub fn prune_dead_rooms_for_operators(
     operators: &[String],
     keep: &HashSet<String>,
 ) -> std::io::Result<PruneCounts> {
+    prune_dead_rooms_for_operators_seen(
+        data_dir,
+        queues_dir,
+        hub_dir,
+        operators,
+        keep,
+        &mut HashMap::new(),
+    )
+}
+
+// prune_dead_rooms_for_operators_seen:start
+//   purpose: prune_dead_rooms_for_operators for the bridge tick: the tick keeps one
+//            PruneSeen per operator across passes, so a pass over unchanged journals
+//            opens none of them.
+//   input:  as prune_dead_rooms_for_operators; seen — operator mxid → its PruneSeen
+//   output: Ok(PruneCounts) summed over the operators
+//   sideEffects: appends leave lines under <data_dir>/rooms/; updates `seen`
+// prune_dead_rooms_for_operators_seen:end
+pub fn prune_dead_rooms_for_operators_seen(
+    data_dir: &Path,
+    queues_dir: Option<&Path>,
+    hub_dir: Option<&Path>,
+    operators: &[String],
+    keep: &HashSet<String>,
+    seen: &mut HashMap<String, PruneSeen>,
+) -> std::io::Result<PruneCounts> {
     let mut total = PruneCounts::default();
     for op in operators {
-        let counts = prune_dead_rooms(data_dir, queues_dir, hub_dir, op, keep)?;
+        let counts = prune_dead_rooms_seen(
+            data_dir,
+            queues_dir,
+            hub_dir,
+            op,
+            keep,
+            seen.entry(op.clone()).or_default(),
+        )?;
         total.left += counts.left;
         total.remaining += counts.remaining;
     }
@@ -2476,6 +2579,7 @@ pub fn spawn_with(state: Arc<AppState>, cfg: BridgeConfig) -> bool {
         let mut counts: HashMap<PathBuf, (u64, usize)> = HashMap::new();
         let mut seen: HashMap<String, HashSet<String>> = HashMap::new();
         let mut sent: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut prune_seen: HashMap<String, PruneSeen> = HashMap::new();
         loop {
             drain_cluster(&state).await;
             // Room curation: only live entities get a room created/invited this tick.
@@ -2497,12 +2601,13 @@ pub fn spawn_with(state: Arc<AppState>, cfg: BridgeConfig) -> bool {
             // skipped, so a later tick emits no second event.
             if !operators.is_empty() {
                 if let Some(data_dir) = state.persist.data_dir.as_ref() {
-                    if let Err(e) = prune_dead_rooms_for_operators(
+                    if let Err(e) = prune_dead_rooms_for_operators_seen(
                         data_dir,
                         Some(&cfg.queues_dir),
                         cfg.hub_dir.as_deref(),
                         &operators,
                         &cfg.keep,
+                        &mut prune_seen,
                     ) {
                         eprintln!("[matrix-hs] hubd-bridge: operator curation prune: {e}");
                     }
