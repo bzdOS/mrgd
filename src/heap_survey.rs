@@ -285,7 +285,12 @@ pub fn run(args: &[String]) {
     let alias_count = state.aliases.lock().map(|g| g.len()).unwrap_or(0);
     let secret_count = state.room_secrets.lock().map(|g| g.len()).unwrap_or(0);
 
-    let struct_total = tl_bytes + st_bytes + log_bytes + red_bytes + dk_bytes + otk_bytes;
+    // intern cache: the Arc<str> intern cache is NOT part of the per-entry
+    // byte walk above; report its total retained bytes explicitly.
+    let intern_total = mrgd::state::intern_cache_total_bytes();
+
+    let struct_total =
+        tl_bytes + st_bytes + log_bytes + red_bytes + dk_bytes + otk_bytes + intern_total;
 
     let peak = peak_rss.unwrap_or(0);
     let overhead = if peak > struct_total as u64 {
@@ -317,6 +322,10 @@ pub fn run(args: &[String]) {
     println!(
         "  redactions              {red_count:>10}   {}",
         fmt_mb(red_bytes as u64)
+    );
+    println!(
+        "  intern-cache:           n/a          {} total bytes",
+        intern_total
     );
     println!(
         "  device_keys             {dk_count:>10}   {}",

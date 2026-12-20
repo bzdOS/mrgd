@@ -330,6 +330,223 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // phase_c_room_message_state_redaction_restart:start
+    //   purpose: one room with a message, a state event (bob joins) and a
+    //            redaction; after a restart (fresh AppState + replay_from_dir)
+    //            the served /sync and /messages JSON must equal the
+    //            pre-restart served JSON, and the redacted message must
+    //            stay masked.
+    //   input:  none (temp data dir, removed at the end)
+    //   output: assertion that /sync and /messages match across the restart
+    //   sideEffects: writes journals under a temp dir
+    // phase_c_room_message_state_redaction_restart:end
+    #[tokio::test]
+    async fn phase_c_room_message_state_redaction_restart() {
+        use mrgd::persist::replay_from_dir;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static N: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "matrix_hs_phase_c_{}_{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+
+        let room_id;
+        let target_event_id;
+        let redaction_event_id;
+        let pre_events;
+        let pre_messages;
+        {
+            let state = AppState::with_data_dir(dir.clone());
+            let server = TestServer::new(router(state));
+            let alice = register_and_bearer(&server, "alice").await;
+            let bob = register_and_bearer(&server, "bob").await;
+            room_id = create_room(&server, &alice, "phase-c-room").await;
+
+            // bob joins: the room gains state events (m.room.member)
+            let join = server
+                .post(&format!("/_matrix/client/v3/rooms/{room_id}/join"))
+                .add_header(bob.0.clone(), bob.1.clone())
+                .json(&json!({}))
+                .await;
+            join.assert_status_ok();
+
+            let target_event_id_msg = send_message(
+                &server,
+                &alice,
+                &room_id,
+                "tx1",
+                json!({ "msgtype": "m.text", "body": "secret" }),
+            )
+            .await;
+            let kept_event_id = send_message(
+                &server,
+                &alice,
+                &room_id,
+                "tx2",
+                json!({ "msgtype": "m.text", "body": "kept" }),
+            )
+            .await;
+
+            let redact_resp = server
+                .put(&format!(
+                    "/_matrix/client/v3/rooms/{room_id}/redact/{target_event_id_msg}/redact-phase-c"
+                ))
+                .add_header(alice.0.clone(), alice.1.clone())
+                .json(&json!({ "reason": "mistake" }))
+                .await;
+            redact_resp.assert_status_ok();
+            let redact_body: Value = redact_resp.json();
+            redaction_event_id = redact_body
+                .get("event_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or_else(|| panic!("redact response missing event_id: {redact_body}"))
+                .to_string();
+            target_event_id = target_event_id_msg;
+
+            // pre-restart: /sync timeline and /messages for the room
+            let events = sync_timeline_events(&server, &alice, &room_id).await;
+            let messages = room_messages(&server, &alice, &room_id).await;
+            pre_events = events;
+            pre_messages = messages;
+
+            // the redacted message is masked even before the restart
+            let target = pre_events
+                .iter()
+                .find(|e| e["event_id"] == target_event_id.as_str())
+                .expect("target present pre-restart");
+            assert_eq!(
+                target["content"],
+                json!({}),
+                "precondition: content must already be masked before the restart"
+            );
+            // the redaction event itself is in the timeline
+            assert!(
+                pre_events
+                    .iter()
+                    .any(|e| e["event_id"] == redaction_event_id.as_str()
+                        && e["type"] == "m.room.redaction"
+                        && e["redacts"] == target_event_id.as_str()),
+                "the redaction event must appear in the timeline; got {pre_events:?}"
+            );
+            // the kept message is intact
+            assert!(
+                pre_events
+                    .iter()
+                    .any(|e| e["event_id"] == kept_event_id.as_str()
+                        && e["content"]["body"] == "kept"),
+                "the kept message must survive pre-restart; got {pre_events:?}"
+            );
+            // the bob join state event exists in the room state (seen via /sync)
+            let sync_body = sync_room(&server, &alice, &room_id).await;
+            let state_events = sync_body["rooms"]["join"][room_id.as_str()]
+                .get("state")
+                .and_then(|s| s.get("events"))
+                .and_then(|e| e.as_array())
+                .cloned()
+                .unwrap_or_default();
+            assert!(
+                state_events.iter().any(|e| e["type"] == "m.room.member"),
+                "the bob join (state) event must be present in /sync state; got {state_events:?}"
+            );
+            // /messages holds only message events: the redacted target and kept
+            for m in &pre_messages {
+                assert_ne!(
+                    m["type"], "m.room.member",
+                    "the join state event must be excluded from /messages; got {pre_messages:?}"
+                );
+            }
+            assert!(
+                pre_messages
+                    .iter()
+                    .any(|e| e["event_id"] == kept_event_id.as_str()
+                        && e["content"]["body"] == "kept"),
+                "the kept message must survive in /messages; got {pre_messages:?}"
+            );
+            assert!(
+                pre_messages
+                    .iter()
+                    .any(|e| e["event_id"] == target_event_id.as_str()
+                        && e["content"] == json!({})),
+                "the redacted target must be masked in /messages; got {pre_messages:?}"
+            );
+        }
+
+        // ── restart: fresh AppState, same journals ────────────────────────────
+        let state2 = AppState::with_data_dir(dir.clone());
+        replay_from_dir(&state2, &dir).expect("replay");
+        let server2 = TestServer::new(router(state2));
+        let alice2 = login_bearer(&server2, "alice").await;
+
+        let post_events = sync_timeline_events(&server2, &alice2, &room_id).await;
+        let post_messages = room_messages(&server2, &alice2, &room_id).await;
+        assert_eq!(
+            post_events, pre_events,
+            "/sync timeline must match the pre-restart served JSON after replay"
+        );
+        assert_eq!(
+            post_messages, pre_messages,
+            "/messages must match the pre-restart served JSON after replay"
+        );
+
+        let post_target = post_events
+            .iter()
+            .find(|e| e["event_id"] == target_event_id.as_str())
+            .expect("target present after replay");
+        assert_eq!(
+            post_target["content"],
+            json!({}),
+            "redacted content must stay masked after replay"
+        );
+        assert!(
+            post_target["unsigned"]["redacted_because"].is_object(),
+            "redacted event must carry unsigned.redacted_because after replay; got {post_target:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // sync_room:start
+    //   purpose: GET /sync and return the join-room body for the room.
+    //   input:  server; auth; room_id
+    //   output: the sync Value (rooms.join[room_id] present)
+    //   sideEffects: none
+    // sync_room:end
+    async fn sync_room(
+        server: &TestServer,
+        auth: &(HeaderName, HeaderValue),
+        room_id: &str,
+    ) -> Value {
+        let resp = server
+            .get("/_matrix/client/v3/sync")
+            .add_header(auth.0.clone(), auth.1.clone())
+            .await;
+        resp.assert_status_ok();
+        let body: Value = resp.json();
+        body
+    }
+
+    // room_messages:start
+    //   purpose: GET /rooms/{room_id}/messages and return the chunk (message events only).
+    //   input:  server; auth; room_id
+    //   output: Vec<Value> of message events
+    //   sideEffects: none
+    // room_messages:end
+    async fn room_messages(
+        server: &TestServer,
+        auth: &(HeaderName, HeaderValue),
+        room_id: &str,
+    ) -> Vec<Value> {
+        let resp = server
+            .get(&format!("/_matrix/client/v3/rooms/{room_id}/messages"))
+            .add_header(auth.0.clone(), auth.1.clone())
+            .await;
+        resp.assert_status_ok();
+        let body: Value = resp.json();
+        body["chunk"].as_array().cloned().unwrap_or_default()
+    }
+
     // login_bearer:start
     //   purpose: Log in as an already-registered user (the restart test cannot
     //            re-register: the account came back from the journal).

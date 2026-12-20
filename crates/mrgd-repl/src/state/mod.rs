@@ -133,15 +133,18 @@ use crate::substrate::crdt::ZenohCrdtSink;
 
 type RoomKeyDataMap = HashMap<(String, String), HashMap<String, HashMap<String, Value>>>;
 // TimelineEntry:start
-//   purpose: Compact room_timeline record. The high-duplication identity strings are
-//            interned through one global Arc<str> cache (shared across entries/rooms),
-//            content is a single Value, and every other top-level event field rides in
-//            `extra` so the served /sync JSON keeps the exact field set. room_id is the
-//            map key (re-attached at render), unsigned is read-side only.
+//   purpose: Compact room_timeline record. The repeating identity strings
+//            (type/sender/state_key) are interned through one global Arc<str>
+//            cache (shared across entries/rooms); event_id is per-event unique
+//            and is NOT interned (each truncated id must not live in the
+//            cache forever). content is a single Value, and every other
+//            top-level event field rides in `extra` so the served /sync
+//            JSON keeps the exact field set. room_id is the map key
+//            (re-attached at render), unsigned is read-side only.
 //   input:  TimelineEntry::from_json consumes one full client-event Value (move; the
 //           only event clone is the redaction branch in append_room_timeline)
 //   output: TimelineEntry::to_json(room_id) rebuilds the client JSON for readers
-//   sideEffects: the intern cache grows once per distinct identity string
+//   sideEffects: the intern cache grows once per distinct type/sender/state_key string
 // TimelineEntry:end
 pub struct TimelineEntry {
     pub pos: u64,
@@ -154,8 +157,9 @@ pub struct TimelineEntry {
     pub extra: Option<serde_json::Map<String, Value>>,
 }
 
+static INTERN: OnceLock<Mutex<HashMap<Arc<str>, Arc<str>>>> = OnceLock::new();
+
 fn intern_timeline_str(s: &str) -> Arc<str> {
-    static INTERN: OnceLock<Mutex<HashMap<Arc<str>, Arc<str>>>> = OnceLock::new();
     let cache = INTERN.get_or_init(|| Mutex::new(HashMap::new()));
     let mut map = cache.lock().unwrap_or_else(|poison| poison.into_inner());
     if let Some(existing) = map.get(s) {
@@ -164,6 +168,21 @@ fn intern_timeline_str(s: &str) -> Arc<str> {
     let a: Arc<str> = Arc::from(s);
     map.insert(Arc::clone(&a), Arc::clone(&a));
     a
+}
+
+// intern_cache_bytes:start
+//   purpose: Total retained bytes of the intern cache: one string allocation per
+//            distinct interned string (the map key and value are the same Arc<str).
+//   input:  none
+//   output: usize — sum of the length of every distinct interned string
+//   sideEffects: none
+// intern_cache_bytes:end
+pub fn intern_cache_total_bytes() -> usize {
+    let cache = INTERN.get_or_init(|| Mutex::new(HashMap::new()));
+    match cache.lock() {
+        Ok(map) => map.keys().map(|k| k.len()).sum(),
+        Err(poison) => poison.into_inner().keys().map(|k| k.len()).sum(),
+    }
 }
 
 impl TimelineEntry {
@@ -187,7 +206,10 @@ impl TimelineEntry {
             Some(Value::String(s)) => Some(intern_timeline_str(&s)),
             _ => None,
         };
-        let event_id = as_intern(map.remove("event_id")).unwrap_or_else(|| Arc::from(""));
+        let event_id = match map.remove("event_id") {
+            Some(Value::String(s)) => Arc::from(s.as_str()),
+            _ => Arc::from(""),
+        };
         let event_type = as_intern(map.remove("type")).unwrap_or_else(|| Arc::from(""));
         let sender = as_intern(map.remove("sender")).unwrap_or_else(|| Arc::from(""));
         let _room_id = map.remove("room_id"); // map key; re-attached at render, not stored
