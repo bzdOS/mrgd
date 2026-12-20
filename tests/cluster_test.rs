@@ -607,9 +607,9 @@ mod tests {
                 let mut rt = state_b.room_timeline.lock().expect("rt lock B");
                 let timeline = rt.entry(room_id.to_string()).or_default();
                 for pdu in &delta.pdus {
-                    let already = timeline.iter().any(|(_, ev)| {
-                        ev.get("event_id").and_then(|v| v.as_str()) == Some(&pdu.event_id)
-                    });
+                    let already = timeline
+                        .iter()
+                        .any(|e| e.event_id.as_ref() == pdu.event_id.as_str());
                     if !already {
                         let pos = state_b.stream_pos.fetch_add(1, Ordering::SeqCst);
                         let ev = serde_json::json!({
@@ -621,7 +621,9 @@ mod tests {
                             "content":          serde_json::from_slice::<serde_json::Value>(&pdu.content)
                                                     .unwrap_or(serde_json::json!({}))
                         });
-                        timeline.push((pos, ev));
+                        let mut entry = mrgd::state::TimelineEntry::from_json(ev);
+                        entry.pos = pos;
+                        timeline.push(entry);
                     }
                 }
             }

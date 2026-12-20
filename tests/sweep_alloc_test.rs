@@ -71,17 +71,17 @@ fn sweep_alloc_profile_prints_per_site_bytes() {
         if let Ok(mut rt) = state.room_timeline.lock() {
             let tl = rt.entry(room_id.clone()).or_default();
             for (i, pdu) in pdus.iter().enumerate() {
-                tl.push((
-                    i as u64,
-                    serde_json::json!({
-                        "event_id": pdu.event_id,
-                        "type": pdu.kind,
-                        "sender": pdu.sender,
-                        "room_id": pdu.room_id,
-                        "origin_server_ts": pdu.ts,
-                        "content": serde_json::json!({"msg":"x"})
-                    }),
-                ));
+                let ev = serde_json::json!({
+                    "event_id": pdu.event_id,
+                    "type": pdu.kind,
+                    "sender": pdu.sender,
+                    "room_id": pdu.room_id,
+                    "origin_server_ts": pdu.ts,
+                    "content": serde_json::json!({"msg":"x"})
+                });
+                let mut entry = mrgd::state::TimelineEntry::from_json(ev);
+                entry.pos = i as u64;
+                tl.push(entry);
             }
         }
     }
@@ -283,11 +283,7 @@ fn sweep_merge(
             .and_then(|rt| {
                 rt.get(room_id).map(|v| {
                     v.iter()
-                        .filter_map(|(_, ev)| {
-                            ev.get("event_id")
-                                .and_then(|id| id.as_str())
-                                .map(|s| s.to_string())
-                        })
+                        .map(|e| e.event_id.to_string())
                         .collect()
                 })
             })
@@ -314,17 +310,17 @@ fn sweep_merge(
         let content_val: serde_json::Value =
             serde_json::from_slice(&pdu.content).unwrap_or_else(|_| serde_json::json!({}));
         let pos = state.stream_pos.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        tl.push((
-            pos,
-            serde_json::json!({
-                "event_id": pdu.event_id,
-                "type": pdu.kind,
-                "sender": pdu.sender,
-                "room_id": pdu.room_id,
-                "origin_server_ts": pdu.ts,
-                "content": content_val
-            }),
-        ));
+        let ev = serde_json::json!({
+            "event_id": pdu.event_id,
+            "type": pdu.kind,
+            "sender": pdu.sender,
+            "room_id": pdu.room_id,
+            "origin_server_ts": pdu.ts,
+            "content": content_val
+        });
+        let mut entry = mrgd::state::TimelineEntry::from_json(ev);
+        entry.pos = pos;
+        tl.push(entry);
     }
 }
 
@@ -374,7 +370,11 @@ fn sweep_alloc_candidate_refs_scale_with_rooms_not_events() {
             if let Ok(mut rt) = state.room_timeline.lock() {
                 let tl = rt.entry(room_id.clone()).or_default();
                 for (i, pdu) in delta.pdus.iter().enumerate() {
-                    tl.push((i as u64, serde_json::json!({"event_id": pdu.event_id})));
+                    let mut entry = mrgd::state::TimelineEntry::from_json(
+                        serde_json::json!({"event_id": pdu.event_id}),
+                    );
+                    entry.pos = i as u64;
+                    tl.push(entry);
                 }
             }
             let mut stats = mrgd::requery_backoff::CatchupStats::default();

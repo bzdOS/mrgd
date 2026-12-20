@@ -551,11 +551,10 @@ mod persist_tests {
         // The message event (one) + state events from createRoom.
         // Key assertion: no duplicate event_ids.
         let mut seen = std::collections::HashSet::new();
-        for (_, ev) in entries {
-            if let Some(id) = ev.get("event_id").and_then(|v| v.as_str()) {
-                if !seen.insert(id.to_string()) {
-                    return Err(format!("duplicate event_id {id} after double replay"));
-                }
+        for e in entries {
+            let id = e.event_id.as_ref();
+            if !seen.insert(id.to_string()) {
+                return Err(format!("duplicate event_id {id} after double replay"));
             }
         }
 
@@ -732,13 +731,12 @@ mod persist_tests {
         })?;
 
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for (_, ev) in entries {
-            if let Some(id) = ev.get("event_id").and_then(|v| v.as_str()) {
-                if !seen.insert(id.to_string()) {
-                    return Err(format!(
-                        "duplicate event_id {id} in timeline after compacted replay"
-                    ));
-                }
+        for e in entries {
+            let id = e.event_id.as_ref();
+            if !seen.insert(id.to_string()) {
+                return Err(format!(
+                    "duplicate event_id {id} in timeline after compacted replay"
+                ));
             }
         }
 
@@ -2178,7 +2176,7 @@ mod persist_tests {
                     .lock()
                     .unwrap()
                     .get("!order_probe:localhost")
-                    .is_some_and(|v| v.iter().any(|(_, e)| e["event_id"] == "$st1"));
+                    .is_some_and(|v| v.iter().any(|e| e.event_id.as_ref() == "$st1"));
                 flag.store(in_tl, std::sync::atomic::Ordering::SeqCst);
             }),
         ));
@@ -2471,7 +2469,7 @@ mod persist_tests {
             .get(room_id)
             .expect("room in timeline")
             .iter()
-            .filter_map(|(_, ev)| ev.get("event_id").and_then(|v| v.as_str()))
+            .map(|e| e.event_id.as_ref())
             .collect();
         assert_eq!(ids, ["$e6", "$e7", "$e8", "$e9"]);
         let _ = std::fs::remove_dir_all(&data_dir);

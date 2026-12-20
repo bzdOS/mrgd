@@ -178,9 +178,8 @@ mod tests {
             .map(|rt| {
                 rt.get(room_id)
                     .map(|v| {
-                        v.iter().any(|(_, ev)| {
-                            ev.get("type").and_then(|t| t.as_str()) == Some("net.hubd.card")
-                        })
+                        v.iter()
+                            .any(|e| e.event_type.as_ref() == "net.hubd.card")
                     })
                     .unwrap_or(false)
             })
