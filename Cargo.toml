@@ -10,11 +10,13 @@ name = "mrgd"
 version = "0.1.0"
 edition = "2021"
 
-# ONE program (matrix-hs) instead of 21: no auto-discovered bins/tests/examples/benches.
+# ONE program (matrix-hs): no auto-discovered bins/examples/benches. The
+# integration tests in tests/ are the former src/*_test.rs modules and are
+# discovered as one target each.
 autobins = false
 autoexamples = false
 autobenches = false
-autotests = false
+autotests = true
 
 [[bin]]
 name = "matrix-hs"

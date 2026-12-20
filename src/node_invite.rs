@@ -268,7 +268,7 @@ fn invitee_joined(state: &AppState, room_id: &str, user_id: &str) -> bool {
 //                subscriber for the room, issues one concrete catch-up GET, merges the
 //                reply that carries the invite member event
 // handle_invite_sample:end
-pub(crate) async fn handle_invite_sample(
+pub async fn handle_invite_sample(
     state: &Arc<AppState>,
     prefix: &str,
     key: &str,

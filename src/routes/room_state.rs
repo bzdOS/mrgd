@@ -1967,7 +1967,7 @@ pub(crate) fn selective_secret(state: &Arc<AppState>, room_id: &str) -> Option<V
 //   output: bool — true when recorded
 //   sideEffects: writes the secret sidecar when a data dir is set; mutates maps
 // selective_note_invite:end
-pub(crate) fn selective_note_invite(
+pub fn selective_note_invite(
     state: &Arc<AppState>,
     room_id: &str,
     secret: &[u8],
@@ -2056,7 +2056,7 @@ pub(crate) fn selective_note_invite(
 //   not permission to post. Power levels are still NOT enforced (the seam redact's own
 //   comment named before this function existed); that is a separate rule, not a silent gap.
 // require_joined_room:end
-pub(crate) fn room_is_known(state: &Arc<AppState>, room_id: &str) -> bool {
+pub fn room_is_known(state: &Arc<AppState>, room_id: &str) -> bool {
     if state.room_state.lock().map(|rs| rs.contains_key(room_id)).unwrap_or(false) {
         return true;
     }

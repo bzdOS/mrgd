@@ -49,98 +49,6 @@ pub mod sweep_alloc;
 pub mod zenoh_session;
 pub mod zenoh_prefix;
 
-// matrix_hs_bin:start
-//   purpose: One test-only helper that resolves the matrix-hs binary path for
-//            process-level integration tests that were moved from tests/*.rs into
-//            crate modules. Env override wins; otherwise derive from the test
-//            harness executable location (target/debug/deps/<name> -> target/debug/matrix-hs).
-//            Freshness guard: if binary mtime < newest src/**/*.rs mtime, panic to
-//            prevent tests running against a stale binary on shared CARGO_TARGET_DIR.
-//            The test binary (current_exe) is guarded the same way.
-//   input:  none
-//   output: PathBuf to an existing, fresh matrix-hs binary
-//   sideEffects: panics if the resolved path does not exist or is stale
-// matrix_hs_bin:end
-#[cfg(test)]
-pub(crate) fn matrix_hs_bin() -> std::path::PathBuf {
-    // START_MATRIX_HS_BIN_FRESHNESS
-    fn newest_src_mtime() -> std::time::SystemTime {
-        let mut newest = std::time::SystemTime::UNIX_EPOCH;
-        let src_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        if src_root.exists() {
-            for entry in walkdir::WalkDir::new(&src_root)
-                .into_iter()
-                .filter_map(Result::ok)
-                .filter(|e| e.path().extension().is_some_and(|ext| ext == "rs"))
-            {
-                if let Ok(meta) = entry.metadata() {
-                    if let Ok(mtime) = meta.modified() {
-                        if mtime > newest {
-                            newest = mtime;
-                        }
-                    }
-                }
-            }
-        }
-        newest
-    }
-
-    fn check_freshness(bin: &std::path::Path, label: &str) {
-        let bin_mtime = std::fs::metadata(bin)
-            .and_then(|m| m.modified())
-            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-        let src_mtime = newest_src_mtime();
-        if bin_mtime < src_mtime {
-            panic!(
-                "stale/missing matrix-hs binary: {}; rebuild: cargo build --features cluster (same CARGO_TARGET_DIR)",
-                bin.display()
-            );
-        }
-    }
-    // END_MATRIX_HS_BIN_FRESHNESS
-
-    // START_MATRIX_HS_BIN_TEST_FRESHNESS
-    // Test-binary freshness: the running test executable (current_exe) must also
-    // be newer than the newest src mtime; a foreign test binary (e.g. deps/mrgd-<hash>
-    // built elsewhere on a shared CARGO_TARGET_DIR) is stale and must be refused.
-    fn check_test_freshness(exe: &std::path::Path) {
-        let exe_mtime = std::fs::metadata(exe)
-            .and_then(|m| m.modified())
-            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-        let src_mtime = newest_src_mtime();
-        if exe_mtime < src_mtime {
-            panic!(
-                "stale/missing test binary: {}; rebuild: cargo test --no-run (same CARGO_TARGET_DIR)",
-                exe.display()
-            );
-        }
-    }
-    // END_MATRIX_HS_BIN_TEST_FRESHNESS
-
-    if let Ok(v) = std::env::var("MATRIX_HS_BIN") {
-        let p = std::path::PathBuf::from(v);
-        assert!(p.exists(), "MATRIX_HS_BIN points to missing binary: {}", p.display());
-        // START_MATRIX_HS_BIN_OVERRIDE
-        // Explicit override via MATRIX_HS_BIN: freshness not checked, only existence.
-        // END_MATRIX_HS_BIN_OVERRIDE
-        return p;
-    }
-    let exe = std::env::current_exe().expect("current_exe");
-    check_test_freshness(&exe);
-    let deps = exe.parent().expect("test exe parent (deps)");
-    let debug = deps.parent().expect("deps parent (debug)");
-    let bin = debug.join("matrix-hs");
-    assert!(
-        bin.exists(),
-        "matrix-hs binary not found at {}; build it first (same target dir as tests)",
-        bin.display()
-    );
-    // START_MATRIX_HS_BIN_FRESHNESS_CHECK
-    check_freshness(&bin, "derived");
-    // END_MATRIX_HS_BIN_FRESHNESS_CHECK
-    bin
-}
-
 // test_util:start
 //   purpose: Shared test-only helpers. ZENOH_TEST_LOCK serializes every test that opens a
 //            real zenoh::Session: since the 2026-08 crate merge, all `#[cfg(test)]` modules
@@ -159,11 +67,12 @@ pub(crate) fn matrix_hs_bin() -> std::path::PathBuf {
 // test_util:end
 // Gated on `cluster` as well as `test`: every caller is a cluster-only test, so in a
 // default-feature test build the static has no users and trips dead_code.
-#[cfg(all(test, feature = "cluster"))]
-pub(crate) mod test_util {
+#[cfg(feature = "cluster")]
+#[allow(dead_code)]
+pub mod test_util {
     use std::sync::atomic::{AtomicU32, Ordering};
 
-    pub(crate) static ZENOH_TEST_LOCK: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    pub static ZENOH_TEST_LOCK: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
     // unique_prefix:start
     //   purpose: A key prefix that cannot collide with any other Zenoh participant —
@@ -176,7 +85,7 @@ pub(crate) mod test_util {
     //   output: base + "/run<pid>-<n>", n unique within this process
     //   sideEffects: bumps a process-local counter
     // unique_prefix:end
-    pub(crate) fn unique_prefix(base: &str) -> String {
+    pub fn unique_prefix(base: &str) -> String {
         static COUNTER: AtomicU32 = AtomicU32::new(0);
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
         format!("{base}/run{}-{}", std::process::id(), n)
@@ -198,7 +107,7 @@ pub(crate) mod test_util {
     //   sideEffects: drains cluster deltas into the node's state; queries the peers'
     //                legacy state leaves for the room (first ~40 loop iterations)
     // wait_for_join_rules:end
-    pub(crate) async fn wait_for_join_rules(state: &std::sync::Arc<crate::AppState>, room_id: &str) {
+    pub async fn wait_for_join_rules(state: &std::sync::Arc<crate::AppState>, room_id: &str) {
         for i in 0..200 {
             let _ = crate::routes::sync::drain_all_cluster(state).await;
             let seen = state
@@ -263,7 +172,7 @@ pub(crate) mod test_util {
     //   output: "tcp/127.0.0.1:<free port>"
     //   sideEffects: binds and immediately releases a loopback port
     // free_loopback_addr:end
-    pub(crate) fn free_loopback_addr() -> String {
+    pub fn free_loopback_addr() -> String {
         // The window before zenoh re-binds is negligible: every caller holds
         // ZENOH_TEST_LOCK, so nothing else in this process races for it.
         format!("tcp/127.0.0.1:{}", free_loopback_port())
@@ -283,7 +192,7 @@ pub(crate) mod test_util {
     //   in between. Callers that bind for real must therefore be prepared for "already in
     //   use" and retry; see the obfs listener in cluster_test.rs.
     // free_loopback_port:end
-    pub(crate) fn free_loopback_port() -> u16 {
+    pub fn free_loopback_port() -> u16 {
         std::net::TcpListener::bind("127.0.0.1:0")
             .expect("probe loopback port")
             .local_addr()
@@ -301,7 +210,7 @@ pub(crate) mod test_util {
     //   output: the session
     //   sideEffects: binds the loopback port for the session's lifetime
     // open_at:end
-    pub(crate) async fn open_at(listen: &str, connect: &[String]) -> zenoh::Session {
+    pub async fn open_at(listen: &str, connect: &[String]) -> zenoh::Session {
         assert_loopback_endpoint(listen);
         connect.iter().for_each(|c| assert_loopback_endpoint(c));
         let mut cfg = zenoh::Config::default();
@@ -328,7 +237,7 @@ pub(crate) mod test_util {
     //   output: nothing; panics on a non-loopback host
     //   sideEffects: none
     // assert_loopback_endpoint:end
-    pub(crate) fn assert_loopback_endpoint(ep: &str) {
+    pub fn assert_loopback_endpoint(ep: &str) {
         let host_port = ep.split_once('/').map(|(_, r)| r).unwrap_or("");
         let host_port = host_port.split('#').next().unwrap_or("");
         let ok = host_port.starts_with("127.0.0.1:");
@@ -351,7 +260,7 @@ pub(crate) mod test_util {
         }
     }
 
-    pub(crate) async fn open_mesh<const N: usize>() -> [zenoh::Session; N] {
+    pub async fn open_mesh<const N: usize>() -> [zenoh::Session; N] {
         let mut addrs: Vec<String> = Vec::with_capacity(N);
         let mut sessions: Vec<zenoh::Session> = Vec::with_capacity(N);
         for _ in 0..N {
@@ -366,141 +275,7 @@ pub(crate) mod test_util {
 }
 
 #[cfg(test)]
-mod alloc_bound_test;
-#[cfg(test)]
-mod seam_bus_guard_test;
-#[cfg(test)]
-mod sweep_alloc_test;
-#[cfg(test)]
-mod test_child;
-mod account_data_test;
-#[cfg(test)]
-mod account_password_test;
-#[cfg(test)]
-mod as_socket_test;
-#[cfg(test)]
-mod alias_relinquish_test;
-#[cfg(all(test, feature = "cluster"))]
-mod cluster_test;
-#[cfg(test)]
-mod createroom_extras_test;
-#[cfg(test)]
-mod leak_survey_test;
-#[cfg(test)]
-mod soak_caps_test;
-#[cfg(all(test, feature = "cluster"))]
-mod sink_growth_test;
-#[cfg(test)]
-mod join_not_found_test;
-#[cfg(test)]
-mod member_gate_test;
-#[cfg(all(test, feature = "cluster"))]
-mod device_lists_cluster_test;
-#[cfg(test)]
-mod device_lists_test;
-#[cfg(test)]
-mod element_handshake_test;
-#[cfg(test)]
-mod encryption_test;
-#[cfg(all(test, feature = "cluster"))]
-mod ephemeral_cluster_test;
-#[cfg(test)]
-mod ephemeral_member_gate_test;
-#[cfg(test)]
-mod report_event_test;
-#[cfg(test)]
-mod ephemeral_test;
-#[cfg(test)]
-mod hubd_bridge_test;
-#[cfg(test)]
-mod private_rooms_test;
-#[cfg(test)]
-mod hubd_readonly_test;
-#[cfg(all(test, feature = "cluster"))]
-mod hub_replic_test;
-#[cfg(all(test, feature = "cluster"))]
-mod hub_sync_loopback_test;
-mod hub_state_test;
-#[cfg(test)]
-mod hub_sync_test;
-#[cfg(test)]
-mod hub_project_rooms_test;
-#[cfg(test)]
-mod hub_project_reply_test;
-#[cfg(test)]
-mod hub_room_curation_test;
-#[cfg(all(test, feature = "cluster"))]
-mod keys_cluster_test;
-#[cfg(all(test, feature = "cluster"))]
-mod two_pool_demo_test;
-#[cfg(test)]
-mod keys_test;
-#[cfg(test)]
-mod logout_test;
-#[cfg(all(test, unix))]
-mod observer_admin_test;
-#[cfg(test)]
-mod device_keys_persist_test;
-#[cfg(test)]
-mod stand_replay_peak_test;
-#[cfg(test)]
-mod psk_required_test;
-#[cfg(test)]
-mod retry_shutdown_test;
-#[cfg(test)]
-mod shutdown_drain_cap_test;
-#[cfg(test)]
-mod sigusr2_safe_test;
-#[cfg(test)]
-mod git_remote_runtime_guard_test;
-#[cfg(test)]
-mod sync_longpoll_budget_test;
-#[cfg(test)]
-mod sync_timeline_limit_test;
-#[cfg(test)]
-mod media_test;
-#[cfg(test)]
-mod membership_test;
-#[cfg(test)]
-mod messages_test;
-#[cfg(test)]
-mod observer_test;
-#[cfg(test)]
-mod persist_test;
-#[cfg(test)]
-mod gc_orphan_test;
-#[cfg(test)]
-mod timeline_limited_signal_test;
-#[cfg(all(test, feature = "http-client"))]
-mod apns_gateway_test;
-#[cfg(test)]
-mod push_test;
-#[cfg(test)]
-mod bridge_rehearsal_test;
-#[cfg(test)]
-mod profile_displayname_test;
-#[cfg(test)]
-mod redact_test;
-#[cfg(test)]
-mod register_test;
-#[cfg(test)]
-mod rename_test;
-#[cfg(test)]
-mod room_keys_test;
-#[cfg(test)]
-mod rooms_test;
-#[cfg(all(test, feature = "scripting"))]
-mod scripting_test;
-#[cfg(test)]
-mod sliding_sync_test;
-#[cfg(all(test, feature = "cluster"))]
-mod state_replication_cluster_test;
-#[cfg(test)]
 mod tests;
-#[cfg(test)]
-mod user_directory_test;
-#[cfg(test)]
-mod voip_test;
 
 pub use state::AppState;
 
@@ -950,5 +725,3 @@ fn cs_api_routes() -> Router<Arc<AppState>> {
         )
 }
 
-#[cfg(test)]
-mod authz_test;
