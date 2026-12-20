@@ -152,15 +152,29 @@ pub fn run(args: &[String]) {
     // ── byte walk (after RSS) ────────────────────────────────────────────────
     let mut top_rooms: Vec<(String, usize)> = Vec::new();
 
-    // room_timeline: HashMap<String, Vec<(u64, Value)>>
+    // room_timeline: HashMap<String, Vec<TimelineEntry>>
     let mut tl_count = 0usize;
     let mut tl_bytes = 0usize;
     if let Ok(rt) = state.room_timeline.lock() {
         for (room, vec) in rt.iter() {
             tl_count += vec.len();
-            let mut rb = vec.capacity() * std::mem::size_of::<(u64, Value)>();
-            for (_pos, ev) in vec.iter() {
-                rb += value_bytes(ev);
+            let elem_size = vec.first().map(|e| std::mem::size_of_val(e)).unwrap_or(0);
+            let mut rb = vec.capacity() * elem_size;
+            for e in vec.iter() {
+                rb += value_bytes(&e.content)
+                    + e
+                        .extra
+                        .as_ref()
+                        .map(|m| {
+                            m.iter()
+                                .map(|(k, v)| k.capacity() + value_bytes(v))
+                                .sum::<usize>()
+                        })
+                        .unwrap_or(0)
+                    + e.event_id.len()
+                    + e.event_type.len()
+                    + e.sender.len()
+                    + e.state_key.as_ref().map(|s| s.len()).unwrap_or(0);
             }
             tl_bytes += rb;
             top_rooms.push((room.clone(), rb));

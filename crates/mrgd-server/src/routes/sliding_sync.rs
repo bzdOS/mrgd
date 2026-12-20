@@ -330,16 +330,18 @@ fn build_rooms(
         }
 
         count += 1;
-        let empty_rt: &[(u64, Value)] = &[];
         let timeline_entries = rt_guard
             .get(room_id.as_str())
             .map(|v| v.as_slice())
-            .unwrap_or(empty_rt);
+            .unwrap_or(&[]);
 
         let mut msgs: Vec<Value> = timeline_entries
             .iter()
-            .filter(|(_, ev)| ev.get("state_key").is_none())
-            .map(|(_, ev)| state.apply_redaction(ev))
+            .filter(|e| e.state_key.is_none())
+            .map(|e| {
+                let j = e.to_json(room_id.as_str());
+                state.apply_redaction(&j)
+            })
             .collect();
         let total = msgs.len();
         if msgs.len() > timeline_limit {

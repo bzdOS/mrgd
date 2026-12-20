@@ -1265,21 +1265,19 @@ pub async fn get_room_messages(
             .lock()
             .map(|rt| {
                 rt.get(&room_id).is_some_and(|entries| {
-                    entries.iter().any(|(_, ev)| {
+                    entries.iter().any(|e| {
                         !matches!(
-                            ev.get("type").and_then(|t| t.as_str()),
-                            Some(
-                                "m.room.member"
-                                    | "m.room.create"
-                                    | "m.room.power_levels"
-                                    | "m.room.join_rules"
-                                    | "m.room.encryption"
-                                    | "m.room.name"
-                                    | "m.room.topic"
-                                    | "m.room.avatar"
-                                    | "m.room.history_visibility"
-                                    | "m.room.canonical_alias"
-                            )
+                            e.event_type.as_ref(),
+                            "m.room.member"
+                                | "m.room.create"
+                                | "m.room.power_levels"
+                                | "m.room.join_rules"
+                                | "m.room.encryption"
+                                | "m.room.name"
+                                | "m.room.topic"
+                                | "m.room.avatar"
+                                | "m.room.history_visibility"
+                                | "m.room.canonical_alias"
                         )
                     })
                 })
@@ -1312,8 +1310,11 @@ pub async fn get_room_messages(
     let entries = rt.get(&room_id).map(|v| v.as_slice()).unwrap_or(&[]);
     let projected: Vec<Value> = entries
         .iter()
-        .filter(|(_, ev)| ev.get("state_key").is_none())
-        .map(|(_, ev)| state.apply_redaction(ev))
+        .filter(|e| e.state_key.is_none())
+        .map(|e| {
+            let j = e.to_json(room_id.as_str());
+            state.apply_redaction(&j)
+        })
         .collect();
     drop(rt);
 

@@ -474,10 +474,11 @@ fn build_join_rooms(
                 let msgs: Vec<Value> = {
                     let candidates: Vec<Value> = timeline_entries
                         .iter()
-                        .filter(|(_, ev)| {
-                            ev.get("state_key").is_none()
+                        .filter(|e| e.state_key.is_none())
+                        .map(|e| {
+                            let j = e.to_json(room_id.as_str());
+                            state.apply_redaction(&j)
                         })
-                        .map(|(_, ev)| state.apply_redaction(ev))
                         .collect();
                     // Respect room.timeline.limit — do not return more than the client asked for.
                     let limit = sync_filter.room_timeline_limit;
@@ -526,19 +527,19 @@ fn build_join_rooms(
             Some(n) => {
                 // Incremental sync: events with pos > n.
                 // Split into state events (have state_key) and message events (no state_key).
-                let new_entries: Vec<&Value> = timeline_entries
+                let new_entries = timeline_entries
                     .iter()
-                    .filter(|(pos, _)| *pos >= n)
-                    .map(|(_, ev)| ev)
-                    .collect();
+                    .filter(|e| e.pos >= n)
+                    .collect::<Vec<_>>();
 
                 let mut msgs: Vec<Value> = Vec::new();
                 let mut state_evs: Vec<Value> = Vec::new();
-                for ev in new_entries {
-                    if ev.get("state_key").is_some() {
-                        state_evs.push(ev.clone());
+                for entry in new_entries {
+                    let ev = entry.to_json(room_id.as_str());
+                    if entry.state_key.is_some() {
+                        state_evs.push(ev);
                     } else {
-                        msgs.push(state.apply_redaction(ev));
+                        msgs.push(state.apply_redaction(&ev));
                     }
                 }
 
@@ -562,8 +563,11 @@ fn build_join_rooms(
                 if joined_now && msgs.is_empty() {
                     msgs = timeline_entries
                         .iter()
-                        .filter(|(_, ev)| ev.get("state_key").is_none())
-                        .map(|(_, ev)| state.apply_redaction(ev))
+                        .filter(|e| e.state_key.is_none())
+                        .map(|e| {
+                            let j = e.to_json(room_id.as_str());
+                            state.apply_redaction(&j)
+                        })
                         .collect();
                 }
                 (msgs, state_evs)
@@ -856,11 +860,7 @@ pub(crate) async fn drain_cluster_deltas(state: &Arc<AppState>) -> Result<(), Hs
             rt.get(room_id.as_str())
                 .map(|v| {
                     v.iter()
-                        .filter_map(|(_, ev)| {
-                            ev.get("event_id")
-                                .and_then(|id| id.as_str())
-                                .map(|s| s.to_string())
-                        })
+                        .map(|e| e.event_id.to_string())
                         .collect()
                 })
                 .unwrap_or_default()
@@ -1022,7 +1022,9 @@ pub(crate) async fn drain_cluster_deltas(state: &Arc<AppState>) -> Result<(), Hs
                     pdu.depth,
                     &pdu.content,
                 );
-                timeline_vec.push((pos, ev));
+                let mut entry = mrgd_repl::state::TimelineEntry::from_json(ev);
+                entry.pos = pos;
+                timeline_vec.push(entry);
             }
             // Phase 1 GC: apply retention cap to the batch just appended.
             let cap = state.timeline_max_events;

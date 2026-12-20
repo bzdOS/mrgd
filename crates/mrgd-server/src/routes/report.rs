@@ -66,9 +66,9 @@ pub async fn post_room_report(
         timeline
             .get(&room_id)
             .map(|events| {
-                events.iter().any(|(_pos, ev)| {
-                    ev.get("event_id").and_then(|v| v.as_str()) == Some(event_id.as_str())
-                })
+                events
+                    .iter()
+                    .any(|e| e.event_id.as_ref() == event_id.as_str())
             })
             .unwrap_or(false)
     };

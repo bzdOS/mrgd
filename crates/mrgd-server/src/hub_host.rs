@@ -333,11 +333,9 @@ impl HubHost for HubState {
         };
         rt.iter()
             .flat_map(|(room_id, entries)| {
-                entries.iter().filter_map(move |(_, ev)| {
-                    ev.get("sender")
-                        .and_then(|s| s.as_str())
-                        .map(|s| (room_id.clone(), s.to_string()))
-                })
+                entries
+                    .iter()
+                    .map(move |e| (room_id.clone(), e.sender.to_string()))
             })
             .collect()
     }
