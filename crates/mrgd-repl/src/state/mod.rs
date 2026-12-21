@@ -6032,13 +6032,33 @@ pub struct StateDeltaMsg {
     origin_server_ts: u64,
 }
 
+// StateCatchupCursor:start
+//   purpose: The position of one slot in the deterministic (event_type, state_key)
+//            order of a room's state projection. A paged state catch-up reply names
+//            the cursor of its last event; the next request asks for the slots after
+//            it (the cursor travels as the Zenoh GET payload). Plain data on the wire.
+//   input:  none
+//   output: serde JSON {"event_type":...,"state_key":...}
+//   sideEffects: none
+// StateCatchupCursor:end
+#[cfg(feature = "cluster")]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StateCatchupCursor {
+    pub event_type: String,
+    pub state_key: String,
+}
+
 // StateCatchupMsg:start
-//   purpose: Wire format for the FULL current state of one room during catch-up
-//            (Phase 1 P1.1). Contains ALL state events currently known to the
-//            responding node, serialized as Vec<StateDeltaMsg>. The catch-up
+//   purpose: Wire format for the current state of one room during catch-up
+//            (Phase 1 P1.1), possibly ONE PAGE of it. Contains state events the
+//            responding node holds, serialized as Vec<StateDeltaMsg>. The catch-up
 //            receiver applies each via AppState::apply_remote_state_event,
 //            which converges via LWW (origin_server_ts, event_id) per
 //            (event_type, state_key) — the same logic as live replication.
+//            `next` is the cursor of this page's last event when more slots follow;
+//            absent on the last page AND in every unpaged reply, so an old peer
+//            that does not know the field decodes the message as complete (it
+//            merges the page it got and asks no further).
 //   input:  constructed by the state queryable from AppState.room_state
 //   output: round-trips through serde_json; converts back to StateEvent via
 //           Into<StateEvent> for apply_remote_state_event
@@ -6048,6 +6068,8 @@ pub struct StateDeltaMsg {
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct StateCatchupMsg {
     events: Vec<StateDeltaMsg>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    next: Option<StateCatchupCursor>,
 }
 
 #[cfg(feature = "cluster")]
@@ -6055,6 +6077,7 @@ impl From<&Vec<StateEvent>> for StateCatchupMsg {
     fn from(events: &Vec<StateEvent>) -> Self {
         StateCatchupMsg {
             events: events.iter().map(|ev| ev.into()).collect(),
+            next: None,
         }
     }
 }
@@ -6064,7 +6087,27 @@ impl StateCatchupMsg {
     pub fn from_events(events: Vec<StateEvent>) -> Self {
         StateCatchupMsg {
             events: events.into_iter().map(|ev| StateDeltaMsg::from(&ev)).collect(),
+            next: None,
         }
+    }
+
+    // state_catchup_msg_pages:start
+    //   purpose: A page of a state projection: the events and the cursor to resume
+    //            after them (None on the last page).
+    //   input:  events of this page; next cursor
+    //   output: StateCatchupMsg
+    //   sideEffects: none
+    // state_catchup_msg_pages:end
+    pub fn from_page(events: Vec<StateEvent>, next: Option<StateCatchupCursor>) -> Self {
+        StateCatchupMsg {
+            events: events.into_iter().map(|ev| StateDeltaMsg::from(&ev)).collect(),
+            next,
+        }
+    }
+
+    /// The cursor to resume after this page, when it was not the last one.
+    pub fn next(&self) -> Option<&StateCatchupCursor> {
+        self.next.as_ref()
     }
 
     pub fn into_events(self) -> Vec<StateEvent> {

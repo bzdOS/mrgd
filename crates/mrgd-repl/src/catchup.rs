@@ -20,6 +20,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+// Upper bound on pages fetched for ONE state key in one pass: a peer that keeps
+// answering "more" cannot hold the pass forever. 64 pages at the default 4 MiB cap
+// is far above any real room projection.
+#[cfg(feature = "cluster")]
+const STATE_CATCHUP_MAX_PAGES: usize = 64;
+
     // room_fingerprints:start
     //   purpose: Snapshot how much each room holds right now — events in its RoomLog,
     //            state events, timeline entries. A room whose triple moved since the
@@ -99,9 +105,28 @@ use std::time::Duration;
 // merge_catchup_reply:end
 #[cfg(feature = "cluster")]
 enum CatchupReplyOutcome {
+    /// A payload was merged and carried no further page.
     Merged,
+    /// A state page was merged and names the cursor of the next one.
+    MergedMore(crate::state::StateCatchupCursor),
+    /// A payload was recognised but carried nothing this node could store.
     Empty,
+    /// No known payload kind parsed.
     Unrecognised,
+}
+
+#[cfg(feature = "cluster")]
+impl CatchupReplyOutcome {
+    fn merged(&self) -> bool {
+        matches!(self, CatchupReplyOutcome::Merged | CatchupReplyOutcome::MergedMore(_))
+    }
+
+    fn next(&self) -> Option<&crate::state::StateCatchupCursor> {
+        match self {
+            CatchupReplyOutcome::MergedMore(c) => Some(c),
+            _ => None,
+        }
+    }
 }
 
 // state_events_from_plain:start
@@ -229,11 +254,15 @@ fn merge_catchup_reply(
         crate::sweep_alloc::count_room();
         CatchupReplyOutcome::Merged
     } else if let Ok(msg) = serde_json::from_slice::<StateCatchupMsg>(bytes) {
+        // A paged projection names the cursor to resume after; the merge itself
+        // stays exactly the LWW snapshot merge (paging is transport, not semantics).
+        let next = msg.next().cloned();
         let events = msg.into_events();
         eprintln!(
-            "[matrix-hs] {label}: state reply on {reply_key}: {} event(s), {} bytes",
+            "[matrix-hs] {label}: state reply on {reply_key}: {} event(s), {} bytes, more={}",
             events.len(),
-            bytes.len()
+            bytes.len(),
+            next.is_some()
         );
         if let (Some(kh), Some(cluster)) = (key_hash, state.cluster.as_ref()) {
             if let Some(secret) = cluster.room_secret(room_id) {
@@ -255,13 +284,126 @@ fn merge_catchup_reply(
             room_id.len() as u64,
         );
         crate::sweep_alloc::count_room();
-        CatchupReplyOutcome::Merged
+        match next {
+            Some(next) => CatchupReplyOutcome::MergedMore(next),
+            None => CatchupReplyOutcome::Merged,
+        }
     } else {
         eprintln!(
             "[matrix-hs] {label}: malformed catch-up reply on {reply_key} ({} bytes), skipped",
             bytes.len()
         );
         CatchupReplyOutcome::Unrecognised
+    }
+}
+
+// state_catchup_page:start
+//   purpose: Cut one deterministic page out of a room's current state projection,
+//            so a projection larger than max_response_bytes can travel in several
+//            replies instead of being refused whole (the oversized marker used to
+//            leave the room permanently behind on the querier).
+//            Slots are ordered by (event_type, state_key); a page starts strictly
+//            after the cursor it was asked with. A single slot that does not fit
+//            the cap on its own can never be transported: it is skipped with a
+//            loud line and the cursor moves past it, rather than stalling the whole
+//            room forever on one event.
+//   input:  events - the room's current projection; after - cursor of the previous
+//           page (None starts at the beginning); max_bytes - one reply's cap
+//           (0 disables the cap: one page with everything)
+//   output: StateCatchupMsg with this page and, when more slots follow, its last
+//           event's cursor
+//   sideEffects: none
+// state_catchup_page:end
+#[cfg(feature = "cluster")]
+pub fn state_catchup_page(
+    events: &[StateEvent],
+    after: Option<&crate::state::StateCatchupCursor>,
+    max_bytes: usize,
+) -> crate::state::StateCatchupMsg {
+    use crate::state::StateCatchupCursor;
+    // Fixed envelope around the per-event JSON: {"events":[ ... ]} plus the
+    // optional ,"next":{...}. The per-event sizes and the cursor are counted below.
+    const ENVELOPE: usize = 12;
+    const NEXT_FIELD: usize = 8;
+    let event_len = |ev: &StateEvent| -> usize {
+        serde_json::to_vec(&StateDeltaMsg::from(ev))
+            .map(|b| b.len())
+            .unwrap_or(0)
+    };
+
+    let mut sorted: Vec<&StateEvent> = events.iter().collect();
+    sorted.sort_by(|a, b| {
+        (a.event_type.as_str(), a.state_key.as_str())
+            .cmp(&(b.event_type.as_str(), b.state_key.as_str()))
+    });
+    if let Some(c) = after {
+        sorted.retain(|e| {
+            (e.event_type.as_str(), e.state_key.as_str())
+                > (c.event_type.as_str(), c.state_key.as_str())
+        });
+    }
+
+    // A slot can only ever travel alone in a minimal page: skip the ones that do
+    // not fit even then, with a loud line, so one huge event cannot stall the room.
+    let mut page: Vec<StateEvent> = Vec::new();
+    let mut sizes: Vec<usize> = Vec::new();
+    let mut used = 0usize;
+    let fill = if max_bytes == 0 {
+        usize::MAX
+    } else {
+        max_bytes.saturating_sub(ENVELOPE + NEXT_FIELD + 64)
+    };
+    for ev in &sorted {
+        let size = event_len(ev);
+        // Worst case for this slot alone: the envelope plus its own cursor (it may
+        // be followed by more slots). A slot that cannot fit even then is skipped.
+        let cursor_len = serde_json::to_vec(&StateCatchupCursor {
+            event_type: ev.event_type.clone(),
+            state_key: ev.state_key.clone(),
+        })
+        .map(|b| b.len())
+        .unwrap_or(0);
+        if max_bytes > 0 && size + ENVELOPE + NEXT_FIELD + cursor_len > max_bytes {
+            eprintln!(
+                "[matrix-hs] state catch-up: slot {} ({:?}) in {} is {size} bytes, over the {max_bytes}-byte cap, skipped",
+                ev.event_type, ev.state_key, ev.room_id
+            );
+            continue;
+        }
+        // +1 for the comma between events.
+        if !page.is_empty() && used.saturating_add(size + 1) > fill {
+            break;
+        }
+        used += size;
+        page.push((*ev).clone());
+        sizes.push(size);
+    }
+
+    // Exact fit: the estimate above reserves a fixed margin; if the real envelope
+    // (long cursor strings included) still exceeds the cap, drop the tail.
+    loop {
+        let next = page.last().and_then(|last| {
+            let last_key = (last.event_type.as_str(), last.state_key.as_str());
+            sorted
+                .iter()
+                .any(|e| (e.event_type.as_str(), e.state_key.as_str()) > last_key)
+                .then(|| StateCatchupCursor {
+                    event_type: last.event_type.clone(),
+                    state_key: last.state_key.clone(),
+                })
+        });
+        let cursor = next
+            .as_ref()
+            .and_then(|c| serde_json::to_vec(c).ok())
+            .map(|b| b.len() + NEXT_FIELD)
+            .unwrap_or(0);
+        let total =
+            ENVELOPE + sizes.iter().sum::<usize>() + page.len().saturating_sub(1) + cursor;
+        if max_bytes == 0 || total <= max_bytes || page.len() <= 1 {
+            return crate::state::StateCatchupMsg::from_page(page, next);
+        }
+        page.pop();
+        sizes.pop();
     }
 }
 
@@ -438,17 +580,20 @@ pub async fn catchup_pass(
                 // and was logged "malformed delta ... skipped": a join membership PDU
                 // never reached room_state on this node.
                 #[cfg(feature = "cluster")]
-                if let CatchupReplyOutcome::Merged = merge_catchup_reply(
-                    state,
-                    &room_id,
-                    key_hash.as_deref(),
-                    &bytes,
-                    data_dir,
-                    stats,
-                    &label,
-                    &reply_key,
-                ) {
-                    converged.insert(room_id.to_string());
+                {
+                    let out = merge_catchup_reply(
+                        state,
+                        &room_id,
+                        key_hash.as_deref(),
+                        &bytes,
+                        data_dir,
+                        stats,
+                        &label,
+                        &reply_key,
+                    );
+                    if out.merged() {
+                        converged.insert(room_id.to_string());
+                    }
                 }
             }
         }
@@ -456,11 +601,36 @@ pub async fn catchup_pass(
     }
     }
 
-    // State (Phase 1 P1.1) — same legacy leaves, same rule.
+    // State (Phase 1 P1.1) — same legacy leaves, same rule. A projection larger
+    // than max_response_bytes travels as several pages: the reply names the cursor
+    // of its last slot and we ask again with that cursor as the GET payload, until
+    // a reply carries none. Bounded, so a peer that keeps answering "more" cannot
+    // hold the pass forever.
     let state_keys = crate::requery_backoff::query_keys(prefix, "state", scope, &set);
     for state_key in &state_keys {
+    // state_catchup_page_loop:start
+    //   purpose: Ask one state key page by page until the projection is complete.
+    //            Each page is merged by the ordinary LWW snapshot merge; the cursor
+    //            only decides WHICH slots the next reply carries.
+    //   input:  state_key; timeout; max_response_bytes
+    //   output: none (merges and logs page by page)
+    //   sideEffects: several Zenoh GETs, merges into room_state
+    // state_catchup_page_loop:end
+    let mut cursor: Option<crate::state::StateCatchupCursor> = None;
+    for page_no in 0..STATE_CATCHUP_MAX_PAGES {
     crate::sweep_alloc::add(crate::sweep_alloc::Site::CatchupQueries, 1);
-    match session.get(state_key).timeout(timeout).await {
+    let mut get = session.get(state_key).timeout(timeout);
+    if let Some(c) = cursor.as_ref() {
+        match serde_json::to_vec(c) {
+            Ok(payload) => get = get.payload(payload),
+            Err(e) => {
+                eprintln!("[matrix-hs] {label} (state): cursor encode: {e}");
+                break;
+            }
+        }
+    }
+    let mut next: Option<crate::state::StateCatchupCursor> = None;
+    match get.await {
         Ok(replies) => {
             while let Ok(Ok(reply)) = tokio::time::timeout(timeout, replies.recv_async()).await {
                 let sample = match reply.result() {
@@ -516,21 +686,46 @@ pub async fn catchup_pass(
                 // a peer that does not know the room yet) into a per-pass loop:
                 // "(state): parse for <room>: expected value at line 1 column 1".
                 #[cfg(feature = "cluster")]
-                if let CatchupReplyOutcome::Merged = merge_catchup_reply(
-                    state,
-                    &room_id,
-                    key_hash.as_deref(),
-                    &bytes,
-                    data_dir,
-                    stats,
-                    &label,
-                    &reply_key,
-                ) {
-                    converged.insert(room_id.to_string());
+                {
+                    let out = merge_catchup_reply(
+                        state,
+                        &room_id,
+                        key_hash.as_deref(),
+                        &bytes,
+                        data_dir,
+                        stats,
+                        &label,
+                        &reply_key,
+                    );
+                    if out.merged() {
+                        converged.insert(room_id.to_string());
+                    }
+                    if let Some(n) = out.next() {
+                        let advance = next.as_ref().map_or(true, |cur| {
+                            (n.event_type.as_str(), n.state_key.as_str())
+                                > (cur.event_type.as_str(), cur.state_key.as_str())
+                        });
+                        if advance {
+                            next = Some(n.clone());
+                        }
+                    }
                 }
             }
         }
-        Err(e) => eprintln!("[matrix-hs] {label} (state): GET {state_key}: {e}"),
+        Err(e) => {
+            eprintln!("[matrix-hs] {label} (state): GET {state_key}: {e}");
+            break;
+        }
+    }
+    match next {
+        Some(n) => cursor = Some(n),
+        None => break,
+    }
+    if page_no + 1 == STATE_CATCHUP_MAX_PAGES {
+        eprintln!(
+            "[matrix-hs] {label} (state): {STATE_CATCHUP_MAX_PAGES} pages on {state_key}, stopping"
+        );
+    }
     }
     }
 
@@ -610,17 +805,20 @@ pub async fn catchup_pass(
                 }
                 // One key, several reply kinds: the helper decides by payload.
                 #[cfg(feature = "cluster")]
-                if let CatchupReplyOutcome::Merged = merge_catchup_reply(
-                    state,
-                    &room_id,
-                    Some(&key_hash),
-                    &bytes,
-                    data_dir,
-                    stats,
-                    &label,
-                    &reply_key,
-                ) {
-                    converged.insert(room_id);
+                {
+                    let out = merge_catchup_reply(
+                        state,
+                        &room_id,
+                        Some(&key_hash),
+                        &bytes,
+                        data_dir,
+                        stats,
+                        &label,
+                        &reply_key,
+                    );
+                    if out.merged() {
+                        converged.insert(room_id);
+                    }
                 }
             }
         }
@@ -1372,12 +1570,20 @@ pub async fn serve_queryables(
                 if wanted.is_empty() {
                     let _ = query.reply(query.key_expr().as_str(), vec![0u8; 4]).await;
                 }
+                // A paged request names the cursor of the last slot it holds;
+                // a plain request (or an old peer) starts at the beginning.
+                let cursor: Option<crate::state::StateCatchupCursor> = query
+                    .payload()
+                    .and_then(|p| serde_json::from_slice(&p.to_bytes()).ok());
                 for room_id in wanted {
                     let state_bytes: Vec<u8> = match state_clone.room_state.lock() {
                         Ok(rs) => match rs.get(&room_id) {
                             Some(events) => {
-                                let msg: crate::state::StateCatchupMsg =
-                                    events.into();
+                                let msg = state_catchup_page(
+                                    events,
+                                    cursor.as_ref(),
+                                    max_response_bytes,
+                                );
                                 serde_json::to_vec(&msg).unwrap_or_default()
                             }
                             None => Vec::new(),
@@ -1458,6 +1664,9 @@ pub async fn serve_queryables(
                 if wanted.is_empty() {
                     let _ = query.reply(query.key_expr().as_str(), vec![0u8; 4]).await;
                 }
+                let cursor: Option<crate::state::StateCatchupCursor> = query
+                    .payload()
+                    .and_then(|p| serde_json::from_slice(&p.to_bytes()).ok());
                 for (room_id, hash) in wanted {
                     if !crate::state::selective_in_set(&state_clone, &room_id) {
                         continue;
@@ -1466,8 +1675,11 @@ pub async fn serve_queryables(
                         Ok(rs) => rs
                             .get(&room_id)
                             .map(|events| {
-                                let msg: crate::state::StateCatchupMsg =
-                                    events.into();
+                                let msg = state_catchup_page(
+                                    events,
+                                    cursor.as_ref(),
+                                    max_response_bytes,
+                                );
                                 serde_json::to_vec(&msg).unwrap_or_default()
                             })
                             .unwrap_or_default(),
@@ -3159,6 +3371,55 @@ mod front_tests {
                 .map_or(true, |evs| evs.is_empty()),
             "an empty sentinel must not add state"
         );
+    }
+
+    // The page builder is the transport of the LWW snapshot: every slot exactly
+    // once, every page under the cap, and the cursor chain terminates.
+    #[test]
+    fn state_catchup_page_covers_every_slot_within_the_cap() {
+        use crate::state::StateCatchupMsg;
+        use crate::state::StateEvent;
+
+        let room_id = "!paged:localhost";
+        let events: Vec<StateEvent> = (0..25)
+            .map(|i| StateEvent {
+                event_type: "m.room.fixture".to_string(),
+                state_key: format!("k{i:02}"),
+                sender: "@alice:localhost".to_string(),
+                content: serde_json::json!({"pad": "x".repeat(100), "i": i}),
+                event_id: format!("$slot-{i:02}"),
+                room_id: room_id.to_string(),
+                origin_server_ts: 1000 + i as u64,
+            })
+            .collect();
+        let cap = 1024usize;
+        let full = serde_json::to_vec(&StateCatchupMsg::from_events(events.clone())).unwrap();
+        assert!(full.len() > cap, "precondition: {} B > cap {cap}", full.len());
+
+        let mut after: Option<crate::state::StateCatchupCursor> = None;
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut pages = 0usize;
+        loop {
+            let msg = state_catchup_page(&events, after.as_ref(), cap);
+            let bytes = serde_json::to_vec(&msg).unwrap();
+            assert!(bytes.len() <= cap, "page {pages} is {} B > cap {cap}", bytes.len());
+            let next = msg.next().cloned();
+            for ev in msg.into_events() {
+                assert!(
+                    seen.insert(ev.event_id.clone()),
+                    "slot delivered twice: {}",
+                    ev.event_id
+                );
+            }
+            pages += 1;
+            match next {
+                Some(c) => after = Some(c),
+                None => break,
+            }
+            assert!(pages < 100, "cursor chain does not terminate");
+        }
+        assert_eq!(seen.len(), events.len(), "every slot must arrive");
+        assert!(pages >= 2, "the projection must need more than one page, got {pages}");
     }
 
     #[test]

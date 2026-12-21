@@ -1026,6 +1026,173 @@ mod tests {
         );
     }
 
+    // cluster:state_catchup_pages:start
+    //   purpose: A room state projection larger than max_response_bytes used to be
+    //            refused whole (the oversized marker) and the room stayed behind
+    //            forever on the querier. Paging transports the same LWW snapshot in
+    //            several replies: the querier walks pages by cursor until a reply
+    //            comes back without one, and ends with the FULL projection.
+    //            The page count is measured on a spy queryable, not assumed.
+    //   input:  none (two real sessions, the real serve_queryables and catchup_room)
+    //   output: node B holds every slot of node A's projection; page count printed
+    // cluster:state_catchup_pages:end
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn state_catchup_pages_oversized_projection() {
+        use mrgd::routes::room_state::StateCatchupMsg;
+        use mrgd::state::StateEvent;
+        use serde_json::json;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let _zg = mrgd::test_util::ZENOH_TEST_LOCK.acquire().await.unwrap();
+        const CAP: usize = 1024;
+        let prefix = mrgd::test_util::unique_prefix("mrgd/matrix/room/state-pages");
+        let room_id = "!state-pages:localhost";
+        let [sa, sb] = mrgd::test_util::open_mesh().await;
+
+        let paged_cfg = || {
+            let mut cfg = fast_catchup();
+            cfg.max_response_bytes = CAP;
+            cfg
+        };
+
+        // ── Node A: the real catch-up queryables, small reply cap ─────────────
+        let a = AppState::with_cluster(
+            ClusterConfig::new(sa.clone(), prefix.clone(), "node-a".to_string())
+                .with_catchup(paged_cfg()),
+        );
+        assert!(a.cluster_serve().await.is_none());
+
+        // Fixture: 40 slots, each a few hundred bytes, so the projection is far
+        // over CAP and can only arrive in pages.
+        let a_events: Vec<StateEvent> = (0..40)
+            .map(|i| StateEvent {
+                event_type: "m.room.fixture".to_string(),
+                state_key: format!("k{i:02}"),
+                sender: "@alice:node-a".to_string(),
+                content: json!({"pad": "x".repeat(180), "i": i}),
+                event_id: format!("$page-{i:02}"),
+                room_id: room_id.to_string(),
+                origin_server_ts: 1000 + i as u64,
+            })
+            .collect();
+        a.ensure_room_state(room_id);
+        a.room_state
+            .lock()
+            .expect("room_state lock A")
+            .insert(room_id.to_string(), a_events.clone());
+        let whole = serde_json::to_vec(&StateCatchupMsg::from_events(a_events.clone())).unwrap();
+        assert!(
+            whole.len() > CAP,
+            "precondition: the projection ({} B) must exceed the cap ({CAP} B)",
+            whole.len()
+        );
+
+        // ── Node B: same cap, holds the room (so it is in its set), no secret ──
+        let b = AppState::with_cluster(
+            ClusterConfig::new(sb.clone(), prefix.clone(), "node-b".to_string())
+                .with_catchup(paged_cfg()),
+        );
+        assert!(b.cluster_serve().await.is_none());
+        b.ensure_room_state(room_id);
+        b.room_state
+            .lock()
+            .expect("room_state lock B")
+            .insert(
+                room_id.to_string(),
+                vec![StateEvent {
+                    event_type: "m.room.bootstrap".to_string(),
+                    state_key: String::new(),
+                    sender: "@bob:node-b".to_string(),
+                    content: json!({}),
+                    event_id: "$bootstrap".to_string(),
+                    room_id: room_id.to_string(),
+                    origin_server_ts: 1,
+                }],
+            );
+
+        // Pages are counted where they are asked: A's session sees B's GETs.
+        // The spy watches the whole prefix and counts STATE queries only: the
+        // querier's key is the percent-encoded room id, which a raw room-id key
+        // expression does not match.
+        let gets = Arc::new(AtomicUsize::new(0));
+        let counter = gets.clone();
+        let _spy = sa
+            .declare_queryable(format!("{prefix}/**"))
+            .callback(move |q| {
+                if q.key_expr().as_str().ends_with("/state") {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                }
+            })
+            .await
+            .expect("spy queryable");
+        // A queryable declaration reaches the mesh by gossip: probe with GETs until
+        // B's queries are routed here, instead of assuming it is instant.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while gets.load(Ordering::SeqCst) == 0 {
+            let probe = sb
+                .get(format!("{prefix}/{room_id}/state"))
+                .timeout(Duration::from_millis(300))
+                .await
+                .expect("probe GET");
+            while let Ok(Ok(_)) =
+                tokio::time::timeout(Duration::from_millis(200), probe.recv_async()).await
+            {}
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the spy queryable never became visible to B's session"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let baseline = gets.load(Ordering::SeqCst);
+
+        // ── The real targeted pass: paging is the production loop ─────────────
+        let _ = mrgd::catchup::catchup_room(
+            &b,
+            &sb,
+            &prefix,
+            None,
+            room_id,
+            Duration::from_secs(3),
+            "state-pages-test",
+            CAP,
+        )
+        .await;
+
+        // ── B ends with the full projection, in more than one page ────────────
+        {
+            let rs_b = b.room_state.lock().expect("room_state lock B");
+            let got = rs_b.get(room_id).expect("B has the room");
+            for ev in &a_events {
+                assert!(
+                    got.iter().any(|g| g.event_type == ev.event_type
+                        && g.state_key == ev.state_key
+                        && g.event_id == ev.event_id),
+                    "B is missing slot {}/{} ({}) after paged catch-up; it holds {} slot(s)",
+                    ev.event_type,
+                    ev.state_key,
+                    ev.event_id,
+                    got.len()
+                );
+            }
+        }
+        let pages = gets.load(Ordering::SeqCst) - baseline;
+        assert!(
+            pages >= 2,
+            "the projection must have travelled in pages, saw {pages} GET(s)"
+        );
+        assert!(
+            pages <= 40,
+            "at most one page per slot expected, saw {pages}"
+        );
+        eprintln!(
+            "STATE PAGES PASS: projection={} B, cap={CAP} B, slots={}, pages={pages}",
+            whole.len(),
+            a_events.len()
+        );
+    }
+
     // cluster:edge_node_three_way:start
     //   purpose: Validate edge-node mode (three independent nodes form a cluster).
     //            This is the Phase 1.2 gate: three nodes send events, all nodes see
