@@ -1793,6 +1793,7 @@ mod journal_state_v3_guard {
     }
 }
 
+
 // publish_event:start
 //   purpose: Insert one m.room.message carrying the hub payload — the same
 //            insert_pdu path the queue bridge uses, so persistence, cluster
@@ -1835,6 +1836,49 @@ async fn publish_event(
         Ok(_) => true,
         Err(e) => {
             eprintln!("[matrix-hs] hub-replic: publish {path}: {e}");
+            false
+        }
+    }
+}
+
+// publish_consumer_append:start
+//   purpose: The compatibility half of the typed task and journal events: the
+//            legacy append event a consumer folding hub files reads
+//            (m.room.message with net.hubd.hub {kind append, path, node,
+//            hash} and the payload in body). It rides ALONGSIDE the typed
+//            event, never instead of it, and goes away when the consumer
+//            reads the typed carrier.
+//   input:  host, room_id, relative file path, payload text, node
+//   output: bool (true on success)
+//   sideEffects: inserts a PDU
+// publish_consumer_append:end
+async fn publish_consumer_append(
+    host: &dyn HubHost,
+    room_id: &str,
+    rel: &str,
+    payload: &str,
+    node: &str,
+) -> bool {
+    let payload = redact_secrets(payload);
+    let content = json!({
+        "msgtype": "m.room.message",
+        "body": payload,
+        HUB_CONTENT_KEY: {
+            "kind": "append",
+            "path": rel,
+            "node": node,
+            "hash": sha256_hex(payload.as_bytes()),
+        }
+    });
+    let sender = format!("@hubd:{}", host.server_name());
+    let Ok(bytes) = serde_json::to_vec(&content) else {
+        eprintln!("[matrix-hs] hub-replic: encode consumer append {rel}");
+        return false;
+    };
+    match host.insert_event(room_id, &sender, "m.room.message", bytes, json_bytes(&json!({})), None).await {
+        Ok(_) => true,
+        Err(e) => {
+            eprintln!("[matrix-hs] hub-replic: publish consumer append {rel}: {e}");
             false
         }
     }
@@ -2409,10 +2453,13 @@ fn task_edit_of(d: &TaskDraft, root: &str) -> TaskEdit {
 //            carry the raw line so a peer can rebuild the append-only log
 //            exactly; the attachment of an oversized line is stored first
 //            (idempotent, content-addressed). The register advances only when
-//            both events are out.
-//   input:  host, room_id, carrier path, source line, task register memory
+//            both events are out. A consumer-compatible append event of the
+//            same line rides beside them (publish_consumer_append), so a
+//            reader folding the legacy form still rebuilds the file.
+//   input:  host, room_id, carrier path, source line, task register memory,
+//           node
 //   output: Ok(()) shipped; Err(()) not shipped (caller parks the cursor)
-//   sideEffects: may insert one media entry, one state event and one PDU;
+//   sideEffects: may insert one media entry, one state event and two PDUs;
 //            updates the register
 // publish_task_events:end
 async fn publish_task_events(
@@ -2421,6 +2468,7 @@ async fn publish_task_events(
     rel: &str,
     line: &str,
     tmem: &mut TaskMem,
+    node: &str,
 ) -> Result<(), ()> {
     let parsed: Value = serde_json::from_str(line.trim_end()).map_err(|_| ())?;
     let task = parsed
@@ -2448,6 +2496,9 @@ async fn publish_task_events(
     let edit = task_edit_of(&draft, &root);
     let edit_content = task_edit_content(&edit, &draft.raw);
     publish_task_timeline(host, room_id, edit_content).await?;
+    if !publish_consumer_append(host, room_id, rel, &format!("{carrier}\n"), node).await {
+        return Err(());
+    }
     tmem.tasks.insert(
         task,
         TaskReg {
@@ -2659,13 +2710,14 @@ fn journal_raw_of(host: &dyn HubHost, h: &HubEventView) -> Option<String> {
 //            byte.
 //   input:  host, journal file name, source line, byte offset in the file
 //   output: Ok(()) shipped; Err(()) not shipped (caller parks the cursor)
-//   sideEffects: may insert one media entry and one PDU
+//   sideEffects: may insert one media entry and two PDUs
 // publish_journal_data:end
 async fn publish_journal_data(
     host: &dyn HubHost,
     file: &str,
     line: &str,
     off: u64,
+    node: &str,
 ) -> Result<(), ()> {
     let draft = journal_draft(file, line, off);
     if let Some((id, bytes, content_type)) = draft.media {
@@ -2682,7 +2734,13 @@ async fn publish_journal_data(
         .insert_event(&room_id, &sender, JOURNAL_EVENT_TYPE, bytes, json_bytes(&json!({})), ts)
         .await
     {
-        Ok(_) => Ok(()),
+        Ok(_) => {
+            if publish_consumer_append(host, &room_id, file, line, node).await {
+                Ok(())
+            } else {
+                Err(())
+            }
+        }
         Err(e) => {
             eprintln!("[matrix-hs] hub-replic: publish journal entry: {e}");
             Err(())
@@ -2813,7 +2871,7 @@ async fn ingest_task_events(
             continue;
         }
         let line = chunk.strip_suffix('\n').unwrap_or(chunk);
-        let ok = match publish_task_events(host, room_id, rel, line, tmem).await {
+        let ok = match publish_task_events(host, room_id, rel, line, tmem, &cfg.node).await {
             Ok(()) => true,
             // Not a task event (bad JSON or no id): keep it on the legacy
             // append path so the log stays lossless.
@@ -6825,7 +6883,7 @@ async fn ingest_journal_per_project(
             // and a retry repeats the event at the same offset, which the
             // rebuild dedupes by offset.
             if name == own_journal
-                && publish_journal_data(host, &name, line, consumed).await.is_err()
+                && publish_journal_data(host, &name, line, consumed, &cfg.node).await.is_err()
             {
                 break;
             }
