@@ -334,6 +334,47 @@ card race, the soak's memory bound, and sync.
 
 ---
 
+## Progress review 2026-12-21
+
+This file was last edited 2026-12-20 (`12e61f4`). Since then 21 non-merge
+commits have landed on main (`git rev-list --no-merges --count 12e61f4..origin/main`,
+measured 2026-12-21), and the replic line moved: the journal is typed in every
+mode, the consumer keeps the shape it reads, and media is pulled before the fold.
+
+### Hub replic (typed journal and the consumer seam)
+
+- ✅ **The journal is typed in every mode, and the consumer still reads it.**
+  `fafb035` turned journal entries into typed timeline events and `e083ee2` did
+  the same for tasks as typed card state and edit timeline; `556dacc` then kept
+  the consumer working by publishing the legacy `m.room.message` append
+  *beside* the typed event rather than instead of it. The consumer trunk is
+  green on k2 with the shim (`HUBFIXTURE k1–k4`).
+- ✅ **Media is pulled before a pointer carrier is folded.** `0981f26`: the
+  peer pulls the media a pointer carrier names before the peer fold, so a
+  folded pointer never names a blob the node cannot read.
+- ✅ **The replic line drops the legacy append ingest.** The journal is a typed
+  `JournalEntry` in all modes, and the single-room pin accepts a legacy append
+  only as a mirror of a typed journal event (same path, same body) — never on
+  its own. Accepted on the replic branch 2026-12-21; the merge into main goes
+  through the usual gate.
+
+### Next stage
+
+Next stage: the consumer trunk gate after the slice merge, the two-node soak
+(M5) verdict, and the observation-window defects.
+
+1. **Gate the consumer trunk after the slices merge.** The hub publication
+   contract is the consumer's only surface; with the shim and the typed pin in
+   main, run k2 on the trunk again before the next slice, so a red consumer is
+   caught at the merge rather than after it.
+2. **Close the two-node soak (M5)** and publish its verdict in the same shape
+   as the single-node one. Whether matrix-hs is enabled on the owner's line
+   stays the owner's decision.
+3. **Fix the defects the observation window turned up** and re-run the window;
+   a verdict read off a window with known defects is not a verdict.
+
+---
+
 ## Phase 1 — Make multi-master true
 
 Close the gap between "replicates between live nodes" and "converges, period."
