@@ -508,8 +508,9 @@ mod project_rooms_tests {
 
     // test:per_project_off_keeps_single_room:start
     //   purpose: With the mode unset the journal ships to the single hub room
-    //            as typed journal events carrying the raw line (the legacy
-    //            append publisher is gone) and NO project room is created.
+    //            as typed journal events carrying the raw line (a compat append
+    //            mirror may ride beside them, but no append without a typed
+    //            event) and NO project room is created.
     //   input:  own-node journal file
     //   output: assertions
     //   sideEffects: temp dir; spawned driver task
@@ -537,9 +538,23 @@ mod project_rooms_tests {
             .into_iter()
             .filter(|(_, path, _)| path == "journal.me.jsonl")
             .collect();
+        // The compat mirror rides beside each typed event (same path, same raw
+        // line): an append that mirrors no typed journal event would be the old
+        // raw publisher back from another source. The mirror is not forbidden.
+        let typed: Vec<(&str, &str)> = shipped
+            .iter()
+            .filter(|(kind, _, _)| kind == "journal")
+            .map(|(_, path, body)| (path.as_str(), body.trim_end_matches('\n')))
+            .collect();
+        let stray: Vec<&(String, String, String)> = shipped
+            .iter()
+            .filter(|(kind, path, body)| {
+                kind != "journal" && !typed.contains(&(path.as_str(), body.trim_end_matches('\n')))
+            })
+            .collect();
         assert!(
-            shipped.iter().all(|(kind, _, _)| kind == "journal"),
-            "the legacy raw append publisher must be gone: {shipped:?}"
+            stray.is_empty(),
+            "an append not mirroring a typed journal event (the old raw publisher?): {stray:?}"
         );
         let project_rooms: Vec<String> = state
             .rooms
