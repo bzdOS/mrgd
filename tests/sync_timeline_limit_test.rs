@@ -506,6 +506,197 @@ fn ignored_user_hidden_then_restored() {
     );
 }
 
+// INITIAL_SYNC_WIRE_LIMIT:start
+//   purpose: The initial /sync wire budget of the hub's superset account, in
+//            bytes of the serialized HTTP response: a filtered
+//            (lazy_load_members) initial sync of an account joined to the hub's
+//            room set must fit in this. Provenance: measurement of 18.12 on the
+//            198-room superset account (the "741 gate"); the live stand read
+//            344818 B on 20.12 04:24Z, 3.4x over. The fixture below is that
+//            account's shape at >=190 rooms. Not to be raised for green: the
+//            live overshoot is tracked on its own.
+//   input:  none
+//   output: usize
+//   sideEffects: none
+// INITIAL_SYNC_WIRE_LIMIT:end
+const INITIAL_SYNC_WIRE_LIMIT: usize = 102142;
+
+// seed_state_event:start
+//   purpose: One state event of the wire fixture, applied through the same
+//            remote-state path the hub replication uses; ids are deterministic
+//            (fixture counter), so the fixture is byte-stable run to run.
+//   input:  state — the node state; room/user/type/state_key/content; seq — fixture counter
+//   output: none
+//   sideEffects: one state event in the room's state (and its timeline entry)
+// seed_state_event:end
+fn seed_state_event(
+    state: &mrgd::AppState,
+    room: &str,
+    user: &str,
+    event_type: &str,
+    state_key: &str,
+    content: serde_json::Value,
+    seq: &mut u64,
+) {
+    *seq += 1;
+    state
+        .apply_remote_state_event(mrgd::state::StateEvent {
+            event_type: event_type.to_string(),
+            state_key: state_key.to_string(),
+            sender: user.to_string(),
+            content,
+            event_id: format!("$fixture-{seq}"),
+            room_id: room.to_string(),
+            origin_server_ts: *seq,
+        })
+        .expect("seed state event");
+}
+
+// seed_superset_account:start
+//   purpose: The hub's superset account: one user joined to the hub room set of
+//            the shape the live account holds — project hub rooms
+//            (!hub-<slug>:hubd), queue rooms (!hubd-queue-<role>:hubd) and
+//            fixture junk rooms. Room names and topics are the only bulky state
+//            besides membership; a history message per room is appended so the
+//            timeline is not empty, as on the live account.
+//   input:  state; user; state_body_repeat — multiplies every name/topic body
+//           (1 = the fixture; the negative control runs it at 2)
+//   output: the number of rooms seeded
+//   sideEffects: rooms, state and timeline entries in `state`
+// seed_superset_account:end
+fn seed_superset_account(state: &mrgd::AppState, user: &str, state_body_repeat: usize) -> usize {
+    let mut seq = 0u64;
+    let mut rooms = 0usize;
+    let mut seed = |room: &str, name: Option<&str>, topic: Option<&str>| {
+        state.ensure_room_state(room);
+        seed_state_event(
+            state,
+            room,
+            user,
+            "m.room.member",
+            user,
+            serde_json::json!({ "membership": "join" }),
+            &mut seq,
+        );
+        if let Some(name) = name {
+            seed_state_event(
+                state,
+                room,
+                user,
+                "m.room.name",
+                "",
+                serde_json::json!({ "name": name.repeat(state_body_repeat) }),
+                &mut seq,
+            );
+        }
+        if let Some(topic) = topic {
+            seed_state_event(
+                state,
+                room,
+                user,
+                "m.room.topic",
+                "",
+                serde_json::json!({ "topic": topic.repeat(state_body_repeat) }),
+                &mut seq,
+            );
+        }
+        seq += 1;
+        state.append_room_timeline(
+            room,
+            serde_json::json!({
+                "event_id": format!("$fixture-msg-{seq}"),
+                "type": "m.room.message",
+                "sender": user,
+                "room_id": room,
+                "origin_server_ts": seq,
+                "content": { "msgtype": "m.text", "body": "history line" }
+            }),
+        );
+        rooms += 1;
+    };
+    for i in 0..55 {
+        // A hub topic is a card digest; 180 bytes models one without being the
+        // giant that lives on a couple of live rooms.
+        let topic = "d".repeat(180);
+        seed(
+            &runtime::hub::project_room_id(&format!("proj-{i}")),
+            Some(&format!("project hub room {i}")),
+            Some(&topic),
+        );
+    }
+    for i in 0..85 {
+        seed(&mrgd::hubd_bridge::queue_room_id(&format!("role-{i}")), None, None);
+    }
+    for i in 0..50 {
+        seed(&format!("!fixture-junk-{i}:hubd"), None, None);
+    }
+    rooms
+}
+
+// superset_initial_sync_wire:start
+//   purpose: Serialize the initial /sync response an authenticated superset
+//            account receives with a lazy_load_members filter, exactly as the
+//            client gets it (the router's JSON body, re-serialized with
+//            serde_json::to_vec), and return (wire bytes, joined rooms).
+//   input:  state_body_repeat — see seed_superset_account (1 = the fixture)
+//   output: (usize wire bytes, usize joined rooms)
+//   sideEffects: in-process server state only; no process, no network, no data reuse
+// superset_initial_sync_wire:end
+async fn superset_initial_sync_wire(state_body_repeat: usize) -> (usize, usize) {
+    let state = mrgd::AppState::with_server_name("hubtest".to_string());
+    let user = "@superset:hubtest";
+    state
+        .register_user("superset", &mrgd::auth::hash_password("pw").expect("hash"), "DEV1", false)
+        .expect("register the superset account");
+    let token = mrgd::auth::sign_token(&state.token_secret, user, "DEV1", 0);
+    let seeded = seed_superset_account(&state, user, state_body_repeat);
+
+    let server = axum_test::TestServer::new(mrgd::router(state));
+    let filter = serde_json::json!({
+        "room": {
+            "timeline": { "limit": 10 },
+            "state": { "lazy_load_members": true }
+        }
+    });
+    let resp = server
+        .get(&format!(
+            "/_matrix/client/v3/sync?filter={}",
+            urlencoding_encode(&filter.to_string())
+        ))
+        .add_header(
+            axum::http::HeaderName::from_static("authorization"),
+            axum::http::HeaderValue::from_str(&format!("Bearer {token}")).expect("bearer"),
+        )
+        .await;
+    resp.assert_status_ok();
+    let body: serde_json::Value = resp.json();
+    let joined = body["rooms"]["join"].as_object().map(|m| m.len()).unwrap_or(0);
+    assert_eq!(joined, seeded, "every seeded room must be joined in the response");
+    (serde_json::to_vec(&body).expect("serialize the sync body").len(), joined)
+}
+
+// test:initial_sync_of_the_superset_account_stays_under_the_wire_limit:start
+//   purpose: The /sync wire gate as a test: the superset account's filtered
+//            initial sync (>=190 rooms, lazy_load_members) serialized as the
+//            client receives it stays at or below INITIAL_SYNC_WIRE_LIMIT.
+//   input:  none (in-process server, deterministic fixture)
+//   output: assertion: wire bytes <= 102142 for >=190 joined rooms
+//   sideEffects: in-process server state only
+// test:initial_sync_of_the_superset_account_stays_under_the_wire_limit:end
+#[tokio::test]
+async fn initial_sync_of_the_superset_account_stays_under_the_wire_limit() {
+    let (wire, rooms) = superset_initial_sync_wire(1).await;
+    eprintln!("initial /sync wire: {wire} B for {rooms} rooms (limit {INITIAL_SYNC_WIRE_LIMIT})");
+    assert!(
+        rooms >= 190,
+        "the fixture must model the superset account: {rooms} rooms < 190"
+    );
+    assert!(
+        wire <= INITIAL_SYNC_WIRE_LIMIT,
+        "initial /sync of {rooms} rooms serialized to {wire} B, over the {INITIAL_SYNC_WIRE_LIMIT} B wire limit"
+    );
+}
+
 // filtered_initial_sync_is_skeleton_without_timeline:start
 //   purpose: A filtered initial /sync returns the room identity only:
 //            name/topic (rooms law) plus the caller's membership; the bulky

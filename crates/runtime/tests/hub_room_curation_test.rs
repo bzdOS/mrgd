@@ -752,6 +752,94 @@ mod room_curation_tests {
         assert_eq!(last["state_key"], ops[0].as_str());
     }
 
+    // test:rest_window_reopens_no_unchanged_journal:start
+    //   purpose: The rest window of the curation tick: while the node's room
+    //            journals are unchanged, a window of bridge passes (one PruneSeen
+    //            map kept across them, exactly as the tick keeps it) opens none of
+    //            them and reads zero bytes, yet still judges every entity's
+    //            liveness; a real journal change is read again on the next pass.
+    //            Class anchor: prune_dead_rooms_for_operators (b30cb4a).
+    //   input:  temp hub copy with live queue and project entities; each entity's
+    //           room journal joining the operator
+    //   output: the warm pass opens every entity journal; each of 20 window passes
+    //           reports journal_opens == 0 and journal_read_bytes == 0 with the
+    //           same remaining count; after appending to one journal exactly one
+    //           journal is opened again
+    //   sideEffects: temp dir; one appended message line
+    // test:rest_window_reopens_no_unchanged_journal:end
+    #[test]
+    fn rest_window_reopens_no_unchanged_journal() {
+        let root = tmp("restwindow");
+        for role in ["restq1", "restq2", "restq3"] {
+            queue_file(&root, role, "\n## 2026-12-01 10:00 · from x\nalive\n");
+        }
+        for slug in ["restproj1", "restproj2"] {
+            project_card(&root, slug);
+        }
+        let data = root.join("data");
+        let ops = ["@op1:hubtest".to_string()];
+        let rooms: Vec<String> = ["restq1", "restq2", "restq3"]
+            .iter()
+            .map(|r| queue_room_id(r))
+            .chain(["restproj1", "restproj2"].iter().map(|s| project_room_id(s)))
+            .collect();
+        for (i, room) in rooms.iter().enumerate() {
+            write_journal(
+                &data,
+                room,
+                &[create_ev(room), member_ev(room, &ops[0], "join", i as u64 + 1)],
+            );
+        }
+        let queues = hub(&root).join("queues");
+        let hub_dir = hub(&root);
+        let mut seen = HashMap::new();
+
+        let warm = prune_dead_rooms_for_operators_seen(
+            &data, Some(&queues), Some(&hub_dir), &ops, &HashSet::new(), &mut seen,
+        )
+        .expect("warm pass");
+        assert_eq!(warm.remaining, rooms.len(), "every entity alive: the operator stays");
+        assert_eq!(warm.journal_opens, rooms.len(), "the warm pass reads every entity journal once");
+        assert!(warm.journal_read_bytes > 0, "the warm pass reads real bytes");
+
+        for tick in 0..20 {
+            let pass = prune_dead_rooms_for_operators_seen(
+                &data, Some(&queues), Some(&hub_dir), &ops, &HashSet::new(), &mut seen,
+            )
+            .expect("rest pass");
+            assert_eq!(pass.journal_opens, 0, "tick {tick}: an unchanged journal must not be opened");
+            assert_eq!(
+                pass.journal_read_bytes, 0,
+                "tick {tick}: an unchanged journal must read zero bytes"
+            );
+            assert_eq!(pass.remaining, rooms.len(), "tick {tick}: liveness is still judged");
+            assert_eq!(pass.left, 0, "tick {tick}: nobody is left from a live room");
+        }
+
+        // A real change is read again, exactly once: the rest window is not blind.
+        {
+            use std::io::Write as _;
+            let journal = data
+                .join("rooms")
+                .join(format!("{}.jsonl", mrgd::persist::sanitize_filename(&rooms[0])));
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&journal)
+                .unwrap()
+                .write_all(
+                    b"{\"event_id\":\"$rest-note\",\"type\":\"m.room.message\",\"room_id\":\"\",\
+                      \"sender\":\"@x:hubtest\",\"content\":{\"body\":\"x\"}}\n",
+                )
+                .unwrap();
+        }
+        let after = prune_dead_rooms_for_operators_seen(
+            &data, Some(&queues), Some(&hub_dir), &ops, &HashSet::new(), &mut seen,
+        )
+        .expect("pass after the change");
+        assert_eq!(after.journal_opens, 1, "the changed journal is read again, exactly once");
+        assert!(after.journal_read_bytes > 0, "the changed journal's bytes are read");
+    }
+
     // test:tick_never_opens_a_client_room_journal:start
     //   purpose: Curation concerns entity rooms only, and the journal file is named
     //            after the room id — a client room's journal is not opened at all.

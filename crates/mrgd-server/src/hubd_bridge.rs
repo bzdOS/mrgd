@@ -493,8 +493,10 @@ pub fn save_project_room_registry(state_dir: &Path, map: &HashMap<String, String
     }
 }
 // PruneCounts:start
-//   purpose: Counters the admin prune prints — rooms the user was left out of, and
-//            entity rooms (alive or keep-listed) where the user stayed.
+//   purpose: Counters the admin prune prints — rooms the user was left out of,
+//            entity rooms (alive or keep-listed) where the user stayed, and the
+//            journal I/O the pass actually did (the rest-window measure: a pass
+//            over unchanged journals must report zero opens and zero bytes).
 //   input:  built by prune_dead_rooms
 //   output: PruneCounts
 //   sideEffects: none
@@ -505,6 +507,12 @@ pub struct PruneCounts {
     pub left: usize,
     /// Alive/keep-listed entity rooms where the user remains a member.
     pub remaining: usize,
+    /// Entity-room journals opened for reading in this pass. A pass whose
+    /// journals are unchanged since the last one (the bridge tick's PruneSeen
+    /// still matches their stamps) opens none.
+    pub journal_opens: usize,
+    /// Bytes read from those journals.
+    pub journal_read_bytes: u64,
 }
 
 // append_leave_event:start
@@ -648,6 +656,8 @@ pub fn prune_dead_rooms_seen(
         let fresh = seen.get(&path).is_some_and(|v| v.len == len && v.mtime == mtime);
         if !fresh {
             let text = std::fs::read_to_string(&path)?;
+            counts.journal_opens += 1;
+            counts.journal_read_bytes += text.len() as u64;
             let mut room_id: Option<String> = None;
             let mut first = true;
             // The user's current membership — same last-wins-by-journal-order rule
@@ -766,6 +776,8 @@ pub fn prune_dead_rooms_for_operators_seen(
         )?;
         total.left += counts.left;
         total.remaining += counts.remaining;
+        total.journal_opens += counts.journal_opens;
+        total.journal_read_bytes += counts.journal_read_bytes;
     }
     Ok(total)
 }
