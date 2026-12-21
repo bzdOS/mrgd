@@ -174,6 +174,7 @@ pub async fn get_sync(
             let wait_ms = compute_longpoll_wait_ms(elapsed_ms, timeout_ms);
 
             if wait_ms > 0 {
+                eprintln!("[syncwake] longpoll wait since={:?} pos={} wait_ms={}", since_pos, current, wait_ms);
                 let notified = state.notify.notified();
                 let timed_out = tokio::time::timeout(
                     tokio::time::Duration::from_millis(wait_ms),
@@ -181,6 +182,7 @@ pub async fn get_sync(
                 )
                 .await
                 .is_err();
+                eprintln!("[syncwake] longpoll outcome timed_out={} woken={}", timed_out, !timed_out);
 
                 // Only drain again if we were notified (new events may have arrived).
                 // If we timed out, the client will re-request; a redundant drain just
@@ -1060,6 +1062,10 @@ pub(crate) async fn drain_cluster_deltas(state: &Arc<AppState>) -> Result<(), Hs
         state.collect_room_log(&room_id[..]);
 
         // Timeline lock released — safe to touch redactions now.
+        let n_arrived_redactions = arrived_redactions.len();
+        if n_arrived_redactions > 0 {
+            eprintln!("[syncwake] cluster apply arrived_redactions={} any_new={}", n_arrived_redactions, any_new);
+        }
         for (target, redaction_ev) in arrived_redactions {
             if let Err(e) = state.mark_redacted(&target, redaction_ev) {
                 eprintln!("[matrix-hs] remote redaction of {target}: {e}");
@@ -1068,6 +1074,7 @@ pub(crate) async fn drain_cluster_deltas(state: &Arc<AppState>) -> Result<(), Hs
     }
 
     if any_new {
+        eprintln!("[syncwake] notify_waiters any_new=true");
         state.notify.notify_waiters();
     }
 
