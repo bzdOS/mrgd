@@ -67,11 +67,13 @@ mod tests {
     }
 
     // room_has_body:start
-    //   purpose: Does any timeline event of the room carry the marker in its
-    //            message body? Used as the liveness control: the control line
-    //            is shipped by the journal ingest, which runs AFTER the
-    //            decision scan in the same tick, so its arrival proves the
-    //            scan already saw the room.
+    //   purpose: Does any timeline event of the room carry the marker, in its
+    //            message body or anywhere in its content (a typed journal
+    //            event has no body: the marker rides the structured payload
+    //            and the raw carrier)? Used as the liveness control: the
+    //            control line is shipped by the journal ingest, which runs
+    //            AFTER the decision scan in the same tick, so its arrival
+    //            proves the scan already saw the room.
     //   input:  hub, room id, marker
     //   output: bool
     //   sideEffects: none
@@ -79,10 +81,7 @@ mod tests {
     fn room_has_body(hub: &TestHub, room: &str, marker: &str) -> bool {
         hub.room_events(room).iter().any(|ev| {
             let ev: Value = serde_json::from_slice(ev).unwrap_or(Value::Null);
-            ev.get("content")
-                .and_then(|c| c.get("body"))
-                .and_then(|b| b.as_str())
-                .is_some_and(|b| b.contains(marker))
+            ev.get("content").is_some_and(|c| c.to_string().contains(marker))
         })
     }
 

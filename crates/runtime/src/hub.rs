@@ -877,23 +877,6 @@ fn decisions_from_lookup(get: &dyn Fn(&str) -> Option<String>) -> bool {
 
 // ───────────────────────── ingest ────────────────────────────────────────────
 
-// append_files_for:start
-//   purpose: The per-host append-only files this node ingests — its own
-//            journal and its own task event log. Names follow hubd's
-//            core.mjs (journal.<JOURNAL_NODE>.jsonl,
-//            tasks.<JOURNAL_NODE>.events.jsonl), where JOURNAL_NODE is
-//            exactly our cfg.node by construction.
-//   input:  cfg
-//   output: relative path strings
-//   sideEffects: none
-// append_files_for:end
-fn append_files_for(cfg: &HubReplicConfig) -> Vec<String> {
-    vec![
-        format!("journal.{}.jsonl", cfg.node),
-        format!("tasks.{}.events.jsonl", cfg.node),
-    ]
-}
-
 // card_targets:start
 //   purpose: Enumerate the LWW snapshot files: projects/*.md,
 //            resources/*.md, sections.json. Relative paths returned;
@@ -2808,82 +2791,6 @@ async fn publish_journal_data(
         Err(e) => {
             eprintln!("[matrix-hs] hub-replic: publish journal entry: {e}");
             Err(())
-        }
-    }
-}
-
-// ingest_append_files:start
-//   purpose: For each own append-only file: read past the persisted byte
-//            offset and publish the new tail as ONE append event (a poll's
-//            worth of journal lines is one event — fewer PDUs, and the lines
-//            inside stay ordered because a single origin's events form a
-//            causal chain). Truncation (offset > size) resets to 0 like
-//            hubd's own reader. Only complete trailing newline ships: a
-//            half-written line waits for the next tick.
-//   input:  host, room_id, cfg
-//   output: none
-//   sideEffects: publishes events; advances offsets
-// ingest_append_files:end
-async fn ingest_append_files(
-    host: &dyn HubHost,
-    room_id: &str,
-    cfg: &HubReplicConfig,
-    files: &[String],
-    tmem: &mut TaskMem,
-) {
-    for rel in files {
-        // The task event log is a typed timeline now (see ingest_task_events);
-        // the journal stays on the raw append path.
-        if rel.starts_with("tasks.") && rel.ends_with(".events.jsonl") {
-            ingest_task_events(host, room_id, cfg, rel, tmem).await;
-            continue;
-        }
-        let path = cfg.hub_dir.join(&rel);
-        let Ok(meta) = std::fs::metadata(&path) else { continue };
-        let size = meta.len();
-        let mut off = read_off(&cfg.state_dir, &rel);
-        if size < off {
-            off = 0;
-        }
-        if size == off {
-            continue;
-        }
-        let Ok(text) = std::fs::read_to_string(&path) else { continue };
-        let start = off as usize;
-        if start > text.len() || !text.is_char_boundary(start) {
-            write_off(&cfg.state_dir, &rel, 0);
-            continue;
-        }
-        let chunk = &text[start..];
-        if !chunk.ends_with('\n') {
-            continue; // half-written tail — next tick
-        }
-        if chunk.len() > MAX_EVENT_BODY_BYTES {
-            // A tail this large (a bulk import, a backfill) ships as several
-            // line-aligned append events of at most MAX bytes each, order
-            // preserved; the offset only advances once every part is out.
-            let mut batch = String::new();
-            let mut ok = true;
-            for line in chunk.split_inclusive('\n') {
-                batch.push_str(line);
-                if batch.len() >= MAX_EVENT_BODY_BYTES {
-                    if !publish_event(host, room_id, "append", &rel, &batch, &cfg.node).await {
-                        ok = false;
-                        break;
-                    }
-                    batch.clear();
-                }
-            }
-            if ok && !batch.is_empty() {
-                ok = publish_event(host, room_id, "append", &rel, &batch, &cfg.node).await;
-            }
-            if ok {
-                write_off(&cfg.state_dir, &rel, size);
-            }
-            continue;
-        }
-        if publish_event(host, room_id, "append", &rel, chunk, &cfg.node).await {
-            write_off(&cfg.state_dir, &rel, size);
         }
     }
 }
@@ -6707,33 +6614,38 @@ async fn publish_journal_line(
     Ok(true)
 }
 
-// ingest_journal_per_project:start
-//   purpose: Per-project mode's journal half: EVERY journal.<node>.jsonl in
-//            the hub dir (the mesh brings all nodes' files, not just ours)
-//            is tailed inode-cursively; each complete line is published into
-//            its project room (see publish_journal_line). The offset advances
-//            only past lines that were consumed — a publish failure parks the
-//            cursor at the failed line so the next tick retries it; unparseable
-//            and project-less lines consume their bytes (skip ≠ stall).
-//            First sight of an inode starts at 0: the room's shared history
-//            is the journal history, including the day before the node
+// ingest_journal:start
+//   purpose: The journal half's ingest and, in mirror mode, its project-room
+//            view. Our own journal.<node>.jsonl lines ship as typed journal
+//            events (publish_journal_data) so a peer rebuilds the log byte for
+//            byte. mirror (per-project mode) also tails EVERY
+//            journal.<node>.jsonl in the hub dir (the mesh brings all nodes'
+//            files, not just ours) inode-cursively and publishes each complete
+//            line into its project room (see publish_journal_line). The offset
+//            advances only past lines that were consumed — a publish failure
+//            parks the cursor at the failed line so the next tick retries it;
+//            unparseable and project-less lines consume their bytes (skip ≠
+//            stall). First sight of an inode starts at 0: the room's shared
+//            history is the journal history, including the day before the node
 //            started (acceptance: "записи за предыдущие сутки").
-//            Before any tailing, the tick's ensure pass names/topics EVERY
-//            live project room from its card (feed law (vi)), so a room with
-//            no new lines still converges — the day-thread cache rides along
-//            per driver (threads) and rebuilds from timelines when absent.
-//   input:  host, cfg, roles — the fleet-role allow-list for synthetic
+//            In mirror mode the tick's ensure pass names/topics EVERY live
+//            project room from its card (feed law (vi)), so a room with no new
+//            lines still converges — the day-thread cache rides along per
+//            driver (threads) and rebuilds from timelines when absent.
+//   input:  host, cfg, mirror — also mirror the lines into project rooms and
+//           curate them; roles — the fleet-role allow-list for synthetic
 //           accounts, resolved once per tick by the caller; displays — the role
 //           cards' display info keyed by localpart, resolved once at startup
-//           (see role_display_map); threads — the
-//           driver's service-thread cache; roots — the driver's task-root map
-//           (persisted back to state_dir at the end of every tick)
+//           (see role_display_map); threads — the driver's service-thread
+//           cache; roots — the driver's task-root map (persisted back to
+//           state_dir at the end of every mirror tick)
 //   output: none
 //   sideEffects: publishes events; persists cursors
-// ingest_journal_per_project:end
-async fn ingest_journal_per_project(
+// ingest_journal:end
+async fn ingest_journal(
     host: &dyn HubHost,
     cfg: &HubReplicConfig,
+    mirror: bool,
     roles: &HashSet<String>,
     displays: &HashMap<String, RoleDisplay>,
     operators: &[String],
@@ -6744,6 +6656,185 @@ async fn ingest_journal_per_project(
 ) {
     #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
+    // Our own journal file is the one this node carries as typed events; every
+    // other node's file is mirrored into project rooms as a view only.
+    let own_journal = format!("journal.{}.jsonl", cfg.node);
+    let mut live_projects: HashSet<String> = HashSet::new();
+    let mut files: Vec<(String, u64)> = Vec::new();
+    if mirror {
+        live_projects = curate_project_rooms(host, cfg, operators);
+        if let Ok(rd) = std::fs::read_dir(&cfg.hub_dir) {
+            for e in rd.flatten() {
+                let name = e.file_name();
+                let Some(name) = name.to_str() else { continue };
+                if !(name.starts_with("journal.") && name.ends_with(".jsonl")) {
+                    continue;
+                }
+                if let Ok(meta) = e.metadata() {
+                    if meta.is_file() {
+                        #[cfg(unix)]
+                        let ino = meta.ino();
+                        #[cfg(not(unix))]
+                        let ino = 0u64;
+                        files.push((name.to_string(), ino));
+                    }
+                }
+            }
+        }
+    } else if let Ok(meta) = std::fs::metadata(cfg.hub_dir.join(&own_journal)) {
+        if meta.is_file() {
+            #[cfg(unix)]
+            let ino = meta.ino();
+            #[cfg(not(unix))]
+            let ino = 0u64;
+            files.push((own_journal.clone(), ino));
+        }
+    }
+    if files.is_empty() {
+        return;
+    }
+    files.sort();
+
+    let mut cursors = JournalCursors::load(&cfg.state_dir);
+    if mirror {
+        let live: HashSet<u64> = files.iter().map(|(_, ino)| *ino).collect();
+        cursors.prune(&live);
+    }
+
+    for (name, ino) in files {
+        let path = cfg.hub_dir.join(&name);
+        let Ok(meta) = std::fs::metadata(&path) else { continue };
+        let size = meta.len();
+        let Ok(text) = std::fs::read_to_string(&path) else { continue };
+        let mut off = match cursors.get(ino) {
+            Some(o) => o,
+            None => {
+                // The name is known under another inode: an in-place rewrite. Carry
+                // the offset over if the consumed prefix survived; otherwise start
+                // over LOUDLY (silent re-read of the whole window was the frozen
+                // bridge's failure shape).
+                match cursors.adopt_rewrite(&name, ino, &text) {
+                    Some(o) => {
+                        eprintln!(
+                            "[matrix-hs] hub-replic: {name}: rewrote in place, offset {o} carried over (prefix verified)"
+                        );
+                        o
+                    }
+                    None => {
+                        let old = cursors.names.get(&name).map(|n| n.ino);
+                        if old.is_some() {
+                            eprintln!(
+                                "[matrix-hs] hub-replic: {name}: rewrote in place, consumed prefix NOT found at old offset - re-reading from 0 (duplicates of the old window possible)"
+                            );
+                        }
+                        0
+                    }
+                }
+            }
+        };
+        if size < off {
+            eprintln!(
+                "[matrix-hs] hub-replic: {name}: shrank below the cursor ({size} < {off}) - re-reading from 0"
+            );
+            off = 0;
+            cursors.set(&name, ino, 0, "");
+        }
+        if size == off {
+            continue;
+        }
+        let start = off as usize;
+        if start > text.len() || !text.is_char_boundary(start) {
+            eprintln!(
+                "[matrix-hs] hub-replic: {name}: cursor {start} is not a line boundary - re-reading from 0"
+            );
+            cursors.set(&name, ino, 0, "");
+            continue;
+        }
+        let mut consumed = off;
+        for line in text[start..].split_inclusive('\n') {
+            if !line.ends_with('\n') {
+                break; // half-written tail — next tick
+            }
+            // The data half of the line, own journal only (a peer's file is
+            // already carried by its own node's events and is only mirrored
+            // here): the typed journal event a peer rebuilds the log from.
+            // Shipped before the view; a failure parks the cursor at the line,
+            // and a retry repeats the event at the same offset, which the
+            // rebuild dedupes by offset.
+            if name == own_journal
+                && publish_journal_data(host, &name, line, consumed, &cfg.node).await.is_err()
+            {
+                break;
+            }
+            if !mirror {
+                // Typed-only tail: the line is data, the project-room view
+                // belongs to mirror mode.
+                consumed += line.len() as u64;
+                cursors.set(&name, ino, consumed, &sha256_hex(line.trim_end().as_bytes()));
+                continue;
+            }
+            match publish_journal_line(
+                host,
+                roles,
+                displays,
+                &live_projects,
+                operators,
+                &name,
+                line,
+                &cfg.hub_dir,
+                threads,
+                roots,
+                rate,
+                watermark,
+                cfg.owner_mxid.as_deref(),
+                cfg.owner_name.as_deref(),
+                cfg.notice_gap_ms,
+            )
+            .await
+            {
+                Ok(_) => {
+                    // Published or legitimately skipped — bytes are consumed.
+                    consumed += line.len() as u64;
+                    cursors.set(&name, ino, consumed, &sha256_hex(line.trim_end().as_bytes()));
+                }
+                Err(()) => {
+                    // Publish failed: park the cursor AT this line, retry next
+                    // tick. A line can
+                    // wait here only while the room path is broken; the warn
+                    // log from publish_journal_line names the room.
+                    break;
+                }
+            }
+        }
+    }
+    cursors.save(&cfg.state_dir);
+    if mirror {
+        // The tick's rate pass: batches whose gap has passed flush even when no
+        // new line arrives (a quiet room must not hold its service noise hostage
+        // until the next burst).
+        notice_flush_due(host, threads, rate, watermark, cfg.owner_mxid.as_deref(), cfg.notice_gap_ms).await;
+        watermark.save(&cfg.state_dir);
+        task_roots_save(roots, &cfg.state_dir);
+    }
+}
+
+// curate_project_rooms:start
+//   purpose: The project-room pass of the journal mirror: keep the slug→room
+//            registry current (a rename transfers history), name/topic EVERY
+//            live project room from its card (feed law (vi)), top up the
+//            avatars of rooms whose project aged out, and link every live room
+//            plus the owner decisions room into the fleet space. Cheap when
+//            unchanged: the ensure helpers compare content before sending.
+//   input:  host, cfg, operators
+//   output: the live project slugs this tick
+//   sideEffects: seeds/updates rooms, membership and space children; writes
+//            the registry file
+// curate_project_rooms:end
+fn curate_project_rooms(
+    host: &dyn HubHost,
+    cfg: &HubReplicConfig,
+    operators: &[String],
+) -> HashSet<String> {
     let file_slugs = live_project_slugs(&cfg.hub_dir, &cfg.keep);
     // Registry of slug -> room_id persisted in the bridge host dir, so a renamed
     // project slug reuses its existing room instead of seeding a new ghost
@@ -6854,144 +6945,7 @@ async fn ingest_journal_per_project(
         .chain(std::iter::once(owner_room_id()))
         .collect();
     ensure_fleet_space(host, &space_children, operators);
-    let mut files: Vec<(String, u64)> = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(&cfg.hub_dir) {
-        for e in rd.flatten() {
-            let name = e.file_name();
-            let Some(name) = name.to_str() else { continue };
-            if !(name.starts_with("journal.") && name.ends_with(".jsonl")) {
-                continue;
-            }
-            if let Ok(meta) = e.metadata() {
-                if meta.is_file() {
-                    #[cfg(unix)]
-                    let ino = meta.ino();
-                    #[cfg(not(unix))]
-                    let ino = 0u64;
-                    files.push((name.to_string(), ino));
-                }
-            }
-        }
-    }
-    if files.is_empty() {
-        return;
-    }
-    files.sort();
-
-    // Our own journal file is the one this node carries as typed events; every
-    // other node's file is mirrored into project rooms as a view only.
-    let own_journal = format!("journal.{}.jsonl", cfg.node);
-
-    let mut cursors = JournalCursors::load(&cfg.state_dir);
-    let live: HashSet<u64> = files.iter().map(|(_, ino)| *ino).collect();
-    cursors.prune(&live);
-
-    for (name, ino) in files {
-        let path = cfg.hub_dir.join(&name);
-        let Ok(meta) = std::fs::metadata(&path) else { continue };
-        let size = meta.len();
-        let Ok(text) = std::fs::read_to_string(&path) else { continue };
-        let mut off = match cursors.get(ino) {
-            Some(o) => o,
-            None => {
-                // The name is known under another inode: an in-place rewrite. Carry
-                // the offset over if the consumed prefix survived; otherwise start
-                // over LOUDLY (silent re-read of the whole window was the frozen
-                // bridge's failure shape).
-                match cursors.adopt_rewrite(&name, ino, &text) {
-                    Some(o) => {
-                        eprintln!(
-                            "[matrix-hs] hub-replic: {name}: rewrote in place, offset {o} carried over (prefix verified)"
-                        );
-                        o
-                    }
-                    None => {
-                        let old = cursors.names.get(&name).map(|n| n.ino);
-                        if old.is_some() {
-                            eprintln!(
-                                "[matrix-hs] hub-replic: {name}: rewrote in place, consumed prefix NOT found at old offset - re-reading from 0 (duplicates of the old window possible)"
-                            );
-                        }
-                        0
-                    }
-                }
-            }
-        };
-        if size < off {
-            eprintln!(
-                "[matrix-hs] hub-replic: {name}: shrank below the cursor ({size} < {off}) - re-reading from 0"
-            );
-            off = 0;
-            cursors.set(&name, ino, 0, "");
-        }
-        if size == off {
-            continue;
-        }
-        let start = off as usize;
-        if start > text.len() || !text.is_char_boundary(start) {
-            eprintln!(
-                "[matrix-hs] hub-replic: {name}: cursor {start} is not a line boundary - re-reading from 0"
-            );
-            cursors.set(&name, ino, 0, "");
-            continue;
-        }
-        let mut consumed = off;
-        for line in text[start..].split_inclusive('\n') {
-            if !line.ends_with('\n') {
-                break; // half-written tail — next tick
-            }
-            // The data half of the line, own journal only (a peer's file is
-            // already carried by its own node's events and is only mirrored
-            // here): the typed journal event a peer rebuilds the log from.
-            // Shipped before the view; a failure parks the cursor at the line,
-            // and a retry repeats the event at the same offset, which the
-            // rebuild dedupes by offset.
-            if name == own_journal
-                && publish_journal_data(host, &name, line, consumed, &cfg.node).await.is_err()
-            {
-                break;
-            }
-            match publish_journal_line(
-                host,
-                roles,
-                displays,
-                &live_projects,
-                operators,
-                &name,
-                line,
-                &cfg.hub_dir,
-                threads,
-                roots,
-                rate,
-                watermark,
-                cfg.owner_mxid.as_deref(),
-                cfg.owner_name.as_deref(),
-                cfg.notice_gap_ms,
-            )
-            .await
-            {
-                Ok(_) => {
-                    // Published or legitimately skipped — bytes are consumed.
-                    consumed += line.len() as u64;
-                    cursors.set(&name, ino, consumed, &sha256_hex(line.trim_end().as_bytes()));
-                }
-                Err(()) => {
-                    // Publish failed: park the cursor AT this line, retry next
-                    // tick (same contract as ingest_append_files). A line can
-                    // wait here only while the room path is broken; the warn
-                    // log from publish_journal_line names the room.
-                    break;
-                }
-            }
-        }
-    }
-    // The tick's rate pass: batches whose gap has passed flush even when no
-    // new line arrives (a quiet room must not hold its service noise hostage
-    // until the next burst).
-    notice_flush_due(host, threads, rate, watermark, cfg.owner_mxid.as_deref(), cfg.notice_gap_ms).await;
-    cursors.save(&cfg.state_dir);
-    watermark.save(&cfg.state_dir);
-    task_roots_save(roots, &cfg.state_dir);
+    live_projects
 }
 
 // ───────────────────────── materialise ───────────────────────────────────────
@@ -8481,12 +8435,13 @@ pub fn spawn_with(host: Arc<dyn HubHost>, cfg: HubReplicConfig) -> bool {
             // journal ingest so a line filed this tick ships this tick.
             ingest_replies(host, &cfg, &mut replies_seen);
             ingest_cards(host, &room, &cfg, &mut mem, &mut smem).await;
+            // The task-event log is a typed timeline: every line ships as the
+            // TaskCard state and TaskEdit of its version, straight into the
+            // mesh room (it has no project routing of its own and other nodes
+            // still materialise it).
+            let tasks_rel = format!("tasks.{}.events.jsonl", cfg.node);
+            ingest_task_events(host, &room, &cfg, &tasks_rel, &mut tmem).await;
             if cfg.per_project {
-                // Journal lines go to per-project rooms; the task-event log
-                // keeps the single-room mesh path (it has no project routing
-                // of its own and other nodes still materialise it).
-                let tasks_only = vec![format!("tasks.{}.events.jsonl", cfg.node)];
-                ingest_append_files(host, &room, &cfg, &tasks_only, &mut tmem).await;
                 // A read-only replica does not mirror hub journals into Matrix
                 // project rooms: the per-project tick seeds/ensures rooms, writes
                 // operator membership and publishes journal lines as room messages.
@@ -8494,9 +8449,10 @@ pub fn spawn_with(host: Arc<dyn HubHost>, cfg: HubReplicConfig) -> bool {
                 // and a membership prune is not undone by the next ensure tick. The
                 // Matrix -> hub operator-message return path below still runs.
                 if !cfg.readonly {
-                    ingest_journal_per_project(
+                    ingest_journal(
                         host,
                         &cfg,
+                        true,
                         &roles,
                         &displays,
                         &operators,
@@ -8512,7 +8468,21 @@ pub fn spawn_with(host: Arc<dyn HubHost>, cfg: HubReplicConfig) -> bool {
                     send_project_messages(host, &cfg, &heads, &operators, &mut sent);
                 }
             } else {
-                ingest_append_files(host, &room, &cfg, &append_files_for(&cfg), &mut tmem).await;
+                // No project rooms to mirror into: the journal still ships as
+                // typed events, the same data path the mirror mode uses.
+                ingest_journal(
+                    host,
+                    &cfg,
+                    false,
+                    &roles,
+                    &displays,
+                    &operators,
+                    &mut svc_threads,
+                    &mut task_roots,
+                    &mut notice_rate,
+                    &mut notice_watermark,
+                )
+                .await;
             }
             tokio::time::sleep(std::time::Duration::from_millis(cfg.poll_ms)).await;
         }
