@@ -3040,6 +3040,7 @@ dependencies = [
  "axum-test",
  "base64",
  "bus",
+ "ed25519-dalek",
  "hub-contract",
  "hub-rooms",
  "image",
