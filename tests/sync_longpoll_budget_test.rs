@@ -100,6 +100,51 @@ fn get_retry(port: u16, path: &str, token: Option<&str>, field: &str, what: &str
     }
 }
 
+// register_token: register through the one-time token gate. The whole attempt
+// repeats (30 s deadline, 100 ms step): one attempt's 5 s read can time out
+// under a full gate load. A registration whose response was lost has already
+// consumed the one-time token, so a refused retry is answered by logging in as
+// the same account instead of retrying the consumed token.
+fn register_token(port: u16) -> Result<String, String> {
+    let t0 = Instant::now();
+    let mut last = String::from("<no response>");
+    loop {
+        if let Some(raw) =
+            post(port, "/_matrix/client/v3/register", r#"{"username":"budgetu","password":"pw"}"#, None)
+        {
+            match body_json(&raw).get("session").and_then(|v| v.as_str()) {
+                Some(sess) => {
+                    let body = format!(
+                        r#"{{"username":"budgetu","password":"pw","auth":{{"type":"m.login.registration_token","token":"budget-test-token","session":"{sess}"}}}}"#
+                    );
+                    if let Some(raw) = post(port, "/_matrix/client/v3/register", &body, None) {
+                        if let Some(t) = body_json(&raw).get("access_token").and_then(|v| v.as_str()) {
+                            return Ok(t.to_string());
+                        }
+                        last = raw;
+                    }
+                }
+                None => last = raw,
+            }
+        }
+        if let Some(raw) = post(
+            port,
+            "/_matrix/client/v3/login",
+            r#"{"type":"m.login.password","identifier":{"type":"m.id.user","user":"budgetu"},"password":"pw"}"#,
+            None,
+        ) {
+            if let Some(t) = body_json(&raw).get("access_token").and_then(|v| v.as_str()) {
+                return Ok(t.to_string());
+            }
+            last = raw;
+        }
+        if t0.elapsed() >= Duration::from_secs(30) {
+            return Err(format!("register access_token: none within 30s, last response: {last}"));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 fn wait_up(child: &mut crate::common::test_child::ChildGuard, port: u16) {
     let t0 = Instant::now();
     loop {
@@ -174,34 +219,7 @@ fn run_budget_case(
     _child: &mut crate::common::test_child::ChildGuard,
 ) -> Result<(), String> {
     // Register through the one-time token gate, create a room, take the sync position.
-    let ch = post_retry(
-        port,
-        "/_matrix/client/v3/register",
-        r#"{"username":"budgetu","password":"pw"}"#,
-        None,
-        "session",
-        "register session",
-    )?;
-    let sess = ch
-        .get("session")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| format!("session is not a string in register response: {ch}"))?
-        .to_string();
-    let reg = post_retry(
-        port,
-        "/_matrix/client/v3/register",
-        &format!(
-            r#"{{"username":"budgetu","password":"pw","auth":{{"type":"m.login.registration_token","token":"budget-test-token","session":"{sess}"}}}}"#
-        ),
-        None,
-        "access_token",
-        "register completion",
-    )?;
-    let token = reg
-        .get("access_token")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| format!("access_token is not a string in register response: {reg}"))?
-        .to_string();
+    let token = register_token(port)?;
 
     let _create = post_retry(
         port,
