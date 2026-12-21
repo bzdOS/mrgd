@@ -2062,6 +2062,70 @@ fn task_raw_of(host: &dyn HubHost, h: &HubEventView) -> Option<String> {
     }
 }
 
+// attachment_uris:start
+//   purpose: Every attachment uri a hub event's carrier addresses: one
+//            collector over the decoded carrier, so every carrier kind
+//            (section, task, task edit, journal, legacy) is covered and no
+//            consumer is missed when a new one is added.
+//   input:  event JSON (room timeline or state content), the output list
+//   output: uris appended to `out`
+//   sideEffects: none
+// attachment_uris:end
+fn attachment_uris(ev: &Value, out: &mut Vec<String>) {
+    if let Some(p) = decode_hub_event(ev).and_then(|h| h.pointer) {
+        out.push(p.mxc_uri);
+    }
+}
+
+/// Attachment uris whose peer pull already failed in this process: a blob no
+/// node holds must not cost the fetch timeout on every tick. A restart retries.
+static MEDIA_MISS: LazyLock<Mutex<HashSet<String>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+// pull_attachments:start
+//   purpose: Media is node-local: the node that published an oversized carrier
+//            stored its bytes in ITS media store only. Before the fold reads
+//            the carriers, pull every attachment the room addresses into this
+//            node's store through the host's fetch (a local hit is free, a
+//            peer reply is cached, a miss is remembered). Without it a peer
+//            silently drops every pointer-carried task/journal line and
+//            degrades sections to their fallback.
+//   input:  host, the room's timeline events, the hub room's state content
+//   output: none
+//   sideEffects: one fetch per locally missing uri; may cache media locally
+// pull_attachments:end
+async fn pull_attachments(host: &dyn HubHost, events: &[Value], state: &[Vec<u8>]) {
+    let mut wanted: Vec<String> = Vec::new();
+    for ev in events {
+        attachment_uris(ev, &mut wanted);
+    }
+    for content in state {
+        attachment_uris(&json_value(content), &mut wanted);
+    }
+    wanted.sort();
+    wanted.dedup();
+    for uri in wanted {
+        if host.get_media(&uri).is_some() {
+            continue;
+        }
+        if MEDIA_MISS.lock().map(|m| m.contains(&uri)).unwrap_or(false) {
+            continue;
+        }
+        match host.fetch_media(&uri).await {
+            Some(_) => {
+                if let Ok(mut m) = MEDIA_MISS.lock() {
+                    m.remove(&uri);
+                }
+            }
+            None => {
+                if let Ok(mut m) = MEDIA_MISS.lock() {
+                    m.insert(uri);
+                }
+            }
+        }
+    }
+}
+
 // task_state_events:start
 //   purpose: The room's current typed task state, decoded: one (event id, view)
 //            per task state key, the raw line resolved from the carrier. The
@@ -7850,6 +7914,14 @@ async fn materialise(
         return;
     }
     let events = room_events(host);
+    // A carrier's attachment may live only on the node that published it:
+    // pull the room's media in before any decoder resolves a pointer.
+    let state_raw: Vec<Vec<u8>> = host
+        .room_state(&hub_room_id())
+        .into_iter()
+        .map(|st| st.content)
+        .collect();
+    pull_attachments(host, &events, &state_raw).await;
     // Typed card state lives in room state, not in the PDU log, so it is
     // read once here and applied after (or without) any timeline fold.
     let state_events = section_state_events(host);
@@ -8639,6 +8711,12 @@ mod service_batch_cap_tests {
 pub(crate) struct TestHub {
     server: String,
     inner: Arc<Mutex<TestHubInner>>,
+    /// This node's own media store. Node-local like the server's
+    /// `AppState::media`: a blob is stored only by the node that put it.
+    media: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+    /// Media stores of the peers on the mesh, reachable by a pull on a local
+    /// miss (the test stand-in for `ClusterState::fetch_media`).
+    media_peers: Vec<Arc<Mutex<HashMap<String, Vec<u8>>>>>,
 }
 
 #[cfg(test)]
@@ -8649,7 +8727,6 @@ struct TestHubInner {
     users: HashMap<String, String>,
     profiles: HashMap<String, (String, String)>,
     aliases: HashMap<String, String>,
-    media: HashMap<String, Vec<u8>>,
     next_id: u64,
 }
 
@@ -8665,10 +8742,22 @@ impl TestHub {
                 users: HashMap::new(),
                 profiles: HashMap::new(),
                 aliases: HashMap::new(),
-                media: HashMap::new(),
                 next_id: 0,
             })),
+            media: Arc::new(Mutex::new(HashMap::new())),
+            media_peers: Vec::new(),
         }
+    }
+
+    /// A second node on the SAME room (the room is the shared mesh) with its
+    /// OWN media store: the cluster shape where a blob stored on one node is
+    /// pulled by another on demand.
+    pub(crate) fn peer_of(other: &TestHub, server: &str) -> Self {
+        let mut hub = TestHub::new(server);
+        hub.inner = other.inner.clone();
+        hub.media_peers.push(other.media.clone());
+        hub.media_peers.extend(other.media_peers.iter().cloned());
+        hub
     }
 
     fn mint(&self) -> String {
@@ -8731,21 +8820,44 @@ impl HubHost for TestHub {
         hub_event_id(room_id, kind, sender)
     }
     fn store_media(&self, media_id: &str, data: Vec<u8>, _content_type: &str) -> String {
-        self.inner
+        self.media
             .lock()
             .expect("test hub lock")
-            .media
             .insert(media_id.to_string(), data);
         format!("mxc://hubtest/{media_id}")
     }
     fn get_media(&self, uri: &str) -> Option<(String, Vec<u8>)> {
         let id = uri.rsplit('/').next()?;
-        self.inner
+        self.media
             .lock()
             .expect("test hub lock")
-            .media
             .get(id)
             .map(|d| ("image/png".to_string(), d.clone()))
+    }
+    fn fetch_media<'a>(
+        &'a self,
+        uri: &'a str,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Option<(String, Vec<u8>)>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            if let Some(hit) = self.get_media(uri) {
+                return Some(hit);
+            }
+            let id = uri.rsplit('/').next()?;
+            // Pull once from the first peer that holds it and keep the copy,
+            // exactly as a clustered host caches a fetched blob.
+            let found = self
+                .media_peers
+                .iter()
+                .find_map(|p| p.lock().ok()?.get(id).cloned());
+            let bytes = found?;
+            self.media
+                .lock()
+                .ok()?
+                .insert(id.to_string(), bytes.clone());
+            Some(("image/png".to_string(), bytes))
+        })
     }
     fn register_alias(&self, alias: &str, room_id: &str) {
         self.inner

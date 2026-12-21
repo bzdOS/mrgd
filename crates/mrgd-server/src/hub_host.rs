@@ -259,6 +259,30 @@ impl HubHost for HubState {
         Some((entry.content_type, (*entry.bytes).clone()))
     }
 
+    fn fetch_media<'a>(
+        &'a self,
+        uri: &'a str,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Option<(String, Vec<u8>)>> + Send + 'a>,
+    > {
+        let state = self.state.clone();
+        Box::pin(async move {
+            let (server_name, id) = uri
+                .strip_prefix("mxc://")
+                .and_then(|rest| rest.split_once('/'))
+                .unwrap_or(("", uri));
+            if let Some(entry) = state.get_media(id) {
+                return Some((entry.content_type, (*entry.bytes).clone()));
+            }
+            // A peer holds what this node never stored: the same cross-node
+            // pull the media route does, cached write-through under its
+            // original owner.
+            let entry =
+                crate::routes::media::fetch_media_cross_node(&state, server_name, id).await?;
+            Some((entry.content_type, (*entry.bytes).clone()))
+        })
+    }
+
     fn register_alias(&self, alias: &str, room_id: &str) {
         self.state.register_managed_alias(alias, room_id);
     }

@@ -322,7 +322,7 @@ const MEDIA_FETCH_TIMEOUT_MS_DEFAULT: u64 = 5000;
 //   sideEffects: one Zenoh query round-trip; on success, a write-through insert into
 //                state.media.media (and to disk when persistence is enabled)
 // fetch_media_cross_node:end
-async fn fetch_media_cross_node(
+pub(crate) async fn fetch_media_cross_node(
     state: &Arc<AppState>,
     server_name: &str,
     media_id: &str,

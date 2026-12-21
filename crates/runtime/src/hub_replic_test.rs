@@ -15,8 +15,8 @@
 #[cfg(test)]
 mod tests {
     use crate::hub::{
-        hub_room_id, materialise_for_test, project_room_id, spawn_with, HubHost, HubReplicConfig,
-        StateEvent as HubStateEvent, TestHub, HUB_CONTENT_KEY,
+        hub_room_id, materialise_for_test, project_room_id, sha256_hex, spawn_with, HubHost,
+        HubReplicConfig, StateEvent as HubStateEvent, TestHub, HUB_CONTENT_KEY,
     };
     use serde_json::{json, Value};
     use std::path::{Path, PathBuf};
@@ -582,5 +582,210 @@ mod tests {
             regs["projects/demo.md"]["## Digest"]["event_id"].as_str(),
             Some("$s2")
         );
+    }
+
+    // GuardProjection:start
+    //   purpose: The minimal hub projection a per-project driver needs in a
+    //            unit test: rooms exist under their identity ids, nothing is
+    //            dressed. Same behaviour as the projection of hub.rs's own
+    //            notice tests, so whichever installs first is harmless.
+    //   input:  the RoomSink calls of the ensure pass
+    //   output: room ids
+    //   sideEffects: ensures room state on the host
+    // GuardProjection:end
+    struct GuardProjection;
+    impl hub_contract::HubProjection for GuardProjection {
+        fn ensure_project_room(
+            &self,
+            sink: &dyn hub_contract::RoomSink,
+            slug: &str,
+            room_id_override: Option<&str>,
+            _server_name: &str,
+            domain: &str,
+        ) -> String {
+            let id = room_id_override
+                .map(str::to_string)
+                .unwrap_or_else(|| hub_contract::identity::project_room_id(slug, domain));
+            sink.ensure_room_state(&id);
+            id
+        }
+        fn ensure_project_avatar(&self, _sink: &dyn hub_contract::RoomSink, _slug: &str, _room_id: &str) {}
+        fn ensure_owner_room(&self, sink: &dyn hub_contract::RoomSink, domain: &str) -> String {
+            let id = hub_contract::identity::owner_room_id(domain);
+            sink.ensure_room_state(&id);
+            id
+        }
+        fn ensure_fleet_space(
+            &self,
+            sink: &dyn hub_contract::RoomSink,
+            _children: &[String],
+            _server_name: &str,
+            domain: &str,
+        ) -> String {
+            let id = hub_contract::identity::fleet_space_room_id(domain);
+            sink.ensure_room_state(&id);
+            id
+        }
+        fn project_state_events(&self, _slug: &str) -> Vec<crate::hub::StateEvent> {
+            Vec::new()
+        }
+        fn owner_state_events(&self) -> Vec<crate::hub::StateEvent> {
+            Vec::new()
+        }
+        fn space_state_events(&self) -> Vec<crate::hub::StateEvent> {
+            Vec::new()
+        }
+    }
+
+    fn install_guard_projection() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| crate::hub::install_projection(Box::new(GuardProjection)));
+    }
+
+    // cfg_node:start
+    //   purpose: Driver config of one node of the two-node guard: the node's
+    //            own name, its own hub dir, and the switches the case needs
+    //            (per-project so the own journal ships as typed events too).
+    //   input:  hub dir, node name, per-project switch, readonly switch
+    //   output: HubReplicConfig
+    //   sideEffects: none
+    // cfg_node:end
+    fn cfg_node(dir: &Path, node: &str, per_project: bool, readonly: bool) -> HubReplicConfig {
+        HubReplicConfig {
+            hub_dir: dir.to_path_buf(),
+            node: node.to_string(),
+            poll_ms: 50,
+            state_dir: dir.join(".mxstate"),
+            readonly,
+            per_project,
+            send_cmd: None,
+            owner_mxid: None,
+            owner_name: None,
+            notice_gap_ms: 60_000,
+            operators: Vec::new(),
+            decisions: false,
+            keep: Default::default(),
+        }
+    }
+
+    // pointer_pairs:start
+    //   purpose: Every (mxc uri, sha256) pointer the node's hub room carries,
+    //            from its state events and its timeline - exactly the
+    //            attachments a peer has to be able to resolve.
+    //   input:  hub
+    //   output: sorted, deduplicated pairs
+    //   sideEffects: none
+    // pointer_pairs:end
+    fn pointer_pairs(hub: &TestHub) -> Vec<(String, String)> {
+        fn walk(v: &Value, out: &mut Vec<(String, String)>) {
+            match v {
+                Value::Object(m) => {
+                    if let (Some(uri), Some(sha)) = (
+                        m.get("mxc_uri").and_then(Value::as_str),
+                        m.get("sha256").and_then(Value::as_str),
+                    ) {
+                        out.push((uri.to_string(), sha.to_string()));
+                    }
+                    for x in m.values() {
+                        walk(x, out);
+                    }
+                }
+                Value::Array(a) => a.iter().for_each(|x| walk(x, out)),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for st in hub.room_state(&hub_room_id()) {
+            if let Ok(v) = serde_json::from_slice::<Value>(&st.content) {
+                walk(&v, &mut out);
+            }
+        }
+        for ev in hub.room_events(&hub_room_id()) {
+            if let Ok(v) = serde_json::from_slice::<Value>(&ev) {
+                walk(&v, &mut out);
+            }
+        }
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    // test:hub_replic_media_reaches_peer_view:start
+    //   purpose: Two nodes on ONE hub room, each with its OWN media store (the
+    //            cluster shape: a blob is stored only by the node that put it).
+    //            Node A ships an oversized task-log line and an oversized
+    //            journal line; both carriers become mxc pointers whose bytes
+    //            live on A alone. Peer B, applying the same room, must pull
+    //            those bytes over the mesh by mxc and rebuild both lines - the
+    //            media reaching B's view, not just the events.
+    //   input:  node A: one >64 KiB task line and one >64 KiB journal line
+    //   output: B's task and journal files hold both lines; B's media store
+    //           answers each pointer with the exact published bytes
+    //   sideEffects: two temp dirs; one spawned driver on A
+    // test:hub_replic_media_reaches_peer_view:end
+    #[tokio::test]
+    async fn hub_replic_media_reaches_peer_view() {
+        install_guard_projection();
+        let dir_a = tmp("media_peer_a");
+        let dir_b = tmp("media_peer_b");
+        let hub_a = TestHub::new("nodea");
+        let hub_b = TestHub::peer_of(&hub_a, "nodeb");
+        let task_line = format!(
+            r#"{{"ev":"add","id":"media-1","project":"demo","text":"{}"}}"#,
+            "task-media ".repeat(6_000)
+        );
+        let journal_line = format!(
+            r#"{{"ts":1742000000000,"project":"demo","agent":"agent-lead","kind":"note","text":"{}"}}"#,
+            "journal-media ".repeat(6_000)
+        );
+        std::fs::write(dir_a.join("tasks.nodea.events.jsonl"), format!("{task_line}\n")).unwrap();
+        std::fs::write(dir_a.join("journal.nodea.jsonl"), format!("{journal_line}\n")).unwrap();
+
+        assert!(
+            spawn_with(Arc::new(hub_a.clone()), cfg_node(&dir_a, "nodea", true, false)),
+            "node A's driver must start"
+        );
+        // Both carriers are out, each addressing an attachment.
+        let want = [sha256_hex(task_line.as_bytes()), sha256_hex(journal_line.as_bytes())];
+        assert!(
+            wait_for(|| {
+                let pairs = pointer_pairs(&hub_a);
+                want.iter().all(|w| pairs.iter().any(|(_, s)| s == w))
+            })
+            .await,
+            "node A must publish both oversized lines as pointer carriers: {:?}",
+            pointer_pairs(&hub_a)
+        );
+        let pairs: Vec<(String, String)> = pointer_pairs(&hub_a)
+            .into_iter()
+            .filter(|(_, s)| want.contains(s))
+            .collect();
+        assert_eq!(pairs.len(), 2, "one pointer per oversized line: {pairs:?}");
+        // The bytes live on A alone: the peer starts empty.
+        for (uri, _) in &pairs {
+            assert!(hub_a.get_media(uri).is_some(), "A holds {uri}");
+            assert!(hub_b.get_media(uri).is_none(), "B must not hold {uri} before the pull");
+        }
+
+        materialise_for_test(&hub_b, &cfg_node(&dir_b, "nodeb", true, false)).await;
+
+        let task_text = std::fs::read_to_string(dir_b.join("tasks.nodea.events.jsonl")).unwrap_or_default();
+        let journal_text = std::fs::read_to_string(dir_b.join("journal.nodea.jsonl")).unwrap_or_default();
+        assert!(
+            task_text.contains(&task_line),
+            "B's task view must carry the media-backed line, got {} bytes",
+            task_text.len()
+        );
+        assert!(
+            journal_text.contains(&journal_line),
+            "B's journal view must carry the media-backed line, got {} bytes",
+            journal_text.len()
+        );
+        for (uri, sha) in &pairs {
+            let (_, bytes) = hub_b
+                .get_media(uri)
+                .unwrap_or_else(|| panic!("B must resolve {uri} by mxc"));
+            assert_eq!(sha256_hex(&bytes), sha.as_str(), "B's bytes for {uri} are the published ones");
+        }
     }
 }

@@ -265,6 +265,15 @@ pub trait Bus: Send + Sync {
     fn store_media(&self, media_id: &str, data: Vec<u8>, content_type: &str) -> String;
     /// Fetch an attachment by uri.
     fn get_media(&self, uri: &str) -> Option<(String, Vec<u8>)>;
+    /// Fetch an attachment by uri, pulling it from a peer and caching it
+    /// locally when this node does not hold it (cluster). The default is the
+    /// local lookup, so a host with no mesh degrades to `get_media`.
+    fn fetch_media<'a>(
+        &'a self,
+        uri: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Option<(String, Vec<u8>)>> + Send + 'a>> {
+        Box::pin(async move { self.get_media(uri) })
+    }
     /// Register a room's canonical alias.
     fn register_alias(&self, alias: &str, room_id: &str);
     /// Upsert the standard low-priority tag on an account.
