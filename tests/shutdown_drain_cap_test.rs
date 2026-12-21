@@ -60,6 +60,20 @@ fn body_json(raw: &str) -> serde_json::Value {
     serde_json::from_str(body).unwrap_or(serde_json::Value::Null)
 }
 
+// retry: setup/probe requests repeat the ATTEMPT (30 s deadline, 100 ms step)
+// until the answer carries what the step needs; the read timeout of one attempt
+// stays as it is in get()/post(). A measured request is never wrapped in it.
+fn retry<T>(what: &str, mut attempt: impl FnMut() -> Option<T>) -> T {
+    let t0 = Instant::now();
+    loop {
+        if let Some(v) = attempt() {
+            return v;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(30), "{what}: no valid answer within 30s");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 fn wait_up(child: &mut crate::common::test_child::ChildGuard, port: u16) {
     let t0 = Instant::now();
     loop {
@@ -107,18 +121,23 @@ fn drain_cap_bounds_open_longpoll() {
     wait_up(&mut child, port);
 
     // Register through the one-time token gate, log in, take the initial sync position.
-    let ch = post(port, "/_matrix/client/v3/register", r#"{"username":"u","password":"pw"}"#, None).unwrap();
-    let sess = body_json(&ch)["session"].as_str().unwrap().to_string();
-    let reg = post(
-        port,
-        "/_matrix/client/v3/register",
-        &format!(r#"{{"username":"u","password":"pw","auth":{{"type":"m.login.registration_token","token":"drain-test-token","session":"{sess}"}}}}"#),
-        None,
-    )
-    .unwrap();
-    let token = body_json(&reg)["access_token"].as_str().unwrap().to_string();
-    let s0 = get(port, "/_matrix/client/v3/sync?timeout=0", Some(&token)).unwrap();
-    let since = body_json(&s0)["next_batch"].as_str().unwrap_or("s1").to_string();
+    let sess = retry("register session", || {
+        post(port, "/_matrix/client/v3/register", r#"{"username":"u","password":"pw"}"#, None)
+            .and_then(|raw| body_json(&raw)["session"].as_str().map(str::to_string))
+    });
+    let token = retry("register access_token", || {
+        post(
+            port,
+            "/_matrix/client/v3/register",
+            &format!(r#"{{"username":"u","password":"pw","auth":{{"type":"m.login.registration_token","token":"drain-test-token","session":"{sess}"}}}}"#),
+            None,
+        )
+        .and_then(|raw| body_json(&raw)["access_token"].as_str().map(str::to_string))
+    });
+    let since = retry("initial sync next_batch", || {
+        get(port, "/_matrix/client/v3/sync?timeout=0", Some(&token))
+            .and_then(|raw| body_json(&raw)["next_batch"].as_str().map(str::to_string))
+    });
 
     // Hold one long-poll /sync open (30 s server-side wait).
     let lp_port = port;

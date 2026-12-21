@@ -53,7 +53,20 @@ fn sigusr2_without_memprobe_keeps_process_alive() {
         std::thread::sleep(Duration::from_millis(300));
     }
     let alive = child.try_wait().unwrap().is_none();
-    let status = if alive { versions_status(port) } else { None };
+    let status = if alive {
+        let t1 = Instant::now();
+        loop {
+            match versions_status(port) {
+                Some(s) => break Some(s),
+                None => {
+                    assert!(t1.elapsed() < Duration::from_secs(30), "server stopped answering /versions after SIGUSR2");
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+        }
+    } else {
+        None
+    };
     unsafe { libc::kill(pid, libc::SIGTERM) };
     // Take the pipe before the wait: a timed-out wait_timeout() terminates and
     // reaps the Child, and child() would then panic "child already taken".

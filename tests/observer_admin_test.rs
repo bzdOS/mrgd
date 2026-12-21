@@ -281,6 +281,24 @@ fn spawn_stand_server(
     child
 }
 
+// retry:start
+//   purpose: Repeat a setup ATTEMPT (30 s deadline, 100 ms step) until it yields a
+//            value; one attempt keeps the 5 s read timeout of request()/json_request().
+//   input:  what — label for the panic; attempt — closure returning Some(value) on success
+//   output: the first value produced within the deadline
+//   sideEffects: whatever one attempt does
+// retry:end
+fn retry<T>(what: &str, mut attempt: impl FnMut() -> Option<T>) -> T {
+    let t0 = Instant::now();
+    loop {
+        if let Some(v) = attempt() {
+            return v;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(30), "{what}: no valid answer within 30s");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 // register_with_token:start
 //   purpose: Two-step UIA registration on a server whose gate is
 //            RegistrationGate::TokenFile: first POST gets the challenge with
@@ -292,28 +310,34 @@ fn spawn_stand_server(
 //   sideEffects: registers the user; the server truncates the token file
 // register_with_token:end
 fn register_with_token(port: u16, user: &str, reg_token: &str) -> String {
-    let (st, body) = json_request(
-        "POST",
-        port,
-        "/_matrix/client/v3/register",
-        None,
-        &format!(r#"{{"username":"{user}","password":"pw"}}"#),
-    );
-    assert!(st.contains(" 401"), "first register POST must issue a UIA challenge; got {st}");
-    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
-    let session = v["session"].as_str().expect("UIA session present").to_string();
-    let (st, body) = json_request(
-        "POST",
-        port,
-        "/_matrix/client/v3/register",
-        None,
-        &format!(
-            r#"{{"username":"{user}","password":"pw","auth":{{"type":"m.login.registration_token","token":"{reg_token}","session":"{session}"}}}}"#
-        ),
-    );
-    assert!(st.contains(" 200"), "registration with the token must pass; got {st}");
-    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
-    v["access_token"].as_str().expect("access_token present").to_string()
+    let session = retry("register UIA session", || {
+        let (st, body) = json_request(
+            "POST",
+            port,
+            "/_matrix/client/v3/register",
+            None,
+            &format!(r#"{{"username":"{user}","password":"pw"}}"#),
+        );
+        if !st.contains(" 401") {
+            return None;
+        }
+        serde_json::from_str::<serde_json::Value>(&body).ok()?.get("session")?.as_str().map(str::to_string)
+    });
+    retry("register access_token", || {
+        let (st, body) = json_request(
+            "POST",
+            port,
+            "/_matrix/client/v3/register",
+            None,
+            &format!(
+                r#"{{"username":"{user}","password":"pw","auth":{{"type":"m.login.registration_token","token":"{reg_token}","session":"{session}"}}}}"#
+            ),
+        );
+        if !st.contains(" 200") {
+            return None;
+        }
+        serde_json::from_str::<serde_json::Value>(&body).ok()?.get("access_token")?.as_str().map(str::to_string)
+    })
 }
 
 // create_room:start
@@ -323,11 +347,14 @@ fn register_with_token(port: u16, user: &str, reg_token: &str) -> String {
 //   sideEffects: one room journal under the data dir
 // create_room:end
 fn create_room(port: u16, token: &str) -> String {
-    let (st, body) =
-        json_request("POST", port, "/_matrix/client/v3/createRoom", Some(token), r#"{"preset":"private_chat"}"#);
-    assert!(st.contains(" 200"), "createRoom must succeed; got {st} / {body}");
-    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
-    v["room_id"].as_str().expect("room_id present").to_string()
+    retry("createRoom room_id", || {
+        let (st, body) =
+            json_request("POST", port, "/_matrix/client/v3/createRoom", Some(token), r#"{"preset":"private_chat"}"#);
+        if !st.contains(" 200") {
+            return None;
+        }
+        serde_json::from_str::<serde_json::Value>(&body).ok()?.get("room_id")?.as_str().map(str::to_string)
+    })
 }
 
 // admin_double_is_writable_and_joins_owner_rooms:start

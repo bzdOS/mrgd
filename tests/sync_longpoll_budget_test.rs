@@ -60,6 +60,46 @@ fn body_json(raw: &str) -> serde_json::Value {
     serde_json::from_str(body).unwrap_or(serde_json::Value::Null)
 }
 
+// Setup requests go through the same retry as wait_up: under a full gate load a
+// single short read can time out, so retry the ATTEMPT (30 s deadline, 100 ms
+// step) until the response carries the field the step needs. The read timeout of
+// one attempt stays as it is in post()/get().
+fn post_retry(port: u16, path: &str, body: &str, token: Option<&str>, field: &str, what: &str) -> Result<serde_json::Value, String> {
+    let t0 = Instant::now();
+    let mut last = String::from("<no response>");
+    loop {
+        if let Some(raw) = post(port, path, body, token) {
+            let v = body_json(&raw);
+            if v.get(field).is_some() {
+                return Ok(v);
+            }
+            last = raw;
+        }
+        if t0.elapsed() >= Duration::from_secs(30) {
+            return Err(format!("{what}: no {field} within 30s, last response: {last}"));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn get_retry(port: u16, path: &str, token: Option<&str>, field: &str, what: &str) -> Result<serde_json::Value, String> {
+    let t0 = Instant::now();
+    let mut last = String::from("<no response>");
+    loop {
+        if let Some(raw) = get(port, path, token, Duration::from_secs(5)) {
+            let v = body_json(&raw);
+            if v.get(field).is_some() {
+                return Ok(v);
+            }
+            last = raw;
+        }
+        if t0.elapsed() >= Duration::from_secs(30) {
+            return Err(format!("{what}: no {field} within 30s, last response: {last}"));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 fn wait_up(child: &mut crate::common::test_child::ChildGuard, port: u16) {
     let t0 = Instant::now();
     loop {
@@ -134,53 +174,49 @@ fn run_budget_case(
     _child: &mut crate::common::test_child::ChildGuard,
 ) -> Result<(), String> {
     // Register through the one-time token gate, create a room, take the sync position.
-    let ch = match post(port, "/_matrix/client/v3/register", r#"{"username":"budgetu","password":"pw"}"#, None) {
-        Some(v) => v,
-        None => return Err("register request failed".to_string()),
-    };
-    let sess = body_json(&ch)
+    let ch = post_retry(
+        port,
+        "/_matrix/client/v3/register",
+        r#"{"username":"budgetu","password":"pw"}"#,
+        None,
+        "session",
+        "register session",
+    )?;
+    let sess = ch
         .get("session")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| format!("no session in register response: {ch}"))?
+        .ok_or_else(|| format!("session is not a string in register response: {ch}"))?
         .to_string();
-    let reg = match post(
+    let reg = post_retry(
         port,
         "/_matrix/client/v3/register",
         &format!(
             r#"{{"username":"budgetu","password":"pw","auth":{{"type":"m.login.registration_token","token":"budget-test-token","session":"{sess}"}}}}"#
         ),
         None,
-    ) {
-        Some(v) => v,
-        None => return Err("register completion failed".to_string()),
-    };
-    let token = body_json(&reg)
+        "access_token",
+        "register completion",
+    )?;
+    let token = reg
         .get("access_token")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| format!("no access_token in register response: {reg}"))?
+        .ok_or_else(|| format!("access_token is not a string in register response: {reg}"))?
         .to_string();
 
-    let create = match post(
+    let _create = post_retry(
         port,
         "/_matrix/client/v3/createRoom",
         r#"{"name":"budget-test-room"}"#,
         Some(&token),
-    ) {
-        Some(v) => v,
-        None => return Err("createRoom failed".to_string()),
-    };
-    if body_json(&create).get("room_id").is_none() {
-        return Err(format!("no room_id in createRoom response: {create}"));
-    }
+        "room_id",
+        "createRoom",
+    )?;
 
-    let s0 = match get(port, "/_matrix/client/v3/sync?timeout=0", Some(&token), Duration::from_secs(5)) {
-        Some(v) => v,
-        None => return Err("initial sync failed".to_string()),
-    };
-    let since = body_json(&s0)
+    let s0 = get_retry(port, "/_matrix/client/v3/sync?timeout=0", Some(&token), "next_batch", "initial sync")?;
+    let since = s0
         .get("next_batch")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| format!("no next_batch in initial sync: {s0}"))?
+        .ok_or_else(|| format!("next_batch is not a string in initial sync: {s0}"))?
         .to_string();
 
     // Long-poll at the production client timeout. Read timeout stays above the

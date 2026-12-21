@@ -84,6 +84,24 @@ fn body_json(raw: &str) -> serde_json::Value {
     serde_json::from_str(body).unwrap_or(serde_json::Value::Null)
 }
 
+// retry:start
+//   purpose: Repeat a setup/probe ATTEMPT (30 s deadline, 100 ms step) until it yields a
+//            value; the read timeout of one attempt stays as it is in get()/post().
+//   input:  what — label for the panic; attempt — closure returning Some(value) on success
+//   output: the first value produced within the deadline
+//   sideEffects: whatever one attempt does
+// retry:end
+fn retry<T>(what: &str, mut attempt: impl FnMut() -> Option<T>) -> T {
+    let t0 = Instant::now();
+    loop {
+        if let Some(v) = attempt() {
+            return v;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(30), "{what}: no valid answer within 30s");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 const REG_TOKEN: &str = "dk-persist-test-token";
 
 // reg_token_file:start
@@ -163,12 +181,21 @@ fn stop_node(child: &mut crate::common::test_child::ChildGuard) {
 // register_user:end
 fn register_user(port: u16, username: &str) -> (String, String, String) {
     let step1 = format!(r#"{{"username":"{username}","password":"pw"}}"#);
-    let ch = post(port, "/_matrix/client/v3/register", &step1, None).expect("register step1");
-    let sess = body_json(&ch)["session"].as_str().expect("session").to_string();
+    let sess = retry("register session", || {
+        post(port, "/_matrix/client/v3/register", &step1, None)
+            .and_then(|raw| body_json(&raw)["session"].as_str().map(str::to_string))
+    });
     let step2 = format!(
         r#"{{"username":"{username}","password":"pw","auth":{{"type":"m.login.registration_token","token":"{REG_TOKEN}","session":"{sess}"}}}}"#
     );
-    let reg = post(port, "/_matrix/client/v3/register", &step2, None).expect("register step2");
+    let reg = retry("register response", || {
+        post(port, "/_matrix/client/v3/register", &step2, None).filter(|raw| {
+            let v = body_json(raw);
+            v["user_id"].as_str().is_some()
+                && v["device_id"].as_str().is_some()
+                && v["access_token"].as_str().is_some()
+        })
+    });
     let v = body_json(&reg);
     let user_id = v["user_id"].as_str().unwrap_or_else(|| panic!("no user_id: {reg}")).to_string();
     let device_id = v["device_id"].as_str().unwrap_or_else(|| panic!("no device_id: {reg}")).to_string();
@@ -188,7 +215,10 @@ fn login(port: u16, username: &str, device_id: &str) -> String {
     let body = format!(
         r#"{{"type":"m.login.password","identifier":{{"type":"m.id.user","user":"{username}"}},"password":"pw","device_id":"{device_id}"}}"#
     );
-    let resp = post(port, "/_matrix/client/v3/login", &body, None).expect("login");
+    let resp = retry("login access_token", || {
+        post(port, "/_matrix/client/v3/login", &body, None)
+            .filter(|raw| body_json(raw)["access_token"].as_str().is_some())
+    });
     body_json(&resp)["access_token"]
         .as_str()
         .unwrap_or_else(|| panic!("login: no access_token: {resp}"))
