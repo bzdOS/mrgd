@@ -15,8 +15,9 @@
 #[cfg(test)]
 mod tests {
     use crate::hub::{
-        hub_room_id, materialise_for_test, project_room_id, sha256_hex, spawn_with, HubHost,
-        HubReplicConfig, StateEvent as HubStateEvent, TestHub, HUB_CONTENT_KEY,
+        decode_hub_event, hub_room_id, materialise_for_test, project_room_id, sha256_hex,
+        spawn_with, HubHost, HubReplicConfig, StateEvent as HubStateEvent, TestHub,
+        HUB_CONTENT_KEY,
     };
     use serde_json::{json, Value};
     use std::path::{Path, PathBuf};
@@ -786,5 +787,219 @@ mod tests {
                 .unwrap_or_else(|| panic!("B must resolve {uri} by mxc"));
             assert_eq!(sha256_hex(&bytes), sha.as_str(), "B's bytes for {uri} are the published ones");
         }
+    }
+
+    // test:hub_replic_task_state_round_trip:start
+    //   purpose: One task-log line ships as the task's own state event
+    //            (state_key = the task id, the latest version in the room
+    //            state) and a peer rebuilds the exact line from the room.
+    //   input:  node A: one task line in its own event log
+    //   output: A's hub room holds net.hubd.card keyed by the task id; B's
+    //           task log carries the line
+    //   sideEffects: two temp dirs; one spawned driver on A
+    // test:hub_replic_task_state_round_trip:end
+    #[tokio::test]
+    async fn hub_replic_task_state_round_trip() {
+        install_guard_projection();
+        let dir_a = tmp("task_state_a");
+        let dir_b = tmp("task_state_b");
+        let hub_a = TestHub::new("nodea");
+        let hub_b = TestHub::peer_of(&hub_a, "nodeb");
+        let line = r#"{"ev":"add","id":"rt-1","project":"demo","text":"round trip"}"#;
+        std::fs::write(dir_a.join("tasks.nodea.events.jsonl"), format!("{line}\n")).unwrap();
+
+        assert!(
+            spawn_with(Arc::new(hub_a.clone()), cfg_node(&dir_a, "nodea", true, false)),
+            "node A's driver must start"
+        );
+        assert!(
+            wait_for(|| {
+                hub_a.room_state(&hub_room_id()).iter().any(|st| {
+                    st.event_type == "net.hubd.card"
+                        && st.state_key == "rt-1"
+                        && serde_json::from_slice::<Value>(&st.content)
+                            .map(|c| {
+                                c[HUB_CONTENT_KEY]["kind"] == "task"
+                                    && c[HUB_CONTENT_KEY]["task"] == "rt-1"
+                                    && c[HUB_CONTENT_KEY]["version"].as_u64() == Some(1)
+                            })
+                            .unwrap_or(false)
+                })
+            })
+            .await,
+            "the task must live as its own state event keyed by the task id: {:?}",
+            hub_a.room_state(&hub_room_id())
+        );
+
+        materialise_for_test(&hub_b, &cfg_node(&dir_b, "nodeb", true, false)).await;
+        let text = std::fs::read_to_string(dir_b.join("tasks.nodea.events.jsonl")).unwrap_or_default();
+        assert!(text.contains(line), "B's task log must carry the line, got {text:?}");
+    }
+
+    // test:hub_replic_task_edit_history:start
+    //   purpose: Two edits of ONE task leave the room state at the last version
+    //            while the timeline keeps both, and a peer rebuilds the whole
+    //            history in order from them.
+    //   input:  node A: add + update of the same task in its event log
+    //   output: state version 2; timeline versions {1, 2}; B's task log has
+    //           both lines
+    //   sideEffects: two temp dirs; one spawned driver on A
+    // test:hub_replic_task_edit_history:end
+    #[tokio::test]
+    async fn hub_replic_task_edit_history() {
+        install_guard_projection();
+        let dir_a = tmp("task_hist_a");
+        let dir_b = tmp("task_hist_b");
+        let hub_a = TestHub::new("nodea");
+        let hub_b = TestHub::peer_of(&hub_a, "nodeb");
+        let l1 = r#"{"ev":"add","id":"hist-1","project":"demo","text":"opened"}"#;
+        let l2 = r#"{"ev":"update","id":"hist-1","project":"demo","text":"edited"}"#;
+        std::fs::write(dir_a.join("tasks.nodea.events.jsonl"), format!("{l1}\n{l2}\n")).unwrap();
+
+        assert!(
+            spawn_with(Arc::new(hub_a.clone()), cfg_node(&dir_a, "nodea", true, false)),
+            "node A's driver must start"
+        );
+        let edit_versions = || -> Vec<u64> {
+            hub_a
+                .room_events(&hub_room_id())
+                .iter()
+                .filter_map(|ev| {
+                    let wrapper: Value = serde_json::from_slice(ev).ok()?;
+                    let content = wrapper.get("content")?;
+                    let h = decode_hub_event(content)?;
+                    (h.kind == "task-edit" && h.task.as_deref() == Some("hist-1"))
+                        .then_some(h.version)
+                })
+                .collect()
+        };
+        assert!(
+            wait_for(|| {
+                let state_ok = hub_a.room_state(&hub_room_id()).iter().any(|st| {
+                    st.state_key == "hist-1"
+                        && serde_json::from_slice::<Value>(&st.content)
+                            .map(|c| c[HUB_CONTENT_KEY]["version"].as_u64() == Some(2))
+                            .unwrap_or(false)
+                });
+                let v = edit_versions();
+                state_ok && v.contains(&1) && v.contains(&2)
+            })
+            .await,
+            "state holds the last version while the timeline keeps every edit: {:?} all={:?}",
+            edit_versions(),
+            hub_a.room_events(&hub_room_id()).iter().filter_map(|ev| {
+                let wrapper: Value = serde_json::from_slice(ev).ok()?;
+                let content = wrapper.get("content")?;
+                let h = decode_hub_event(content)?;
+                Some((h.kind, h.task, h.version, h.path))
+            }).collect::<Vec<_>>()
+        );
+
+        materialise_for_test(&hub_b, &cfg_node(&dir_b, "nodeb", true, false)).await;
+        let text = std::fs::read_to_string(dir_b.join("tasks.nodea.events.jsonl")).unwrap_or_default();
+        assert!(
+            text.contains(l1) && text.contains(l2),
+            "B rebuilds the whole history from the timeline: {text:?}"
+        );
+    }
+
+    // test:hub_replic_journal_body_fallback:start
+    //   purpose: A journal line ships as a timeline event whose top-level body
+    //            (msgtype m.text) is the text a client without rfw renders, the
+    //            same string duplicated in the structured fallback_text; the
+    //            raw carrier rides beside it.
+    //   input:  one journal line in the node's own journal file
+    //   output: assertions on the typed journal event
+    //   sideEffects: temp dir; one spawned driver
+    // test:hub_replic_journal_body_fallback:end
+    #[tokio::test]
+    async fn hub_replic_journal_body_fallback() {
+        install_guard_projection();
+        let dir = tmp("journal_body");
+        let hub = TestHub::new("hubtest");
+        let line = r#"{"ts":1742000000000,"project":"demo","agent":"agent-lead","kind":"note","text":"readable without rfw"}"#;
+        std::fs::write(dir.join("journal.hubtest.jsonl"), format!("{line}\n")).unwrap();
+        assert!(
+            spawn_with(Arc::new(hub.clone()), cfg_node(&dir, "hubtest", true, false)),
+            "the driver must start"
+        );
+        let journal_event = || -> Option<Value> {
+            hub.room_events(&hub_room_id()).iter().find_map(|ev| {
+                let ev: Value = serde_json::from_slice(ev).ok()?;
+                (ev["content"][HUB_CONTENT_KEY]["kind"] == "journal").then_some(ev)
+            })
+        };
+        assert!(
+            wait_for(|| journal_event().is_some()).await,
+            "no typed journal event in the hub room"
+        );
+        let ev = journal_event().unwrap();
+        let content = &ev["content"];
+        assert_eq!(content["msgtype"], "m.text", "a plain client must see a text message: {content}");
+        let body = content["body"].as_str().unwrap_or_default();
+        assert!(body.contains("readable without rfw"), "body carries the text: {content}");
+        assert_eq!(
+            body,
+            content[HUB_CONTENT_KEY]["fallback_text"].as_str().unwrap_or_default(),
+            "the body is duplicated in fallback_text: {content}"
+        );
+        assert!(
+            content["net.hubd.raw"]["line"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("readable without rfw"),
+            "the raw carrier rides beside the payload: {content}"
+        );
+    }
+
+    // test:hub_replic_oversized_journal_pointer_budget:start
+    //   purpose: A journal line over the 64 KiB event budget ships as an mxc
+    //            pointer carrier inside the budget; the publishing node holds
+    //            the bytes (put) and a peer resolves them by mxc (fetch), the
+    //            bytes verifying against the pointer's sha256 and size.
+    //   input:  node A: one ~80 KiB journal line
+    //   output: assertions on the pointer event, the budget and the media
+    //   sideEffects: temp dir; one spawned driver on A
+    // test:hub_replic_oversized_journal_pointer_budget:end
+    #[tokio::test]
+    async fn hub_replic_oversized_journal_pointer_budget() {
+        install_guard_projection();
+        let dir_a = tmp("journal_ptr_a");
+        let hub_a = TestHub::new("nodea");
+        let hub_b = TestHub::peer_of(&hub_a, "nodeb");
+        let line = format!(
+            r#"{{"ts":1742000000000,"project":"demo","agent":"agent-lead","kind":"note","text":"{}"}}"#,
+            "oversized ".repeat(8_000)
+        );
+        std::fs::write(dir_a.join("journal.nodea.jsonl"), format!("{line}\n")).unwrap();
+        let want = sha256_hex(line.as_bytes());
+        assert!(
+            spawn_with(Arc::new(hub_a.clone()), cfg_node(&dir_a, "nodea", true, false)),
+            "node A's driver must start"
+        );
+        let pointer_event = || -> Option<Value> {
+            hub_a.room_events(&hub_room_id()).iter().find_map(|ev| {
+                let ev: Value = serde_json::from_slice(ev).ok()?;
+                (ev["content"][HUB_CONTENT_KEY]["kind"] == "journal"
+                    && ev["content"]["net.hubd.raw"]["pointer"]["sha256"].as_str() == Some(want.as_str()))
+                    .then_some(ev)
+            })
+        };
+        assert!(
+            wait_for(|| pointer_event().is_some()).await,
+            "an oversized journal line must ship as a pointer carrier"
+        );
+        let ev = pointer_event().unwrap();
+        let content = &ev["content"];
+        let len = serde_json::to_vec(content).unwrap().len();
+        assert!(len <= 65_536, "event content {len} bytes is over the 64 KiB budget");
+        let pointer = &content["net.hubd.raw"]["pointer"];
+        assert_eq!(pointer["bytes"].as_u64(), Some(line.len() as u64), "pointer size");
+        let uri = pointer["mxc_uri"].as_str().expect("pointer uri");
+        // put: the publishing node stored the bytes; fetch: the peer pulls them.
+        assert!(hub_a.get_media(uri).is_some(), "A holds {uri}");
+        assert!(hub_b.get_media(uri).is_none(), "B must not hold {uri} before the pull");
+        let (_, bytes) = hub_b.fetch_media(uri).await.unwrap_or_else(|| panic!("B must resolve {uri}"));
+        assert_eq!(sha256_hex(&bytes), want, "the fetched bytes are the published ones");
     }
 }

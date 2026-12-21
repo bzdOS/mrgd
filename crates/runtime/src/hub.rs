@@ -2635,15 +2635,20 @@ struct JournalDraft {
 
 // journal_entry_content:start
 //   purpose: The event content of one journal entry: the structured payload in
-//            the hub bag plus the raw carrier. No message body: the human text
-//            is the payload's fallback_text and the project room's own view
-//            events, so this data event never doubles as a chat message.
+//            the hub bag plus the raw carrier, and the message text a client
+//            without rfw renders (msgtype m.text, body = fallback_text,
+//            duplicated in the payload's fallback_text per the format spec).
 //   input:  entry, raw carrier
 //   output: JSON content
 //   sideEffects: none
 // journal_entry_content:end
 fn journal_entry_content(entry: &JournalEntry, raw: &JournalRaw) -> Value {
-    json!({ HUB_CONTENT_KEY: entry, TASK_RAW_KEY: raw })
+    json!({
+        "msgtype": "m.text",
+        "body": entry.fallback_text,
+        HUB_CONTENT_KEY: entry,
+        TASK_RAW_KEY: raw,
+    })
 }
 
 fn journal_content_len(entry: &JournalEntry, raw: &JournalRaw) -> usize {
