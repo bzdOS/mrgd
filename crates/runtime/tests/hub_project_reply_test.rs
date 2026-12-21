@@ -63,15 +63,15 @@ mod tests {
     #[test]
     fn head_role_map_reads_frontmatter_only() {
         let tmp = Tmp::new("map");
-        card(&tmp.0, "acme-head", HEAD_CARD);
-        card(&tmp.0, "beta-head", OTHER_HEAD_CARD);
+        card(&tmp.0, "acme-lead", HEAD_CARD);
+        card(&tmp.0, "beta-lead", OTHER_HEAD_CARD);
         card(&tmp.0, "some-worker", WORKER_CARD);
         card(&tmp.0, "broken", NO_FM_CARD);
         let m = head_role_map(&tmp.0);
-        assert_eq!(m.get("mrgd").map(String::as_str), Some("acme-head"), "{m:?}");
+        assert_eq!(m.get("mrgd").map(String::as_str), Some("acme-lead"), "{m:?}");
         assert_eq!(
             m.get("beta").map(String::as_str),
-            Some("beta-head"),
+            Some("beta-lead"),
             "{m:?}"
         );
         assert_eq!(m.len(), 2, "{m:?}");
@@ -147,7 +147,7 @@ mod tests {
     #[tokio::test]
     async fn reply_delivers_operator_once_to_head_role() {
         let tmp = Tmp::new("deliver");
-        card(&tmp.0, "acme-head", HEAD_CARD);
+        card(&tmp.0, "acme-lead", HEAD_CARD);
         let log = tmp.0.join("reply.log");
         let cfg = reply_cfg(&tmp.0, Some(&log));
         let state = AppState::with_server_name("replytest".to_string());
@@ -166,7 +166,7 @@ mod tests {
         // Operator message: delivered once, to the head role, as owner.
         send_as(&state, &room, "@owner:replytest", json!({"msgtype": "m.text", "body": "hello from owner"})).await;
         assert_eq!(send_project_messages(&hub, &cfg, &heads, &ops, &mut sent), 1);
-        assert_eq!(stub_lines(&log), vec!["acme-head|hello from owner|--from|owner"]);
+        assert_eq!(stub_lines(&log), vec!["acme-lead|hello from owner|--from|owner"]);
 
         // Same event on the next tick: the cursor holds, nothing re-delivered.
         assert_eq!(send_project_messages(&hub, &cfg, &heads, &ops, &mut sent), 0);
@@ -202,7 +202,7 @@ mod tests {
     #[tokio::test]
     async fn room_without_head_card_delivers_nothing() {
         let tmp = Tmp::new("nomap");
-        card(&tmp.0, "acme-head", HEAD_CARD);
+        card(&tmp.0, "acme-lead", HEAD_CARD);
         let log = tmp.0.join("reply.log");
         let cfg = reply_cfg(&tmp.0, Some(&log));
         let state = AppState::with_server_name("replytest".to_string());
@@ -229,7 +229,7 @@ mod tests {
         // …while the mapped project delivers in the same pass.
         send_as(&state, &mrgd, "@owner:replytest", json!({"msgtype": "m.text", "body": "mapped"})).await;
         assert_eq!(send_project_messages(&hub, &cfg, &heads, &ops, &mut sent), 1);
-        assert_eq!(stub_lines(&log), vec!["acme-head|mapped|--from|owner"]);
+        assert_eq!(stub_lines(&log), vec!["acme-lead|mapped|--from|owner"]);
     }
 
     // no_send_cmd_delivers_nothing:start
@@ -239,7 +239,7 @@ mod tests {
     #[tokio::test]
     async fn no_send_cmd_delivers_nothing() {
         let tmp = Tmp::new("nocmd");
-        card(&tmp.0, "acme-head", HEAD_CARD);
+        card(&tmp.0, "acme-lead", HEAD_CARD);
         let cfg = reply_cfg(&tmp.0, None);
         let state = AppState::with_server_name("replytest".to_string());
         let hub = HubState::new(state.clone());
@@ -260,10 +260,10 @@ mod tests {
     #[test]
     fn head_role_map_prefers_live_over_standby() {
         let tmp = Tmp::new("live-standby");
-        card(&tmp.0, "acme-head", HEAD_CARD);
+        card(&tmp.0, "acme-lead", HEAD_CARD);
         card(&tmp.0, "acme-standby", STANDBY_CARD);
         let m = head_role_map(&tmp.0);
-        assert_eq!(m.get("mrgd").map(String::as_str), Some("acme-head"), "{m:?}");
+        assert_eq!(m.get("mrgd").map(String::as_str), Some("acme-lead"), "{m:?}");
         assert_eq!(m.len(), 1, "{m:?}");
     }
 
@@ -273,8 +273,8 @@ mod tests {
     #[test]
     fn head_role_map_omits_two_live() {
         let tmp = Tmp::new("two-live");
-        card(&tmp.0, "acme-head", HEAD_CARD);
-        card(&tmp.0, "acme-head-2", LIVE_TWO_CARD);
+        card(&tmp.0, "acme-lead", HEAD_CARD);
+        card(&tmp.0, "acme-lead-2", LIVE_TWO_CARD);
         let m = head_role_map(&tmp.0);
         assert!(!m.contains_key("mrgd"), "{m:?}");
     }
@@ -285,9 +285,9 @@ mod tests {
     #[test]
     fn head_role_map_single_card() {
         let tmp = Tmp::new("single");
-        card(&tmp.0, "acme-head", HEAD_CARD);
+        card(&tmp.0, "acme-lead", HEAD_CARD);
         let m = head_role_map(&tmp.0);
-        assert_eq!(m.get("mrgd").map(String::as_str), Some("acme-head"), "{m:?}");
+        assert_eq!(m.get("mrgd").map(String::as_str), Some("acme-lead"), "{m:?}");
     }
 
     // reply_delivers_to_live_role_among_duplicates:start
@@ -296,7 +296,7 @@ mod tests {
     #[tokio::test]
     async fn reply_delivers_to_live_role_among_duplicates() {
         let tmp = Tmp::new("dup-deliver");
-        card(&tmp.0, "acme-head", HEAD_CARD);
+        card(&tmp.0, "acme-lead", HEAD_CARD);
         card(&tmp.0, "acme-standby", STANDBY_CARD);
         let log = tmp.0.join("reply.log");
         let cfg = reply_cfg(&tmp.0, Some(&log));
@@ -304,7 +304,7 @@ mod tests {
         let hub = HubState::new(state.clone());
         let room = ensure_project_room(&hub, "mrgd", &[]);
         let heads = head_role_map(&cfg.hub_dir);
-        assert_eq!(heads.get("mrgd").map(String::as_str), Some("acme-head"), "{heads:?}");
+        assert_eq!(heads.get("mrgd").map(String::as_str), Some("acme-lead"), "{heads:?}");
         let mut sent: HashMap<String, HashSet<String>> = HashMap::new();
         let ops = ["@owner:replytest".to_string()];
         // Baseline pass: nothing sent yet, cursor records the empty room.
@@ -313,7 +313,7 @@ mod tests {
         // New operator message: delivered once to the live head.
         send_as(&state, &room, "@owner:replytest", json!({"msgtype": "m.text", "body": "hi from owner"})).await;
         assert_eq!(send_project_messages(&hub, &cfg, &heads, &ops, &mut sent), 1);
-        assert_eq!(stub_lines(&log), vec!["acme-head|hi from owner|--from|owner"]);
+        assert_eq!(stub_lines(&log), vec!["acme-lead|hi from owner|--from|owner"]);
     }
 
     // reply_silence_when_two_live_heads:start
@@ -322,8 +322,8 @@ mod tests {
     #[tokio::test]
     async fn reply_silence_when_two_live_heads() {
         let tmp = Tmp::new("dup-silent");
-        card(&tmp.0, "acme-head", HEAD_CARD);
-        card(&tmp.0, "acme-head-2", LIVE_TWO_CARD);
+        card(&tmp.0, "acme-lead", HEAD_CARD);
+        card(&tmp.0, "acme-lead-2", LIVE_TWO_CARD);
         let log = tmp.0.join("reply.log");
         let cfg = reply_cfg(&tmp.0, Some(&log));
         let state = AppState::with_server_name("replytest".to_string());

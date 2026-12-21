@@ -409,7 +409,7 @@ fn build_join_rooms(
         .lock()
         .map_err(|e| HsError::Internal(e.to_string()))?;
 
-    // When the dropped-head count has to come from disk (RAM window AND timeline
+    // When dropped_head_count has to come from disk (RAM window AND timeline
     // cap active), the rooms lock must not be held across that read: a disk read
     // under it stalls every writer for its whole length. So in that one mode the
     // room ids are snapshotted and the guard released; the loop tolerates a room
