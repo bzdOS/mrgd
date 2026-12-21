@@ -9,7 +9,9 @@
 //              without stalling the file tail
 //            - the seed burst is deterministic per project and differs
 //              between projects
-//            - per_project=false keeps the single-room behavior exactly
+//            - per_project=false keeps the single hub room: the journal ships
+//              as typed events carrying the raw line and no project room is
+//              created
 //            - feed law: push kinds land as m.text, service kinds as m.notice
 //              in the room's one-per-day service thread ("Служебное · DD.MM"),
 //              resource lines route to fleet-infra, and every live project
@@ -19,7 +21,7 @@
 
 mod project_rooms_tests {
     use runtime::hub::{
-        ensure_project_room_with_hub, fleet_space_room_id, hub_room_id, owner_room_id,
+        decode_hub_event, ensure_project_room_with_hub, fleet_space_room_id, hub_room_id, owner_room_id,
         per_project_from_lookup, project_room_id, project_state_events, redact_secrets,
         spawn_with, task_root_parts, HubReplicConfig, PROJECT_CONTENT_KEY, PROJECT_ROOM_PREFIX,
         FLEET_SPACE_ALIAS, HUB_ROOM_DOMAIN,
@@ -206,6 +208,25 @@ mod project_rooms_tests {
                 let v: Value = serde_json::from_slice(&p.content).ok()?;
                 let body = v.get("body")?.as_str()?.to_string();
                 Some((p.sender.clone(), body))
+            })
+            .collect()
+    }
+
+    // CONTRACT: (kind, path, body) of every hub event in the room, DAG order.
+    // A typed journal/task event has no message body: its body is the source
+    // line carried beside the payload, which is what a peer rebuilds the
+    // append-only log from.
+    fn room_hub_events(state: &Arc<AppState>, room_id: &str) -> Vec<(String, String, String)> {
+        let rooms = state.rooms.lock().unwrap();
+        let Some(log) = rooms.get(room_id) else {
+            return Vec::new();
+        };
+        log.ordered()
+            .iter()
+            .filter_map(|p| {
+                let v: Value = serde_json::from_slice(&p.content).ok()?;
+                let h = decode_hub_event(&v)?;
+                Some((h.kind, h.path, h.body))
             })
             .collect()
     }
@@ -487,8 +508,8 @@ mod project_rooms_tests {
 
     // test:per_project_off_keeps_single_room:start
     //   purpose: With the mode unset the journal ships to the single hub room
-    //            exactly as before (raw chunk body) and NO project room is
-    //            created — the old behavior is byte-for-byte untouched.
+    //            as typed journal events carrying the raw line (the legacy
+    //            append publisher is gone) and NO project room is created.
     //   input:  own-node journal file
     //   output: assertions
     //   sideEffects: temp dir; spawned driver task
@@ -503,12 +524,22 @@ mod project_rooms_tests {
 
         let hub_room = runtime::hub::hub_room_id();
         let expected = std::fs::read_to_string(dir.join("journal.me.jsonl")).unwrap();
+        let line = expected.trim_end_matches('\n');
         assert!(
-            wait_for(|| room_messages(&state, &hub_room)
+            wait_for(|| room_hub_events(&state, &hub_room)
                 .iter()
-                .any(|(_, b)| *b == expected))
+                .any(|(kind, path, body)| kind == "journal" && path == "journal.me.jsonl" && body == line))
             .await,
-            "legacy single-room ingest broken"
+            "typed single-room journal ingest broken: {:?}",
+            room_hub_events(&state, &hub_room)
+        );
+        let shipped: Vec<(String, String, String)> = room_hub_events(&state, &hub_room)
+            .into_iter()
+            .filter(|(_, path, _)| path == "journal.me.jsonl")
+            .collect();
+        assert!(
+            shipped.iter().all(|(kind, _, _)| kind == "journal"),
+            "the legacy raw append publisher must be gone: {shipped:?}"
         );
         let project_rooms: Vec<String> = state
             .rooms
