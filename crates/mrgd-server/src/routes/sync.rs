@@ -347,8 +347,9 @@ fn event_from_ignored_user(ev: &Value, ignored: &HashSet<String>, caller: &str) 
 
 // state_minimum_type:start
 //   purpose: The non-member state-event types a filtered initial /sync keeps:
-//            the room's name and topic (rooms law: a hub room keeps its name
-//            and topic). The bulky skeleton events (create, power_levels,
+//            the room's name. m.room.topic is withheld from the lazy initial
+//            skeleton (hub digest topics dominate the wire; backfill via
+//            /messages). The bulky skeleton events (create, power_levels,
 //            join_rules, history_visibility), avatar, canonical alias and
 //            space relations are withheld: they dominate the wire size, and
 //            the hub's own view carries the room identity and history comes
@@ -358,7 +359,30 @@ fn event_from_ignored_user(ev: &Value, ignored: &HashSet<String>, caller: &str) 
 //   sideEffects: none
 // state_minimum_type:end
 fn state_minimum_type(et: &str) -> bool {
-    matches!(et, "m.room.name" | "m.room.topic")
+    matches!(et, "m.room.name")
+}
+
+// skeleton_state_envelope:start
+//   purpose: Trim redundant envelope fields of one retained filtered initial
+//            sync state event. room_id duplicates the rooms.join map key (the
+//            client derives the room from the map), and unsigned carries no
+//            skeleton data. Matrix CS identity fields event_id, sender,
+//            state_key and origin_server_ts plus type/content are untouched;
+//            no aggressive lazy-member compaction is done.
+//   input:  ev — one serialized state event Value retained by the lazy skeleton
+//   output: none (mutates the event object in place)
+//   sideEffects: removes room_id; empties an existing unsigned object
+// skeleton_state_envelope:end
+fn skeleton_state_envelope(ev: &mut Value) {
+    let Some(obj) = ev.as_object_mut() else {
+        return;
+    };
+    let _ = obj.remove("room_id");
+    if let Some(u) = obj.get_mut("unsigned") {
+        if let Some(m) = u.as_object_mut() {
+            m.clear();
+        }
+    }
 }
 
 // build_join_rooms:start
@@ -486,8 +510,9 @@ fn build_join_rooms(
 
                 if sync_filter.lazy_load_members {
                     // Lazy-load members (initial sync only): the state minimum
-                    // keeps the room's name and topic (rooms law) plus
-                    // m.room.member events for the caller and for senders of
+                    // keeps the room's name (topic is withheld for the wire
+                    // budget) plus m.room.member events for the caller and for
+                    // senders of
                     // the timeline that would have been returned. The bulky
                     // skeleton events, avatar, alias and space relations are
                     // withheld to keep the snapshot small. Invite/knock/leave
@@ -498,7 +523,7 @@ fn build_join_rooms(
                         .filter_map(|e| e.get("sender").and_then(|v| v.as_str()))
                         .map(|s| s.to_string())
                         .collect();
-                    let state_evs: Vec<Value> = state_events
+                    let mut state_evs: Vec<Value> = state_events
                         .iter()
                         .map(state_event_to_json)
                         .filter(|ev| {
@@ -512,6 +537,9 @@ fn build_join_rooms(
                             }
                         })
                         .collect();
+                    for ev in &mut state_evs {
+                        skeleton_state_envelope(ev);
+                    }
                     // The filtered snapshot carries no timeline at all: it is a
                     // skeleton, and timeline.limited (set below) tells the
                     // client there is history to page through /messages.
