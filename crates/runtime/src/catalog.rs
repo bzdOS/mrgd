@@ -37,10 +37,12 @@ use crate::manifest::{parse_manifest, Manifest, ManifestError};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use rand::RngCore;
 
 const SIGNATURE_FILE: &str = "signature.txt";
 const SIGNER_FILE: &str = "signer.txt";
@@ -398,6 +400,357 @@ fn copy_package(src: &Path, dst: &Path) -> Result<(), CatalogError> {
     Ok(())
 }
 
+// ===================== Catalog head witnesses (part F) =====================
+// CT/Rekor-style head gossip without consensus/mining/tokens: every node that
+// pulls a catalog publishes its signed head digest + seq to one fixed,
+// append-only machine service room. Peers verify signatures self-contained
+// (key-id = sha256(pubkey)); an endorser/поручитель allowlist is the owner's
+// decision and is deliberately NOT in this slice. A fork (two heads at one
+// seq) or a rollback (a signer's seq below its known high-water) blocks install.
+
+/// Fixed bus service room carrying catalog head witnesses. No human is
+/// invited or pushed (law: rooms are for people); this is machine-only gossip.
+pub const WITNESS_ROOM_ID: &str = "!catalog-witness:hubd";
+
+/// One signed catalog head witness. Exactly the five signed fields; the
+/// transport envelope additionally carries the node public key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogWitness {
+    pub catalog_id: String,
+    pub head: String,
+    pub seq: u64,
+    pub key_id: String,
+    pub sig: String,
+}
+
+/// Room transport envelope: witness plus the signer node's base64 public key,
+/// so peers verify without a trusted node-key index. This is NOT the catalog
+/// publisher key and NOT the owner endorser list.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WitnessEnvelope {
+    pub witness: CatalogWitness,
+    pub node_pubkey: String,
+}
+
+// witness_canonical:start
+//   purpose: The single canonical signed byte string for a witness (one
+//            canonicalization only, no second encoding).
+//   input:  catalog id, head digest, seq, signer key-id.
+//   output: `catalog-witness\n{catalog_id}\n{head}\n{seq}\n{key_id}\n`.
+//   sideEffects: none.
+// witness_canonical:end
+pub fn witness_canonical(w: &CatalogWitness) -> String {
+    format!(
+        "catalog-witness\n{}\n{}\n{}\n{}\n",
+        w.catalog_id, w.head, w.seq, w.key_id
+    )
+}
+
+// node_key_id:start
+//   purpose: Derive a node witness key-id as the base64 sha256 of its public key.
+//   input:  ed25519 verifying key.
+//   output: standard base64 of sha256(pubkey bytes).
+//   sideEffects: none.
+// node_key_id:end
+pub fn node_key_id(pubkey: &VerifyingKey) -> String {
+    STANDARD.encode(Sha256::digest(pubkey.to_bytes()))
+}
+
+// sign_witness:start
+//   purpose: Produce the detached base64 Ed25519 signature over the canonical
+//            witness string and return the completed witness.
+//   input:  node signing key, catalog id/head/seq, node key-id.
+//   output: signed CatalogWitness (sig populated).
+//   sideEffects: none (pure signing; no key is stored here).
+// sign_witness:end
+pub fn sign_witness(
+    key: &SigningKey,
+    catalog_id: &str,
+    head: &str,
+    seq: u64,
+    key_id: &str,
+) -> CatalogWitness {
+    let mut w = CatalogWitness {
+        catalog_id: catalog_id.to_string(),
+        head: head.to_string(),
+        seq,
+        key_id: key_id.to_string(),
+        sig: String::new(),
+    };
+    let sig = key.sign(witness_canonical(&w).as_bytes());
+    w.sig = STANDARD.encode(sig.to_bytes());
+    w
+}
+
+// verify_witness_envelope:start
+//   purpose: Self-contained witness validity: decode the node pubkey, bind it
+//            to the witness key-id (sha256(pubkey) b64), and verify the detached
+//            signature over the canonical string. No endorser list is consulted.
+//   input:  WitnessEnvelope from the service room.
+//   output: Ok(VerifyingKey) when key-id and signature are valid; CatalogError
+//           naming the bad field otherwise.
+//   sideEffects: none (read-only crypto).
+// verify_witness_envelope:end
+pub fn verify_witness_envelope(env: &WitnessEnvelope) -> Result<VerifyingKey, CatalogError> {
+    let w = &env.witness;
+    let pub_bytes = STANDARD
+        .decode(env.node_pubkey.trim())
+        .map_err(|e| CatalogError(format!("witness node pubkey base64 decode: {e}")))?;
+    let arr: [u8; 32] = pub_bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| CatalogError("witness node pubkey must decode to 32 bytes".to_string()))?;
+    let vk = VerifyingKey::from_bytes(&arr)
+        .map_err(|e| CatalogError(format!("witness node pubkey invalid: {e}")))?;
+
+    let expected_id = node_key_id(&vk);
+    if w.key_id != expected_id {
+        return Err(CatalogError(format!(
+            "witness key-id {:?} is not sha256(pubkey)={:?}",
+            w.key_id, expected_id
+        )));
+    }
+
+    let sig_bytes = STANDARD
+        .decode(w.sig.trim())
+        .map_err(|e| CatalogError(format!("witness signature base64 decode: {e}")))?;
+    let sig = Signature::from_slice(&sig_bytes)
+        .map_err(|e| CatalogError(format!("witness signature malformed: {e}")))?;
+    vk.verify(witness_canonical(w).as_bytes(), &sig).map_err(|_| {
+        CatalogError(format!(
+            "witness signature invalid for signer key-id {:?}",
+            w.key_id
+        ))
+    })?;
+    Ok(vk)
+}
+
+// load_or_create_node_key:start
+//   purpose: Load the node's witness signing key from its data dir, creating a
+//            fresh 0600 seed file on first witness. This is the NODE gossip key,
+//            never the catalog publisher key. key-id = sha256(pubkey) b64.
+//   input:  node data directory.
+//   output: (SigningKey, key-id); CatalogError on IO/decode failure.
+//   sideEffects: creates data dir and a 0600 key file only when absent.
+// load_or_create_node_key:end
+pub fn load_or_create_node_key(data_dir: &Path) -> Result<(SigningKey, String), CatalogError> {
+    let key_path = data_dir.join("catalog-witness.key");
+    if let Ok(b64) = std::fs::read_to_string(&key_path) {
+        let seed = STANDARD
+            .decode(b64.trim())
+            .map_err(|e| CatalogError(format!("node witness key decode: {e}")))?;
+        let arr: [u8; 32] = seed
+            .as_slice()
+            .try_into()
+            .map_err(|_| CatalogError("node witness seed must be 32 bytes".to_string()))?;
+        let sk = SigningKey::from_bytes(&arr);
+        let id = node_key_id(&sk.verifying_key());
+        return Ok((sk, id));
+    }
+
+    let mut seed = [0u8; 32];
+    rand::rng().fill_bytes(&mut seed);
+    let sk = SigningKey::from_bytes(&seed);
+    std::fs::create_dir_all(data_dir).map_err(|e| CatalogError::io(data_dir, e))?;
+    std::fs::write(&key_path, STANDARD.encode(seed).as_bytes())
+        .map_err(|e| CatalogError::io(&key_path, e))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
+    }
+    let id = node_key_id(&sk.verifying_key());
+    Ok((sk, id))
+}
+
+// WitnessLog:start
+//   purpose: Port over the append-only catalog witness service room. The
+//            production implementation is backed by the existing Bus trait
+//            (ensure_room/send or insert_event + room_events/event_id, room
+//            WITNESS_ROOM_ID); tests use the shared in-process LoopbackWitnessRoom.
+//            Bus is not extended; this is the single transport boundary.
+//   input:  one signed envelope JSON line/event.
+//   output: append result, or the room's raw JSON events in arrival order.
+//   sideEffects: appends to the service room; reads its history.
+// WitnessLog:end
+pub trait WitnessLog {
+    fn append_witness(&self, envelope_json: &str) -> Result<(), CatalogError>;
+    fn witness_events(&self) -> Result<Vec<String>, CatalogError>;
+}
+
+/// In-process shared witness room for loopback tests: two nodes/clones share
+/// one Arc/Mutex event log, no network and no real Bus.
+#[derive(Clone, Default)]
+pub struct LoopbackWitnessRoom {
+    events: Arc<Mutex<Vec<String>>>,
+}
+
+impl LoopbackWitnessRoom {
+    pub fn new() -> Self {
+        Self {
+            events: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+}
+
+impl WitnessLog for LoopbackWitnessRoom {
+    fn append_witness(&self, envelope_json: &str) -> Result<(), CatalogError> {
+        let mut g = self
+            .events
+            .lock()
+            .map_err(|e| CatalogError(format!("witness room lock poisoned: {e}")))?;
+        g.push(envelope_json.to_string());
+        Ok(())
+    }
+    fn witness_events(&self) -> Result<Vec<String>, CatalogError> {
+        let g = self
+            .events
+            .lock()
+            .map_err(|e| CatalogError(format!("witness room lock poisoned: {e}")))?;
+        Ok(g.clone())
+    }
+}
+
+// publish_witness:start
+//   purpose: Sign this node's catalog head and append its envelope to the
+//            fixed service room before install (no human push).
+//   input:  room port, node key/id, catalog id, head digest, seq.
+//   output: the published CatalogWitness; CatalogError on json/room failure.
+//   sideEffects: appends one envelope to the witness room.
+// publish_witness:end
+pub fn publish_witness<L: WitnessLog>(
+    room: &L,
+    node_key: &SigningKey,
+    node_key_id: &str,
+    catalog_id: &str,
+    head: &str,
+    seq: u64,
+) -> Result<CatalogWitness, CatalogError> {
+    let w = sign_witness(node_key, catalog_id, head, seq, node_key_id);
+    let env = WitnessEnvelope {
+        witness: w.clone(),
+        node_pubkey: STANDARD.encode(node_key.verifying_key().to_bytes()),
+    };
+    let json = serde_json::to_string(&env)
+        .map_err(|e| CatalogError(format!("witness envelope serialize: {e}")))?;
+    room.append_witness(&json)?;
+    Ok(w)
+}
+
+// collect_valid_witnesses:start
+//   purpose: Read the service room and keep only cryptographically valid
+//            witness envelopes (bad json/signatures are excluded, not trusted).
+//   input:  witness room port.
+//   output: valid CatalogWitness list in room arrival order.
+//   sideEffects: reads room history only.
+// collect_valid_witnesses:end
+pub fn collect_valid_witnesses<L: WitnessLog>(
+    room: &L,
+) -> Result<Vec<CatalogWitness>, CatalogError> {
+    let raw = room.witness_events()?;
+    let mut valid = Vec::new();
+    for line in raw {
+        let Ok(env) = serde_json::from_str::<WitnessEnvelope>(&line) else {
+            continue;
+        };
+        if verify_witness_envelope(&env).is_ok() {
+            valid.push(env.witness);
+        }
+    }
+    Ok(valid)
+}
+
+// detect_divergence:start
+//   purpose: CT-style fork/rollback detection over collected room witnesses.
+//            Fork: two or more distinct head digests for the same catalog id
+//            and seq. Rollback: folding room order, a signer's seq arrives below
+//            its already-seen high-water mark. Every refusal lists the
+//            witnesses and their signatures.
+//   input:  valid witnesses from the service room.
+//   output: Ok(()) when no divergence; CatalogError listing evidence otherwise.
+//   sideEffects: none (pure).
+// detect_divergence:end
+pub fn detect_divergence(witnesses: &[CatalogWitness]) -> Result<(), CatalogError> {
+    // Fork: group by (catalog_id, seq), then by head digest.
+    let mut groups: BTreeMap<(String, u64), BTreeMap<String, Vec<&CatalogWitness>>> =
+        BTreeMap::new();
+    for w in witnesses {
+        groups
+            .entry((w.catalog_id.clone(), w.seq))
+            .or_default()
+            .entry(w.head.clone())
+            .or_default()
+            .push(w);
+    }
+    for ((cid, seq), heads) in &groups {
+        if heads.len() >= 2 {
+            let mut list = String::new();
+            for ws in heads.values() {
+                for w in ws {
+                    list.push_str(&format!(
+                        "[key={} head={} seq={} sig={}]",
+                        w.key_id, w.head, w.seq, w.sig
+                    ));
+                }
+            }
+            return Err(CatalogError(format!(
+                "catalog witness fork refused: catalog {cid:?} seq {seq} has {} distinct heads; witnesses/sigs: {list}",
+                heads.len()
+            )));
+        }
+    }
+
+    // Rollback: fold in append/arrival order per signer high-water mark.
+    let mut high: BTreeMap<String, u64> = BTreeMap::new();
+    for w in witnesses {
+        if let Some(prev) = high.get(&w.key_id) {
+            if w.seq < *prev {
+                return Err(CatalogError(format!(
+                    "catalog witness rollback refused: signer {:?} seq {} is below already-seen {}; head {} sig {}",
+                    w.key_id, w.seq, prev, w.head, w.sig
+                )));
+            }
+        }
+        high.entry(w.key_id.clone())
+            .and_modify(|m| *m = (*m).max(w.seq))
+            .or_insert(w.seq);
+    }
+    Ok(())
+}
+
+// install_package_witnessed:start
+//   purpose: Witness-gated install. Before any package copy the node publishes
+//            its own signed head witness to the fixed service room, gathers
+//            peers' valid witnesses, and refuses on fork/rollback. Only when the
+//            room shows no divergence does it delegate to the single existing
+//            verify+confirm+copy install_package path (no second install impl).
+//   input:  package/plugins/index/confirm (as install_package), witness room
+//            port, this node's catalog head (id/digest/seq) and node key/id.
+//   output: InstalledPackage on success; CatalogError on publish/room failure,
+//            witness divergence, or the underlying install refusal.
+//   sideEffects: appends one witness to the room; on success copies package.
+// install_package_witnessed:end
+pub fn install_package_witnessed<F, L: WitnessLog>(
+    src: &Path,
+    plugins_dir: &Path,
+    index: &CatalogIndex,
+    confirm: F,
+    room: &L,
+    catalog_id: &str,
+    head: &str,
+    seq: u64,
+    node_key: &SigningKey,
+    node_key_id: &str,
+) -> Result<InstalledPackage, CatalogError>
+where
+    F: FnOnce(&Manifest) -> bool,
+{
+    publish_witness(room, node_key, node_key_id, catalog_id, head, seq)?;
+    let witnesses = collect_valid_witnesses(room)?;
+    detect_divergence(&witnesses)?;
+    install_package(src, plugins_dir, index, confirm)
+}
+
 #[cfg(test)]
 mod catalog_tests {
     use super::*;
@@ -703,5 +1056,107 @@ module = "demo"
             !manifest.version.is_empty(),
             "catalog record version is read from the manifest, not copied"
         );
+    }
+
+    // test:catalog_witness_fork_blocks_install:start
+    //   purpose: Two independent nodes publish different catalog heads for the
+    //            same catalog id/seq into the shared service room; an installing
+    //            node republishes its head, sees the conflicting peer head, and
+    //            the witnessed install gate refuses before any file is copied.
+    //   input:  temp signed demo package + index; two node keys; loopback room.
+    //   output: CatalogError containing "fork"; no plugins/demo destination.
+    //   sideEffects: temp dirs only; no network, no real Bus.
+    // test:catalog_witness_fork_blocks_install:end
+    #[test]
+    fn catalog_witness_fork_blocks_install() {
+        let base = temp_base("witness_fork");
+        let publisher = generate_key();
+        let fx = build_catalog(&base, "1.0.0", "@v1:localhost", "test-key-1", &publisher);
+        let index = CatalogIndex::load(&fx.index_path).expect("catalog index loads");
+        let plugins = base.join("plugins");
+
+        let node_a = generate_key();
+        let id_a = node_key_id(&node_a.verifying_key());
+        let node_b = generate_key();
+        let id_b = node_key_id(&node_b.verifying_key());
+        let room = LoopbackWitnessRoom::new();
+
+        // Two nodes with divergent catalog histories at the same seq.
+        publish_witness(&room, &node_a, &id_a, "demo", "sha256:head-aaa", 1).unwrap();
+        publish_witness(&room, &node_b, &id_b, "demo", "sha256:head-bbb", 1).unwrap();
+
+        // Node A (on head-aaa) installs: it republishes its head then must see
+        // B's conflicting head and abort before copy.
+        let err = install_package_witnessed(
+            &fx.package_dir,
+            &plugins,
+            &index,
+            |_| true,
+            &room,
+            "demo",
+            "sha256:head-aaa",
+            1,
+            &node_a,
+            &id_a,
+        )
+        .expect_err("forked catalog history must block install");
+        let msg = err.to_string();
+        assert!(msg.contains("fork"), "expected fork refusal, got: {msg}");
+        assert!(
+            !plugins.join("demo").exists(),
+            "no package files may be copied on witness fork"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // test:catalog_witness_rollback_blocks_install:start
+    //   purpose: A signer's seq arrives below its high-water mark already in the
+    //            room (rolled-back/replayed history); folding room order detects
+    //            the rollback and the witnessed install refuses before copy.
+    //   input:  temp signed demo package + index; one node key; loopback room
+    //            pre-seeded with seq 5, then a rolled-back publish at seq 3.
+    //   output: CatalogError containing "rollback"; no plugins/demo destination.
+    //   sideEffects: temp dirs only; no network, no real Bus.
+    // test:catalog_witness_rollback_blocks_install:end
+    #[test]
+    fn catalog_witness_rollback_blocks_install() {
+        let base = temp_base("witness_rollback");
+        let publisher = generate_key();
+        let fx = build_catalog(&base, "1.0.0", "@v1:localhost", "test-key-1", &publisher);
+        let index = CatalogIndex::load(&fx.index_path).expect("catalog index loads");
+        let plugins = base.join("plugins");
+
+        let node = generate_key();
+        let id = node_key_id(&node.verifying_key());
+        let room = LoopbackWitnessRoom::new();
+
+        // Previously published high seq; a rollback/replay brings seq 3.
+        publish_witness(&room, &node, &id, "demo", "sha256:head-five", 5).unwrap();
+
+        let err = install_package_witnessed(
+            &fx.package_dir,
+            &plugins,
+            &index,
+            |_| true,
+            &room,
+            "demo",
+            "sha256:head-three",
+            3,
+            &node,
+            &id,
+        )
+        .expect_err("rollback seq must block install");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("rollback"),
+            "expected rollback refusal, got: {msg}"
+        );
+        assert!(
+            !plugins.join("demo").exists(),
+            "no package files may be copied on witness rollback"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
