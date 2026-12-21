@@ -37,8 +37,9 @@ use std::sync::{LazyLock, Mutex};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use hub_contract::cards_matrix::{
-    kind as card_kind, ProjectSection, SectionPointer, TaskCard, TaskEdit,
-    MAX_EVENT_BYTES as CARD_EVENT_MAX_BYTES, STATE_EVENT_TYPE as CARD_STATE_EVENT_TYPE,
+    kind as card_kind, JournalEntry, ProjectSection, SectionPointer, TaskCard, TaskEdit,
+    JOURNAL_EVENT_TYPE, MAX_EVENT_BYTES as CARD_EVENT_MAX_BYTES,
+    STATE_EVENT_TYPE as CARD_STATE_EVENT_TYPE,
 };
 use hub_contract::{HubProjection, RoomSink};
 
@@ -1085,6 +1086,52 @@ fn save_task_mem(state_dir: &Path, mem: &TaskMem) {
     }
 }
 
+// journal_mem:start
+//   purpose: Per-file registers for the typed journal events. Each register
+//            holds the highest version applied (the count of journal lines of
+//            that file the room carried), the event that carried it and its
+//            line, so the materialise half knows how far the published log
+//            reaches and never regresses it.
+//   input:  state dir
+//   output: JournalMem { journal file -> JournalReg }
+//   sideEffects: writes hubrep-journal.json on update
+// journal_mem:end
+#[derive(Default)]
+struct JournalMem {
+    files: HashMap<String, JournalReg>,
+    dirty: bool,
+}
+
+#[derive(serde::Deserialize, serde::Serialize, Clone, Default, PartialEq, Eq)]
+struct JournalReg {
+    /// Lines of this file applied from the room, in order (0 = nothing yet).
+    version: u64,
+    /// Event id of the last applied journal event.
+    event_id: String,
+    /// Last raw line applied (the tail the register vouches for).
+    line: String,
+}
+
+fn journal_state_path(state_dir: &Path) -> PathBuf {
+    state_dir.join("hubrep-journal.json")
+}
+
+fn load_journal_mem(state_dir: &Path) -> JournalMem {
+    match std::fs::read_to_string(journal_state_path(state_dir)) {
+        Ok(s) => serde_json::from_str(&s)
+            .map(|files| JournalMem { files, dirty: false })
+            .unwrap_or_default(),
+        Err(_) => JournalMem::default(),
+    }
+}
+
+fn save_journal_mem(state_dir: &Path, mem: &JournalMem) {
+    let _ = std::fs::create_dir_all(state_dir);
+    if let Ok(s) = serde_json::to_string(&mem.files) {
+        let _ = std::fs::write(journal_state_path(state_dir), s);
+    }
+}
+
 // split_card_sections:start
 //   purpose: A card as (heading, run) pieces: a line starting "## " opens a
 //            section, the text before the first one is the preamble under "".
@@ -1593,6 +1640,155 @@ mod task_state_v3_guard {
             regs["demo-1"]["version"].as_u64(),
             Some(2),
             "the register takes the published version so the local line ships as the next one"
+        );
+    }
+}
+
+// journal_state_v3_guard:start
+//   purpose: In-process guard for the typed journal events: the JournalEntry
+//            payload and the raw carrier of one line round-trip through the
+//            decoder, an oversized journal line ships as an mxc pointer
+//            instead of the line (with the fallback as the body), and a
+//            rebuild keeps a local journal tail that is not published yet
+//            while the per-file register takes the published version.
+//   input:  none (payloads and a temp hub dir)
+//   output: assertions
+//   sideEffects: temp dir only
+// journal_state_v3_guard:end
+#[cfg(test)]
+mod journal_state_v3_guard {
+    use super::{
+        decode_hub_event, hub_room_id, journal_draft, journal_entry_content, journal_raw_of,
+        materialise_for_test, sha256_hex, HubHost, HubReplicConfig, JournalEntry, TestHub,
+        CARD_EVENT_MAX_BYTES, HUB_CONTENT_KEY, JOURNAL_EVENT_TYPE,
+    };
+    use serde_json::Value;
+    use std::path::{Path, PathBuf};
+
+    fn tmp(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("mhs_journalguard_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join(".mxstate")).unwrap();
+        d
+    }
+
+    fn cfg(dir: &Path) -> HubReplicConfig {
+        HubReplicConfig {
+            hub_dir: dir.to_path_buf(),
+            node: "hubtest".to_string(),
+            poll_ms: 10,
+            state_dir: dir.join(".mxstate"),
+            readonly: false,
+            per_project: true,
+            send_cmd: None,
+            owner_mxid: None,
+            owner_name: None,
+            notice_gap_ms: 60_000,
+            operators: Vec::new(),
+            decisions: false,
+            keep: Default::default(),
+        }
+    }
+
+    #[test]
+    fn journal_state_roundtrip_and_body_fallback() {
+        let path = "journal.hubtest.jsonl";
+        let line = r#"{"ts":1742000000000,"project":"demo","agent":"agent-lead","kind":"note","task":"demo-7","text":"schema checked"}"#;
+        let d = journal_draft(path, line, 0);
+        assert_eq!(d.entry.kind, "journal");
+        assert_eq!(d.entry.project, "demo");
+        assert_eq!(d.entry.entry_kind, "note");
+        assert_eq!(d.entry.ts, 1_742_000_000_000);
+        assert_eq!(d.entry.task.as_deref(), Some("demo-7"));
+        assert_eq!(d.entry.agent.as_deref(), Some("agent-lead"));
+        assert_eq!(d.entry.text, "schema checked");
+        assert!(!d.entry.fallback_text.is_empty(), "a client without rfw gets text");
+        let content = journal_entry_content(&d.entry, &d.raw);
+        let back: JournalEntry =
+            serde_json::from_value(content[HUB_CONTENT_KEY].clone()).expect("payload round-trips");
+        assert_eq!(back, d.entry);
+        let h = decode_hub_event(&content).expect("journal event decodes");
+        assert_eq!(h.kind, "journal");
+        assert_eq!(h.path, path);
+        assert_eq!(h.body, line, "the raw line rides the carrier");
+        assert_eq!(h.task.as_deref(), Some("demo-7"));
+        assert_eq!(h.fallback_text, d.entry.fallback_text);
+        assert!(h.pointer.is_none());
+        assert_eq!(h.version, 0, "the journal register lives in the file, not the event");
+    }
+
+    #[test]
+    fn journal_over_budget_becomes_mxc_pointer() {
+        let path = "journal.hubtest.jsonl";
+        let line = format!(
+            r#"{{"ts":1742000000000,"project":"demo","agent":"agent-lead","kind":"note","text":"{}"}}"#,
+            "x".repeat(70_000)
+        );
+        let d = journal_draft(path, &line, 128);
+        assert!(d.raw.line.is_none(), "a line over the budget is not inlined");
+        assert!(
+            serde_json::to_vec(&journal_entry_content(&d.entry, &d.raw)).unwrap().len()
+                <= CARD_EVENT_MAX_BYTES
+        );
+        let p = d.raw.pointer.as_ref().expect("pointer instead of the line");
+        assert_eq!(p.bytes, line.len() as u64);
+        assert_eq!(p.sha256, sha256_hex(line.as_bytes()));
+        let (id, bytes, ct) = d.media.expect("attachment bytes to store");
+        assert!(p.mxc_uri.ends_with(&id));
+        assert_eq!(bytes.as_slice(), line.as_bytes());
+        // Stub host: the stored attachment resolves back to the exact line.
+        let host = TestHub::new("hubtest");
+        host.store_media(&id, bytes, ct);
+        let h = decode_hub_event(&journal_entry_content(&d.entry, &d.raw))
+            .expect("pointer event decodes");
+        assert!(h.pointer.is_some());
+        assert_eq!(h.body, d.entry.fallback_text, "no attachment: the body is the fallback");
+        assert_eq!(journal_raw_of(&host, &h).as_deref(), Some(line.as_str()));
+    }
+
+    #[tokio::test]
+    async fn rebuild_keeps_unpublished_journal_tail() {
+        let dir = tmp("journal_rebuild_guard");
+        let hub = TestHub::new("hubtest");
+        let c = cfg(&dir);
+        let rel = "journal.hubtest.jsonl";
+        let l1 = r#"{"ts":1742000000000,"project":"demo","agent":"agent-lead","kind":"note","text":"one"}"#;
+        let l2 = r#"{"ts":1742000000001,"project":"demo","agent":"agent-lead","kind":"note","text":"two"}"#;
+        let local = r#"{"ts":1742000000002,"project":"demo","agent":"agent-lead","kind":"note","text":"local"}"#;
+        std::fs::write(dir.join(rel), format!("{l1}\n{l2}\n{local}\n")).unwrap();
+        // The room carries the first two lines as typed journal events; the
+        // third is a local line no peer has seen.
+        let mut off = 0u64;
+        for line in [l1, l2] {
+            let d = journal_draft(rel, line, off);
+            let bytes = serde_json::to_vec(&journal_entry_content(&d.entry, &d.raw)).unwrap();
+            hub.insert_event(
+                &hub_room_id(),
+                "@hubd:hubtest",
+                JOURNAL_EVENT_TYPE,
+                bytes,
+                b"{}".to_vec(),
+                None,
+            )
+            .await
+            .expect("insert journal event");
+            off += line.len() as u64 + 1;
+        }
+        materialise_for_test(&hub, &c).await;
+        let text = std::fs::read_to_string(dir.join(rel)).unwrap();
+        assert_eq!(
+            text,
+            format!("{l1}\n{l2}\n{local}\n"),
+            "the unpublished tail is never truncated"
+        );
+        let regs: Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.join(".mxstate/hubrep-journal.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            regs[rel]["version"].as_u64(),
+            Some(2),
+            "the register takes the published version so the local line ships as a new one"
         );
     }
 }
@@ -2288,6 +2484,207 @@ async fn publish_task_timeline(
         Ok(id) => Ok(id),
         Err(e) => {
             eprintln!("[matrix-hs] hub-replic: publish task edit: {e}");
+            Err(())
+        }
+    }
+}
+
+// ───────────────────────── journal entries (typed) ──────────────────────────
+
+/// Media type of a raw journal line stored as an mxc attachment.
+const JOURNAL_RAW_MEDIA_TYPE: &str = "application/json";
+
+/// Longest text kept in the structured journal payload. The full line always
+/// rides the raw carrier beside it (inline or as an mxc pointer), so this only
+/// bounds the summary a view reads.
+const JOURNAL_ENTRY_TEXT_MAX: usize = 2000;
+
+// JournalRaw:start
+//   purpose: The carrier of one journal line: its file, the byte offset the
+//            line starts at (so a peer reassembles the append-only log in file
+//            order whatever room order the lines arrived in), and either the
+//            line itself or - when the event budget does not fit it - an mxc
+//            pointer to the stored bytes with their sha256 and size.
+//   input:  built by journal_draft
+//   output: plain data (serde)
+//   sideEffects: none
+// JournalRaw:end
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct JournalRaw {
+    path: String,
+    off: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    line: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pointer: Option<SectionPointer>,
+}
+
+// JournalDraft:start
+//   purpose: One journal line as the typed timeline event the hub room carries
+//            (the JournalEntry payload) plus the raw carrier and the
+//            attachment bytes the carrier needs when the line did not fit one
+//            event budget.
+//   input:  built by journal_draft
+//   output: plain data
+//   sideEffects: none
+// JournalDraft:end
+struct JournalDraft {
+    entry: JournalEntry,
+    raw: JournalRaw,
+    /// (media id, bytes, content type) to store before publishing.
+    media: Option<(String, Vec<u8>, &'static str)>,
+}
+
+// journal_entry_content:start
+//   purpose: The event content of one journal entry: the structured payload in
+//            the hub bag plus the raw carrier. No message body: the human text
+//            is the payload's fallback_text and the project room's own view
+//            events, so this data event never doubles as a chat message.
+//   input:  entry, raw carrier
+//   output: JSON content
+//   sideEffects: none
+// journal_entry_content:end
+fn journal_entry_content(entry: &JournalEntry, raw: &JournalRaw) -> Value {
+    json!({ HUB_CONTENT_KEY: entry, TASK_RAW_KEY: raw })
+}
+
+fn journal_content_len(entry: &JournalEntry, raw: &JournalRaw) -> usize {
+    serde_json::to_vec(&journal_entry_content(entry, raw))
+        .map(|v| v.len())
+        .unwrap_or(usize::MAX)
+}
+
+// journal_draft:start
+//   purpose: Build the typed payload of one journal line. The structured
+//            fields come from the line itself (project, kind, ts, task,
+//            agent, text); the text is the same REFLECT-stripped, redacted body
+//            the room view shows, bounded for the summary. The raw carrier
+//            holds the redacted line, or an mxc pointer to it when the event
+//            content would exceed the 64 KiB budget. A corrupt line still
+//            drafts: the log is append-only truth and nothing may be dropped
+//            from the rebuild.
+//   input:  carrier path, source line (with or without its newline), byte offset
+//   output: JournalDraft
+//   sideEffects: none (the caller stores the attachment)
+// journal_draft:end
+fn journal_draft(path: &str, line: &str, off: u64) -> JournalDraft {
+    let line = line.trim_end_matches('\n');
+    let parsed: Value = serde_json::from_str(line.trim()).unwrap_or(Value::Null);
+    let kind = parsed.get("kind").and_then(Value::as_str).unwrap_or("").trim();
+    let entry_kind = if kind.is_empty() { "raw".to_string() } else { kind.to_ascii_lowercase() };
+    let project = parsed
+        .get("project")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .unwrap_or("hub")
+        .to_string();
+    let agent = journal_agent_localpart(parsed.get("agent").and_then(Value::as_str));
+    let text = redact_secrets(&strip_reflect_tail(
+        parsed.get("text").and_then(Value::as_str).unwrap_or(line),
+    ));
+    let ts = hub_contract::timestamps::journal_line_ts(&parsed).unwrap_or_else(now_ms);
+    let task = journal_task_id(&parsed, &text);
+    let fallback_text = clip(&format!("{agent} {entry_kind}: {text}"), 160);
+    let entry = JournalEntry {
+        kind: card_kind::JOURNAL.to_string(),
+        project,
+        entry_kind,
+        ts,
+        task,
+        agent: Some(agent),
+        text: clip(&text, JOURNAL_ENTRY_TEXT_MAX),
+        fallback_text,
+    };
+    let mut raw = JournalRaw { path: path.to_string(), off, line: Some(redact_secrets(line)), pointer: None };
+    let mut media = None;
+    if journal_content_len(&entry, &raw) > CARD_EVENT_MAX_BYTES {
+        let inline = raw.line.take().unwrap_or_default();
+        let hash = sha256_hex(inline.as_bytes());
+        let media_id = format!("journalraw-{}", &hash[..16]);
+        raw.pointer = Some(SectionPointer {
+            mxc_uri: format!("mxc://{HUB_ROOM_DOMAIN}/{media_id}"),
+            sha256: hash,
+            bytes: inline.len() as u64,
+            content_type: JOURNAL_RAW_MEDIA_TYPE.to_string(),
+        });
+        media = Some((media_id, inline.into_bytes(), JOURNAL_RAW_MEDIA_TYPE));
+    }
+    JournalDraft { entry, raw, media }
+}
+
+// journal_raw_line:start
+//   purpose: The raw journal line a carrier holds: the inline line, or the mxc
+//            attachment the pointer addresses, verified by byte count and
+//            sha256 before use. None when the attachment is missing or does not
+//            match - a journal line is never guessed from a fallback.
+//   input:  host, raw carrier
+//   output: Option<String>
+//   sideEffects: none (reads the media store)
+// journal_raw_line:end
+fn journal_raw_line(host: &dyn HubHost, raw: &JournalRaw) -> Option<String> {
+    if let Some(line) = raw.line.as_ref() {
+        return Some(line.clone());
+    }
+    let p = raw.pointer.as_ref()?;
+    match host.get_media(&p.mxc_uri) {
+        Some((_ct, bytes)) if bytes.len() as u64 == p.bytes && sha256_hex(&bytes) == p.sha256 => {
+            Some(String::from_utf8_lossy(&bytes).into_owned())
+        }
+        _ => None,
+    }
+}
+
+// journal_raw_of:start
+//   purpose: The raw journal line of a decoded journal event: the same carrier
+//            resolution as a task event (inline line, or the verified mxc
+//            attachment). None when the attachment is missing or does not
+//            match.
+//   input:  host, decoded event
+//   output: Option<String>
+//   sideEffects: none (reads the media store)
+// journal_raw_of:end
+#[cfg(test)]
+fn journal_raw_of(host: &dyn HubHost, h: &HubEventView) -> Option<String> {
+    task_raw_of(host, h)
+}
+
+// publish_journal_data:start
+//   purpose: Ship one own journal line as the typed journal event into the hub
+//            room: the JournalEntry payload with its body fallback and the raw
+//            carrier (an oversized line goes to the media store first,
+//            idempotent and content-addressed). This is the data half of the
+//            per-project journal path - the project rooms keep the human view -
+//            and it is what lets a peer rebuild journal.<node>.jsonl byte for
+//            byte.
+//   input:  host, journal file name, source line, byte offset in the file
+//   output: Ok(()) shipped; Err(()) not shipped (caller parks the cursor)
+//   sideEffects: may insert one media entry and one PDU
+// publish_journal_data:end
+async fn publish_journal_data(
+    host: &dyn HubHost,
+    file: &str,
+    line: &str,
+    off: u64,
+) -> Result<(), ()> {
+    let draft = journal_draft(file, line, off);
+    if let Some((id, bytes, content_type)) = draft.media {
+        if host.get_media(&format!("mxc://{HUB_ROOM_DOMAIN}/{id}")).is_none() {
+            host.store_media(&id, bytes, content_type);
+        }
+    }
+    let content = journal_entry_content(&draft.entry, &draft.raw);
+    let bytes = serde_json::to_vec(&content).map_err(|_| ())?;
+    let room_id = hub_room_id();
+    let sender = format!("@hubd:{}", host.server_name());
+    let ts = Some(draft.entry.ts);
+    match host
+        .insert_event(&room_id, &sender, JOURNAL_EVENT_TYPE, bytes, json_bytes(&json!({})), ts)
+        .await
+    {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            eprintln!("[matrix-hs] hub-replic: publish journal entry: {e}");
             Err(())
         }
     }
@@ -6359,6 +6756,10 @@ async fn ingest_journal_per_project(
     }
     files.sort();
 
+    // Our own journal file is the one this node carries as typed events; every
+    // other node's file is mirrored into project rooms as a view only.
+    let own_journal = format!("journal.{}.jsonl", cfg.node);
+
     let mut cursors = JournalCursors::load(&cfg.state_dir);
     let live: HashSet<u64> = files.iter().map(|(_, ino)| *ino).collect();
     cursors.prune(&live);
@@ -6417,6 +6818,17 @@ async fn ingest_journal_per_project(
             if !line.ends_with('\n') {
                 break; // half-written tail — next tick
             }
+            // The data half of the line, own journal only (a peer's file is
+            // already carried by its own node's events and is only mirrored
+            // here): the typed journal event a peer rebuilds the log from.
+            // Shipped before the view; a failure parks the cursor at the line,
+            // and a retry repeats the event at the same offset, which the
+            // rebuild dedupes by offset.
+            if name == own_journal
+                && publish_journal_data(host, &name, line, consumed).await.is_err()
+            {
+                break;
+            }
             match publish_journal_line(
                 host,
                 roles,
@@ -6470,7 +6882,7 @@ async fn ingest_journal_per_project(
 // HubEventView:end
 #[derive(Debug, Clone)]
 pub struct HubEventView {
-    pub kind: String, // "append" | "full" | "section" | "task" | "task-edit"
+    pub kind: String, // "append" | "full" | "section" | "task" | "task-edit" | "journal"
     pub path: String,
     pub node: String,
     pub hash: String,
@@ -6515,9 +6927,11 @@ pub fn decode_hub_event(ev: &Value) -> Option<HubEventView> {
         .unwrap_or("")
         .to_string();
     let kind = meta.get("kind")?.as_str()?;
-    if kind == card_kind::TASK || kind == card_kind::TASK_EDIT {
-        // A typed task event: the payload is the summary, the carrier beside
-        // it holds the source line (or an mxc pointer to it) and its file.
+    if kind == card_kind::TASK || kind == card_kind::TASK_EDIT || kind == card_kind::JOURNAL {
+        // A typed task or journal event: the payload is the summary, the
+        // carrier beside it holds the source line (or an mxc pointer to it)
+        // and its file. The journal has no version: its register is the file's
+        // line count, kept by the materialise half, not a field of the event.
         let raw = ev.get(TASK_RAW_KEY)?;
         let path = raw.get("path")?.as_str()?.to_string();
         let line = raw.get("line").and_then(|l| l.as_str()).map(str::to_string);
@@ -7175,6 +7589,100 @@ fn apply_task_events(
     }
 }
 
+// apply_journal_events:start
+//   purpose: Apply the room's typed journal events to the local journal logs,
+//            over whatever the legacy append fold has already written. Every
+//            event carries its raw line and the byte offset it starts at, so
+//            the lines of one file reassemble in FILE order whatever the room
+//            order; a repeated offset (a retried publish) applies once and a
+//            gap (a line the room does not carry) stops the rebuild at the
+//            last contiguous byte. One write per file per pass with the
+//            synced guard: a local tail the room does not have is kept, never
+//            truncated, and a register already holding a higher version is
+//            not regressed.
+//   input:  cfg, journal memory, the room's events (client-event JSON), host
+//           (media store for pointer carriers)
+//   output: none
+//   sideEffects: writes journal files; updates journal memory
+// apply_journal_events:end
+fn apply_journal_events(
+    host: &dyn HubHost,
+    cfg: &HubReplicConfig,
+    jmem: &mut JournalMem,
+    events: &[Value],
+) {
+    let mut files: HashMap<String, Vec<(u64, String, String)>> = HashMap::new();
+    for ev in events {
+        let Some(meta) = ev.get(HUB_CONTENT_KEY) else { continue };
+        if meta.get("kind").and_then(|k| k.as_str()) != Some(card_kind::JOURNAL) {
+            continue;
+        }
+        let Some(raw) = ev.get(TASK_RAW_KEY) else { continue };
+        let Ok(raw) = serde_json::from_value::<JournalRaw>(raw.clone()) else { continue };
+        let id = ev.get("event_id").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+        let Some(line) = journal_raw_line(host, &raw) else { continue };
+        files.entry(raw.path).or_default().push((raw.off, line, id));
+    }
+    for (rel, mut items) in files {
+        let Some(rel) = sanitize_rel_path(&rel) else { continue };
+        items.sort_by_key(|(off, _, _)| *off);
+        // A retried publish repeats the same offset: the line applies once.
+        items.dedup_by_key(|(off, _, _)| *off);
+        let mut assembled = String::new();
+        let mut version = 0u64;
+        let mut last_id = String::new();
+        let mut last_line = String::new();
+        for (off, line, id) in items {
+            if off < assembled.len() as u64 {
+                continue; // an overlapping re-read of the same bytes
+            }
+            if off > assembled.len() as u64 {
+                break; // a gap: the contiguous prefix is all the room proves
+            }
+            assembled.push_str(&line);
+            assembled.push('\n');
+            version += 1;
+            last_id = id;
+            last_line = line;
+        }
+        if version == 0 {
+            continue;
+        }
+        let reg = JournalReg { version, event_id: last_id, line: last_line };
+        let known = jmem.files.get(&rel).cloned().unwrap_or_default();
+        if reg.version < known.version {
+            continue; // a register already holds a higher version
+        }
+        let path = cfg.hub_dir.join(&rel);
+        let disk = std::fs::read_to_string(&path).unwrap_or_default();
+        if disk == assembled || disk.starts_with(&assembled) {
+            // In sync, or a local tail the room does not carry yet: the tail
+            // is never truncated, ingest ships it as new lines.
+            if reg != known {
+                jmem.files.insert(rel, reg);
+                jmem.dirty = true;
+            }
+            continue;
+        }
+        if !assembled.starts_with(&disk) {
+            eprintln!(
+                "[matrix-hs] hub-replic: journal {rel}: local and room histories diverge; kept local"
+            );
+            continue;
+        }
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let tmp = path.with_extension("mrgdhub.tmp");
+        if std::fs::write(&tmp, assembled.as_bytes()).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
+            jmem.files.insert(rel, reg);
+            jmem.dirty = true;
+        } else {
+            eprintln!("[matrix-hs] hub-replic: write journal {rel}");
+        }
+    }
+}
+
 // notify_state_conflicts:start
 //   purpose: One room message per concurrent typed section pair. Only the
 //            node that held the losing register sees the conflict (the
@@ -7277,6 +7785,7 @@ async fn materialise(
     mem: &mut CardMem,
     smem: &mut SectionMem,
     tmem: &mut TaskMem,
+    jmem: &mut JournalMem,
 ) {
     // Readonly: every write below lands in hub_dir. Fail closed for any caller.
     if cfg.readonly {
@@ -7457,6 +7966,9 @@ async fn materialise(
         // The task logs get the same ONE apply on a rebuild: the typed
         // timeline plus the state winner, guarded per file.
         apply_task_events(cfg, tmem, &task_timeline, &task_state);
+        // The journal logs get their ONE apply on a rebuild too: the typed
+        // journal events in file order, guarded per file.
+        apply_journal_events(host, cfg, jmem, &events);
         mem.dirty = true;
     } else {
         // ordered() is a (depth, ts, id) linearisation, so an event from a peer
@@ -7609,6 +8121,7 @@ async fn materialise(
         // never overwritten by an older state event.
         conflicts.extend(apply_section_state(cfg, mem, smem, &state_events));
         apply_task_events(cfg, tmem, &task_timeline, &task_state);
+        apply_journal_events(host, cfg, jmem, &events);
     }
 
     // Everything in the room is now considered; persist the id set (pruned to
@@ -7675,6 +8188,10 @@ async fn materialise(
         save_task_mem(&cfg.state_dir, tmem);
         tmem.dirty = false;
     }
+    if jmem.dirty {
+        save_journal_mem(&cfg.state_dir, jmem);
+        jmem.dirty = false;
+    }
 }
 // ───────────────────────── driver ───────────────────────────────────────────
 
@@ -7724,6 +8241,7 @@ pub fn spawn_with(host: Arc<dyn HubHost>, cfg: HubReplicConfig) -> bool {
         let mut mem = load_card_mem(&cfg.state_dir);
         let mut smem = load_section_mem(&cfg.state_dir);
         let mut tmem = load_task_mem(&cfg.state_dir);
+        let mut jmem = load_journal_mem(&cfg.state_dir);
         // The room→head-role map is read ONCE at startup (frontmatter of the hub's
         // resource cards): a card added mid-run needs a restart, which keeps the
         // reply path deterministic and avoids re-reading the whole directory per tick.
@@ -7815,7 +8333,7 @@ pub fn spawn_with(host: Arc<dyn HubHost>, cfg: HubReplicConfig) -> bool {
                 eprintln!("[matrix-hs] DBG hub-replic tick={} node={} after_ensure_hub_room room={}", tick_n, cfg.node, room);
             }
             if !cfg.readonly {
-                materialise(host, &cfg, &mut mem, &mut smem, &mut tmem).await;
+                materialise(host, &cfg, &mut mem, &mut smem, &mut tmem, &mut jmem).await;
             }
             // Plugin outbox: drained AFTER materialise so a card a peer just
             // shipped is on disk first. Like ingest_decisions/ingest_replies
@@ -7885,7 +8403,8 @@ pub(crate) async fn materialise_for_test(host: &dyn HubHost, cfg: &HubReplicConf
     let mut mem = CardMem::default();
     let mut smem = load_section_mem(&cfg.state_dir);
     let mut tmem = load_task_mem(&cfg.state_dir);
-    materialise(host, cfg, &mut mem, &mut smem, &mut tmem).await;
+    let mut jmem = load_journal_mem(&cfg.state_dir);
+    materialise(host, cfg, &mut mem, &mut smem, &mut tmem, &mut jmem).await;
 }
 
 // journal_line_ts_tests:start
