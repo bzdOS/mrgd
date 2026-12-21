@@ -37,8 +37,8 @@ use std::sync::{LazyLock, Mutex};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use hub_contract::cards_matrix::{
-    kind as card_kind, ProjectSection, SectionPointer, MAX_EVENT_BYTES as CARD_EVENT_MAX_BYTES,
-    STATE_EVENT_TYPE as CARD_STATE_EVENT_TYPE,
+    kind as card_kind, ProjectSection, SectionPointer, TaskCard, TaskEdit,
+    MAX_EVENT_BYTES as CARD_EVENT_MAX_BYTES, STATE_EVENT_TYPE as CARD_STATE_EVENT_TYPE,
 };
 use hub_contract::{HubProjection, RoomSink};
 
@@ -1033,6 +1033,58 @@ fn save_section_mem(state_dir: &Path, mem: &SectionMem) {
     }
 }
 
+// task_mem:start
+//   purpose: Per-task last-writer registers for the typed task events. Ingest
+//            reads a register to number the next line of a task; materialise
+//            reads it to order a peer's state event against what is already
+//            known and to guard a local run that is not published yet. A
+//            higher version is newer whatever the arrival order; the root is
+//            the state event id of the task's first version.
+//   input:  state dir
+//   output: TaskMem { task id -> TaskReg }
+//   sideEffects: writes hubrep-tasks.json on update
+// task_mem:end
+#[derive(Default)]
+struct TaskMem {
+    tasks: HashMap<String, TaskReg>,
+    dirty: bool,
+}
+
+#[derive(serde::Deserialize, serde::Serialize, Clone, Default, PartialEq, Eq)]
+struct TaskReg {
+    /// Version counter of the typed task card (0 = nothing seen yet).
+    version: u64,
+    /// Last status word, normalised to the card's open/done.
+    status: String,
+    project: String,
+    /// State event id of version 1 (the edit timeline's root link).
+    root: String,
+    /// Event id of the last applied state event.
+    event_id: String,
+    /// Last raw task-log line applied or published for this task.
+    line: String,
+}
+
+fn task_state_path(state_dir: &Path) -> PathBuf {
+    state_dir.join("hubrep-tasks.json")
+}
+
+fn load_task_mem(state_dir: &Path) -> TaskMem {
+    match std::fs::read_to_string(task_state_path(state_dir)) {
+        Ok(s) => serde_json::from_str(&s)
+            .map(|tasks| TaskMem { tasks, dirty: false })
+            .unwrap_or_default(),
+        Err(_) => TaskMem::default(),
+    }
+}
+
+fn save_task_mem(state_dir: &Path, mem: &TaskMem) {
+    let _ = std::fs::create_dir_all(state_dir);
+    if let Ok(s) = serde_json::to_string(&mem.tasks) {
+        let _ = std::fs::write(task_state_path(state_dir), s);
+    }
+}
+
 // split_card_sections:start
 //   purpose: A card as (heading, run) pieces: a line starting "## " opens a
 //            section, the text before the first one is the preamble under "".
@@ -1326,6 +1378,7 @@ mod section_state_v3_guard {
             base: String::new(),
             fallback_text: String::new(),
             pointer: None,
+            task: None,
         };
         let reg = |version: u64, body: &str| SectionReg {
             body: body.into(),
@@ -1364,6 +1417,183 @@ mod section_state_v3_guard {
         assert!(h.pointer.is_some());
         assert!(!h.fallback_text.is_empty());
         assert_eq!(h.version, 5);
+    }
+}
+
+// task_state_v3_guard:start
+//   purpose: In-process guard for the typed task events: the TaskCard state and
+//            the TaskEdit timeline of one version round-trip through the
+//            decoder, an oversized task-log line ships as an mxc pointer
+//            instead of the line, and a rebuild keeps a local task-log tail
+//            that is not published yet while the register takes the published
+//            version.
+//   input:  none (payloads and a temp hub dir)
+//   output: assertions
+//   sideEffects: temp dir only
+// task_state_v3_guard:end
+#[cfg(test)]
+mod task_state_v3_guard {
+    use super::{
+        decode_hub_event, hub_room_id, materialise_for_test, sha256_hex, task_card_content,
+        task_draft, task_edit_content, task_edit_of, task_raw_of, HubHost, HubReplicConfig,
+        TaskReg, TestHub, CARD_EVENT_MAX_BYTES, TASK_RAW_MEDIA_TYPE,
+    };
+    use serde_json::Value;
+    use std::path::{Path, PathBuf};
+
+    fn tmp(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("mhs_taskguard_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join(".mxstate")).unwrap();
+        d
+    }
+
+    fn cfg(dir: &Path) -> HubReplicConfig {
+        HubReplicConfig {
+            hub_dir: dir.to_path_buf(),
+            node: "hubtest".to_string(),
+            poll_ms: 10,
+            state_dir: dir.join(".mxstate"),
+            readonly: false,
+            per_project: false,
+            send_cmd: None,
+            owner_mxid: None,
+            owner_name: None,
+            notice_gap_ms: 60_000,
+            operators: Vec::new(),
+            decisions: false,
+            keep: Default::default(),
+        }
+    }
+
+    #[test]
+    fn task_state_roundtrip_and_edit_timeline() {
+        let path = "tasks.nodeone.events.jsonl";
+        let first = r#"{"ev":"add","id":"demo-7","project":"demo","text":"Card format"}"#;
+        let d = task_draft(path, first, &TaskReg::default()).expect("task line drafts");
+        assert_eq!(d.card.kind, "task");
+        assert_eq!(d.card.task, "demo-7");
+        assert_eq!(d.card.version, 1);
+        assert_eq!(d.card.status, "open");
+        assert!(d.card.root.is_none(), "version 1 is the root itself");
+        let state_ev = task_card_content(&d.card, &d.raw);
+        let h = decode_hub_event(&state_ev).expect("task state decodes");
+        assert_eq!(h.kind, "task");
+        assert_eq!(h.task.as_deref(), Some("demo-7"));
+        assert_eq!(h.path, path);
+        assert_eq!(h.body, first);
+        assert_eq!(h.version, 1);
+
+        let second = r#"{"ev":"close","id":"demo-7","project":"demo","note":"shipped"}"#;
+        let reg = TaskReg {
+            version: 1,
+            status: "open".into(),
+            project: "demo".into(),
+            root: "$root".into(),
+            event_id: "$state1".into(),
+            line: first.into(),
+        };
+        let e = task_draft(path, second, &reg).expect("edit drafts");
+        assert_eq!(e.card.version, 2);
+        assert_eq!(e.card.status, "done");
+        assert_eq!(e.card.root.as_deref(), Some("$root"));
+        let edit = task_edit_of(&e, "$root");
+        assert_eq!(edit.kind, "task-edit");
+        assert_eq!(edit.version, 2);
+        assert_eq!(edit.root, "$root");
+        assert_eq!(edit.status, "done");
+        assert!(edit.diff.contains("open -> done"), "diff names the change: {}", edit.diff);
+        let edit_ev = task_edit_content(&edit, &e.raw);
+        let he = decode_hub_event(&edit_ev).expect("task edit decodes");
+        assert_eq!(he.kind, "task-edit");
+        assert_eq!(he.version, 2);
+        assert_eq!(he.body, second);
+        assert_eq!(he.base, "$root");
+        assert_eq!(he.task.as_deref(), Some("demo-7"));
+    }
+
+    #[test]
+    fn task_over_budget_becomes_mxc_pointer() {
+        let path = "tasks.nodeone.events.jsonl";
+        let line = format!(
+            r#"{{"ev":"update","id":"demo-7","project":"demo","text":"{}"}}"#,
+            "x".repeat(70_000)
+        );
+        let d = task_draft(path, &line, &TaskReg::default()).expect("big task line drafts");
+        assert!(d.raw.line.is_none(), "a line over the budget is not inlined");
+        assert!(
+            serde_json::to_vec(&task_card_content(&d.card, &d.raw)).unwrap().len()
+                <= CARD_EVENT_MAX_BYTES
+        );
+        let edit = task_edit_of(&d, "$root");
+        assert!(
+            serde_json::to_vec(&task_edit_content(&edit, &d.raw)).unwrap().len()
+                <= CARD_EVENT_MAX_BYTES
+        );
+        let p = d.raw.pointer.as_ref().expect("pointer instead of the line");
+        assert_eq!(p.bytes, line.len() as u64);
+        assert_eq!(p.sha256, sha256_hex(line.as_bytes()));
+        assert_eq!(p.content_type, TASK_RAW_MEDIA_TYPE);
+        assert!(p.mxc_uri.starts_with("mxc://"));
+        let (id, bytes, ct) = d.media.expect("attachment bytes to store");
+        assert!(p.mxc_uri.ends_with(&id));
+        assert_eq!(bytes.as_slice(), line.as_bytes());
+        assert_eq!(ct, TASK_RAW_MEDIA_TYPE);
+        // Stub host: the stored attachment resolves back to the exact line.
+        let host = TestHub::new("hubtest");
+        host.store_media(&id, bytes, ct);
+        let h = decode_hub_event(&task_card_content(&d.card, &d.raw))
+            .expect("pointer event decodes");
+        assert!(h.pointer.is_some());
+        assert_eq!(task_raw_of(&host, &h).as_deref(), Some(line.as_str()));
+    }
+
+    #[tokio::test]
+    async fn rebuild_keeps_unpublished_task_edits() {
+        let dir = tmp("task_rebuild_guard");
+        let hub = TestHub::new("hubtest");
+        let c = cfg(&dir);
+        let rel = "tasks.nodeone.events.jsonl";
+        let l1 = r#"{"ev":"add","id":"demo-1","project":"demo","text":"one"}"#;
+        let l2 = r#"{"ev":"update","id":"demo-1","project":"demo","status":"blocked"}"#;
+        let local = r#"{"ev":"close","id":"demo-1","project":"demo"}"#;
+        std::fs::write(dir.join(rel), format!("{l1}\n{l2}\n{local}\n")).unwrap();
+        // The room carries the two published lines as typed edits; the third
+        // line is a local edit no peer has seen.
+        let mut reg = TaskReg::default();
+        for line in [l1, l2] {
+            let d = task_draft(rel, line, &reg).expect("draft");
+            let edit = task_edit_of(&d, "$root");
+            let content = task_edit_content(&edit, &d.raw);
+            hub.insert_event(
+                &hub_room_id(),
+                "@hubd:hubtest",
+                "m.room.message",
+                serde_json::to_vec(&content).unwrap(),
+                b"{}".to_vec(),
+                None,
+            )
+            .await
+            .expect("insert task edit");
+            reg.version = d.version;
+            reg.status = d.status;
+        }
+        materialise_for_test(&hub, &c).await;
+        let text = std::fs::read_to_string(dir.join(rel)).unwrap();
+        assert!(
+            text.starts_with(&format!("{l1}\n{l2}\n")),
+            "published lines stay in order: {text:?}"
+        );
+        assert!(text.contains(local), "unpublished edit must survive a rebuild: {text:?}");
+        let regs: Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.join(".mxstate/hubrep-tasks.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            regs["demo-1"]["version"].as_u64(),
+            Some(2),
+            "the register takes the published version so the local line ships as the next one"
+        );
     }
 }
 
@@ -1572,14 +1802,123 @@ fn section_state_events(host: &dyn HubHost) -> Vec<(String, HubEventView)> {
     out
 }
 
+// task_raw_of:start
+//   purpose: The raw task-log line of a decoded task event: the inline carrier,
+//            or the mxc attachment the pointer addresses, verified by byte
+//            count and sha256 before use. None when the attachment is missing
+//            or does not match - a task log line is never guessed from a
+//            fallback.
+//   input:  host, decoded event
+//   output: Option<String>
+//   sideEffects: none (reads the media store)
+// task_raw_of:end
+fn task_raw_of(host: &dyn HubHost, h: &HubEventView) -> Option<String> {
+    let Some(p) = h.pointer.as_ref() else { return Some(h.body.clone()) };
+    match host.get_media(&p.mxc_uri) {
+        Some((_ct, bytes)) if bytes.len() as u64 == p.bytes && sha256_hex(&bytes) == p.sha256 => {
+            Some(String::from_utf8_lossy(&bytes).into_owned())
+        }
+        _ => None,
+    }
+}
+
+// task_state_events:start
+//   purpose: The room's current typed task state, decoded: one (event id, view)
+//            per task state key, the raw line resolved from the carrier. The
+//            state is the authority for a task's latest version; the timeline
+//            is the history.
+//   input:  host
+//   output: Vec<(event id, HubEventView)>
+//   sideEffects: none (reads room state and the media store)
+// task_state_events:end
+fn task_state_events(host: &dyn HubHost) -> Vec<(String, HubEventView)> {
+    let mut out = Vec::new();
+    for st in host.room_state(&hub_room_id()) {
+        if st.event_type != CARD_STATE_EVENT_TYPE {
+            continue;
+        }
+        let mut ev = json_value(&st.content);
+        if let Some(obj) = ev.as_object_mut() {
+            obj.insert("event_id".to_string(), Value::String(st.event_id.clone()));
+            obj.insert("sender".to_string(), Value::String(st.sender.clone()));
+        }
+        let Some(mut h) = decode_hub_event(&ev) else { continue };
+        if h.kind != card_kind::TASK {
+            continue;
+        }
+        if h.task.as_deref() != Some(st.state_key.as_str()) {
+            continue; // state_key and payload disagree: not ours to apply
+        }
+        let Some(body) = task_raw_of(host, &h) else { continue };
+        h.body = body;
+        out.push((st.event_id, h));
+    }
+    out
+}
+
+// publish_card_state:start
+//   purpose: Upsert ONE typed card state event under net.hubd.card for a
+//            state_key (section heading or task id). Byte-equal content is
+//            not re-inserted. Returns the event id, so the sender's register
+//            can compare by version and room order later.
+//   input:  host, room_id, state_key, content, sender
+//   output: Some(event id) on success
+//   sideEffects: applies and publishes one state event
+// publish_card_state:end
+async fn publish_card_state(
+    host: &dyn HubHost,
+    room_id: &str,
+    state_key: &str,
+    content: &Value,
+    sender: &str,
+) -> Option<String> {
+    let ty = CARD_STATE_EVENT_TYPE;
+    let cur = host
+        .room_state(room_id)
+        .into_iter()
+        .find(|e| e.event_type == ty && e.state_key == state_key);
+    if let Some(e) = cur.as_ref() {
+        if e.content == json_bytes(content) {
+            return Some(e.event_id.clone());
+        }
+    }
+    // A card slot's id is ALWAYS bound to its content + ts, never the
+    // content-free seed id: two nodes writing different first contents to the
+    // same slot would mint one id, and the state merge then drops the peer's
+    // event as a duplicate (equal id = no-op) - both nodes keep their own
+    // content forever and the losing write is never reported.
+    let ts = host.hlc_now();
+    let event_id = hub_update_event_id(room_id, ty, state_key, content, ts);
+    let ev = StateEvent {
+        event_type: ty.to_string(),
+        state_key: state_key.to_string(),
+        sender: sender.to_string(),
+        content: json_bytes(content),
+        event_id: event_id.clone(),
+        room_id: room_id.to_string(),
+        origin_server_ts: ts,
+    };
+    match host.apply_state_event(ev.clone()) {
+        Ok(_) => {
+            // The state channel is how a peer learns this event: it never
+            // enters the PDU log, so a local-only apply would be invisible to
+            // every other node (and to their materialise).
+            host.publish_state(&ev).await;
+            Some(event_id)
+        }
+        Err(e) => {
+            eprintln!("[matrix-hs] hub-replic: publish card state {state_key:?}: {e}");
+            None
+        }
+    }
+}
+
 // publish_section_event:start
 //   purpose: Upsert ONE section state event for (card, heading): the typed
 //            ProjectSection payload (version, order, tombstone, base, hash,
 //            fallback text, body or mxc pointer) under net.hubd.card with
 //            state_key = heading. The attachment of an oversized section is
-//            stored first (idempotent, content-addressed). Byte-equal content
-//            is not re-inserted. Returns the event id, so the sender's
-//            register can compare by version and room order later.
+//            stored first (idempotent, content-addressed).
 //   input:  host, room_id, card path, heading, section text, order, gone,
 //           base event id (empty = no known previous section event), version
 //   output: Some(event id) on success
@@ -1606,43 +1945,350 @@ async fn publish_section_event(
         }
     }
     let content = json!({ HUB_CONTENT_KEY: draft.payload });
-    let ty = CARD_STATE_EVENT_TYPE;
-    let cur = host
-        .room_state(room_id)
-        .into_iter()
-        .find(|e| e.event_type == ty && e.state_key == heading);
-    if let Some(e) = cur.as_ref() {
-        if e.content == json_bytes(&content) {
-            return Some(e.event_id.clone());
+    publish_card_state(host, room_id, heading, &content, HUB_USER).await
+}
+
+// ───────────────────────── task cards (typed) ───────────────────────────────
+
+/// Extension field of a task event: the lossless carrier of the source task-log
+/// line and of the file it belongs to. The typed payload beside it is the
+/// summary a view reads; the carrier is what rebuilds the append-only log byte
+/// for byte on a peer.
+const TASK_RAW_KEY: &str = "net.hubd.raw";
+
+/// Media type of a raw task line stored as an mxc attachment.
+const TASK_RAW_MEDIA_TYPE: &str = "application/json";
+
+// TaskRaw:start
+//   purpose: The carrier of one task-log line: its file, and either the line
+//            itself or - when the event budget does not fit it - an mxc pointer
+//            to the stored bytes with their sha256 and size.
+//   input:  built by task_draft
+//   output: plain data (serde)
+//   sideEffects: none
+// TaskRaw:end
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct TaskRaw {
+    path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    line: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pointer: Option<SectionPointer>,
+}
+
+// TaskDraft:start
+//   purpose: One task line as both typed events (the latest TaskCard state and
+//            the TaskEdit timeline entry of the same version) plus the raw
+//            carrier and the attachment bytes the carrier needs when the line
+//            did not fit one event budget.
+//   input:  built by task_draft
+//   output: plain data
+//   sideEffects: none
+// TaskDraft:end
+struct TaskDraft {
+    version: u64,
+    project: String,
+    task: String,
+    status: String,
+    diff: String,
+    fallback_text: String,
+    card: TaskCard,
+    raw: TaskRaw,
+    /// (media id, bytes, content type) to store before publishing.
+    media: Option<(String, Vec<u8>, &'static str)>,
+}
+
+// clip:start
+//   purpose: Bound a one-line summary to at most `max` characters (ellipsis
+//            included) so a huge task text never inflates the typed payload.
+//   input:  text, max
+//   output: text of at most max chars
+//   sideEffects: none
+// clip:end
+fn clip(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    s.chars().take(max.saturating_sub(3)).collect::<String>() + "..."
+}
+
+// task_status_word:start
+//   purpose: The status one task event implies, same rule as the hub's task
+//            view (add/create/open/reopen open, close/done close, any other
+//            event with a status field carries it, else the previous one),
+//            normalised to the card's open/done.
+//   input:  event name, parsed event, previous status
+//   output: "open" | "done"
+//   sideEffects: none
+// task_status_word:end
+fn task_status_word(ev: &str, event: &Value, prev: &str) -> String {
+    let word = match ev {
+        "add" | "create" | "open" | "reopen" => "open",
+        "close" | "done" => "done",
+        _ => event
+            .get("status")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(if prev.is_empty() { "open" } else { prev }),
+    };
+    if word == "done" { "done".to_string() } else { "open".to_string() }
+}
+
+// task_title_of:start
+//   purpose: One-line title of a task event for the card: the explicit title,
+//            else its text or note, else the task id; bounded.
+//   input:  parsed event, task id
+//   output: non-empty title (at most 200 chars)
+//   sideEffects: none
+// task_title_of:end
+fn task_title_of(event: &Value, task: &str) -> String {
+    let raw = event
+        .get("title")
+        .or_else(|| event.get("text"))
+        .or_else(|| event.get("note"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if raw.is_empty() {
+        task.to_string()
+    } else {
+        clip(raw, 200)
+    }
+}
+
+// task_card_content / task_edit_content:start
+//   purpose: The event content of a task card state event and of a task edit
+//            timeline event: the typed payload in the hub bag plus the raw
+//            carrier. The edit's plain body is its fallback text, so a client
+//            without rfw renders one readable line.
+//   input:  typed payload, raw carrier
+//   output: JSON content
+//   sideEffects: none
+// task_card_content / task_edit_content:end
+fn task_card_content(card: &TaskCard, raw: &TaskRaw) -> Value {
+    json!({ HUB_CONTENT_KEY: card, TASK_RAW_KEY: raw })
+}
+
+fn task_edit_content(edit: &TaskEdit, raw: &TaskRaw) -> Value {
+    json!({
+        "msgtype": "m.text",
+        "body": edit.fallback_text,
+        HUB_CONTENT_KEY: edit,
+        TASK_RAW_KEY: raw,
+    })
+}
+
+fn task_card_content_len(card: &TaskCard, raw: &TaskRaw) -> usize {
+    serde_json::to_vec(&task_card_content(card, raw))
+        .map(|v| v.len())
+        .unwrap_or(usize::MAX)
+}
+
+fn task_edit_content_len(edit: &TaskEdit, raw: &TaskRaw) -> usize {
+    serde_json::to_vec(&task_edit_content(edit, raw))
+        .map(|v| v.len())
+        .unwrap_or(usize::MAX)
+}
+
+// task_draft:start
+//   purpose: Build the typed payloads of one task-log line. The version is the
+//            register's + 1; the status follows task_status_word; the card is
+//            the latest version of the task (root absent on version 1). The
+//            raw carrier holds the line, or an mxc pointer to it when the
+//            bigger of the two event contents would exceed the 64 KiB budget
+//            (the edit is measured with a worst-case root id, so any real
+//            root still fits).
+//   input:  carrier path, source line, previous register
+//   output: Some(TaskDraft), None when the line names no task
+//   sideEffects: none (the caller stores the attachment)
+// task_draft:end
+fn task_draft(path: &str, line: &str, reg: &TaskReg) -> Option<TaskDraft> {
+    let parsed: Value = serde_json::from_str(line.trim_end()).ok()?;
+    let task = parsed
+        .get("id")
+        .or_else(|| parsed.get("task"))
+        .and_then(Value::as_str)
+        .filter(|t| !t.is_empty())?
+        .to_string();
+    let ev = parsed.get("ev").and_then(Value::as_str).unwrap_or("");
+    let prev = if reg.status.is_empty() { "open" } else { reg.status.as_str() };
+    let status = task_status_word(ev, &parsed, prev);
+    let project = parsed
+        .get("project")
+        .and_then(Value::as_str)
+        .filter(|p| !p.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| reg.project.clone());
+    let title = task_title_of(&parsed, &task);
+    let version = reg.version + 1;
+    let fallback_text = clip(&format!("{task} v{version} {status}: {title}"), 160);
+    let diff = if prev == status {
+        ev.to_string()
+    } else {
+        format!("{ev}: {prev} -> {status}")
+    };
+    let card = TaskCard {
+        kind: card_kind::TASK.to_string(),
+        project: project.clone(),
+        task: task.clone(),
+        version,
+        status: status.clone(),
+        root: (!reg.root.is_empty()).then(|| reg.root.clone()),
+        title,
+        fallback_text: fallback_text.clone(),
+    };
+    let mut raw = TaskRaw {
+        path: path.to_string(),
+        line: Some(line.to_string()),
+        pointer: None,
+    };
+    // The edit content is the bigger one; a worst-case root id (a sha256-based
+    // event id) is no shorter than the real one, so a fit here is a fit there.
+    let probe = TaskEdit {
+        kind: card_kind::TASK_EDIT.to_string(),
+        project: project.clone(),
+        task: task.clone(),
+        version,
+        root: if reg.root.is_empty() {
+            format!("${}", "x".repeat(43))
+        } else {
+            reg.root.clone()
+        },
+        status: status.clone(),
+        diff: diff.clone(),
+        fallback_text: fallback_text.clone(),
+    };
+    let mut media = None;
+    if task_card_content_len(&card, &raw) > CARD_EVENT_MAX_BYTES
+        || task_edit_content_len(&probe, &raw) > CARD_EVENT_MAX_BYTES
+    {
+        let hash = sha256_hex(line.as_bytes());
+        let media_id = format!("taskraw-{}", &hash[..16]);
+        raw.line = None;
+        raw.pointer = Some(SectionPointer {
+            mxc_uri: format!("mxc://{HUB_ROOM_DOMAIN}/{media_id}"),
+            sha256: hash,
+            bytes: line.len() as u64,
+            content_type: TASK_RAW_MEDIA_TYPE.to_string(),
+        });
+        media = Some((media_id, line.as_bytes().to_vec(), TASK_RAW_MEDIA_TYPE));
+    }
+    Some(TaskDraft {
+        version,
+        project,
+        task,
+        status,
+        diff,
+        fallback_text,
+        card,
+        raw,
+        media,
+    })
+}
+
+// task_edit_of:start
+//   purpose: The TaskEdit timeline payload of a draft at the given root event
+//            id (the task's first state event).
+//   input:  draft, root event id
+//   output: TaskEdit
+//   sideEffects: none
+// task_edit_of:end
+fn task_edit_of(d: &TaskDraft, root: &str) -> TaskEdit {
+    TaskEdit {
+        kind: card_kind::TASK_EDIT.to_string(),
+        project: d.project.clone(),
+        task: d.task.clone(),
+        version: d.version,
+        root: root.to_string(),
+        status: d.status.clone(),
+        diff: d.diff.clone(),
+        fallback_text: d.fallback_text.clone(),
+    }
+}
+
+// publish_task_events:start
+//   purpose: Ship one task-log line as typed hub events: the TaskCard state
+//            event of its version (the room state holds the latest), then the
+//            TaskEdit timeline event of the same version (the history). Both
+//            carry the raw line so a peer can rebuild the append-only log
+//            exactly; the attachment of an oversized line is stored first
+//            (idempotent, content-addressed). The register advances only when
+//            both events are out.
+//   input:  host, room_id, carrier path, source line, task register memory
+//   output: Ok(()) shipped; Err(()) not shipped (caller parks the cursor)
+//   sideEffects: may insert one media entry, one state event and one PDU;
+//            updates the register
+// publish_task_events:end
+async fn publish_task_events(
+    host: &dyn HubHost,
+    room_id: &str,
+    rel: &str,
+    line: &str,
+    tmem: &mut TaskMem,
+) -> Result<(), ()> {
+    let parsed: Value = serde_json::from_str(line.trim_end()).map_err(|_| ())?;
+    let task = parsed
+        .get("id")
+        .or_else(|| parsed.get("task"))
+        .and_then(Value::as_str)
+        .filter(|t| !t.is_empty())
+        .ok_or(())?
+        .to_string();
+    let reg = tmem.tasks.get(&task).cloned().unwrap_or_default();
+    // Secrets never reach the room: a task line passes the same cut as a card.
+    let carrier = redact_secrets(line);
+    let mut draft = task_draft(rel, &carrier, &reg).ok_or(())?;
+    if let Some((id, bytes, content_type)) = draft.media.take() {
+        if host.get_media(&format!("mxc://{HUB_ROOM_DOMAIN}/{id}")).is_none() {
+            host.store_media(&id, bytes, content_type);
         }
     }
-    // A section slot's id is ALWAYS bound to its content + ts, never the
-    // content-free seed id: two nodes writing different first contents to the
-    // same heading would mint one id, and the state merge then drops the
-    // peer's event as a duplicate (equal id = no-op) - both nodes keep their
-    // own body forever and the losing write is never reported.
-    let ts = host.hlc_now();
-    let event_id = hub_update_event_id(room_id, ty, heading, &content, ts);
-    let ev = StateEvent {
-        event_type: ty.to_string(),
-        state_key: heading.to_string(),
-        sender: HUB_USER.to_string(),
-        content: json_bytes(&content),
-        event_id: event_id.clone(),
-        room_id: room_id.to_string(),
-        origin_server_ts: ts,
-    };
-    match host.apply_state_event(ev.clone()) {
-        Ok(_) => {
-            // The state channel is how a peer learns this event: it never
-            // enters the PDU log, so a local-only apply would be invisible to
-            // every other node (and to their materialise).
-            host.publish_state(&ev).await;
-            Some(event_id)
-        }
+    // The state event first: its id is the root the edit links to.
+    let card_content = task_card_content(&draft.card, &draft.raw);
+    let state_id = publish_card_state(host, room_id, &task, &card_content, HUB_USER)
+        .await
+        .ok_or(())?;
+    let root = if reg.root.is_empty() { state_id.clone() } else { reg.root.clone() };
+    let edit = task_edit_of(&draft, &root);
+    let edit_content = task_edit_content(&edit, &draft.raw);
+    publish_task_timeline(host, room_id, edit_content).await?;
+    tmem.tasks.insert(
+        task,
+        TaskReg {
+            version: draft.version,
+            status: draft.status,
+            project: draft.project,
+            root,
+            event_id: state_id,
+            line: carrier,
+        },
+    );
+    tmem.dirty = true;
+    Ok(())
+}
+
+// publish_task_timeline:start
+//   purpose: Insert one TaskEdit as a timeline PDU (m.room.message), signed by
+//            this node like every other hub timeline event.
+//   input:  host, room_id, content
+//   output: Ok(event id); Err(()) insert failed
+//   sideEffects: inserts one PDU
+// publish_task_timeline:end
+async fn publish_task_timeline(
+    host: &dyn HubHost,
+    room_id: &str,
+    content: Value,
+) -> Result<String, ()> {
+    let bytes = serde_json::to_vec(&content).map_err(|_| ())?;
+    let sender = format!("@hubd:{}", host.server_name());
+    match host
+        .insert_event(room_id, &sender, "m.room.message", bytes, json_bytes(&json!({})), None)
+        .await
+    {
+        Ok(id) => Ok(id),
         Err(e) => {
-            eprintln!("[matrix-hs] hub-replic: publish section {path} {heading:?}: {e}");
-            None
+            eprintln!("[matrix-hs] hub-replic: publish task edit: {e}");
+            Err(())
         }
     }
 }
@@ -1659,8 +2305,20 @@ async fn publish_section_event(
 //   output: none
 //   sideEffects: publishes events; advances offsets
 // ingest_append_files:end
-async fn ingest_append_files(host: &dyn HubHost, room_id: &str, cfg: &HubReplicConfig, files: &[String]) {
+async fn ingest_append_files(
+    host: &dyn HubHost,
+    room_id: &str,
+    cfg: &HubReplicConfig,
+    files: &[String],
+    tmem: &mut TaskMem,
+) {
     for rel in files {
+        // The task event log is a typed timeline now (see ingest_task_events);
+        // the journal stays on the raw append path.
+        if rel.starts_with("tasks.") && rel.ends_with(".events.jsonl") {
+            ingest_task_events(host, room_id, cfg, rel, tmem).await;
+            continue;
+        }
         let path = cfg.hub_dir.join(&rel);
         let Ok(meta) = std::fs::metadata(&path) else { continue };
         let size = meta.len();
@@ -1708,6 +2366,73 @@ async fn ingest_append_files(host: &dyn HubHost, room_id: &str, cfg: &HubReplicC
         if publish_event(host, room_id, "append", &rel, chunk, &cfg.node).await {
             write_off(&cfg.state_dir, &rel, size);
         }
+    }
+}
+
+// ingest_task_events:start
+//   purpose: Ship this node's task event log as typed events instead of one
+//            append blob: read past the persisted offset, and for every
+//            complete line publish the TaskCard state and TaskEdit timeline
+//            of its version (publish_task_events). A half-written tail waits
+//            for the next tick; truncation resets to 0 like the append path.
+//            A line that is not a parseable task event still ships as a
+//            legacy append event - the log is append-only truth and nothing
+//            may be dropped - but a line the typed path could not ship parks
+//            the offset at its start for a retry.
+//   input:  host, room_id, cfg, relative log path, task register memory
+//   output: none
+//   sideEffects: publishes events; advances the offset; persists registers
+// ingest_task_events:end
+async fn ingest_task_events(
+    host: &dyn HubHost,
+    room_id: &str,
+    cfg: &HubReplicConfig,
+    rel: &str,
+    tmem: &mut TaskMem,
+) {
+    let path = cfg.hub_dir.join(rel);
+    let Ok(meta) = std::fs::metadata(&path) else { return };
+    let size = meta.len();
+    let mut off = read_off(&cfg.state_dir, rel);
+    if size < off {
+        off = 0;
+    }
+    if size == off {
+        return;
+    }
+    let Ok(text) = std::fs::read_to_string(&path) else { return };
+    let start = off as usize;
+    if start > text.len() || !text.is_char_boundary(start) {
+        write_off(&cfg.state_dir, rel, 0);
+        return;
+    }
+    let mut consumed = 0usize;
+    for chunk in text[start..].split_inclusive('\n') {
+        if !chunk.ends_with('\n') {
+            break; // half-written tail - next tick
+        }
+        if chunk.trim().is_empty() {
+            consumed += chunk.len();
+            continue;
+        }
+        let line = chunk.strip_suffix('\n').unwrap_or(chunk);
+        let ok = match publish_task_events(host, room_id, rel, line, tmem).await {
+            Ok(()) => true,
+            // Not a task event (bad JSON or no id): keep it on the legacy
+            // append path so the log stays lossless.
+            Err(()) => publish_event(host, room_id, "append", rel, chunk, &cfg.node).await,
+        };
+        if !ok {
+            break;
+        }
+        consumed += chunk.len();
+    }
+    if consumed > 0 {
+        write_off(&cfg.state_dir, rel, off + consumed as u64);
+    }
+    if tmem.dirty {
+        save_task_mem(&cfg.state_dir, tmem);
+        tmem.dirty = false;
     }
 }
 
@@ -1934,6 +2659,7 @@ fn ingest_decisions(
                 base: String::new(),
                 fallback_text: String::new(),
                 pointer: None,
+                task: None,
             };
             if let Err(e) = apply_event_to_disk(&cfg.hub_dir, &view) {
                 eprintln!("[matrix-hs] hub-replic: decision append {room_id}: {e}");
@@ -2065,6 +2791,7 @@ fn ingest_replies(
                 base: String::new(),
                 fallback_text: String::new(),
                 pointer: None,
+                task: None,
             };
             if let Err(e) = apply_event_to_disk(&cfg.hub_dir, &view) {
                 eprintln!("[matrix-hs] hub-replic: reply append {room_id}: {e}");
@@ -2144,6 +2871,7 @@ fn apply_plugin_outbox(
             base: String::new(),
             fallback_text: String::new(),
             pointer: None,
+            task: None,
         };
         if let Err(e) = apply_event_to_disk(&cfg.hub_dir, &view) {
             eprintln!("[matrix-hs] hub-replic: plugin outbox append: {e}");
@@ -5742,7 +6470,7 @@ async fn ingest_journal_per_project(
 // HubEventView:end
 #[derive(Debug, Clone)]
 pub struct HubEventView {
-    pub kind: String, // "append" | "full" | "section"
+    pub kind: String, // "append" | "full" | "section" | "task" | "task-edit"
     pub path: String,
     pub node: String,
     pub hash: String,
@@ -5753,14 +6481,18 @@ pub struct HubEventView {
     pub order: u64,
     /// Tombstone: the section was removed.
     pub gone: bool,
-    /// Version of the typed section state (0 for a legacy timeline event).
+    /// Version of the typed card state (0 for a legacy timeline event).
     pub version: u64,
-    /// Event id the writer knew as the previous section version.
+    /// Event id the writer knew as the previous section version; the task's
+    /// root event id for a task event.
     pub base: String,
     /// One-line text a client without rfw renders instead of the structure.
     pub fallback_text: String,
-    /// Set when the full section text is an mxc attachment, not the body.
+    /// Set when the full text (section text, task log line) is an mxc
+    /// attachment, not the body.
     pub pointer: Option<SectionPointer>,
+    /// Task id of a typed task event.
+    pub task: Option<String>,
 }
 
 // decode_hub_event:start
@@ -5782,11 +6514,39 @@ pub fn decode_hub_event(ev: &Value) -> Option<HubEventView> {
         .and_then(|f| f.as_str())
         .unwrap_or("")
         .to_string();
+    let kind = meta.get("kind")?.as_str()?;
+    if kind == card_kind::TASK || kind == card_kind::TASK_EDIT {
+        // A typed task event: the payload is the summary, the carrier beside
+        // it holds the source line (or an mxc pointer to it) and its file.
+        let raw = ev.get(TASK_RAW_KEY)?;
+        let path = raw.get("path")?.as_str()?.to_string();
+        let line = raw.get("line").and_then(|l| l.as_str()).map(str::to_string);
+        let pointer = raw
+            .get("pointer")
+            .and_then(|p| serde_json::from_value::<SectionPointer>(p.clone()).ok());
+        let hash = line.as_ref().map(|l| sha256_hex(l.as_bytes())).unwrap_or_default();
+        let body = line.or_else(|| Some(fallback_text.clone()).filter(|f| !f.is_empty()))?;
+        return Some(HubEventView {
+            kind: kind.to_string(),
+            path,
+            node: String::new(),
+            hash,
+            body,
+            section: None,
+            order: 0,
+            gone: false,
+            version: meta.get("version").and_then(|v| v.as_u64()).unwrap_or(0),
+            base: meta.get("root").and_then(|r| r.as_str()).unwrap_or("").to_string(),
+            fallback_text,
+            pointer,
+            task: meta.get("task").and_then(|t| t.as_str()).map(str::to_string),
+        });
+    }
     let pointer = meta
         .get("pointer")
         .and_then(|p| serde_json::from_value::<SectionPointer>(p.clone()).ok());
     Some(HubEventView {
-        kind: meta.get("kind")?.as_str()?.to_string(),
+        kind: kind.to_string(),
         path: meta.get("path")?.as_str()?.to_string(),
         node: meta.get("node").and_then(|n| n.as_str()).unwrap_or("").to_string(),
         hash: meta.get("hash").and_then(|h| h.as_str()).unwrap_or("").to_string(),
@@ -5803,6 +6563,7 @@ pub fn decode_hub_event(ev: &Value) -> Option<HubEventView> {
         base: meta.get("base").and_then(|b| b.as_str()).unwrap_or("").to_string(),
         fallback_text,
         pointer,
+        task: None,
     })
 }
 
@@ -6311,6 +7072,109 @@ fn apply_section_state(
     conflicts
 }
 
+// apply_task_events:start
+//   purpose: Apply the room's typed task events to the local task logs, over
+//            whatever the legacy fold has already written. The timeline is the
+//            history: every TaskEdit adds its raw line to the file its carrier
+//            names, in room order, and each file is written ONCE per pass. The
+//            state is the winner: a TaskCard version the timeline does not
+//            carry is added too, and the per-task register takes the highest
+//            version, so the next ingest ships a local edit as a newer
+//            version. A file whose local tail is ahead of the room (an
+//            unpublished edit) is kept, never truncated; a register already
+//            holding a higher version is not regressed.
+//   input:  cfg, task memory, timeline events (id, view), state events (id, view)
+//   output: none
+//   sideEffects: writes task log files; updates task memory
+// apply_task_events:end
+fn apply_task_events(
+    cfg: &HubReplicConfig,
+    tmem: &mut TaskMem,
+    timeline: &[(String, HubEventView)],
+    state: &[(String, HubEventView)],
+) {
+    let mut files: HashMap<String, Vec<String>> = HashMap::new();
+    let mut order: Vec<String> = Vec::new();
+    let mut maxv: HashMap<String, u64> = HashMap::new();
+    for (id, h) in timeline {
+        let Some(rel) = sanitize_rel_path(&h.path) else { continue };
+        let Some(task) = h.task.clone() else { continue };
+        if !files.contains_key(&rel) {
+            order.push(rel.clone());
+        }
+        files.entry(rel).or_default().push(format!("{}\n", h.body));
+        let e = maxv.entry(task.clone()).or_insert(0);
+        if h.version > *e {
+            *e = h.version;
+        }
+        let reg = tmem.tasks.entry(task).or_default();
+        if h.version > reg.version {
+            reg.version = h.version;
+            reg.event_id = id.clone();
+            reg.line = h.body.clone();
+            if !h.base.is_empty() {
+                reg.root = h.base.clone();
+            }
+            tmem.dirty = true;
+        }
+    }
+    for (id, h) in state {
+        let Some(rel) = sanitize_rel_path(&h.path) else { continue };
+        let Some(task) = h.task.clone() else { continue };
+        let reg = tmem.tasks.get(&task).cloned().unwrap_or_default();
+        if reg.version > h.version {
+            continue; // a newer version is already known
+        }
+        if !files.contains_key(&rel) {
+            order.push(rel.clone());
+        }
+        let lines = files.entry(rel).or_default();
+        let carried = format!("{}\n", h.body);
+        let seen = maxv.get(&task).copied().unwrap_or(0);
+        if h.version >= seen && !lines.iter().any(|l| l == &carried) {
+            // The timeline did not carry this version (or lost its event):
+            // the state fills the gap.
+            lines.push(carried);
+        }
+        let mut next = reg;
+        next.version = h.version;
+        next.event_id = id.clone();
+        next.line = h.body.clone();
+        next.root = if h.base.is_empty() { id.clone() } else { h.base.clone() };
+        tmem.tasks.insert(task, next);
+        tmem.dirty = true;
+    }
+    for rel in order {
+        let assembled: String = files.get(&rel).map(|v| v.concat()).unwrap_or_default();
+        if assembled.is_empty() {
+            continue;
+        }
+        let path = cfg.hub_dir.join(&rel);
+        let disk = std::fs::read_to_string(&path).unwrap_or_default();
+        if disk == assembled {
+            continue;
+        }
+        if disk.starts_with(&assembled) {
+            // An unpublished local tail: never truncate it; ingest ships it.
+            continue;
+        }
+        if !assembled.starts_with(&disk) {
+            eprintln!(
+                "[matrix-hs] hub-replic: task log {rel}: local and room histories diverge; kept local"
+            );
+            continue;
+        }
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let tmp = path.with_extension("mrgdhub.tmp");
+        if std::fs::write(&tmp, assembled.as_bytes()).is_err() || std::fs::rename(&tmp, &path).is_err()
+        {
+            eprintln!("[matrix-hs] hub-replic: write task log {rel}");
+        }
+    }
+}
+
 // notify_state_conflicts:start
 //   purpose: One room message per concurrent typed section pair. Only the
 //            node that held the losing register sees the conflict (the
@@ -6412,16 +7276,34 @@ async fn materialise(
     cfg: &HubReplicConfig,
     mem: &mut CardMem,
     smem: &mut SectionMem,
+    tmem: &mut TaskMem,
 ) {
     // Readonly: every write below lands in hub_dir. Fail closed for any caller.
     if cfg.readonly {
         return;
     }
     let events = room_events(host);
-    // Typed section state lives in room state, not in the PDU log, so it is
+    // Typed card state lives in room state, not in the PDU log, so it is
     // read once here and applied after (or without) any timeline fold.
     let state_events = section_state_events(host);
-    if events.is_empty() && state_events.is_empty() {
+    let task_state = task_state_events(host);
+    // The task edit timeline, decoded once: every TaskEdit PDU with its raw
+    // line resolved (the state pass overlays the winner on top of it).
+    let task_timeline: Vec<(String, HubEventView)> = events
+        .iter()
+        .filter_map(|ev| {
+            let mut h = decode_hub_event(ev)?;
+            if h.kind != card_kind::TASK_EDIT {
+                return None;
+            }
+            h.body = task_raw_of(host, &h)?;
+            Some((
+                ev.get("event_id").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+                h,
+            ))
+        })
+        .collect();
+    if events.is_empty() && state_events.is_empty() && task_state.is_empty() {
         return;
     }
     let mut conflicts: Vec<StateConflict> = Vec::new();
@@ -6429,6 +7311,7 @@ async fn materialise(
         // State-only room: nothing to fold, no cursor to advance (it tracks
         // room-log ids). The typed state is the whole input.
         conflicts.extend(apply_section_state(cfg, mem, smem, &state_events));
+        apply_task_events(cfg, tmem, &[], &task_state);
         notify_state_conflicts(host, cfg, &conflicts).await;
         if mem.dirty {
             save_card_mem(&cfg.state_dir, mem);
@@ -6437,6 +7320,10 @@ async fn materialise(
         if smem.dirty {
             save_section_mem(&cfg.state_dir, smem);
             smem.dirty = false;
+        }
+        if tmem.dirty {
+            save_task_mem(&cfg.state_dir, tmem);
+            tmem.dirty = false;
         }
         return;
     }
@@ -6550,6 +7437,7 @@ async fn materialise(
                 base: String::new(),
                 fallback_text: String::new(),
                 pointer: None,
+                task: None,
             };
             if apply_event_to_disk(&cfg.hub_dir, &view).is_ok() {
                 if let Some(path_regs) = regs.get(&rel) {
@@ -6566,6 +7454,9 @@ async fn materialise(
         // after the fold, with the local-edit guard, so a rebuild never
         // overwrites an unpublished local run with the last published state.
         conflicts.extend(apply_section_state(cfg, mem, smem, &state_events));
+        // The task logs get the same ONE apply on a rebuild: the typed
+        // timeline plus the state winner, guarded per file.
+        apply_task_events(cfg, tmem, &task_timeline, &task_state);
         mem.dirty = true;
     } else {
         // ordered() is a (depth, ts, id) linearisation, so an event from a peer
@@ -6717,6 +7608,7 @@ async fn materialise(
         // register keeps the local-edit guard, so an unpublished local run is
         // never overwritten by an older state event.
         conflicts.extend(apply_section_state(cfg, mem, smem, &state_events));
+        apply_task_events(cfg, tmem, &task_timeline, &task_state);
     }
 
     // Everything in the room is now considered; persist the id set (pruned to
@@ -6779,6 +7671,10 @@ async fn materialise(
         save_section_mem(&cfg.state_dir, smem);
         smem.dirty = false;
     }
+    if tmem.dirty {
+        save_task_mem(&cfg.state_dir, tmem);
+        tmem.dirty = false;
+    }
 }
 // ───────────────────────── driver ───────────────────────────────────────────
 
@@ -6827,6 +7723,7 @@ pub fn spawn_with(host: Arc<dyn HubHost>, cfg: HubReplicConfig) -> bool {
         host.subscribe_inbound().await;
         let mut mem = load_card_mem(&cfg.state_dir);
         let mut smem = load_section_mem(&cfg.state_dir);
+        let mut tmem = load_task_mem(&cfg.state_dir);
         // The room→head-role map is read ONCE at startup (frontmatter of the hub's
         // resource cards): a card added mid-run needs a restart, which keeps the
         // reply path deterministic and avoids re-reading the whole directory per tick.
@@ -6918,7 +7815,7 @@ pub fn spawn_with(host: Arc<dyn HubHost>, cfg: HubReplicConfig) -> bool {
                 eprintln!("[matrix-hs] DBG hub-replic tick={} node={} after_ensure_hub_room room={}", tick_n, cfg.node, room);
             }
             if !cfg.readonly {
-                materialise(host, &cfg, &mut mem, &mut smem).await;
+                materialise(host, &cfg, &mut mem, &mut smem, &mut tmem).await;
             }
             // Plugin outbox: drained AFTER materialise so a card a peer just
             // shipped is on disk first. Like ingest_decisions/ingest_replies
@@ -6941,7 +7838,7 @@ pub fn spawn_with(host: Arc<dyn HubHost>, cfg: HubReplicConfig) -> bool {
                 // keeps the single-room mesh path (it has no project routing
                 // of its own and other nodes still materialise it).
                 let tasks_only = vec![format!("tasks.{}.events.jsonl", cfg.node)];
-                ingest_append_files(host, &room, &cfg, &tasks_only).await;
+                ingest_append_files(host, &room, &cfg, &tasks_only, &mut tmem).await;
                 // A read-only replica does not mirror hub journals into Matrix
                 // project rooms: the per-project tick seeds/ensures rooms, writes
                 // operator membership and publishes journal lines as room messages.
@@ -6967,7 +7864,7 @@ pub fn spawn_with(host: Arc<dyn HubHost>, cfg: HubReplicConfig) -> bool {
                     send_project_messages(host, &cfg, &heads, &operators, &mut sent);
                 }
             } else {
-                ingest_append_files(host, &room, &cfg, &append_files_for(&cfg)).await;
+                ingest_append_files(host, &room, &cfg, &append_files_for(&cfg), &mut tmem).await;
             }
             tokio::time::sleep(std::time::Duration::from_millis(cfg.poll_ms)).await;
         }
@@ -6987,7 +7884,8 @@ pub fn spawn_with(host: Arc<dyn HubHost>, cfg: HubReplicConfig) -> bool {
 pub(crate) async fn materialise_for_test(host: &dyn HubHost, cfg: &HubReplicConfig) {
     let mut mem = CardMem::default();
     let mut smem = load_section_mem(&cfg.state_dir);
-    materialise(host, cfg, &mut mem, &mut smem).await;
+    let mut tmem = load_task_mem(&cfg.state_dir);
+    materialise(host, cfg, &mut mem, &mut smem, &mut tmem).await;
 }
 
 // journal_line_ts_tests:start
