@@ -20,7 +20,7 @@ use mrgd_core::substrate::node_auth::NodeSigner;
 const PARAMS: &str = "Noise_NN_25519_ChaChaPoly_SHA256";
 const PROOF: &[u8] = b"mrgd-hub-channel-v1";
 // Noise limits one message to 65535 bytes, 16 of them the authentication tag.
-const RECORD: usize = 65535;
+pub(crate) const RECORD: usize = 65535;
 const PLAIN: usize = RECORD - 16;
 
 fn failed(what: snow::Error) -> String {

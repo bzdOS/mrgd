@@ -31,6 +31,8 @@ use git2::Oid;
 #[cfg(feature = "carrier")]
 mod channel;
 #[cfg(feature = "carrier")]
+mod direct;
+#[cfg(feature = "carrier")]
 mod unpack;
 #[cfg(feature = "carrier")]
 pub mod peer;
