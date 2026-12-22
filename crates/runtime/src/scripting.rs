@@ -180,6 +180,15 @@ pub fn take_hub_writes_for(_hub_dir: &std::path::Path) -> Vec<HubWrite> {
 /// loaded state is sandboxed (globals locked down, memory ceiling, time hook); `clock`
 /// re-arms that time budget before each top-level Lua entry point. `outbox` collects
 /// sends made from Lua through the host API, never through a network global.
+// CONTRACT: Where the widget vocabulary comes from: a file the server names, or
+// the text compiled in with the embedded plugin.
+#[cfg(feature = "scripting")]
+#[derive(Clone)]
+enum Vocab {
+    File(PathBuf),
+    Text(&'static str),
+}
+
 #[cfg(feature = "scripting")]
 pub struct Scripting {
     lua: RwLock<Option<Arc<Lua>>>,
@@ -187,7 +196,7 @@ pub struct Scripting {
     /// Hub directory the hub_* read surface serves; None = empty answers.
     hub_dir: Arc<RwLock<Option<PathBuf>>>,
     /// Widget-vocabulary file the hub_widgets_vocab surface serves; None = empty answer.
-    vocab_path: Arc<RwLock<Option<PathBuf>>>,
+    vocab_path: Arc<RwLock<Option<Vocab>>>,
     /// Outgoing messages and typed hub writes queued by the Lua hub_send
     /// native; drained by the host (take_sends / take_hub_writes).
     outbox: Arc<Mutex<Vec<OutboxItem>>>,
@@ -245,7 +254,7 @@ impl Scripting {
         if let Ok(v) = std::env::var("MATRIX_HS_WIDGETS_VOCAB") {
             if !v.trim().is_empty() {
                 if let Ok(mut guard) = self.vocab_path.write() {
-                    *guard = Some(PathBuf::from(v));
+                    *guard = Some(Vocab::File(PathBuf::from(v)));
                 }
             }
         }
@@ -310,7 +319,7 @@ impl Scripting {
     // set_widgets_vocab:end
     pub fn set_widgets_vocab(&self, path: &Path) {
         if let Ok(mut guard) = self.vocab_path.write() {
-            *guard = Some(path.to_path_buf());
+            *guard = Some(Vocab::File(path.to_path_buf()));
         }
     }
 
@@ -492,6 +501,65 @@ impl Scripting {
         })
     }
 
+    // load_embedded:start
+    //   purpose: Load the hub plugin compiled into the crate over one hub
+    //            directory: nothing is read from the process env or a package dir.
+    //   input:  manifest.toml text, module source, widget vocabulary, hub dir
+    //   output: the loaded state, so the caller can add its own primitives
+    //   sideEffects: binds hub_dir and the vocabulary; swaps self.lua/self.clock
+    // load_embedded:end
+    pub(crate) fn load_embedded(
+        &self,
+        manifest: &str,
+        module: &str,
+        vocab: &'static str,
+        dir: &Path,
+    ) -> mlua::Result<Arc<Lua>> {
+        let external = |e: String| mlua::Error::RuntimeError(e);
+        let manifest = parse_manifest(manifest).map_err(|e| external(e.to_string()))?;
+        self.set_hub_dir(dir);
+        if let Ok(mut guard) = self.vocab_path.write() {
+            *guard = Some(Vocab::Text(vocab));
+        }
+        let (lua, clock) = new_sandboxed_lua(SandboxLimits::default())?;
+        register_hub_surface(
+            &lua,
+            Arc::clone(&self.hub_dir),
+            Arc::clone(&self.vocab_path),
+            Arc::clone(&self.outbox),
+        )?;
+        lua.globals()
+            .set("hub_widget_set_version", manifest.min_widget_set.version.clone())?;
+        clock.arm();
+        lua.load(module).set_name("hub.lua").exec()?;
+        let lua = Arc::new(lua);
+        *self.lua.write().map_err(|_| external("poisoned".into()))? = Some(Arc::clone(&lua));
+        *self.clock.write().map_err(|_| external("poisoned".into()))? = Some(clock);
+        Ok(lua)
+    }
+
+    // CONTRACT: Call a global plugin function (name, table) -> table as JSON.
+    pub(crate) fn call_json(
+        &self,
+        hook: &str,
+        name: &str,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let lua = self
+            .lua
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+            .ok_or("no plugin loaded")?;
+        let table = json_to_lua(&lua, args).map_err(|e| e.to_string())?;
+        self.with_hook(hook, |f| {
+            f.call::<LuaValue>((name, table))
+                .and_then(lua_to_json)
+                .map_err(|e| e.to_string())
+        })
+        .ok_or_else(|| format!("the plugin has no {hook}"))?
+    }
+
     // CONTRACT: The whole-hub package the plugin room shows, with the widget-set
     // version of the loaded hub package; None when no hub package is loaded or
     // the view failed to build (logged).
@@ -603,7 +671,7 @@ fn load_package(lua: &Lua, pkg: &Path) -> mlua::Result<()> {
 fn register_hub_surface(
     lua: &Lua,
     hub: Arc<RwLock<Option<PathBuf>>>,
-    vocab: Arc<RwLock<Option<PathBuf>>>,
+    vocab: Arc<RwLock<Option<Vocab>>>,
     outbox: Arc<Mutex<Vec<OutboxItem>>>,
 ) -> mlua::Result<()> {
     let globals = lua.globals();
@@ -756,7 +824,10 @@ fn register_hub_surface(
             .read()
             .ok()
             .and_then(|guard| guard.clone())
-            .map(|path| read_widgets_vocab(&path))
+            .map(|vocab| match vocab {
+                Vocab::File(path) => read_widgets_vocab(&path),
+                Vocab::Text(text) => parse_widgets_vocab(text),
+            })
             .unwrap_or_default();
         // Role groups keep first-seen order; names keep parse order.
         let mut groups: Vec<(String, Vec<String>)> = Vec::new();
@@ -848,9 +919,14 @@ const WIDGET_ROLE_KEYWORDS: [&str; 10] = [
 // vocab_parser:end
 #[cfg(feature = "scripting")]
 fn read_widgets_vocab(path: &Path) -> Vec<(String, String)> {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return Vec::new();
-    };
+    std::fs::read_to_string(path)
+        .map(|text| parse_widgets_vocab(&text))
+        .unwrap_or_default()
+}
+
+// CONTRACT: (name, role) pairs of a vocabulary text, see the parser notes above.
+#[cfg(feature = "scripting")]
+fn parse_widgets_vocab(text: &str) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     for line in text.lines() {
         let lower = line.to_lowercase();
@@ -900,7 +976,7 @@ fn hub_dir_path(hub: &Arc<RwLock<Option<PathBuf>>>) -> Option<PathBuf> {
 //   sideEffects: filesystem reads only; never writes
 // read_project_rooms:end
 #[cfg(feature = "scripting")]
-fn read_project_rooms(dir: &Path) -> Vec<(String, String)> {
+pub(crate) fn read_project_rooms(dir: &Path) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     if let Ok(rd) = std::fs::read_dir(dir.join("projects")) {
         for ent in rd.flatten() {
@@ -977,7 +1053,7 @@ fn all_laws(dir: &Path) -> Vec<String> {
 //   sideEffects: allocates Lua values only; no I/O
 // json_to_lua:end
 #[cfg(feature = "scripting")]
-fn json_to_lua(lua: &Lua, v: &serde_json::Value) -> mlua::Result<LuaValue> {
+pub(crate) fn json_to_lua(lua: &Lua, v: &serde_json::Value) -> mlua::Result<LuaValue> {
     Ok(match v {
         serde_json::Value::Null => LuaValue::Nil,
         serde_json::Value::Bool(b) => LuaValue::Boolean(*b),
@@ -1011,7 +1087,7 @@ fn json_to_lua(lua: &Lua, v: &serde_json::Value) -> mlua::Result<LuaValue> {
 //   sideEffects: allocates JSON values only; no I/O
 // lua_to_json:end
 #[cfg(feature = "scripting")]
-fn lua_to_json(v: LuaValue) -> mlua::Result<serde_json::Value> {
+pub(crate) fn lua_to_json(v: LuaValue) -> mlua::Result<serde_json::Value> {
     Ok(match v {
         LuaValue::Nil => serde_json::Value::Null,
         LuaValue::Boolean(b) => serde_json::Value::Bool(b),

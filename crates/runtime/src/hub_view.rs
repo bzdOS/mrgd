@@ -290,6 +290,13 @@ pub(crate) fn task_cards(dir: &Path, scope: &Scope) -> (usize, Vec<Value>) {
     (total, open.iter().chain(&closed).map(Card::to_value).collect())
 }
 
+// CONTRACT: The folded card of one task, however old or closed; None if unknown.
+pub(crate) fn task_card(dir: &Path, id: &str) -> Option<Value> {
+    fold_cards(&read_lines(dir, "tasks.", ".events.jsonl"))
+        .remove(id)
+        .map(|c| c.to_value())
+}
+
 // CONTRACT: The newest `limit` journal lines of the scope, oldest first.
 pub(crate) fn journal_tail(dir: &Path, scope: &Scope, limit: usize) -> Vec<Value> {
     if matches!(scope, Scope::Nothing) {

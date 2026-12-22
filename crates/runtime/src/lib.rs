@@ -37,6 +37,8 @@
 pub mod catalog;
 pub mod hub;
 pub mod hub_view;
+#[cfg(feature = "scripting")]
+pub mod embed;
 pub(crate) mod git_sync;
 pub mod hub_git;
 pub mod hub_sync;

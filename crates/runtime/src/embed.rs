@@ -1,0 +1,272 @@
+// START_AI_HEADER
+// MODULE: crates/runtime/src/embed.rs
+// PURPOSE: The hub inside a client application: one handle on a hub directory in
+//          the application's own data, the hub plugin compiled into the crate,
+//          its view and actions, and the replication call beside them. No
+//          server, no login and no external program.
+// INTENT: What the view shows and what an action does live in the plugin
+//          (hub.lua); this module only gives it the primitives that write the
+//          hub's files in their usual format, so replication carries them as is.
+// DEPENDENCIES: crate::scripting, crate::hub, crate::hub_sync, hub_view, mlua
+// PUBLIC_API: HubNode
+// END_AI_HEADER
+
+use crate::hub_sync::{HubSync, HubSyncStatus};
+use crate::hub_view;
+use crate::scripting::{json_to_lua, lua_to_json, read_project_rooms, Scripting};
+use mlua::{Lua, Value as LuaValue};
+use serde_json::{json, Value};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const PLUGIN_MANIFEST: &str = include_str!("../../../plugins/hub/manifest.toml");
+const PLUGIN_MODULE: &str = include_str!("../../../plugins/hub/hub.lua");
+const PLUGIN_WIDGETS: &str = include_str!("../../../plugins/hub/widgets.md");
+
+/// The project a new hub starts with, so its view is not empty.
+const FIRST_PROJECT: &str = "home";
+
+// CONTRACT: One open hub. `call` is serialised: two actions never allocate the
+// same task id or interleave a line.
+pub struct HubNode {
+    scripting: Scripting,
+    sync: HubSync,
+    dir: PathBuf,
+    widget_set_version: String,
+    writing: Mutex<()>,
+}
+
+impl HubNode {
+    // HubNode::open:start
+    //   purpose: Open the hub in `dir`, creating it (with one project) when there
+    //            is none, and load the built-in plugin over it.
+    //   input:  directory in the application's data, this node's name
+    //   output: HubNode, or why it could not be opened
+    //   sideEffects: may create dir, dir/projects and the first project card
+    // HubNode::open:end
+    pub fn open(dir: &Path, node: &str) -> Result<HubNode, String> {
+        if node.is_empty()
+            || !node
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        {
+            return Err(format!("hub: bad node name {node:?}"));
+        }
+        let fail = |e: std::io::Error| format!("hub: {}: {e}", dir.display());
+        std::fs::create_dir_all(dir.join("projects")).map_err(fail)?;
+        if read_project_rooms(dir).is_empty() {
+            ensure_project(dir, FIRST_PROJECT).map_err(fail)?;
+        }
+        let scripting = Scripting::default();
+        let lua = scripting
+            .load_embedded(PLUGIN_MANIFEST, PLUGIN_MODULE, PLUGIN_WIDGETS, dir)
+            .map_err(|e| format!("hub: plugin: {e}"))?;
+        register_writes(&lua, dir, node).map_err(|e| format!("hub: plugin: {e}"))?;
+        let widget_set_version = lua
+            .globals()
+            .get("hub_widget_set_version")
+            .map_err(|e| format!("hub: plugin manifest: {e}"))?;
+        Ok(HubNode {
+            scripting,
+            sync: HubSync::new(dir),
+            dir: dir.to_path_buf(),
+            widget_set_version,
+            writing: Mutex::new(()),
+        })
+    }
+
+    /// `[{"id": "!hub-<slug>:hubd", "slug": "...", "name": "..."}]`
+    pub fn rooms(&self) -> Result<String, String> {
+        let rooms: Vec<Value> = read_project_rooms(&self.dir)
+            .into_iter()
+            .map(|(id, name)| {
+                let slug = crate::hub::project_slug_from_room_id(&id).unwrap_or_default();
+                json!({ "id": id, "slug": slug, "name": name })
+            })
+            .collect();
+        Ok(Value::Array(rooms).to_string())
+    }
+
+    /// The room's view package (format: the client's widget contract).
+    pub fn view(&self, room_id: &str) -> Result<String, String> {
+        let (bytes, _) = self
+            .scripting
+            .hub_view_package(room_id, &self.widget_set_version, "HubFallback")
+            .ok_or("hub: the plugin has no view")??;
+        String::from_utf8(bytes).map_err(|e| format!("hub: view: {e}"))
+    }
+
+    /// A hub action of the plugin: task_add, task_set, task_list, report,
+    /// whatsnew, presence. Arguments and answer are JSON.
+    pub fn call(&self, tool: &str, args_json: &str) -> Result<String, String> {
+        let args: Value = serde_json::from_str(args_json)
+            .map_err(|e| format!("hub: {tool}: bad arguments: {e}"))?;
+        if !args.is_object() {
+            return Err(format!("hub: {tool}: arguments must be an object"));
+        }
+        let _one = self.writing.lock().map_err(|_| "hub: poisoned")?;
+        self.scripting
+            .call_json("hub_call", tool, &args)
+            .map(|v| v.to_string())
+    }
+
+    /// Bring the hub in line with the configured peers; answers like `status`.
+    pub fn sync(&self) -> Result<String, String> {
+        self.sync.sync().map(|s| status_json(&s))
+    }
+
+    /// `{"state":"offline"|"synced"|"syncing","at":<unix secs|null>}`
+    pub fn status(&self) -> String {
+        status_json(&self.sync.status())
+    }
+}
+
+fn status_json(status: &HubSyncStatus) -> String {
+    let at = status
+        .last_success()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs());
+    json!({ "state": status.state(), "at": at }).to_string()
+}
+
+fn ensure_project(dir: &Path, slug: &str) -> std::io::Result<()> {
+    let card = dir.join("projects").join(format!("{slug}.md"));
+    if card.exists() {
+        return Ok(());
+    }
+    let mut name = slug.to_string();
+    if let Some(first) = name.get_mut(0..1) {
+        first.make_ascii_uppercase();
+    }
+    std::fs::write(card, format!("# {name}\n"))
+}
+
+// CONTRACT: Append one JSON line with a single write, so a reader or a merge
+// never sees half of it from this process.
+fn append_line(path: &Path, row: &Value) -> std::io::Result<()> {
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    file.write_all(format!("{row}\n").as_bytes())
+}
+
+// CONTRACT: Now in UTC as (year, month, day, hour, minute, second).
+fn utc_now() -> (i64, u64, u64, u64, u64, u64) {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let (days, rest) = ((secs / 86_400) as i64, secs % 86_400);
+    // Civil date from days since 1970-01-01, counted from 0000-03-01.
+    let z = days + 719_468;
+    let era = z / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u64;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u64;
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    (year, month, day, rest / 3600, rest % 3600 / 60, rest % 60)
+}
+
+/// The hub's stamp form, "YYYY-MM-DD HH:MM".
+fn stamp() -> String {
+    let (y, mo, d, h, mi, _) = utc_now();
+    format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}")
+}
+
+// CONTRACT: The next free id of this node, "<node>-<n>".
+fn next_id(dir: &Path, node: &str) -> String {
+    let own = std::fs::read_to_string(dir.join(format!("tasks.{node}.events.jsonl")))
+        .unwrap_or_default();
+    let prefix = format!("{node}-");
+    let last = own
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter_map(|ev| ev.get("id")?.as_str()?.strip_prefix(&prefix)?.parse::<u64>().ok())
+        .max()
+        .unwrap_or(0);
+    format!("{prefix}{}", last + 1)
+}
+
+// register_writes:start
+//   purpose: The write primitives only an embedded hub has (the server's plugin
+//            surface stays read-only): hub_node, hub_now, hub_new_id,
+//            hub_ensure_project, hub_write_task, hub_write_journal,
+//            hub_write_presence and hub_task_card.
+//   input:  the plugin's Lua state, hub directory, node name
+//   output: Ok when the globals are set
+//   sideEffects: the functions write files under dir when the plugin calls them
+// register_writes:end
+fn register_writes(lua: &Lua, dir: &Path, node: &str) -> mlua::Result<()> {
+    fn row_of(v: &LuaValue) -> mlua::Result<serde_json::Map<String, Value>> {
+        match lua_to_json(v.clone())? {
+            Value::Object(o) => Ok(o),
+            _ => Err(mlua::Error::RuntimeError("hub: expected a table".into())),
+        }
+    }
+    let io = |e: std::io::Error| mlua::Error::RuntimeError(format!("hub: write: {e}"));
+    let globals = lua.globals();
+
+    let n = node.to_string();
+    globals.set("hub_node", lua.create_function(move |_, ()| Ok(n.clone()))?)?;
+    globals.set("hub_now", lua.create_function(|_, ()| Ok(stamp()))?)?;
+    let (d, n) = (dir.to_path_buf(), node.to_string());
+    globals.set("hub_new_id", lua.create_function(move |_, ()| Ok(next_id(&d, &n)))?)?;
+
+    let d = dir.to_path_buf();
+    let project = lua.create_function(move |_, name: String| {
+        let slug = crate::hub::role_slug(&name);
+        ensure_project(&d, &slug).map_err(io)?;
+        Ok(slug)
+    })?;
+    globals.set("hub_ensure_project", project)?;
+
+    let (d, n) = (dir.to_path_buf(), node.to_string());
+    let task = lua.create_function(move |_, ev: LuaValue| {
+        let mut row = row_of(&ev)?;
+        row.insert("node".into(), json!(n));
+        row.insert("ts".into(), json!(stamp()));
+        let path = d.join(format!("tasks.{n}.events.jsonl"));
+        append_line(&path, &Value::Object(row)).map_err(io)
+    })?;
+    globals.set("hub_write_task", task)?;
+
+    let (d, n) = (dir.to_path_buf(), node.to_string());
+    let journal = lua.create_function(move |_, entry: LuaValue| {
+        let mut row = row_of(&entry)?;
+        row.insert("ts".into(), json!(stamp()));
+        let path = d.join(format!("journal.{n}.jsonl"));
+        append_line(&path, &Value::Object(row)).map_err(io)
+    })?;
+    globals.set("hub_write_journal", journal)?;
+
+    let (d, n) = (dir.to_path_buf(), node.to_string());
+    let presence = lua.create_function(move |_, row: LuaValue| {
+        let mut row = row_of(&row)?;
+        let agent = row.get("agent").and_then(Value::as_str).unwrap_or(&n);
+        let file = format!("{}.json", crate::hub::role_slug(agent));
+        let (y, mo, day, h, mi, s) = utc_now();
+        row.insert("node".into(), json!(n));
+        row.insert(
+            "last_seen".into(),
+            json!(format!("{y:04}-{mo:02}-{day:02}T{h:02}:{mi:02}:{s:02}Z")),
+        );
+        std::fs::create_dir_all(d.join("presence")).map_err(io)?;
+        std::fs::write(d.join("presence").join(file), Value::Object(row).to_string()).map_err(io)
+    })?;
+    globals.set("hub_write_presence", presence)?;
+
+    let d = dir.to_path_buf();
+    let card = lua.create_function(move |lua, id: String| {
+        match hub_view::task_card(&d, &id) {
+            Some(card) => json_to_lua(lua, &card),
+            None => Ok(LuaValue::Nil),
+        }
+    })?;
+    globals.set("hub_task_card", card)
+}
