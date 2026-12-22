@@ -150,6 +150,15 @@ fn locked(table: &Shared) -> MutexGuard<'_, Table<TcpStream>> {
     table.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+// Count one more connection in, closing the one that gives way to it.
+fn let_in(table: &Shared, ip: IpAddr, stream: TcpStream) -> Option<u64> {
+    let (id, gone) = locked(table).take(ip, Instant::now(), stream);
+    if let Some(gone) = gone {
+        let _ = gone.shutdown(Shutdown::Both);
+    }
+    id
+}
+
 // Read exactly `buffer`: all of it by `deadline`, or with no deadline as long as
 // the other end is never silent for IDLE.
 fn fill(
@@ -293,11 +302,7 @@ impl Listener {
             let Ok(held) = stream.try_clone() else {
                 continue;
             };
-            let (id, gone) = locked(&shared).take(from.ip(), Instant::now(), held);
-            if let Some(gone) = gone {
-                let _ = gone.shutdown(Shutdown::Both);
-            }
-            let Some(id) = id else {
+            let Some(id) = let_in(&shared, from.ip(), held) else {
                 continue;
             };
             let _ = stream.set_write_timeout(Some(IDLE));
@@ -318,6 +323,20 @@ impl Listener {
             stop,
             accepting: Some(accepting),
         })
+    }
+}
+
+#[cfg(test)]
+impl Listener {
+    /// What connections from `count` other addresses that never go further do to
+    /// the table.
+    pub(crate) fn crowd(&self, count: u32) {
+        let near = TcpListener::bind("127.0.0.1:0").unwrap();
+        let idle = TcpStream::connect(near.local_addr().unwrap()).unwrap();
+        for n in 0..count {
+            let ip = IpAddr::from(std::net::Ipv4Addr::from(0x0a00_0000 + n));
+            let_in(&self.table, ip, idle.try_clone().unwrap());
+        }
     }
 }
 

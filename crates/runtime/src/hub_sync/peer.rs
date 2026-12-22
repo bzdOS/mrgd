@@ -341,7 +341,11 @@ pub fn serve(
         building: Mutex::new(()),
     });
     if kind == direct::KIND {
-        let open = direct::Listener::open(addr, move |peer| serve_direct(&served, peer))?;
+        let open = direct::Listener::open(addr, move |peer| {
+            if let Some(line) = serve_direct(&served, peer) {
+                mrgd_core::wall_eprintln!("[mrgd] hub peer: {line}");
+            }
+        })?;
         hub_invite::record_listening(state, kind, addr).map_err(|r| r.explain().to_string())?;
         return Ok(Server {
             _link: Link::Direct { _open: open },
@@ -531,37 +535,58 @@ fn respond(
         return Err("no channel for this request".to_string());
     };
     let request = channel.open(body)?;
-    reply(served, &mut channel, &request, emit)
+    let refused = reply(served, &mut channel, &request, &mut |out| match out {
+        Out::Admitted(_) => Ok(()),
+        Out::Part(part) => emit(part),
+    })?;
+    if let Some(reason) = refused {
+        mrgd_core::wall_eprintln!("[mrgd] hub peer: refused: {reason}");
+    }
+    Ok(())
+}
+
+/// What serving a request hands to its link as it goes.
+enum Out<'a> {
+    /// The device is let in; what it asked for is still to be made.
+    Admitted(&'a str),
+    Part(Vec<u8>),
 }
 
 // reply:start
 //   purpose: Serve an opened request. Whatever it earns, a refusal too, goes
 //            back sealed, part by part.
-//   input:  server, its channel, the request, where each reply part goes
-//   output: Ok, or an error when the pack cannot be read any more or nobody
-//           takes the parts
-//   sideEffects: as handle
+//   input:  server, its channel, the request, where the admission and each reply
+//           part go
+//   output: the refusal sent, if it was one; an error when the pack cannot be
+//           read any more or nobody takes the parts
+//   sideEffects: as admit and handle
 // reply:end
 fn reply(
     served: &Served,
     channel: &mut Channel,
     request: &[u8],
-    emit: &mut dyn FnMut(Vec<u8>) -> Result<(), String>,
-) -> Result<(), String> {
-    let (mut head, mut data) = match handle(served, channel.binding(), request) {
+    out: &mut dyn FnMut(Out) -> Result<(), String>,
+) -> Result<Option<String>, String> {
+    let outcome = unframe::<Request>(request).and_then(|(request, data)| {
+        let node = admit(served, channel.binding(), &request, data)?;
+        // Before the pack is made: a first load takes long.
+        out(Out::Admitted(&node))?;
+        handle(served, &node, &request, data)
+    });
+    let (mut head, mut data) = match outcome {
         Ok(reply) => reply,
         Err(reason) => {
-            mrgd_core::wall_eprintln!("[mrgd] hub peer: refused: {reason}");
             let refused = Reply {
                 kind: "refused".into(),
-                reason,
+                reason: reason.clone(),
                 ..Reply::default()
             };
-            return emit(channel.seal(&frame(&refused, &[]))?);
+            out(Out::Part(channel.seal(&frame(&refused, &[]))?))?;
+            return Ok(Some(reason));
         }
     };
     head.kind = "head".into();
-    emit(channel.seal(&frame(&head, &[]))?)?;
+    out(Out::Part(channel.seal(&frame(&head, &[]))?))?;
     let mut chunk = vec![0u8; CHUNK];
     for seq in 0.. {
         let n = data.read(&mut chunk).map_err(|e| format!("pack: {e}"))?;
@@ -573,13 +598,14 @@ fn reply(
             seq,
             ..Reply::default()
         };
-        emit(channel.seal(&frame(&part, &chunk[..n]))?)?;
+        out(Out::Part(channel.seal(&frame(&part, &chunk[..n]))?))?;
     }
     let end = Reply {
         kind: "end".into(),
         ..Reply::default()
     };
-    emit(channel.seal(&frame(&end, &[]))?)
+    out(Out::Part(channel.seal(&frame(&end, &[]))?))?;
+    Ok(None)
 }
 
 // serve_direct:start
@@ -587,10 +613,12 @@ fn reply(
 //            the request are all a connection may send before its device is
 //            known to be served; only then is the rest of a request taken.
 //   input:  server, connection
-//   output: none; a connection that breaks a limit is closed without a word
+//   output: a line for the log when a device of the trust list was refused or its
+//           exchange failed; nothing for anyone else
 //   sideEffects: as greet and reply; network
 // serve_direct:end
-fn serve_direct(served: &Served, mut peer: direct::Peer) {
+fn serve_direct(served: &Served, mut peer: direct::Peer) -> Option<String> {
+    let mut who: Option<String> = None;
     let mut exchange = || -> Result<(), String> {
         let gone = |e: std::io::Error| format!("direct: {e}");
         let malformed = || "hub peer: malformed message".to_string();
@@ -623,7 +651,9 @@ fn serve_direct(served: &Served, mut peer: direct::Peer) {
         peer.take(first, &mut record).map_err(gone)?;
         left -= first;
         let mut request = channel.open(&record)?;
-        match served_device(served, channel.binding(), &request) {
+        let (known, served_already) = served_device(served, channel.binding(), &request);
+        who = known;
+        match served_already {
             Ok(()) => peer.admitted(),
             // More than one record: only a device already served sends that much.
             Err(why) if left > 0 => {
@@ -632,13 +662,14 @@ fn serve_direct(served: &Served, mut peer: direct::Peer) {
                 peer.discard(left).map_err(gone)?;
                 let refused = Reply {
                     kind: "refused".into(),
-                    reason: why,
+                    reason: why.clone(),
                     ..Reply::default()
                 };
                 let sealed = channel.seal(&frame(&refused, &[]))?;
-                return peer.part(&sealed).map_err(gone);
+                peer.part(&sealed).map_err(gone)?;
+                return Err(why);
             }
-            // A join is admitted by its code, in handle.
+            // A join is admitted by its code, in reply.
             Err(_) => {}
         }
         if left > 0 {
@@ -646,13 +677,19 @@ fn serve_direct(served: &Served, mut peer: direct::Peer) {
             peer.take(left, &mut rest).map_err(gone)?;
             request.extend_from_slice(&channel.open(&rest)?);
         }
-        reply(served, &mut channel, &request, &mut |part| {
-            peer.part(&part).map_err(gone)
-        })
+        let refused = reply(served, &mut channel, &request, &mut |out| match out {
+            Out::Admitted(node) => {
+                who = Some(node.to_string());
+                peer.admitted();
+                Ok(())
+            }
+            Out::Part(part) => peer.part(&part).map_err(gone),
+        })?;
+        refused.map_or(Ok(()), Err)
     };
-    // Nothing is logged for a connection that only broke off: a stranger could
-    // fill the log with those.
-    let _ = exchange();
+    // A stranger earns no line: it could fill the log with them.
+    let reason = exchange().err()?;
+    who.map(|node| format!("device {node}: {reason}"))
 }
 
 // first_load:start
@@ -744,14 +781,26 @@ fn authentic<'a>(served: &Served, binding: &str, request: &'a Request) -> Result
 //   purpose: Whether the start of a request comes from a device already served,
 //            before the rest of it is taken.
 //   input:  server, the channel's binding, the opened start of the request
-//   output: Ok, or why not
+//   output: (the device id, if the signature holds and the trust list has the
+//           key, revoked or not; Ok, or why it is not served)
 //   sideEffects: none
 // served_device:end
-fn served_device(served: &Served, binding: &str, start: &[u8]) -> Result<(), String> {
-    let (request, _): (Request, &[u8]) = unframe(start)?;
-    let node = authentic(served, binding, &request)?;
-    hub_invite::admits(&served.state, node, &request.pubkey)
-        .map_err(|refusal| refusal.code().to_string())
+fn served_device(
+    served: &Served,
+    binding: &str,
+    start: &[u8],
+) -> (Option<String>, Result<(), String>) {
+    let signed = unframe::<Request>(start).and_then(|(request, _)| {
+        let node = authentic(served, binding, &request)?.to_string();
+        Ok((node, request.pubkey))
+    });
+    let (node, pubkey) = match signed {
+        Ok(signed) => signed,
+        Err(why) => return (None, Err(why)),
+    };
+    let standing = hub_invite::admits(&served.state, &node, &pubkey);
+    let known = matches!(standing, Ok(()) | Err(Refusal::Revoked)).then_some(node);
+    (known, standing.map_err(|refusal| refusal.code().to_string()))
 }
 
 // admit:start
@@ -784,13 +833,16 @@ fn parse_oid(text: &str) -> Result<Oid, String> {
 
 // handle:start
 //   purpose: Serve one admitted request.
-//   input:  server, the channel's binding, the opened request
+//   input:  server, the device it was admitted as, request, payload
 //   output: (reply head, pack to send)
 //   sideEffects: "push" writes into the mailbox; "fetch" only reads the hub
 // handle:end
-fn handle(served: &Served, binding: &str, message: &[u8]) -> Result<(Reply, Body), String> {
-    let (request, data): (Request, &[u8]) = unframe(message)?;
-    let node = admit(served, binding, &request, data)?;
+fn handle(
+    served: &Served,
+    node: &str,
+    request: &Request,
+    data: &[u8],
+) -> Result<(Reply, Body), String> {
     let mut head = Reply::default();
     let mut out = Body::Bytes(Default::default());
     match request.op.as_str() {
@@ -1555,5 +1607,100 @@ mod tests {
             node_version(VERSION + 1).unwrap_err(),
             "hub peer: refused: the app is older than the hub: update the app"
         );
+    }
+
+    // A node on "direct" with its hub and an invite; the lines it would log are
+    // kept.
+    #[allow(clippy::type_complexity)]
+    fn direct_node(
+        name: &str,
+    ) -> (PathBuf, Arc<Served>, direct::Listener, String, Arc<Mutex<Vec<String>>>) {
+        let root = std::env::temp_dir().join(format!("hub-peer-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (hub, mailbox, state) = (
+            root.join("hub"),
+            root.join("mailbox.git"),
+            root.join("state"),
+        );
+        let mut options = git2::RepositoryInitOptions::new();
+        let repo = git2::Repository::init_opts(&hub, options.initial_head("main")).unwrap();
+        let mut tree = repo.treebuilder(None).unwrap();
+        tree.insert("home.md", repo.blob(b"# Fleet home\n").unwrap(), 0o100644)
+            .unwrap();
+        let tree = repo.find_tree(tree.write().unwrap()).unwrap();
+        let who = git2::Signature::now("fleet", "fleet@local").unwrap();
+        repo.commit(Some("HEAD"), &who, &who, "fleet", &tree, &[])
+            .unwrap();
+        git_sync::init_mailbox(&mailbox, &hub).unwrap();
+        let served = Arc::new(Served {
+            signer: signer(&state, "node1").unwrap(),
+            state: state.clone(),
+            hub,
+            mailbox,
+            node_id: "node1".into(),
+            pending: Mutex::new(HashMap::new()),
+            building: Mutex::new(()),
+        });
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let addr = format!("127.0.0.1:{port}");
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let (node, kept) = (served.clone(), lines.clone());
+        let listener = direct::Listener::open(&addr, move |peer| {
+            kept.lock().unwrap().extend(serve_direct(&node, peer));
+        })
+        .unwrap();
+        let invite = hub_invite::issue(&state, "node1", "direct", &addr, "fleet", 600).unwrap();
+        (root, served, listener, invite, lines)
+    }
+
+    // A device that joins by its code keeps its place through the first load,
+    // however many strangers arrive meanwhile.
+    #[test]
+    fn a_joining_device_does_not_give_way_to_waiting_strangers() {
+        let (root, served, listener, invite, _) = direct_node("crowd");
+        let packing = served.building.lock().unwrap();
+        let (device, text) = (root.join("device"), invite.clone());
+        let joining = std::thread::spawn(move || join(&device, "bc-test0008", &text));
+        let admitted = || {
+            std::fs::read_dir(&served.state).unwrap().flatten().any(|e| {
+                std::fs::read_to_string(e.path()).is_ok_and(|t| t.contains("bc-test0008"))
+            })
+        };
+        let started = Instant::now();
+        while !admitted() {
+            assert!(started.elapsed().as_secs() < 30, "the join never came");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        listener.crowd(1000);
+        drop(packing);
+        joining.join().unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_refusal_is_logged_for_a_known_device_only() {
+        let (root, served, _listener, invite, lines) = direct_node("lines");
+        let logged = || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            std::mem::take(&mut *lines.lock().unwrap())
+        };
+        let mut forged: serde_json::Value = serde_json::from_str(&invite).unwrap();
+        forged["code"] = "made-up".into();
+        join(&root.join("stranger"), "bc-test0009", &forged.to_string()).unwrap_err();
+        assert_eq!(logged(), Vec::<String>::new());
+        let device = root.join("device");
+        join(&device, "bc-test0010", &invite).unwrap();
+        assert_eq!(logged(), Vec::<String>::new());
+        hub_invite::revoke(&served.state, "node1", "bc-test0010").unwrap();
+        super::super::HubSync::new(&device).sync().ok();
+        let lines = logged();
+        let revoked = format!("device bc-test0010: {}", Refusal::Revoked.code());
+        assert!(lines.contains(&revoked), "{lines:?}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
