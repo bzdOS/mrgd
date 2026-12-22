@@ -43,6 +43,13 @@ use crate::hub_invite::{self, Invite, Refusal};
 pub const REMOTE: &str = "fleet";
 const STATE_DIR: &str = "mrgd-peer";
 const CHUNK: usize = 1 << 20;
+// The version of the exchange, named in every envelope. It grows only with a
+// change an older end cannot work with; an added field an end may ignore does
+// not count. The envelope itself stays readable by every version. A message
+// naming none is from before versions.
+const VERSION: u32 = 1;
+// What a node from before the channel says to a handshake.
+const UNREADABLE: &str = "hub peer: malformed message";
 // Parts waiting between the two ends of a transfer: what either side holds.
 const QUEUED: usize = 4;
 const PACKS_DIR: &str = "packs";
@@ -123,6 +130,8 @@ struct Reply {
 /// request belongs to.
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Envelope {
+    #[serde(default)]
+    version: u32,
     #[serde(default)]
     step: String,
     #[serde(default)]
@@ -417,6 +426,7 @@ fn greet(served: &Served, message: &[u8]) -> Result<Vec<u8>, String> {
     let (channel, mut answer, proof) = channel::accept(message, &served.signer)?;
     let session = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 16]>());
     let envelope = Envelope {
+        version: VERSION,
         session: session.clone(),
         handshake: answer.len(),
         ..Envelope::default()
@@ -467,6 +477,7 @@ fn respond(
     emit: &mut dyn FnMut(Vec<u8>) -> Result<(), String>,
 ) -> Result<(), String> {
     let (envelope, body): (Envelope, &[u8]) = unframe(message)?;
+    understood(envelope.version)?;
     if envelope.step == "hello" {
         return emit(greet(served, body)?);
     }
@@ -738,6 +749,7 @@ async fn greeting(
 ) -> Result<Option<(Channel, String)>, String> {
     let (hello, message) = Hello::new()?;
     let envelope = Envelope {
+        version: VERSION,
         step: "hello".into(),
         ..Envelope::default()
     };
@@ -753,10 +765,11 @@ async fn greeting(
             .await
             .map_err(|e| format!("hub peer: query: {e}"))?;
         if let Ok(reply) = replies.recv_async().await {
-            let sample = reply.result().map_err(refusal)?;
+            let sample = reply.result().map_err(greeting_refused)?;
             let bytes = sample.payload().to_bytes();
             *received += bytes.len() as u64;
             let (envelope, body): (Envelope, &[u8]) = unframe(&bytes)?;
+            node_version(envelope.version)?;
             let (answer, proof) = body
                 .split_at_checked(envelope.handshake)
                 .ok_or("hub peer: malformed message")?;
@@ -776,6 +789,48 @@ fn said(why: &str) -> String {
 
 fn refusal(error: &zenoh::query::ReplyError) -> String {
     said(&String::from_utf8_lossy(&error.payload().to_bytes()))
+}
+
+// understood:start
+//   purpose: The node's side of the version check.
+//   input:  version the device's envelope names
+//   output: Ok, or what to reply: a code the device explains; to a device from
+//           before versions, which shows the text as it is, the sentence itself
+//   sideEffects: none
+// understood:end
+fn understood(version: u32) -> Result<(), String> {
+    match version {
+        VERSION => Ok(()),
+        0 => Err(Refusal::AppOlder.explain().to_string()),
+        v if v < VERSION => Err(Refusal::AppOlder.code().to_string()),
+        _ => Err(Refusal::HubOlder.code().to_string()),
+    }
+}
+
+// node_version:start
+//   purpose: The device's side of the version check.
+//   input:  version the node's envelope names
+//   output: Ok, or which of the two is older
+//   sideEffects: none
+// node_version:end
+fn node_version(version: u32) -> Result<(), String> {
+    match version.cmp(&VERSION) {
+        std::cmp::Ordering::Equal => Ok(()),
+        std::cmp::Ordering::Less => Err(said(Refusal::HubOlder.code())),
+        std::cmp::Ordering::Greater => Err(said(Refusal::AppOlder.code())),
+    }
+}
+
+// A node from before the channel cannot read a handshake and says only that.
+fn greeting_said(why: &str) -> String {
+    match why {
+        UNREADABLE => said(Refusal::HubOlder.code()),
+        why => said(why),
+    }
+}
+
+fn greeting_refused(error: &zenoh::query::ReplyError) -> String {
+    greeting_said(&String::from_utf8_lossy(&error.payload().to_bytes()))
 }
 
 // exchange:start
@@ -839,6 +894,7 @@ fn exchange(
                 let bytes = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
                 request.sig = sign(&node.signer, &bytes);
                 let envelope = Envelope {
+                    version: VERSION,
                     step: "request".into(),
                     session: name,
                     ..Envelope::default()
@@ -1204,5 +1260,28 @@ mod tests {
         let unknown = admit(&node("node-a"), "first", &request, &[]).unwrap_err();
         assert_eq!(unknown, Refusal::UnknownDevice.code());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ends_of_different_versions_say_which_one_is_older() {
+        // The node: a device naming no version, and a newer one.
+        assert_eq!(
+            understood(0).unwrap_err(),
+            "the app is older than the hub: update the app"
+        );
+        assert_eq!(
+            said(&understood(VERSION + 1).unwrap_err()),
+            "hub peer: refused: the hub is older than the app: update the hub"
+        );
+        assert!(understood(VERSION).is_ok());
+        // The device: a node naming no version, a newer one, and one from before
+        // the channel.
+        let hub_older = "hub peer: refused: the hub is older than the app: update the hub";
+        assert_eq!(node_version(0).unwrap_err(), hub_older);
+        assert_eq!(greeting_said(UNREADABLE), hub_older);
+        assert_eq!(
+            node_version(VERSION + 1).unwrap_err(),
+            "hub peer: refused: the app is older than the hub: update the app"
+        );
     }
 }

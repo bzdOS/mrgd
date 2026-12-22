@@ -73,12 +73,15 @@ pub enum Refusal {
     UnknownDevice,
     Revoked,
     KeyConflict,
+    /// The two ends speak different versions of the exchange.
+    AppOlder,
+    HubOlder,
     /// The node's own files cannot be read or written; the detail stays on it.
     Storage(String),
 }
 
 impl Refusal {
-    const WIRE: [Refusal; 7] = [
+    const WIRE: [Refusal; 9] = [
         Refusal::Malformed,
         Refusal::Expired,
         Refusal::Used,
@@ -86,6 +89,8 @@ impl Refusal {
         Refusal::UnknownDevice,
         Refusal::Revoked,
         Refusal::KeyConflict,
+        Refusal::AppOlder,
+        Refusal::HubOlder,
     ];
 
     pub fn code(&self) -> &'static str {
@@ -97,6 +102,8 @@ impl Refusal {
             Refusal::UnknownDevice => "unknown_device",
             Refusal::Revoked => "revoked",
             Refusal::KeyConflict => "key_conflict",
+            Refusal::AppOlder => "app_older",
+            Refusal::HubOlder => "hub_older",
             Refusal::Storage(_) => "storage",
         }
     }
@@ -118,6 +125,8 @@ impl Refusal {
             Refusal::UnknownDevice => "this device was not admitted to the node",
             Refusal::Revoked => "this device was revoked",
             Refusal::KeyConflict => "the device id and the key do not match the admitted ones",
+            Refusal::AppOlder => "the app is older than the hub: update the app",
+            Refusal::HubOlder => "the hub is older than the app: update the hub",
             Refusal::Storage(_) => "the node cannot read or write its trust files",
         }
     }
