@@ -16,6 +16,9 @@ mcp = ["dep:jsonrpsee", "dep:thiserror"]
 # stays zenoh-free: the host trait methods are no-op defaults, and the server
 # turns these call sites on by enabling runtime/cluster with its own cluster.
 cluster = []
+# Node-to-node hub transfer over the node's own zenoh carriers. Apart from
+# `cluster`, so an application can link it without the server.
+carrier = ["mrgd-core/cluster", "dep:zenoh", "tokio/rt-multi-thread"]
 
 [dependencies]
 # Git in process (the node runs no external program); no TLS/SSH: the node carries the network.
@@ -34,6 +37,7 @@ bus = { path = "../bus" }
 hub-contract = { path = "../hub-contract" }
 # Only for the one log-line helper (wall mark); no server surface.
 mrgd-core = { path = "../mrgd-core" }
+zenoh = { version = "1", default-features = false, features = ["transport_tcp", "unstable"], optional = true }
 sha1 = "0.10"
 sha2 = "0.10"
 base64 = "0.22"
@@ -42,6 +46,11 @@ base64 = "0.22"
 ed25519-dalek = "2"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
 rand = "0.9"
+
+[[bin]]
+name = "mrgd-hub-peer"
+path = "src/bin/mrgd-hub-peer.rs"
+required-features = ["carrier"]
 
 [dev-dependencies]
 # The seam tests live with the runtime (the owner of the hub rules); the server

@@ -24,9 +24,12 @@ use std::sync::Mutex;
 use std::time::SystemTime;
 
 use crate::git_sync::{
-    add_remote, ahead_behind, fast_forward, fetch, head_branch, head_oid, push, remote_names,
+    add_remote, ahead_behind, fast_forward, fetch, head_branch, head_oid, merge, push, remote_names,
 };
 use git2::Oid;
+
+#[cfg(feature = "carrier")]
+pub mod peer;
 use crate::hub_git::{ensure_bare_git, ensure_hub_git};
 
 // HubSyncStatus:start
@@ -238,7 +241,11 @@ impl HubSync {
             return Ok(HubSyncStatus::Syncing);
         }
         let _in_flight = InFlight(&self.syncing);
-        let carrier = if self.bare_dir.is_some() { "bare" } else { "hub" };
+        let carrier = if self.bare_dir.is_some() {
+            "bare"
+        } else {
+            "hub"
+        };
         match self.sync_peers() {
             // At least one peer reconciled: remember the moment as a success.
             Ok((true, peers)) => {
@@ -267,6 +274,59 @@ impl HubSync {
                 Err(reason)
             }
         }
+    }
+
+    // HubSync::join:start
+    //   purpose: Attach the catalog to a fleet node by its invite and load it;
+    //            the status is "syncing" meanwhile.
+    //   input:  this device's node id, invite JSON
+    //   output: the status after the load, or why it failed
+    //   sideEffects: as peer::join
+    // HubSync::join:end
+    #[cfg(feature = "carrier")]
+    pub fn join(&self, node_id: &str, invite_json: &str) -> Result<HubSyncStatus, String> {
+        if self.syncing.swap(true, Ordering::AcqRel) {
+            return Err("hub: a sync is already running".into());
+        }
+        let _in_flight = InFlight(&self.syncing);
+        let joined = peer::join(&self.hub_dir, node_id, invite_json);
+        self.last_failed.store(joined.is_err(), Ordering::Release);
+        joined?;
+        if let Ok(mut slot) = self.last_ok.lock() {
+            *slot = Some(SystemTime::now());
+        }
+        Ok(self.status_when_idle())
+    }
+
+    // HubSync::details:start
+    //   purpose: What a joined hub adds to the status: the bytes of a running
+    //            load ("done", "total"), whether something has not reached the
+    //            fleet node ("unsent") and the hub side's answer ("verdict").
+    //   input:  none
+    //   output: JSON object, empty for a hub without a fleet node
+    //   sideEffects: none
+    // HubSync::details:end
+    pub fn details(&self) -> serde_json::Map<String, serde_json::Value> {
+        #[allow(unused_mut)]
+        let mut details = serde_json::Map::new();
+        #[cfg(feature = "carrier")]
+        {
+            if let Some((done, total)) = peer::progress(&self.hub_dir) {
+                details.insert("done".into(), done.into());
+                details.insert("total".into(), total.into());
+            }
+            if !self.syncing.load(Ordering::Acquire) {
+                if let Ok(true) = peer::unsent(&self.hub_dir) {
+                    details.insert("unsent".into(), true.into());
+                }
+            }
+            if let Some(verdict) = peer::verdict(&self.hub_dir) {
+                if let Ok(verdict) = serde_json::to_value(verdict) {
+                    details.insert("verdict".into(), verdict);
+                }
+            }
+        }
+        details
     }
 
     // HubSync::sync_peers:start
@@ -341,7 +401,18 @@ impl HubSync {
             (0, 0) => Ok(()),
             (_, 0) => push(peer, branch, &self.hub_dir),
             (0, _) => fast_forward(&self.hub_dir, theirs),
-            _ => Err(format!("hub history diverged from peer {peer}")),
+            _ => {
+                let lost = merge(&self.hub_dir, theirs, "mrgd-node", "mrgd-node@local")?;
+                push(peer, branch, &self.hub_dir)
+                    .map_err(|reason| format!("peer {peer}: {reason}"))?;
+                if lost.is_empty() {
+                    return Ok(());
+                }
+                Err(format!(
+                    "both sides changed {}: peer {peer}'s version is kept, the local one is in commit {local}",
+                    lost.join(", ")
+                ))
+            }
         }
     }
 }
@@ -524,10 +595,7 @@ mod hub_sync_tests {
             fs::read_to_string(hub.join("projects").join("card.md")).unwrap(),
             "v2"
         );
-        assert_eq!(
-            show(&b, &format!("{branch}:projects/card.md")),
-            "v2"
-        );
+        assert_eq!(show(&b, &format!("{branch}:projects/card.md")), "v2");
 
         // Peer b advances: the same in the other direction. Two calls because
         // the peers are walked in name order: the first pulls b's commit into
@@ -544,10 +612,7 @@ mod hub_sync_tests {
             "v3"
         );
         assert_eq!(sync.sync().unwrap().state(), "synced");
-        assert_eq!(
-            show(&a, &format!("{branch}:projects/card.md")),
-            "v3"
-        );
+        assert_eq!(show(&a, &format!("{branch}:projects/card.md")), "v3");
 
         // The catalog's own commit is published to both peers.
         fs::write(hub.join("projects").join("card.md"), "v4").unwrap();
@@ -628,7 +693,9 @@ mod hub_sync_tests {
 
         // The trigger owns one peer: the configured node-owned bare repo.
         let sync = HubSync::with_bare(&catalog, Some(bare.clone()));
-        let first = sync.sync().expect("first trigger must bootstrap and publish");
+        let first = sync
+            .sync()
+            .expect("first trigger must bootstrap and publish");
         assert_eq!(first.state(), "synced");
         assert_eq!(sync.transport_summary(), "bare/1");
         let branch = head_branch(&catalog).unwrap();
@@ -640,7 +707,10 @@ mod hub_sync_tests {
 
         // A commit made in the bare peer arrives in the catalog on the trigger.
         let work = root.join("peer-work");
-        clone(Path::new(bare.to_str().unwrap()), Path::new(work.to_str().unwrap()));
+        clone(
+            Path::new(bare.to_str().unwrap()),
+            Path::new(work.to_str().unwrap()),
+        );
         fs::write(work.join("projects").join("card.md"), "v2-peer").unwrap();
         commit(&work, "peer", "peer: v2");
         push("origin", &branch, &work).unwrap();

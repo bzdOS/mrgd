@@ -34,6 +34,8 @@ pub struct HubNode {
     scripting: Scripting,
     sync: HubSync,
     dir: PathBuf,
+    #[cfg_attr(not(feature = "carrier"), allow(dead_code))]
+    node: String,
     widget_set_version: String,
     writing: Mutex<()>,
 }
@@ -72,6 +74,7 @@ impl HubNode {
             scripting,
             sync: HubSync::new(dir),
             dir: dir.to_path_buf(),
+            node: node.to_string(),
             widget_set_version,
             writing: Mutex::new(()),
         })
@@ -114,26 +117,44 @@ impl HubNode {
 
     /// Bring the hub in line with the configured peers; answers like `status`.
     pub fn sync(&self) -> Result<String, String> {
-        self.sync.sync().map(|s| status_json(&s))
+        self.sync.sync().map(|s| self.status_json(&s))
     }
 
-    /// Connect the hub of another node from its invite. Not implemented here.
-    pub fn join(&self, _invite_json: &str) -> Result<String, String> {
-        Err("hub: join: not implemented".into())
+    /// Take the hub of a fleet node from its invite: a shallow first load into
+    /// a hub that holds nothing of its own yet; later `sync` calls bring only
+    /// what is new. `status` shows the bytes done and total while it runs.
+    pub fn join(&self, invite_json: &str) -> Result<String, String> {
+        #[cfg(feature = "carrier")]
+        {
+            let _one = self.writing.lock().map_err(|_| "hub: poisoned")?;
+            let status = self.sync.join(&self.node, invite_json)?;
+            Ok(self.status_json(&status))
+        }
+        #[cfg(not(feature = "carrier"))]
+        {
+            let _ = invite_json;
+            Err("hub: join: this build has no carrier".into())
+        }
     }
 
-    /// `{"state":"offline"|"synced"|"syncing","at":<unix secs|null>}`
+    /// `{"state":"offline"|"synced"|"syncing","at":<unix secs|null>}`, and for a
+    /// hub taken from a fleet node also "done"/"total" (a running load),
+    /// "unsent" and "verdict" (`{"node","head","ok","reason"}`, the hub side's
+    /// answer about this device's commits).
     pub fn status(&self) -> String {
-        status_json(&self.sync.status())
+        self.status_json(&self.sync.status())
     }
-}
 
-fn status_json(status: &HubSyncStatus) -> String {
-    let at = status
-        .last_success()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs());
-    json!({ "state": status.state(), "at": at }).to_string()
+    fn status_json(&self, status: &HubSyncStatus) -> String {
+        let at = status
+            .last_success()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs());
+        let mut answer = self.sync.details();
+        answer.insert("state".into(), json!(status.state()));
+        answer.insert("at".into(), json!(at));
+        Value::Object(answer).to_string()
+    }
 }
 
 fn ensure_project(dir: &Path, slug: &str) -> std::io::Result<()> {

@@ -2,8 +2,9 @@
 // MODULE: crates/runtime/src/git_sync.rs
 // PURPOSE: The node's git layer, linked in process (libgit2): repository
 //          bootstrap, staging and commit, remotes, fetch/push to a peer,
-//          ahead/behind, fast-forward, and the object bundle that carries
-//          commits over the mrgd:// transport. No external program is run, so
+//          ahead/behind, fast-forward, three-way merge, the object bundle that
+//          carries commits over the mrgd:// transport, and the raw object packs
+//          of the node-to-node transfer (mrgd-node://). No external program is run, so
 //          the same code works inside a sandboxed or mobile application.
 // DEPENDENCIES: git2 (vendored libgit2, no TLS and no SSH: the network is the
 //          node's business), std.
@@ -29,6 +30,7 @@ use git2::{
 
 const BUNDLE_HEADER: &str = "# v2 git bundle\n";
 const CARRIER_SCHEME: &str = "mrgd://";
+pub(crate) const NODE_SCHEME: &str = "mrgd-node://";
 
 /// Fetch of one branch from an `mrgd://` peer: (catalog dir, remote name, url,
 /// branch) -> the peer's tip once its objects are in the catalog, or None when
@@ -102,7 +104,9 @@ pub(crate) fn init_bare(dir: &Path, branch: &str) -> Result<(), String> {
 // head_branch:end
 pub(crate) fn head_branch(dir: &Path) -> Result<String, String> {
     let repo = open(dir)?;
-    let head = repo.find_reference("HEAD").map_err(git_error("read HEAD"))?;
+    let head = repo
+        .find_reference("HEAD")
+        .map_err(git_error("read HEAD"))?;
     head.symbolic_target()
         .ok()
         .flatten()
@@ -232,6 +236,12 @@ fn open_remote<'r>(repo: &'r Repository, remote: &str) -> Result<Remote<'r>, Str
 pub(crate) fn fetch(remote: &str, branch: &str, cwd: &Path) -> Result<Option<Oid>, String> {
     let repo = open(cwd)?;
     let url = remote_url(&repo, remote);
+    if url.starts_with(NODE_SCHEME) {
+        #[cfg(feature = "carrier")]
+        return crate::hub_sync::peer::fetch(cwd, remote, branch);
+        #[cfg(not(feature = "carrier"))]
+        return Err(format!("this build carries no transport for {url}"));
+    }
     if url.starts_with(CARRIER_SCHEME) {
         return fetch_over_carrier(&repo, remote, &url, branch, cwd);
     }
@@ -297,6 +307,12 @@ fn fetch_over_carrier(
 pub(crate) fn push(remote: &str, branch: &str, cwd: &Path) -> Result<(), String> {
     let repo = open(cwd)?;
     let url = remote_url(&repo, remote);
+    if url.starts_with(NODE_SCHEME) {
+        #[cfg(feature = "carrier")]
+        return crate::hub_sync::peer::push(cwd, remote, branch);
+        #[cfg(not(feature = "carrier"))]
+        return Err(format!("this build carries no transport for {url}"));
+    }
     if url.starts_with(CARRIER_SCHEME) {
         return Err(format!("push to {url} is not supported: the peer fetches"));
     }
@@ -356,18 +372,333 @@ pub(crate) fn ahead_behind(dir: &Path, local: Oid, theirs: Oid) -> Result<(usize
 // fast_forward:end
 pub(crate) fn fast_forward(dir: &Path, target: Oid) -> Result<(), String> {
     let repo = open(dir)?;
-    let commit = repo.find_commit(target).map_err(git_error("fast-forward"))?;
+    let commit = repo
+        .find_commit(target)
+        .map_err(git_error("fast-forward"))?;
     let mut checkout = CheckoutBuilder::new();
     checkout.safe();
     repo.checkout_tree(commit.as_object(), Some(&mut checkout))
         .map_err(git_error("fast-forward"))?;
-    let mut branch = repo
-        .head()
-        .map_err(git_error("fast-forward"))?;
+    let mut branch = repo.head().map_err(git_error("fast-forward"))?;
     branch
         .set_target(target, "merge: fast-forward")
         .map_err(git_error("fast-forward"))?;
     Ok(())
+}
+
+// merge:start
+//   purpose: Three-way merge of `theirs` into the checked-out branch, committed
+//            as a merge and checked out. A path both sides changed is settled
+//            without stopping the sync: an appended log (*.jsonl) gets the
+//            lines of both, anything else takes the peer's version.
+//   input:  dir (worktree with everything committed), the peer's tip, committer
+//   output: paths where the peer's version replaced a local change; the local
+//           version stays in the first parent of the merge commit
+//   sideEffects: writes objects, moves the branch, updates the worktree
+// merge:end
+pub(crate) fn merge(
+    dir: &Path,
+    theirs: Oid,
+    name: &str,
+    email: &str,
+) -> Result<Vec<String>, String> {
+    let repo = open(dir)?;
+    let ours = repo
+        .head()
+        .and_then(|head| head.peel_to_commit())
+        .map_err(git_error("merge"))?;
+    let theirs = repo.find_commit(theirs).map_err(git_error("merge"))?;
+    let mut index = repo
+        .merge_commits(&ours, &theirs, None)
+        .map_err(git_error("merge"))?;
+    let mut lost = Vec::new();
+    if index.has_conflicts() {
+        let conflicts = index
+            .conflicts()
+            .and_then(|all| all.collect::<Result<Vec<_>, _>>())
+            .map_err(git_error("merge conflicts"))?;
+        for conflict in conflicts {
+            let sides = [&conflict.ancestor, &conflict.our, &conflict.their];
+            let paths: Vec<String> = sides
+                .iter()
+                .filter_map(|side| side.as_ref())
+                .map(|entry| String::from_utf8_lossy(&entry.path).into_owned())
+                .collect();
+            for path in &paths {
+                index
+                    .remove_path(Path::new(path))
+                    .map_err(git_error("merge resolve"))?;
+            }
+            let Some(path) = paths.first() else { continue };
+            let read = |entry: &git2::IndexEntry| -> Result<Vec<u8>, String> {
+                repo.find_blob(entry.id)
+                    .map(|blob| blob.content().to_vec())
+                    .map_err(git_error("merge read"))
+            };
+            let resolved = match (conflict.our, conflict.their) {
+                (Some(mine), Some(mut peer)) if path.ends_with(".jsonl") => {
+                    let base = conflict.ancestor.as_ref().map(&read).transpose()?;
+                    let joined =
+                        union_lines(&base.unwrap_or_default(), &read(&mine)?, &read(&peer)?);
+                    peer.id = repo.blob(&joined).map_err(git_error("merge write"))?;
+                    Some(peer)
+                }
+                // A log one side removed keeps the other side's lines.
+                (Some(mine), None) if path.ends_with(".jsonl") => Some(mine),
+                (mine, peer) => {
+                    if mine.is_some() {
+                        lost.push(path.clone());
+                    }
+                    peer
+                }
+            };
+            if let Some(mut entry) = resolved {
+                // Stage 0: the resolved entry is no longer one side of a conflict.
+                entry.flags &= !0x3000;
+                index.add(&entry).map_err(git_error("merge resolve"))?;
+            }
+        }
+    }
+    let tree_id = index
+        .write_tree_to(&repo)
+        .map_err(git_error("merge tree"))?;
+    let tree = repo.find_tree(tree_id).map_err(git_error("merge tree"))?;
+    let mut checkout = CheckoutBuilder::new();
+    checkout.safe();
+    repo.checkout_tree(tree.as_object(), Some(&mut checkout))
+        .map_err(git_error("merge checkout"))?;
+    let who = Signature::now(name, email).map_err(git_error("signature"))?;
+    repo.commit(
+        Some("HEAD"),
+        &who,
+        &who,
+        "merge: fleet hub into this node\n",
+        &tree,
+        &[&ours, &theirs],
+    )
+    .map_err(git_error("merge commit"))?;
+    Ok(lost)
+}
+
+// union_lines:start
+//   purpose: Both sides of an appended log: the peer's content, then every line
+//            this side added that the peer does not have.
+//   input:  ancestor, ours, theirs
+//   output: joined content
+//   sideEffects: none
+// union_lines:end
+fn union_lines(ancestor: &[u8], ours: &[u8], theirs: &[u8]) -> Vec<u8> {
+    let lines = |data| <[u8]>::split(data, |byte| *byte == b'\n').filter(|line| !line.is_empty());
+    let known: std::collections::HashSet<&[u8]> = lines(ancestor).chain(lines(theirs)).collect();
+    let mut out = theirs.to_vec();
+    if !out.is_empty() && !out.ends_with(b"\n") {
+        out.push(b'\n');
+    }
+    for line in lines(ours).filter(|line| !known.contains(line)) {
+        out.extend_from_slice(line);
+        out.push(b'\n');
+    }
+    out
+}
+
+/// Objects one side sends the other: the branch tip and the pack that brings it.
+#[cfg(feature = "carrier")]
+pub(crate) struct Pack {
+    pub branch: String,
+    pub tip: Oid,
+    pub data: Vec<u8>,
+    /// Sent commits whose parents are not sent: the receiver's history ends there.
+    pub boundary: Vec<Oid>,
+}
+
+// pack_since:start
+//   purpose: Pack what a node lacks. With no `have`: the tip commit and its tree
+//            only (a shallow first load). With `have`: the commits since the
+//            first of them, without the objects they already reach. Only reads.
+//   input:  repository (worktree or bare), branch ("" = HEAD's), commits the
+//           receiver holds
+//   output: None when the receiver is current
+//   sideEffects: none
+// pack_since:end
+#[cfg(feature = "carrier")]
+pub(crate) fn pack_since(dir: &Path, branch: &str, have: &[Oid]) -> Result<Option<Pack>, String> {
+    let repo = open(dir)?;
+    let branch = if branch.is_empty() {
+        head_branch(dir)?
+    } else {
+        branch.to_string()
+    };
+    let tip = repo
+        .refname_to_id(&format!("refs/heads/{branch}"))
+        .map_err(git_error("pack"))?;
+    if have.contains(&tip) {
+        return Ok(None);
+    }
+    let mut builder = repo.packbuilder().map_err(git_error("pack"))?;
+    // Every core: a first load compresses the whole hub.
+    builder.set_threads(0);
+    let mut boundary = Vec::new();
+    if have.is_empty() {
+        builder.insert_commit(tip).map_err(git_error("pack"))?;
+        boundary.push(tip);
+    } else {
+        let mut walk = repo.revwalk().map_err(git_error("pack"))?;
+        walk.push(tip).map_err(git_error("pack"))?;
+        for id in have {
+            walk.hide(*id).map_err(git_error(
+                "pack: the peer holds a commit this repository lacks",
+            ))?;
+        }
+        let sent = walk
+            .collect::<Result<std::collections::HashSet<Oid>, _>>()
+            .map_err(git_error("pack"))?;
+        for id in &sent {
+            let commit = repo.find_commit(*id).map_err(git_error("pack"))?;
+            if commit
+                .parent_ids()
+                .any(|parent| !sent.contains(&parent) && !have.contains(&parent))
+            {
+                boundary.push(*id);
+            }
+        }
+        let mut walk = repo.revwalk().map_err(git_error("pack"))?;
+        walk.push(tip).map_err(git_error("pack"))?;
+        for id in have {
+            walk.hide(*id).map_err(git_error("pack"))?;
+        }
+        builder.insert_walk(&mut walk).map_err(git_error("pack"))?;
+    }
+    let mut buffer = git2::Buf::new();
+    builder.write_buf(&mut buffer).map_err(git_error("pack"))?;
+    Ok(Some(Pack {
+        branch,
+        tip,
+        data: buffer.to_vec(),
+        boundary,
+    }))
+}
+
+// store_pack:start
+//   purpose: Put a received pack into the object store and record where the
+//            history it brought ends, then check that the tip is there.
+//   input:  repository, pack bytes, expected tip, boundary commits
+//   output: Ok when the tip commit and its tree are readable
+//   sideEffects: writes a pack and, for a boundary, the shallow file
+// store_pack:end
+#[cfg(feature = "carrier")]
+pub(crate) fn store_pack(
+    dir: &Path,
+    data: &[u8],
+    tip: Oid,
+    boundary: &[Oid],
+) -> Result<(), String> {
+    let git_dir = {
+        let repo = open(dir)?;
+        let odb = repo.odb().map_err(git_error("store pack"))?;
+        let mut writer = odb.packwriter().map_err(git_error("store pack"))?;
+        writer
+            .write_all(data)
+            .map_err(|e| format!("store pack: {e}"))?;
+        writer.commit().map_err(git_error("store pack"))?;
+        repo.path().to_path_buf()
+    };
+    if !boundary.is_empty() {
+        let path = git_dir.join("shallow");
+        let mut ends = std::fs::read_to_string(&path).unwrap_or_default();
+        for id in boundary {
+            let line = format!("{id}\n");
+            if !ends.contains(&line) {
+                ends.push_str(&line);
+            }
+        }
+        std::fs::write(&path, ends).map_err(|e| format!("write {}: {e}", path.display()))?;
+    }
+    let repo = open(dir)?;
+    repo.find_commit(tip)
+        .and_then(|commit| {
+            commit.tree()?;
+            for parent in commit.parent_ids() {
+                repo.find_commit(parent)?;
+            }
+            Ok(())
+        })
+        .map_err(git_error("store pack"))
+}
+
+// set_ref:start
+//   purpose: Point a ref at a commit.
+//   sideEffects: writes the ref
+// set_ref:end
+// read_ref_file:start
+//   purpose: One file of the commit a ref points at (how the hub side leaves a
+//            note in a mailbox).
+//   input:  repository, ref name, path in that commit
+//   output: bytes, or None without the ref or the file
+//   sideEffects: none
+// read_ref_file:end
+#[cfg(feature = "carrier")]
+pub(crate) fn read_ref_file(dir: &Path, name: &str, path: &str) -> Result<Option<Vec<u8>>, String> {
+    let repo = open(dir)?;
+    let reference = match repo.find_reference(name) {
+        Ok(reference) => reference,
+        Err(e) if e.code() == git2::ErrorCode::NotFound => return Ok(None),
+        Err(e) => return Err(git_error("git ref")(e)),
+    };
+    let tree = reference.peel_to_tree().map_err(git_error("git ref"))?;
+    let Ok(entry) = tree.get_path(Path::new(path)) else {
+        return Ok(None);
+    };
+    let blob = repo.find_blob(entry.id()).map_err(git_error("git ref"))?;
+    Ok(Some(blob.content().to_vec()))
+}
+
+#[cfg(feature = "carrier")]
+pub(crate) fn set_ref(dir: &Path, name: &str, target: Oid) -> Result<(), String> {
+    open(dir)?
+        .reference(name, target, true, "mrgd")
+        .map(|_| ())
+        .map_err(git_error("set ref"))
+}
+
+// checkout_first:start
+//   purpose: Give a repository without commits its first branch and files.
+//   input:  worktree, branch, commit already in the object store
+//   output: Ok; an existing untracked file that differs is an error
+//   sideEffects: writes the worktree, the index, the branch and HEAD
+// checkout_first:end
+#[cfg(feature = "carrier")]
+pub(crate) fn checkout_first(dir: &Path, branch: &str, tip: Oid) -> Result<(), String> {
+    let repo = open(dir)?;
+    let commit = repo.find_commit(tip).map_err(git_error("checkout"))?;
+    let mut checkout = CheckoutBuilder::new();
+    checkout.safe();
+    repo.checkout_tree(commit.as_object(), Some(&mut checkout))
+        .map_err(git_error("checkout"))?;
+    let refname = format!("refs/heads/{branch}");
+    repo.reference(&refname, tip, true, "mrgd: join")
+        .map_err(git_error("checkout"))?;
+    repo.set_head(&refname).map_err(git_error("checkout"))
+}
+
+// init_mailbox:start
+//   purpose: A bare repository that receives other nodes' commits and reads the
+//            hub's objects through an alternate, so the hub is never written.
+//   input:  mailbox directory, the hub repository
+//   output: Ok once it exists
+//   sideEffects: creates the mailbox
+// init_mailbox:end
+#[cfg(feature = "carrier")]
+pub(crate) fn init_mailbox(mailbox: &Path, hub: &Path) -> Result<(), String> {
+    if !mailbox.join("HEAD").exists() {
+        init_bare(mailbox, "main")?;
+    }
+    let objects = open(hub)?.path().join("objects");
+    let objects =
+        std::fs::canonicalize(&objects).map_err(|e| format!("{}: {e}", objects.display()))?;
+    let info = mailbox.join("objects").join("info");
+    std::fs::create_dir_all(&info).map_err(|e| format!("{}: {e}", info.display()))?;
+    std::fs::write(info.join("alternates"), format!("{}\n", objects.display()))
+        .map_err(|e| format!("{}: {e}", info.display()))
 }
 
 // list_refs:start
@@ -445,9 +776,11 @@ pub fn make_bundle(
         walk.hide(have).map_err(git_error("bundle walk"))?;
     }
     let mut pack = repo.packbuilder().map_err(git_error("bundle pack"))?;
-    pack.insert_walk(&mut walk).map_err(git_error("bundle pack"))?;
+    pack.insert_walk(&mut walk)
+        .map_err(git_error("bundle pack"))?;
     let mut buffer = git2::Buf::new();
-    pack.write_buf(&mut buffer).map_err(git_error("bundle pack"))?;
+    pack.write_buf(&mut buffer)
+        .map_err(git_error("bundle pack"))?;
 
     let mut bundle = BUNDLE_HEADER.as_bytes().to_vec();
     if let Some(have) = have {
@@ -531,7 +864,8 @@ pub(crate) mod fixtures {
         // default; take the source's.
         if repo.is_empty().expect("is_empty") {
             let branch = head_branch(url).expect("source HEAD");
-            repo.set_head(&format!("refs/heads/{branch}")).expect("set HEAD");
+            repo.set_head(&format!("refs/heads/{branch}"))
+                .expect("set HEAD");
         }
     }
 
@@ -544,11 +878,17 @@ pub(crate) mod fixtures {
     }
 
     pub(crate) fn set_url(dir: &Path, name: &str, url: &str) {
-        open(dir).unwrap().remote_set_url(name, url).expect("set-url");
+        open(dir)
+            .unwrap()
+            .remote_set_url(name, url)
+            .expect("set-url");
     }
 
     pub(crate) fn remove_remote(dir: &Path, name: &str) {
-        open(dir).unwrap().remote_delete(name).expect("remote remove");
+        open(dir)
+            .unwrap()
+            .remote_delete(name)
+            .expect("remote remove");
     }
 
     pub(crate) fn url_of(dir: &Path, name: &str) -> String {
@@ -632,11 +972,17 @@ mod loopback_bare_tests {
 
         clone(&bare_a, &wb);
         let got_wb = std::fs::read_to_string(wb.join("cards/p.json")).expect("synced file");
-        assert!(got_wb.contains("\"id\":\"p\""), "unexpected A->wb content: {got_wb}");
+        assert!(
+            got_wb.contains("\"id\":\"p\""),
+            "unexpected A->wb content: {got_wb}"
+        );
 
         clone(&bare_b, &wc);
         let got_wc = std::fs::read_to_string(wc.join("cards/p.json")).expect("synced file");
-        assert!(got_wc.contains("\"v\":1"), "unexpected B->wc content: {got_wc}");
+        assert!(
+            got_wc.contains("\"v\":1"),
+            "unexpected B->wc content: {got_wc}"
+        );
         let tip = fetch(path_str(&bare_b), "main", &wb).expect("fetch from a local bare path");
         assert_eq!(tip, Some(head_oid(&wa).unwrap()));
         assert_eq!(fetch(path_str(&bare_b), "absent", &wb), Ok(None));
@@ -679,7 +1025,9 @@ mod loopback_bare_tests {
         let full = make_bundle(&source, None, &refname).unwrap().expect("full");
         let pairs = vec![(first.clone(), refname.clone())];
         ingest_bundle(&sink, &full, &pairs).unwrap();
-        assert!(make_bundle(&source, Some(&first), &refname).unwrap().is_none());
+        assert!(make_bundle(&source, Some(&first), &refname)
+            .unwrap()
+            .is_none());
 
         std::fs::write(source.join("a"), "one\n".repeat(200) + "two\n").unwrap();
         commit(&source, "node", "two");
@@ -695,7 +1043,9 @@ mod loopback_bare_tests {
             .is_ok());
 
         let unknown = "1".repeat(40);
-        let again = make_bundle(&source, Some(&unknown), &refname).unwrap().expect("full");
+        let again = make_bundle(&source, Some(&unknown), &refname)
+            .unwrap()
+            .expect("full");
         let fresh = root.join("fresh.git");
         init_bare(&fresh, &branch).unwrap();
         ingest_bundle(&fresh, &again, &pairs).unwrap();

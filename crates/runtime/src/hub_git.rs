@@ -33,7 +33,11 @@ pub(crate) fn ensure_hub_git(hub_dir: &Path) -> Result<(), String> {
     }
     // Exclude the state dir (.mxstate) from the catalog.
     let gitignore = hub_dir.join(".gitignore");
-    if !gitignore.exists() {
+    // A hub received from another node keeps its own file list: the exclusion
+    // then lives in the repository's local excludes, not in a new commit.
+    let excluded = std::fs::read_to_string(hub_dir.join(".git/info/exclude"))
+        .is_ok_and(|rules| rules.contains(".mxstate/"));
+    if !gitignore.exists() && !excluded {
         std::fs::write(&gitignore, ".mxstate/\n")
             .map_err(|e| format!("write {}: {e}", gitignore.display()))?;
     }
@@ -110,7 +114,10 @@ mod hub_git_tests {
         ensure_hub_git(&hub).unwrap();
         assert!(hub.join(".git").exists());
         let files = tracked(&hub);
-        assert!(files.iter().any(|f| f == "projects/card.md"), "tracked: {files:?}");
+        assert!(
+            files.iter().any(|f| f == "projects/card.md"),
+            "tracked: {files:?}"
+        );
         assert!(
             !files.iter().any(|f| f.starts_with(".mxstate")),
             "state leaked: {files:?}"
