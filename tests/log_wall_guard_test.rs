@@ -34,11 +34,13 @@ fn collect(dir: &Path, out: &mut Vec<PathBuf>) {
 
 // bare_lines:start
 //   purpose: Line numbers of log-line literals that are not opened by a wall_* macro.
+//            Comment lines and the trailing unit-test module are not log sites.
 //   input:  text — one source file
 //   output: Vec of 1-based line numbers
 //   sideEffects: none
 // bare_lines:end
 fn bare_lines(text: &str) -> Vec<usize> {
+    let text = text.split("#[cfg(test)]\nmod ").next().unwrap_or(text);
     let mut bad = Vec::new();
     for prefix in ["\"[matrix-hs]", "\"cluster mode:"] {
         for (at, _) in text.match_indices(prefix) {
@@ -46,6 +48,10 @@ fn bare_lines(text: &str) -> Vec<usize> {
                 continue;
             }
             let before = text[..at].trim_end();
+            let line_start = text[..at].rfind('\n').map_or(0, |i| i + 1);
+            if text[line_start..at].trim_start().starts_with("//") {
+                continue;
+            }
             let stamped = ["wall_eprintln!(", "wall_println!(", "wall_format!("]
                 .iter()
                 .any(|m| before.ends_with(m));
@@ -65,6 +71,8 @@ fn observ_wall_guard_catches_a_bare_line() {
     assert_eq!(bare_lines("let s = format!(\"[matrix-hs] z\");"), vec![1]);
     assert!(bare_lines("mrgd_core::wall_eprintln!(\n    \"[matrix-hs] x\"\n);").is_empty());
     assert!(bare_lines("println!(\"cluster mode: connect={c:?}\");").is_empty());
+    assert!(bare_lines("// the \"[matrix-hs]\" prefix").is_empty());
+    assert!(bare_lines("#[cfg(test)]\nmod tests { const L: &str = \"[matrix-hs] x\"; }").is_empty());
 }
 
 #[test]

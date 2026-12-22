@@ -163,7 +163,7 @@ impl ClusterEnv {
                 prefix
             )
         } else {
-             format!("cluster mode: peer, scouting off (no connect/listen env) prefix={prefix}")
+             crate::wall_format!("cluster mode: peer, scouting off (no connect/listen env) prefix={prefix}")
          }
      }
 
