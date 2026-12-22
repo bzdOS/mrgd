@@ -22,6 +22,14 @@ PORT=${PORT:-$((20000 + $$ % 20000))}
 WORK=${WORK:-$(mktemp -d /var/tmp/fleet/rstall.XXXXXX)}
 KEEP=${KEEP:-0}
 WAIT=${WAIT:-40}
+# Condition knobs for the barechat matrix:
+#   ENCRYPT=1  events are m.room.encrypted with opaque megolm-shaped content (the
+#              server-visible part of an E2EE room) instead of plain m.text.
+#   FILTER=1   every /sync carries the filter a real SDK sends (timeline limit,
+#              lazy-loaded members) instead of the unfiltered default.
+# Both are server-visible conditions only: this harness speaks HTTP, not E2EE.
+ENCRYPT=${ENCRYPT:-0}
+FILTER=${FILTER:-0}
 B="http://127.0.0.1:$PORT"
 SRV=""
 LOOPS=""
@@ -47,6 +55,20 @@ print(d if d is not None else "")' "$1"; }
 curlq() { curl -s --noproxy '*' "$@"; }
 post() { curlq -X POST -H 'Content-Type: application/json' "$@"; }
 put()  { curlq -X PUT  -H 'Content-Type: application/json' "$@"; }
+
+msg_type() { [ "$ENCRYPT" = 1 ] && printf 'm.room.encrypted' || printf 'm.room.message'; }
+msg_body() { # $1 id-ish, $2 plain body
+	if [ "$ENCRYPT" = 1 ]; then
+		printf '{"algorithm":"m.megolm.v1.aes-sha2","ciphertext":"%s","device_id":"DEV1","sender_key":"curve25519:key-%s","session_id":"sess-%s"}' "$2" "$1" "$1"
+	else
+		printf '{"msgtype":"m.text","body":"%s"}' "$2"
+	fi
+}
+filter_query() {
+	[ "$FILTER" = 1 ] || return 0
+	python3 -c 'import sys,urllib.parse; print("&filter="+urllib.parse.quote(sys.argv[1]))' \
+		'{"room":{"timeline":{"limit":20},"state":{"lazy_load_members":true}}}'
+}
 
 mkdir -p "$WORK/data"
 printf 'repro-token' > "$WORK/tok"
@@ -89,27 +111,32 @@ post -H "Authorization: Bearer $TB" "$B/_matrix/client/v3/rooms/$ROOM/join" -d '
 i=0
 while [ $i -lt "$FILL" ]; do
 	i=$((i+1))
-	put -H "Authorization: Bearer $TA" "$B/_matrix/client/v3/rooms/$ROOM/send/m.room.message/fill$i" \
-		-d "{\"msgtype\":\"m.text\",\"body\":\"fill $i\"}" >/dev/null
+	put -H "Authorization: Bearer $TA" "$B/_matrix/client/v3/rooms/$ROOM/send/$(msg_type)/fill$i" \
+		-d "$(msg_body "fill$i" "fill $i")" >/dev/null
 done
 
 # One long-poll loop per client: rounds of /sync?since=..&timeout=30000, each round
 # logged as "ROUND <tag> <ms> <tl> <next>", plus every event id the round carried.
 sync_loop() {
 	tag=$1; tok=$2
-	since=$(curlq -H "Authorization: Bearer $tok" "$B/_matrix/client/v3/sync?timeout=0" | jget next_batch)
+	FQ=$(filter_query)
+	since=$(curlq -H "Authorization: Bearer $tok" "$B/_matrix/client/v3/sync?timeout=0$FQ" | jget next_batch)
 	while :; do
 		t0=$(date +%s)
-		body=$(curlq -m 40 -H "Authorization: Bearer $tok" "$B/_matrix/client/v3/sync?since=$since&timeout=30000")
+		body=$(curlq -m 40 -H "Authorization: Bearer $tok" "$B/_matrix/client/v3/sync?since=$since&timeout=30000$FQ")
 		t1=$(date +%s)
 		nb=$(printf '%s' "$body" | jget next_batch)
 		tl=$(printf '%s' "$body" | python3 -c 'import json,sys
 d=json.load(sys.stdin)
 r=d.get("rooms",{}).get("join",{})
 print(sum(len(x.get("timeline",{}).get("events",[])) for x in r.values()))' 2>/dev/null)
+		eph=$(printf '%s' "$body" | python3 -c 'import json,sys
+d=json.load(sys.stdin)
+r=d.get("rooms",{}).get("join",{})
+print(sum(len(x.get("ephemeral",{}).get("events",[])) for x in r.values()))' 2>/dev/null)
 		printf '%s\n' "$body" >>"$WORK/body.$tag"
 		printf '%s' "$body" | grep -o '"event_id":"[^"]*"' | cut -d'"' -f4 >>"$WORK/events.$tag"
-		echo "ROUND $tag $(( (t1-t0)*1000 )) ${tl:-err} $nb" >>"$WORK/rounds.log"
+		echo "ROUND $tag $(( (t1-t0)*1000 )) ${tl:-err} $nb ${eph:-err}" >>"$WORK/rounds.log"
 		[ -n "$nb" ] && since=$nb
 		[ -f "$WORK/stop" ] && break
 	done
@@ -126,8 +153,8 @@ sleep 1
 round=0
 while [ $round -lt "$ROUNDS" ]; do
 	round=$((round+1))
-	M=$(put -H "Authorization: Bearer $TA" "$B/_matrix/client/v3/rooms/$ROOM/send/m.room.message/msg$round" \
-		-d "{\"msgtype\":\"m.text\",\"body\":\"round $round\"}" | jget event_id)
+	M=$(put -H "Authorization: Bearer $TA" "$B/_matrix/client/v3/rooms/$ROOM/send/$(msg_type)/msg$round" \
+		-d "$(msg_body "msg$round" "round $round")" | jget event_id)
 	R=$(put -H "Authorization: Bearer $TA" "$B/_matrix/client/v3/rooms/$ROOM/redact/$M/red$round" -d '{}' | jget event_id)
 	[ -n "$M" ] && [ -n "$R" ] || { echo "round $round: send/redact failed"; FAILS=$((FAILS+1)); continue; }
 	seen_a=0; seen_b=0; waited=0
