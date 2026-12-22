@@ -5162,8 +5162,13 @@ impl AppState {
     //            Phase 1 GC: trims oldest-first when over cap, mirroring the
     //            drain_to_device since-token retain pattern. No-op on mutex poison
     //            (best-effort, never panics on a poisoned lock).
+    //            The position is minted UNDER the timeline lock, so position order
+    //            equals push order: a reader that observed stream_pos=N then holds
+    //            every entry with pos<=N. An event id already in the timeline is not
+    //            appended again (no second position for a replayed event).
     //   input:  room_id — target room; ev — the client_event JSON to append
-    //   output: the stream_pos assigned to this event
+    //   output: the stream_pos assigned to this event; 0 when the event was already
+    //           present or the timeline lock is poisoned
     //   sideEffects: increments stream_pos; pushes (pos, ev) onto room_timeline;
     //                may drain the oldest entries if over cap
     // AppState::append_room_timeline:end
@@ -5180,16 +5185,30 @@ impl AppState {
                 eprintln!("[matrix-hs] redaction of {target}: {e}");
             }
         }
-        let pos = self.stream_pos.fetch_add(1, Ordering::SeqCst);
-        if let Ok(mut rt) = self.room_timeline.lock() {
-            let v = rt.entry(room_id.to_string()).or_default();
-            let mut entry = TimelineEntry::from_json(ev);
-            entry.pos = pos;
-            v.push(entry);
-            let cap = self.timeline_max_events;
-            if cap > 0 && v.len() > cap {
-                v.drain(0..v.len() - cap);
+        let Ok(mut rt) = self.room_timeline.lock() else {
+            // Best-effort as before: a poisoned timeline still keeps the shared
+            // counter monotonic, it just drops the entry.
+            return self.stream_pos.fetch_add(1, Ordering::SeqCst);
+        };
+        let v = rt.entry(room_id.to_string()).or_default();
+        // Dedup by event id: a replayed or merged event must not take a second
+        // position, or a client would be handed the same event twice.
+        if let Some(id) = ev.get("event_id").and_then(Value::as_str) {
+            if !id.is_empty() && v.iter().any(|e| &*e.event_id == id) {
+                return 0;
             }
+        }
+        // Mint the position INSIDE the lock. A position handed out before the lock
+        // lets this writer be overtaken by a later one: a reader then takes
+        // stream_pos=N as its next_batch while this entry (pos<N) is not in the
+        // timeline yet, advances its since token past it, and never delivers it.
+        let pos = self.stream_pos.fetch_add(1, Ordering::SeqCst);
+        let mut entry = TimelineEntry::from_json(ev);
+        entry.pos = pos;
+        v.push(entry);
+        let cap = self.timeline_max_events;
+        if cap > 0 && v.len() > cap {
+            v.drain(0..v.len() - cap);
         }
         pos
     }
@@ -6809,5 +6828,60 @@ mod to_device_delivery_test {
         let got = st.drain_to_device("@bob:localhost", "BOBDEV", None).unwrap();
         assert_eq!(got.len(), 1, "dedup before delivery: exactly one copy delivered");
         assert_eq!(got[0]["content"]["session_id"], "sess-dedup");
+    }
+}
+
+#[cfg(test)]
+mod timeline_order_test {
+    use super::*;
+    use serde_json::json;
+
+    // Regression for the /sync stall after redaction commits: stream_pos used to be
+    // minted BEFORE the room_timeline lock, so a later writer could push its entry
+    // first and a reader could take the higher stream_pos as next_batch while the
+    // lower entry was still missing — advancing a client's since token past an
+    // event it was never given. With the position minted under the lock, positions
+    // in the timeline are strictly increasing in push order.
+    #[test]
+    fn room_timeline_positions_follow_push_order() {
+        use std::sync::Arc;
+        let mut st = AppState::new();
+        Arc::get_mut(&mut st).expect("sole owner").timeline_max_events = 0;
+        let mut workers = Vec::new();
+        for w in 0..8 {
+            let st = Arc::clone(&st);
+            workers.push(std::thread::spawn(move || {
+                for i in 0..500 {
+                    st.append_room_timeline(
+                        "!order:localhost",
+                        json!({
+                            "event_id": format!("$w{w}-{i}"),
+                            "type": "m.room.message",
+                            "sender": "@a:localhost",
+                            "room_id": "!order:localhost",
+                            "origin_server_ts": 0,
+                            "content": {"body": "x"}
+                        }),
+                    );
+                }
+            }));
+        }
+        for w in workers {
+            w.join().expect("writer thread");
+        }
+        let rt = st.room_timeline.lock().unwrap();
+        let timeline = rt.get("!order:localhost").expect("timeline entries");
+        let mut last: Option<u64> = None;
+        for e in timeline.iter() {
+            if let Some(prev) = last {
+                assert!(
+                    e.pos > prev,
+                    "timeline positions must increase in push order: {} after {}",
+                    e.pos,
+                    prev
+                );
+            }
+            last = Some(e.pos);
+        }
     }
 }
