@@ -78,6 +78,15 @@ mod project_rooms_tests {
         c
     }
 
+    // CONTRACT: cfg_fast_flush for a test that counts batches. A batch closes
+    // once the gap has passed, even in the middle of a tick, so the gap must
+    // outlast the writing of all seeded lines on a loaded machine.
+    fn cfg_one_batch(dir: &Path, per_project: bool) -> HubReplicConfig {
+        let mut c = cfg(dir, per_project);
+        c.notice_gap_ms = 2000;
+        c
+    }
+
     // CONTRACT: Append one JSON journal line to a journal file (created on demand).
     fn journal_line(dir: &Path, file: &str, project: &str, agent: &str, kind: &str, text: &str) {
         journal_line_ts(dir, file, project, agent, kind, text, 1_742_000_000_000);
@@ -1039,9 +1048,15 @@ mod project_rooms_tests {
         assert!(spawn_with(std::sync::Arc::new(mrgd::hub_host::HubState::new(state.clone())), cfg_fast_flush(&dir, true)));
 
         let room = project_room_id("myproj");
+        // Name and topic are separate state writes of one pass.
         assert!(
-            wait_for(|| room_state_content(&state, &room, "m.room.name").is_some()).await,
-            "name must appear"
+            wait_for(|| {
+                ["m.room.name", "m.room.topic"]
+                    .iter()
+                    .all(|kind| room_state_content(&state, &room, kind).is_some())
+            })
+            .await,
+            "name and topic must appear"
         );
         assert_eq!(
             room_state_content(&state, &room, "m.room.name")
@@ -1152,7 +1167,7 @@ mod project_rooms_tests {
             journal_line(&dir, "journal.alpha.jsonl", "alpha", "agent-one", kind, &format!("S-{kind}"));
         }
 
-        assert!(spawn_with(std::sync::Arc::new(mrgd::hub_host::HubState::new(state.clone())), cfg_fast_flush(&dir, true)));
+        assert!(spawn_with(std::sync::Arc::new(mrgd::hub_host::HubState::new(state.clone())), cfg_one_batch(&dir, true)));
 
         let alpha = project_room_id("alpha");
         let batch_body = "S-note\nS-fact\nS-decide\nS-broken\nS-next\nS-law";
@@ -1219,7 +1234,7 @@ mod project_rooms_tests {
         journal_line_ts(&dir, "journal.alpha.jsonl", "alpha", "agent-one", "broken", "n3", day1);
         journal_line_ts(&dir, "journal.alpha.jsonl", "alpha", "agent-one", "note", "n4", day2);
 
-        assert!(spawn_with(std::sync::Arc::new(mrgd::hub_host::HubState::new(state.clone())), cfg_fast_flush(&dir, true)));
+        assert!(spawn_with(std::sync::Arc::new(mrgd::hub_host::HubState::new(state.clone())), cfg_one_batch(&dir, true)));
 
         let alpha = project_room_id("alpha");
         assert!(
@@ -1548,8 +1563,11 @@ mod project_rooms_tests {
         let gamma = project_room_id("gamma");
         assert!(
             wait_for(|| {
-                room_state_content(&state, &beta, "m.room.name").is_some()
-                    && room_state_content(&state, &gamma, "m.room.name").is_some()
+                [&beta, &gamma].iter().all(|room| {
+                    ["m.room.name", "m.room.topic"]
+                        .iter()
+                        .all(|kind| room_state_content(&state, room, kind).is_some())
+                })
             })
             .await,
             "quiet rooms were never named"
@@ -2302,14 +2320,17 @@ mod project_rooms_tests {
         assert!(spawn_with(std::sync::Arc::new(mrgd::hub_host::HubState::new(state.clone())), cfg(&dir, true)));
 
         let alpha = project_room_id("alpha");
+        // The aliases are registered one by one and the state event that
+        // advertises them is written separately.
         assert!(
             wait_for(|| {
-                state
-                    .aliases
-                    .lock()
-                    .unwrap()
-                    .get(&format!("#proj-alpha:{}", state.server_name))
-                    .is_some()
+                let aliases = state.aliases.lock().unwrap();
+                let listed = ["#proj-alpha:hubtest", "#proj-alpha:hubd", "#hub-alpha:hubtest"]
+                    .iter()
+                    .all(|alias| aliases.contains_key(*alias));
+                drop(aliases);
+                listed
+                    && room_state_content(&state, &alpha, "m.room.canonical_alias").is_some()
             })
             .await,
             "directory never learned #proj-alpha"
@@ -2833,19 +2854,19 @@ mod project_rooms_tests {
         let owner = runtime::hub::owner_room_id();
         let space = runtime::hub::fleet_space_room_id();
 
+        // The tag is the last thing a tick writes about a room, so waiting for
+        // the room itself is not waiting for its tag.
+        let hubd = "@hubd:hubtest";
+        let tagged = |room: &String| {
+            state
+                .room_tags_for(hubd, room)
+                .is_some_and(|tags| tags.contains_key("m.lowpriority"))
+        };
         assert!(
-            wait_for(|| {
-                let rs = state.room_state.lock().unwrap();
-                rs.contains_key(&hub_room)
-                    && rs.contains_key(&alpha)
-                    && rs.contains_key(&owner)
-                    && rs.contains_key(&space)
-            })
-            .await,
-            "hub rooms never ensured"
+            wait_for(|| [&hub_room, &alpha, &owner, &space].into_iter().all(tagged)).await,
+            "hub rooms never tagged"
         );
 
-        let hubd = "@hubd:hubtest";
         for room in [&hub_room, &alpha, &owner, &space] {
             let tags = state.room_tags_for(hubd, room).expect("tags map for hubd");
             assert!(
