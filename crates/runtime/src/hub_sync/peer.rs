@@ -365,7 +365,8 @@ pub fn serve_command(args: &[String]) -> Result<Server, String> {
             .ok_or_else(|| format!("--{name} is required\n{SERVE_USAGE}"))
     };
     // Process-wide: this command is a process of its own.
-    #[cfg(target_env = "gnu")]
+    // The Windows GNU target is `gnu` too and has no glibc allocator.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
     unsafe {
         // A build's large buffers go back to the system when it ends, instead of
         // staying in allocator arenas for the next one to add to.

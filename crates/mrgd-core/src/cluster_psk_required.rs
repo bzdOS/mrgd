@@ -101,12 +101,14 @@ pub fn psk_file_refusal(facts: Option<PskFileFacts>, service_uid: u32) -> Option
 // psk_file_check:start
 //   purpose: Apply psk_file_refusal to the real file behind MATRIX_HS_KEYS_PSK_FILE and make
 //            sure it opens and holds something that is not only whitespace. Reads the file to
-//            answer that, keeps none of it and never prints it.
+//            answer that, keeps none of it and never prints it. Owner and mode are Unix checks:
+//            where they cannot be made, the file is refused, never passed unchecked.
 //   input:  path (the value of MATRIX_HS_KEYS_PSK_FILE)
 //   output: Ok(()) when the file may be loaded by the unit, Err(reason) naming the variable
 //   sideEffects: stats, opens and reads the file; reads the effective uid
 //   usedBy: psk_file_note, main
 // psk_file_check:end
+#[cfg(unix)]
 pub fn psk_file_check(path: &str) -> Result<(), String> {
     use std::os::unix::fs::MetadataExt;
     let service_uid = unsafe { libc::geteuid() };
@@ -135,6 +137,15 @@ pub fn psk_file_check(path: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(not(unix))]
+pub fn psk_file_check(_path: &str) -> Result<(), String> {
+    Err(
+        "MATRIX_HS_KEYS_PSK_FILE cannot be used on this platform: its owner and mode cannot be \
+         checked here; pass the key in MATRIX_HS_KEYS_PSK"
+            .to_string(),
+    )
+}
+
 // psk_file_note:start
 //   purpose: One line about a set MATRIX_HS_KEYS_PSK_FILE for the cluster refusal: why the file
 //            is unusable, or that it is fine but was not loaded into MATRIX_HS_KEYS_PSK (the
@@ -154,7 +165,8 @@ pub fn psk_file_note(path: &str) -> String {
     }
 }
 
-#[cfg(test)]
+// The tests build files with Unix modes and symlinks.
+#[cfg(all(test, unix))]
 mod tests {
     use super::keys_sink_for;
     use crate::substrate::crdt::{CrdtSink, MemCrdtSink};

@@ -14,7 +14,6 @@
 
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path};
 
 use git2::build::CheckoutBuilder;
@@ -104,24 +103,61 @@ fn checkout(repo: &Repository, tip: Oid, large: usize) -> Result<(), String> {
     let mut index = repo.index().map_err(failed)?;
     for file in big {
         let meta = write_large(repo, root, &file)?;
-        index
-            .add(&IndexEntry {
-                ctime: IndexTime::new(meta.ctime() as i32, meta.ctime_nsec() as u32),
-                mtime: IndexTime::new(meta.mtime() as i32, meta.mtime_nsec() as u32),
-                dev: meta.dev() as u32,
-                ino: meta.ino() as u32,
-                mode: file.mode,
-                uid: meta.uid(),
-                gid: meta.gid(),
-                file_size: meta.len() as u32,
-                id: file.id,
-                flags: 0,
-                flags_extended: 0,
-                path: file.path.into_bytes(),
-            })
-            .map_err(failed)?;
+        index.add(&index_entry(&meta, &file)).map_err(failed)?;
     }
     index.write().map_err(failed)
+}
+
+// index_entry:start
+//   purpose: The index line of a file written here, with the stat facts the
+//            platform has.
+//   input:  metadata of the written file, file of the tree
+//   output: index entry
+//   sideEffects: none
+// index_entry:end
+#[cfg(unix)]
+fn index_entry(meta: &std::fs::Metadata, file: &Large) -> IndexEntry {
+    use std::os::unix::fs::MetadataExt;
+    IndexEntry {
+        ctime: IndexTime::new(meta.ctime() as i32, meta.ctime_nsec() as u32),
+        mtime: IndexTime::new(meta.mtime() as i32, meta.mtime_nsec() as u32),
+        dev: meta.dev() as u32,
+        ino: meta.ino() as u32,
+        mode: file.mode,
+        uid: meta.uid(),
+        gid: meta.gid(),
+        file_size: meta.len() as u32,
+        id: file.id,
+        flags: 0,
+        flags_extended: 0,
+        path: file.path.clone().into_bytes(),
+    }
+}
+
+// Without a device, inode or owner; git compares what is there and rereads the rest.
+#[cfg(not(unix))]
+fn index_entry(meta: &std::fs::Metadata, file: &Large) -> IndexEntry {
+    let stamp = |time: std::io::Result<std::time::SystemTime>| {
+        let since = time
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .unwrap_or_default();
+        IndexTime::new(since.as_secs() as i32, since.subsec_nanos())
+    };
+    IndexEntry {
+        ctime: stamp(meta.created()),
+        mtime: stamp(meta.modified()),
+        dev: 0,
+        ino: 0,
+        mode: file.mode,
+        uid: 0,
+        gid: 0,
+        file_size: meta.len() as u32,
+        id: file.id,
+        flags: 0,
+        flags_extended: 0,
+        path: file.path.clone().into_bytes(),
+    }
 }
 
 // write_large:start
@@ -159,12 +195,14 @@ fn write_large(repo: &Repository, root: &Path, file: &Large) -> Result<std::fs::
             Err(failed(format!("{} is in the way", file.path)))
         };
     }
-    let mut out = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(if file.mode == 0o100755 { 0o777 } else { 0o666 })
-        .open(&target)
-        .map_err(io)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(if file.mode == 0o100755 { 0o777 } else { 0o666 });
+    }
+    let mut out = options.open(&target).map_err(io)?;
     if !unpack_whole(repo.path(), file.id, &mut out)? {
         let blob = repo.find_blob(file.id).map_err(failed)?;
         out.write_all(blob.content()).map_err(io)?;

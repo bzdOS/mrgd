@@ -213,10 +213,12 @@ pub fn spawn(session: zenoh::Session, mut shutdown: watch::Receiver<()>) {
 //            falls back to SIG_IGN so the signal can never kill the node before
 //            the watcher has logged. Marks initiated before closing so the peer
 //            watcher stops and never reports former peers as replica losses.
+//            A platform without Unix signals says so and arms nothing.
 //   input:  session — the master session to close; initiated — set true on fire
 //   output: none
 //   sideEffects: installs a process-wide SIGUSR1 disposition (opt-in only)
 // install_sigusr1_close:end
+#[cfg(unix)]
 fn install_sigusr1_close(
     session: zenoh::Session,
     initiated: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -241,6 +243,14 @@ fn install_sigusr1_close(
             }
         }
     }
+}
+
+#[cfg(all(feature = "cluster", not(unix)))]
+fn install_sigusr1_close(
+    _session: zenoh::Session,
+    _initiated: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    crate::wall_eprintln!("[matrix-hs] SIGUSR1 close is not available on this platform");
 }
 
 #[cfg(test)]
