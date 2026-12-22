@@ -276,11 +276,11 @@ impl Gateway {
             Ok(resp) => {
                 let status = resp.status();
                 let reason = resp.text().await.unwrap_or_default();
-                eprintln!("[matrix-hs] apns-gateway: APNs {url} answered {status}: {reason}");
+                mrgd_core::wall_eprintln!("[matrix-hs] apns-gateway: APNs {url} answered {status}: {reason}");
                 Err(StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY))
             }
             Err(e) => {
-                eprintln!("[matrix-hs] apns-gateway: POST {url} failed: {e}");
+                mrgd_core::wall_eprintln!("[matrix-hs] apns-gateway: POST {url} failed: {e}");
                 Err(StatusCode::BAD_GATEWAY)
             }
         }
@@ -305,7 +305,7 @@ fn mint_jwt(cfg: &GatewayConfig, now: i64) -> Result<String, StatusCode> {
         URL_SAFE_NO_PAD.encode(claims.as_bytes()),
     );
     let signature: Signature = cfg.key.try_sign(signing_input.as_bytes()).map_err(|e| {
-        eprintln!("[matrix-hs] apns-gateway: ES256 signing failed: {e}");
+        mrgd_core::wall_eprintln!("[matrix-hs] apns-gateway: ES256 signing failed: {e}");
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
     Ok(format!(
@@ -335,7 +335,7 @@ async fn notify(
         room_id,
         devices,
     } = request.notification;
-    eprintln!(
+    mrgd_core::wall_eprintln!(
         "[matrix-hs] apns-gateway: notify app_id={} devices={}",
         devices.first().map(|d| d.app_id.as_str()).unwrap_or("-"),
         devices.len()
@@ -396,7 +396,7 @@ pub fn spawn(state: Arc<AppState>) {
     let cfg = match GatewayConfig::from_env() {
         Ok(cfg) => cfg,
         Err(e) => {
-            eprintln!(
+            mrgd_core::wall_eprintln!(
                 "[matrix-hs] apns-gateway: not started, configuration error: {e}; listener NOT bound"
             );
             return;
@@ -405,14 +405,14 @@ pub fn spawn(state: Arc<AppState>) {
     let addr: std::net::SocketAddr = match listen.parse() {
         Ok(addr) => addr,
         Err(e) => {
-            eprintln!("[matrix-hs] apns-gateway: not started, MATRIX_HS_APNS_GATEWAY_LISTEN={listen:?} is not a socket address: {e}; listener NOT bound");
+            mrgd_core::wall_eprintln!("[matrix-hs] apns-gateway: not started, MATRIX_HS_APNS_GATEWAY_LISTEN={listen:?} is not a socket address: {e}; listener NOT bound");
             return;
         }
     };
     let gateway = match Gateway::new(cfg) {
         Ok(gateway) => Arc::new(gateway),
         Err(e) => {
-            eprintln!("[matrix-hs] apns-gateway: not started, {e}; listener NOT bound");
+            mrgd_core::wall_eprintln!("[matrix-hs] apns-gateway: not started, {e}; listener NOT bound");
             return;
         }
     };
@@ -420,15 +420,15 @@ pub fn spawn(state: Arc<AppState>) {
         match tokio::net::TcpListener::bind(addr).await {
             Ok(listener) => {
                 let local = listener.local_addr().unwrap_or(addr);
-                eprintln!(
+                mrgd_core::wall_eprintln!(
                     "[matrix-hs] apns-gateway: listening on http://{local} (POST /_matrix/push/v1/notify)"
                 );
                 if let Err(e) = axum::serve(listener, router(gateway)).await {
-                    eprintln!("[matrix-hs] apns-gateway: serve stopped: {e}");
+                    mrgd_core::wall_eprintln!("[matrix-hs] apns-gateway: serve stopped: {e}");
                 }
             }
             Err(e) => {
-                eprintln!("[matrix-hs] apns-gateway: bind {addr} failed: {e}");
+                mrgd_core::wall_eprintln!("[matrix-hs] apns-gateway: bind {addr} failed: {e}");
             }
         }
     });
@@ -457,7 +457,7 @@ fn unix_now() -> i64 {
 // header_value:end
 fn header_value(value: &str) -> Result<HeaderValue, StatusCode> {
     HeaderValue::from_str(value).map_err(|e| {
-        eprintln!("[matrix-hs] apns-gateway: invalid header value: {e}");
+        mrgd_core::wall_eprintln!("[matrix-hs] apns-gateway: invalid header value: {e}");
         StatusCode::INTERNAL_SERVER_ERROR
     })
 }

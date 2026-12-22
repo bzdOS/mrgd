@@ -462,19 +462,42 @@ pub fn format_line(
     input_bytes: impl Fn(Site) -> u64,
 ) -> String {
     let total: u64 = snap.iter().map(|(_, v)| *v).sum();
-    let mut out = format!("[matrix-hs] sweep-alloc {label}: rooms={} replies={} total={}B", rooms, replies, total);
+    let mut sites = String::new();
     for (site, bytes) in snap {
         if Site::CALIBRATED.contains(&site) {
             let _ = write!(
-                out,
+                sites,
                 " {}={}B(in={}B)",
                 site.as_str(),
                 bytes,
                 input_bytes(site)
             );
         } else {
-            let _ = write!(out, " {}={}B", site.as_str(), bytes);
+            let _ = write!(sites, " {}={}B", site.as_str(), bytes);
         }
     }
-    out
+    crate::wall_format!(
+        "[matrix-hs] sweep-alloc {label}: rooms={rooms} replies={replies} total={total}B{sites}"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // observ_wall_sweep_line:start
+    //   purpose: The sweep-alloc summary ends in its wall mark, after the site list.
+    //   input:  one site with bytes
+    //   output: assertions on the line
+    //   sideEffects: none
+    // observ_wall_sweep_line:end
+    #[test]
+    fn observ_wall_sweep_line() {
+        let site = Site::CALIBRATED[0];
+        let line = format_line("t", 1, 2, vec![(site, 5)], |_| 4);
+        let (head, wall) = line.rsplit_once(" wall=").expect("wall mark");
+        assert!(head.starts_with("[matrix-hs] sweep-alloc t: rooms=1 replies=2 total=5B "), "{line}");
+        assert!(head.ends_with("=5B(in=4B)"), "{line}");
+        assert!(wall.parse::<u64>().is_ok(), "{line}");
+    }
 }

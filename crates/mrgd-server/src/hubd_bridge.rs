@@ -294,7 +294,7 @@ impl BridgeConfig {
             match readonly_state_dir(get, "queue", &refs) {
                 Ok(d) => d,
                 Err(e) => {
-                    eprintln!("[matrix-hs] hubd-bridge: {ENV_READONLY}=1 but {e}; bridge disabled");
+                    mrgd_core::wall_eprintln!("[matrix-hs] hubd-bridge: {ENV_READONLY}=1 but {e}; bridge disabled");
                     return None;
                 }
             }
@@ -480,16 +480,16 @@ pub fn load_project_room_registry(state_dir: &Path) -> HashMap<String, String> {
 pub fn save_project_room_registry(state_dir: &Path, map: &HashMap<String, String>) {
     let path = project_room_registry_path(state_dir);
     if let Err(e) = std::fs::create_dir_all(state_dir) {
-        eprintln!("[matrix-hs] hubd-bridge: create {}: {e}", state_dir.display());
+        mrgd_core::wall_eprintln!("[matrix-hs] hubd-bridge: create {}: {e}", state_dir.display());
         return;
     }
     match serde_json::to_string_pretty(map) {
         Ok(text) => {
             if let Err(e) = std::fs::write(&path, text) {
-                eprintln!("[matrix-hs] hubd-bridge: write {}: {e}", path.display());
+                mrgd_core::wall_eprintln!("[matrix-hs] hubd-bridge: write {}: {e}", path.display());
             }
         }
-        Err(e) => eprintln!("[matrix-hs] hubd-bridge: serialize registry: {e}"),
+        Err(e) => mrgd_core::wall_eprintln!("[matrix-hs] hubd-bridge: serialize registry: {e}"),
     }
 }
 // PruneCounts:start
@@ -1430,11 +1430,11 @@ fn read_react_offset(state_dir: &Path, file: &str) -> u64 {
 
 fn write_react_offset(state_dir: &Path, file: &str, off: u64) {
     if let Err(e) = std::fs::create_dir_all(state_dir) {
-        eprintln!("[matrix-hs] hubd-bridge: create {}: {e}", state_dir.display());
+        mrgd_core::wall_eprintln!("[matrix-hs] hubd-bridge: create {}: {e}", state_dir.display());
         return;
     }
     if let Err(e) = std::fs::write(state_dir.join(format!("{file}.react.offset")), off.to_string()) {
-        eprintln!("[matrix-hs] hubd-bridge: write react offset for {file}: {e}");
+        mrgd_core::wall_eprintln!("[matrix-hs] hubd-bridge: write react offset for {file}: {e}");
     }
 }
 
@@ -1663,7 +1663,7 @@ pub async fn process_owner_reactions(
                     .open(&spool_path)
                     .and_then(|mut f| f.write_all(block_text.as_bytes()))
                 {
-                    eprintln!("[matrix-hs] hubd-bridge: cannot append react spool {}: {e}", spool_path.display());
+                    mrgd_core::wall_eprintln!("[matrix-hs] hubd-bridge: cannot append react spool {}: {e}", spool_path.display());
                     continue;
                 }
                 write_react_offset(cfg.state_dir.as_path(), &spool_file_name, size + block_text.len() as u64);
@@ -1755,7 +1755,7 @@ pub fn harden_room(state: &Arc<AppState>, room_id: &str) -> bool {
         match state.apply_remote_state_event(ev) {
             Ok(true) => changed = true,
             Ok(false) => {}
-            Err(e) => eprintln!("[matrix-hs] hubd-bridge: harden {room_id} {ty}: {e}"),
+            Err(e) => mrgd_core::wall_eprintln!("[matrix-hs] hubd-bridge: harden {room_id} {ty}: {e}"),
         }
     }
     if changed {
@@ -1764,7 +1764,7 @@ pub fn harden_room(state: &Arc<AppState>, room_id: &str) -> bool {
             .into_iter()
             .filter(|u| u != BRIDGE_USER)
             .collect();
-        eprintln!(
+        mrgd_core::wall_eprintln!(
             "[matrix-hs] hubd-bridge: {room_id} switched to join_rule=invite, \
              history_visibility=joined; already joined (NOT removed): {others:?}"
         );
@@ -1846,7 +1846,7 @@ pub fn invite_operators(
             origin_server_ts: if join { OPERATOR_JOIN_TS } else { PRIVATE_TS },
         };
         if let Err(e) = state.apply_remote_state_event(ev) {
-            eprintln!("[matrix-hs] hubd-bridge: invite operator {user} to {room_id}: {e}");
+            mrgd_core::wall_eprintln!("[matrix-hs] hubd-bridge: invite operator {user} to {room_id}: {e}");
         }
     }
 }
@@ -1890,7 +1890,7 @@ pub fn accept_operator_invites(state: &Arc<AppState>, user_id: &str, operators: 
             origin_server_ts: OPERATOR_JOIN_TS,
         };
         if let Err(e) = state.apply_remote_state_event(ev) {
-            eprintln!("[matrix-hs] hubd-bridge: operator auto-join {user_id} to {room_id}: {e}");
+            mrgd_core::wall_eprintln!("[matrix-hs] hubd-bridge: operator auto-join {user_id} to {room_id}: {e}");
         }
     }
 }
@@ -1929,10 +1929,10 @@ pub async fn ensure_queue_room(state: &Arc<AppState>, role: &str) -> String {
     if !already {
         for ev in queue_state_events(role) {
             if let Err(e) = state.apply_remote_state_event(ev) {
-                eprintln!("[matrix-hs] hubd-bridge: seed state for {role}: {e}");
+                mrgd_core::wall_eprintln!("[matrix-hs] hubd-bridge: seed state for {role}: {e}");
             }
         }
-        eprintln!("[matrix-hs] hubd-bridge: seeded queue room {room_id} for role '{role}'");
+        mrgd_core::wall_eprintln!("[matrix-hs] hubd-bridge: seeded queue room {room_id} for role '{role}'");
 
         // selective_secret_persist for bridge rooms: generate and store room secret
         let room_secret: Vec<u8> = (0..32).map(|_| rand::random::<u8>()).collect();
@@ -1946,7 +1946,7 @@ pub async fn ensure_queue_room(state: &Arc<AppState>, role: &str) -> String {
         if let Some(dir) = state.persist.data_dir.as_ref() {
             let path = dir.join("rooms").join(format!("{}.secret", sanitize_filename(&room_id)));
             if let Err(e) = std::fs::write(&path, &room_secret) {
-                eprintln!("[matrix-hs] hubd-bridge: selective: secret sidecar for {room_id}: {e}");
+                mrgd_core::wall_eprintln!("[matrix-hs] hubd-bridge: selective: secret sidecar for {room_id}: {e}");
             }
             #[cfg(unix)]
             {
@@ -1993,11 +1993,11 @@ fn read_offset(state_dir: &Path, file: &str) -> u64 {
 
 fn write_offset(state_dir: &Path, file: &str, off: u64) {
     if let Err(e) = std::fs::create_dir_all(state_dir) {
-        eprintln!("[matrix-hs] hubd-bridge: create {}: {e}", state_dir.display());
+        mrgd_core::wall_eprintln!("[matrix-hs] hubd-bridge: create {}: {e}", state_dir.display());
         return;
     }
     if let Err(e) = std::fs::write(state_dir.join(format!("{file}.offset")), off.to_string()) {
-        eprintln!("[matrix-hs] hubd-bridge: write offset for {file}: {e}");
+        mrgd_core::wall_eprintln!("[matrix-hs] hubd-bridge: write offset for {file}: {e}");
     }
 }
 
@@ -2163,7 +2163,7 @@ pub async fn ingest_role(
     // is a byte index by definition.
     let start = off as usize;
     if start > text.len() || !text.is_char_boundary(start) {
-        eprintln!("[matrix-hs] hubd-bridge: offset {start} is not a char boundary in {file}; rescanning from 0");
+        mrgd_core::wall_eprintln!("[matrix-hs] hubd-bridge: offset {start} is not a char boundary in {file}; rescanning from 0");
         write_offset(&cfg.state_dir, &file, 0);
         return 0;
     }
@@ -2209,7 +2209,7 @@ pub async fn ingest_role(
         let bytes = match serde_json::to_vec(&content) {
             Ok(b) => b,
             Err(e) => {
-                eprintln!("[matrix-hs] hubd-bridge: encode {role} block: {e}");
+                mrgd_core::wall_eprintln!("[matrix-hs] hubd-bridge: encode {role} block: {e}");
                 continue;
             }
         };
@@ -2234,7 +2234,7 @@ pub async fn ingest_role(
             Err(e) => {
                 // Stop at the first failure and leave the offset where it is, so the
                 // whole remaining chunk is retried rather than silently dropped.
-                eprintln!("[matrix-hs] hubd-bridge: insert block for {role}: {e}");
+                mrgd_core::wall_eprintln!("[matrix-hs] hubd-bridge: insert block for {role}: {e}");
                 return n;
             }
         }
@@ -2242,7 +2242,7 @@ pub async fn ingest_role(
 
     write_offset(&cfg.state_dir, &file, size);
     if n > 0 {
-        eprintln!("[matrix-hs] hubd-bridge: ingested {n} block(s) from {file}");
+        mrgd_core::wall_eprintln!("[matrix-hs] hubd-bridge: ingested {n} block(s) from {file}");
     }
     n
 }
@@ -2303,7 +2303,7 @@ pub fn materialize_role(
         return 0;
     }
     if let Err(e) = std::fs::create_dir_all(&cfg.queues_dir) {
-        eprintln!(
+        mrgd_core::wall_eprintln!(
             "[matrix-hs] hubd-bridge: create {}: {e}",
             cfg.queues_dir.display()
         );
@@ -2331,7 +2331,7 @@ pub fn materialize_role(
                 counts.insert(path, (new_len, blocks.len()));
             }
             Err(e) => {
-                eprintln!(
+                mrgd_core::wall_eprintln!(
                     "[matrix-hs] hubd-bridge: append to {}: {e}",
                     path.display()
                 );
@@ -2339,7 +2339,7 @@ pub fn materialize_role(
         }
     }
     if appended > 0 {
-        eprintln!("[matrix-hs] hubd-bridge: materialised {appended} block(s) for role '{role}'");
+        mrgd_core::wall_eprintln!("[matrix-hs] hubd-bridge: materialised {appended} block(s) for role '{role}'");
     }
     appended
 }
@@ -2396,7 +2396,7 @@ pub fn send_role(
 ) -> usize {
     let Some(cmd) = cfg.send_cmd.as_ref() else {
         if !SEND_CMD_WARNED.swap(true, std::sync::atomic::Ordering::SeqCst) {
-            eprintln!(
+            mrgd_core::wall_eprintln!(
                 "[matrix-hs] hubd-bridge: WARNING {ENV_READONLY}=1 and {ENV_SEND_CMD} is not set — messages from rooms are NOT delivered to the hub"
             );
         }
@@ -2452,7 +2452,7 @@ pub fn send_role(
                     .and_then(|_| std::fs::write(&cursor, text))
                     .is_err()
                 {
-                    eprintln!("[matrix-hs] hubd-bridge: cannot write send cursor {}; sending nothing", cursor.display());
+                    mrgd_core::wall_eprintln!("[matrix-hs] hubd-bridge: cannot write send cursor {}; sending nothing", cursor.display());
                     return 0;
                 }
                 sent.insert(role.to_string(), ids);
@@ -2469,19 +2469,19 @@ pub fn send_role(
         }
         // Record first: at-most-once beats at-least-once for a live hub.
         if append(&cursor, &format!("{id}\n")).is_err() {
-            eprintln!("[matrix-hs] hubd-bridge: cannot record send cursor {}; stopping", cursor.display());
+            mrgd_core::wall_eprintln!("[matrix-hs] hubd-bridge: cannot record send cursor {}; stopping", cursor.display());
             return n;
         }
         done.insert(id.clone());
         match run_send_cmd(cmd, role, &body, &from) {
             Ok(()) => n += 1,
-            Err(e) => eprintln!(
+            Err(e) => mrgd_core::wall_eprintln!(
                 "[matrix-hs] hubd-bridge: send to hub failed for {id} ({e}); not retried"
             ),
         }
     }
     if n > 0 {
-        eprintln!("[matrix-hs] hubd-bridge: sent {n} message(s) for role '{role}' to the hub");
+        mrgd_core::wall_eprintln!("[matrix-hs] hubd-bridge: sent {n} message(s) for role '{role}' to the hub");
     }
     n
 }
@@ -2542,7 +2542,7 @@ pub fn spawn(state: Arc<AppState>) -> bool {
 //   purpose: spawn() over an explicit config — test / programmatic entry point.
 // spawn_with:end
 pub fn spawn_with(state: Arc<AppState>, cfg: BridgeConfig) -> bool {
-    eprintln!(
+    mrgd_core::wall_eprintln!(
         "[matrix-hs] hubd-bridge: watching {} as node '{}' (poll {} ms){}",
         cfg.queues_dir.display(),
         cfg.node,
@@ -2568,7 +2568,7 @@ pub fn spawn_with(state: Arc<AppState>, cfg: BridgeConfig) -> bool {
         &forbidden_refs,
     )
     .map_err(|e| {
-        eprintln!("[matrix-hs] hubd-bridge: react spool disabled: {e}");
+        mrgd_core::wall_eprintln!("[matrix-hs] hubd-bridge: react spool disabled: {e}");
     })
     .ok();
     // Per-project head roles, for routing reaction blocks to the right spool.
@@ -2621,7 +2621,7 @@ pub fn spawn_with(state: Arc<AppState>, cfg: BridgeConfig) -> bool {
                         &cfg.keep,
                         &mut prune_seen,
                     ) {
-                        eprintln!("[matrix-hs] hubd-bridge: operator curation prune: {e}");
+                        mrgd_core::wall_eprintln!("[matrix-hs] hubd-bridge: operator curation prune: {e}");
                     }
                 }
             }
@@ -2711,13 +2711,13 @@ pub(crate) async fn drain_cluster(state: &Arc<AppState>) {
     let peer_keys: Vec<_> = snap.keys().filter(|k| k.as_str() != state.server_name.as_str()).cloned().collect();
     let have_peer_key = !peer_keys.is_empty();
     if std::env::var("MATRIX_HS_DBG").is_ok() {
-        eprintln!("[matrix-hs] DBG drain_cluster node={} have_peer_key={} peers={:?}", state.server_name, have_peer_key, peer_keys);
+        mrgd_core::wall_eprintln!("[matrix-hs] DBG drain_cluster node={} have_peer_key={} peers={:?}", state.server_name, have_peer_key, peer_keys);
     }
     if !have_peer_key {
         return;
     }
     if let Err(e) = crate::routes::sync::drain_all_cluster(state).await {
-        eprintln!("[matrix-hs] hubd-bridge: cluster drain: {e}");
+        mrgd_core::wall_eprintln!("[matrix-hs] hubd-bridge: cluster drain: {e}");
     }
 }
 

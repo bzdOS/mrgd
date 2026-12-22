@@ -1854,7 +1854,7 @@ fn backfill_missing_room_secrets(state: &std::sync::Arc<AppState>, data_dir: &Pa
         // Generate and persist the secret
         let room_secret: Vec<u8> = (0..32).map(|_| rand::random::<u8>()).collect();
         if let Err(e) = std::fs::write(&secret_path, &room_secret) {
-            eprintln!("[matrix-hs] backfill: secret sidecar for {room_id}: {e}");
+            mrgd_core::wall_eprintln!("[matrix-hs] backfill: secret sidecar for {room_id}: {e}");
             continue;
         }
         #[cfg(unix)]
@@ -1869,7 +1869,7 @@ fn backfill_missing_room_secrets(state: &std::sync::Arc<AppState>, data_dir: &Pa
         if let Some(c) = state.cluster.as_ref() {
             c.set_room_secret(room_id, room_secret.clone());
         }
-        eprintln!("[matrix-hs] backfill: generated secret for {room_id}");
+        mrgd_core::wall_eprintln!("[matrix-hs] backfill: generated secret for {room_id}");
 
         // Deliver via signed invite to remote members so peer nodes converge
         // on the same secret. We create a synthetic invite event with the

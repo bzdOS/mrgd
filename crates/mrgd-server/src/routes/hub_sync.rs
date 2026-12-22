@@ -100,7 +100,7 @@ pub async fn post_hub_sync(
     let status = match outcome {
         Ok(status) => status,
         Err(reason) => {
-            eprintln!("[matrix-hs] hub-sync call: offline ({reason})");
+            mrgd_core::wall_eprintln!("[matrix-hs] hub-sync call: offline ({reason})");
             HubSyncStatus::Offline
         }
     };

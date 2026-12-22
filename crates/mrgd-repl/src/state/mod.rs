@@ -1146,7 +1146,7 @@ impl ClusterState {
 
     pub fn note_hash_mismatch_drop(&self, key_hash: &str, payload_room_id: &str) {
         let n = self.hash_mismatch_drops.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        eprintln!("[matrix-hs] selective D1 drop #{n}: payload room_id={payload_room_id} does not match key hash={key_hash}");
+        mrgd_core::wall_eprintln!("[matrix-hs] selective D1 drop #{n}: payload room_id={payload_room_id} does not match key hash={key_hash}");
     }
 
     pub fn room_in_selective_set(&self, room_id: &str) -> bool {
@@ -1258,7 +1258,7 @@ impl ClusterState {
         let has_hash = self.room_hash_for(room_id).is_some();
         if std::env::var("MATRIX_HS_DBG").is_ok() {
             let hash = self.room_hash_for(room_id).unwrap_or_default();
-            eprintln!("[matrix-hs] DBG dual_publish node={} room={} key={} bytes={} old_layout=yes new_hash={} dual_write={}", self.server_name, room_id, key, bytes.len(), if has_hash { hash.as_str() } else { "none" }, Self::dual_write_enabled());
+            mrgd_core::wall_eprintln!("[matrix-hs] DBG dual_publish node={} room={} key={} bytes={} old_layout=yes new_hash={} dual_write={}", self.server_name, room_id, key, bytes.len(), if has_hash { hash.as_str() } else { "none" }, Self::dual_write_enabled());
         }
         if !Self::dual_write_enabled() || !has_hash {
             return Ok(());
@@ -1267,7 +1267,7 @@ impl ClusterState {
             Ok(s) => s,
             Err(e) => {
                 if should_log_dual_write_failure(room_id) {
-                    eprintln!("[matrix-hs] dual-write new layout for {room_id}: {e}");
+                    mrgd_core::wall_eprintln!("[matrix-hs] dual-write new layout for {room_id}: {e}");
                 }
                 return Ok(());
             }
@@ -1360,7 +1360,7 @@ impl ClusterState {
         // Migration startup line (design section 8.3): where the old-sample counter starts
         // from and which way the dual-write flag points, so a later log line showing it
         // grow is read against a printed baseline instead of an assumption.
-        eprintln!(
+        mrgd_core::wall_eprintln!(
             "[matrix-hs] selective migration: old-sample counter={} dual-write={} (old layout {}/<room_id>/**)",
             self.old_sample_count(),
             if Self::dual_write_enabled() { "on" } else { "off" },
@@ -1506,7 +1506,7 @@ impl ClusterState {
                                 let n = this
                                     .old_samples
                                     .load(std::sync::atomic::Ordering::Relaxed);
-                                eprintln!(
+                                mrgd_core::wall_eprintln!(
                                     "[matrix-hs] selective old-prefix drop #{n}: outside the room set, not stored; key={full_key}"
                                 );
                             }
@@ -1549,7 +1549,7 @@ impl ClusterState {
                     // took delivery of — its own subscriber was declared too late to see it.
                     match this.sink_for(&room_id).await {
                         Ok(sink) => sink.inject(crdt_key, bytes),
-                        Err(e) => eprintln!("[matrix-hs] discovery sink_for({room_id}): {e}"),
+                        Err(e) => mrgd_core::wall_eprintln!("[matrix-hs] discovery sink_for({room_id}): {e}"),
                     }
                 }
             }
@@ -1881,7 +1881,7 @@ impl ClusterState {
         let replies = match self.session.get(&key).timeout(timeout).await {
             Ok(r) => r,
             Err(e) => {
-                eprintln!("[matrix-hs] media fetch: GET {key}: {e}");
+                mrgd_core::wall_eprintln!("[matrix-hs] media fetch: GET {key}: {e}");
                 return None;
             }
         };
@@ -1889,7 +1889,7 @@ impl ClusterState {
             let sample = match reply.result() {
                 Ok(s) => s,
                 Err(e) => {
-                    eprintln!("[matrix-hs] media fetch {media_id}: reply error: {e}");
+                    mrgd_core::wall_eprintln!("[matrix-hs] media fetch {media_id}: reply error: {e}");
                     continue;
                 }
             };
@@ -1898,7 +1898,7 @@ impl ClusterState {
                 continue;
             }
             if bytes.len() > max_bytes {
-                eprintln!(
+                mrgd_core::wall_eprintln!(
                     "[matrix-hs] media fetch {media_id}: reply of {} bytes exceeds the \
                      {max_bytes}-byte cap — refused",
                     bytes.len()
@@ -1913,7 +1913,7 @@ impl ClusterState {
                         owner_node,
                     });
                 }
-                None => eprintln!(
+                None => mrgd_core::wall_eprintln!(
                     "[matrix-hs] media fetch {media_id}: malformed reply ({} bytes) — skipped",
                     bytes.len()
                 ),
@@ -2028,7 +2028,7 @@ impl ClusterState {
         let replies = match self.session.get(&key).timeout(timeout).await {
             Ok(r) => r,
             Err(e) => {
-                eprintln!("[matrix-hs] otk claim fetch: GET {key}: {e}");
+                mrgd_core::wall_eprintln!("[matrix-hs] otk claim fetch: GET {key}: {e}");
                 return None;
             }
         };
@@ -2036,7 +2036,7 @@ impl ClusterState {
             let sample = match reply.result() {
                 Ok(s) => s,
                 Err(e) => {
-                    eprintln!("[matrix-hs] otk claim fetch {user_id}/{device_id}: reply error: {e}");
+                    mrgd_core::wall_eprintln!("[matrix-hs] otk claim fetch {user_id}/{device_id}: reply error: {e}");
                     continue;
                 }
             };
@@ -2046,7 +2046,7 @@ impl ClusterState {
             }
             match Self::decode_claim_reply(&bytes) {
                 Some(pair) => return Some(pair),
-                None => eprintln!(
+                None => mrgd_core::wall_eprintln!(
                     "[matrix-hs] otk claim fetch {user_id}/{device_id}: malformed reply \
                      ({} bytes) — skipped",
                     bytes.len()
@@ -3305,7 +3305,7 @@ impl AppState {
             )
             .await;
             if accepted > 0 {
-                println!(
+                mrgd_core::wall_println!(
                     "[matrix-hs] startup invite discovery: retry accepted {accepted} invite room(s)"
                 );
             }
@@ -3323,7 +3323,7 @@ impl AppState {
     pub async fn with_cluster_started(cfg: ClusterConfig) -> Arc<Self> {
         let state = Self::with_cluster(cfg);
         if let Some(e) = state.cluster_serve().await {
-            eprintln!("[matrix-hs] startup: {e}");
+            mrgd_core::wall_eprintln!("[matrix-hs] startup: {e}");
             return state;
         }
         state.cluster_join().await;
@@ -3721,7 +3721,7 @@ impl AppState {
             None => {
                 // Account not found locally — not our problem (winner-side node, or already
                 // renamed).  Log and return cleanly.
-                eprintln!(
+                mrgd_core::wall_eprintln!(
                     "[matrix-hs] apply_username_loss: {orig_localpart:?} not found locally \
                      (winner={winner_claimant:?}) — skipping rename"
                 );
@@ -3746,7 +3746,7 @@ impl AppState {
         // is seen on this poll rather than only after the client's next timeout elapses.
         self.notify.notify_waiters();
 
-        eprintln!(
+        mrgd_core::wall_eprintln!(
             "[matrix-hs] RENAMED: {orig_localpart:?} → {new_localpart:?} ({new_user_id:?}) \
              lost grow-set conflict to winner={winner_claimant:?}. \
              Client discovers rename via GET /whoami on next poll. \
@@ -3833,7 +3833,7 @@ impl AppState {
             }
         }
 
-        eprintln!(
+        mrgd_core::wall_eprintln!(
             "[matrix-hs] ALIAS_RELINQUISHED: alias={alias:?} \
              lost grow-set conflict to winner={winner_claimant:?}. \
              Cleared this room's stale canonical_alias, if it named this alias. \
@@ -5197,7 +5197,7 @@ impl AppState {
         // taken and released before room_timeline is acquired; never nest them.
         if let Some(target) = Self::redaction_target(&mut ev) {
             if let Err(e) = self.mark_redacted(&target, ev.clone()) {
-                eprintln!("[matrix-hs] redaction of {target}: {e}");
+                mrgd_core::wall_eprintln!("[matrix-hs] redaction of {target}: {e}");
             }
         }
         let Ok(mut rt) = self.room_timeline.lock() else {

@@ -341,7 +341,7 @@ pub fn ensure_hub_room(host: &dyn HubHost, operators: &[String]) -> String {
     if !already {
         for ev in hub_state_events() {
             if let Err(e) = host.apply_state_event(ev) {
-                eprintln!("[matrix-hs] hub-replic: seed host: {e}");
+                mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: seed host: {e}");
             }
         }
         // selective_secret_persist for hub room: generate and store room secret
@@ -354,12 +354,12 @@ pub fn ensure_hub_room(host: &dyn HubHost, operators: &[String]) -> String {
             format!("{:x}", h.finalize())[..16].to_string()
         };
         if std::env::var("MATRIX_HS_DBG").is_ok() {
-            eprintln!("[matrix-hs] DBG ensure_hub_room node={} room={} created=true secret_hash={}", host.node_name(), room_id, secret_hash);
+            mrgd_core::wall_eprintln!("[matrix-hs] DBG ensure_hub_room node={} room={} created=true secret_hash={}", host.node_name(), room_id, secret_hash);
         }
         host.persist_room_secret(&room_id, &room_secret);
-        eprintln!("[matrix-hs] hub-replic: seeded hub room {room_id}");
+        mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: seeded hub room {room_id}");
     } else if std::env::var("MATRIX_HS_DBG").is_ok() {
-        eprintln!("[matrix-hs] DBG ensure_hub_room node={} room={} created=false (already seeded)", host.node_name(), room_id);
+        mrgd_core::wall_eprintln!("[matrix-hs] DBG ensure_hub_room node={} room={} created=false (already seeded)", host.node_name(), room_id);
     }
     // Same upgrade path as the queue rooms: private, idempotent.
     upsert_room_state_event(
@@ -392,7 +392,7 @@ pub fn ensure_hub_room(host: &dyn HubHost, operators: &[String]) -> String {
             origin_server_ts: host.hlc_now(),
         };
         if let Err(e) = host.apply_state_event(ev) {
-            eprintln!("[matrix-hs] hub-replic: invite {user} into {room_id}: {e}");
+            mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: invite {user} into {room_id}: {e}");
         }
     }
 
@@ -661,16 +661,16 @@ pub fn load_project_room_registry(state_dir: &Path) -> HashMap<String, String> {
 pub fn save_project_room_registry(state_dir: &Path, map: &HashMap<String, String>) {
     let path = project_room_registry_path(state_dir);
     if let Err(e) = std::fs::create_dir_all(state_dir) {
-        eprintln!("[matrix-hs] hub-replic: create {}: {e}", state_dir.display());
+        mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: create {}: {e}", state_dir.display());
         return;
     }
     match serde_json::to_string_pretty(map) {
         Ok(text) => {
             if let Err(e) = std::fs::write(&path, text) {
-                eprintln!("[matrix-hs] hub-replic: write {}: {e}", path.display());
+                mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: write {}: {e}", path.display());
             }
         }
-        Err(e) => eprintln!("[matrix-hs] hub-replic: encode registry: {e}"),
+        Err(e) => mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: encode registry: {e}"),
     }
 }
 
@@ -782,7 +782,7 @@ impl HubReplicConfig {
             match readonly_state_dir(get, "hub", &forbidden) {
                 Ok(d) => d,
                 Err(e) => {
-                    eprintln!("[matrix-hs] hub-replic: MATRIX_HS_HUBD_READONLY=1 but {e}; replicator disabled");
+                    mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: MATRIX_HS_HUBD_READONLY=1 but {e}; replicator disabled");
                     return None;
                 }
             }
@@ -843,7 +843,7 @@ pub fn git_transport_state_dir_from_lookup(
     }
     let resolved = resolve_lenient(&dir);
     if forbidden.iter().any(|f| resolved.starts_with(resolve_lenient(f))) {
-        eprintln!(
+        mrgd_core::wall_eprintln!(
             "[matrix-hs] hub-replic: git state dir {} lies inside a hub path; git transport disabled",
             dir.display()
         );
@@ -1814,13 +1814,13 @@ async fn publish_event(
     // seed STATE burst, which never passes through PDU verification.
     let sender = format!("@hubd:{}", host.server_name());
     let Some(bytes) = serde_json::to_vec(&content).ok() else {
-        eprintln!("[matrix-hs] hub-replic: encode {path}");
+        mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: encode {path}");
         return false;
     };
     match host.insert_event(room_id, &sender, "m.room.message", bytes, json_bytes(&json!({})), None).await {
         Ok(_) => true,
         Err(e) => {
-            eprintln!("[matrix-hs] hub-replic: publish {path}: {e}");
+            mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: publish {path}: {e}");
             false
         }
     }
@@ -1857,13 +1857,13 @@ async fn publish_consumer_append(
     });
     let sender = format!("@hubd:{}", host.server_name());
     let Ok(bytes) = serde_json::to_vec(&content) else {
-        eprintln!("[matrix-hs] hub-replic: encode consumer append {rel}");
+        mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: encode consumer append {rel}");
         return false;
     };
     match host.insert_event(room_id, &sender, "m.room.message", bytes, json_bytes(&json!({})), None).await {
         Ok(_) => true,
         Err(e) => {
-            eprintln!("[matrix-hs] hub-replic: publish consumer append {rel}: {e}");
+            mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: publish consumer append {rel}: {e}");
             false
         }
     }
@@ -2196,7 +2196,7 @@ async fn publish_card_state(
             Some(event_id)
         }
         Err(e) => {
-            eprintln!("[matrix-hs] hub-replic: publish card state {state_key:?}: {e}");
+            mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: publish card state {state_key:?}: {e}");
             None
         }
     }
@@ -2583,7 +2583,7 @@ async fn publish_task_timeline(
     {
         Ok(id) => Ok(id),
         Err(e) => {
-            eprintln!("[matrix-hs] hub-replic: publish task edit: {e}");
+            mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: publish task edit: {e}");
             Err(())
         }
     }
@@ -2796,7 +2796,7 @@ async fn publish_journal_data(
             }
         }
         Err(e) => {
-            eprintln!("[matrix-hs] hub-replic: publish journal entry: {e}");
+            mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: publish journal entry: {e}");
             Err(())
         }
     }
@@ -2904,7 +2904,7 @@ async fn ingest_cards(
             continue;
         }
         let Ok(body) = String::from_utf8(bytes) else {
-            eprintln!("[matrix-hs] hub-replic: {rel} is not valid UTF-8, skipped");
+            mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: {rel} is not valid UTF-8, skipped");
             continue;
         };
         let sections = split_card_sections(&body);
@@ -3095,7 +3095,7 @@ fn ingest_decisions(
                 task: None,
             };
             if let Err(e) = apply_event_to_disk(&cfg.hub_dir, &view) {
-                eprintln!("[matrix-hs] hub-replic: decision append {room_id}: {e}");
+                mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: decision append {room_id}: {e}");
                 continue; // not recorded — retried next tick
             }
             seen.insert(pdu.event_id.clone());
@@ -3108,7 +3108,7 @@ fn ingest_decisions(
         }
     }
     if filed > 0 {
-        eprintln!("[matrix-hs] hub-replic: filed {filed} operator decision line(s)");
+        mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: filed {filed} operator decision line(s)");
     }
     filed
 }
@@ -3227,7 +3227,7 @@ fn ingest_replies(
                 task: None,
             };
             if let Err(e) = apply_event_to_disk(&cfg.hub_dir, &view) {
-                eprintln!("[matrix-hs] hub-replic: reply append {room_id}: {e}");
+                mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: reply append {room_id}: {e}");
                 continue; // not recorded — retried next tick
             }
             seen.insert(pdu.event_id.clone());
@@ -3240,7 +3240,7 @@ fn ingest_replies(
         }
     }
     if filed > 0 {
-        eprintln!("[matrix-hs] hub-replic: filed {filed} role reply line(s)");
+        mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: filed {filed} role reply line(s)");
     }
     filed
 }
@@ -3307,7 +3307,7 @@ fn apply_plugin_outbox(
             task: None,
         };
         if let Err(e) = apply_event_to_disk(&cfg.hub_dir, &view) {
-            eprintln!("[matrix-hs] hub-replic: plugin outbox append: {e}");
+            mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: plugin outbox append: {e}");
             continue; // not recorded — retried next tick
         }
         seen.insert(key.clone());
@@ -3319,7 +3319,7 @@ fn apply_plugin_outbox(
         filed += 1;
     }
     if filed > 0 {
-        eprintln!("[matrix-hs] hub-replic: filed {filed} plugin outbox line(s)");
+        mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: filed {filed} plugin outbox line(s)");
     }
     filed
 }
@@ -3625,7 +3625,7 @@ fn upsert_room_state_event(
         origin_server_ts: ts,
     };
     if let Err(e) = host.apply_state_event(ev) {
-        eprintln!("[matrix-hs] hub-replic: {label} {ty} for {room_id}: {e}");
+        mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: {label} {ty} for {room_id}: {e}");
     }
 }
 
@@ -3773,13 +3773,13 @@ impl RoomSink for AppRoomSink<'_> {
     fn seed_room(&self, room_id: &str, events: Vec<StateEvent>) {
         for ev in events {
             if let Err(e) = self.host.apply_state_event(ev) {
-                eprintln!("[matrix-hs] hub-replic: seed room {room_id}: {e}");
+                mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: seed room {room_id}: {e}");
             }
         }
         // selective_secret_persist: generate and store the room secret once
         let room_secret: Vec<u8> = (0..32).map(|_| rand::random::<u8>()).collect();
         self.host.persist_room_secret(room_id, &room_secret);
-        eprintln!("[matrix-hs] hub-replic: seeded room {room_id}");
+        mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: seeded room {room_id}");
     }
 
     fn upsert_name(&self, room_id: &str, name: &str) {
@@ -3834,7 +3834,7 @@ impl RoomSink for AppRoomSink<'_> {
                 origin_server_ts: self.host.hlc_now(),
             };
             if let Err(e) = self.host.apply_state_event(ev) {
-                eprintln!("[matrix-hs] hub-replic: invite {user} into {room_id}: {e}");
+                mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: invite {user} into {room_id}: {e}");
             }
         }
     }
@@ -4041,7 +4041,7 @@ pub fn head_role_map(hub_dir: &Path) -> HashMap<String, String> {
                 out.insert(slug.clone(), cands[0].1.clone());
             }
             _ => {
-                eprintln!(
+                mrgd_core::wall_eprintln!(
                     "[matrix-hs] hub-replic: WARNING project '{slug}' has {} head role cards ({:?}) with no unique live — operator messages there are NOT delivered",
                     cands.len(),
                     cands.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>()
@@ -4314,7 +4314,7 @@ pub fn ensure_room_member(
         origin_server_ts: ts,
     };
     if let Err(e) = host.apply_state_event(ev) {
-        eprintln!("[matrix-hs] hub-replic: member seed for {sender} in {room_id}: {e}");
+        mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: member seed for {sender} in {room_id}: {e}");
     }
 }
 
@@ -4352,7 +4352,7 @@ pub fn ensure_member_localpart(
         origin_server_ts: host.hlc_now(),
     };
     if let Err(e) = host.apply_state_event(ev) {
-        eprintln!(
+        mrgd_core::wall_eprintln!(
             "[matrix-hs] hub-replic: member localpart for {sender} in {room_id}: {e}"
         );
     }
@@ -4438,7 +4438,7 @@ pub fn send_project_messages(
 ) -> usize {
     let Some(cmd) = cfg.send_cmd.as_ref() else {
         if !PROJECT_REPLY_WARNED.swap(true, std::sync::atomic::Ordering::SeqCst) {
-            eprintln!(
+            mrgd_core::wall_eprintln!(
                 "[matrix-hs] hub-replic: WARNING {}=1 with HUB_ROOMS=per-project and MATRIX_HS_HUBD_SEND_CMD unset — messages from project rooms are NOT delivered to the hub",
                 "MATRIX_HS_HUBD_READONLY"
             );
@@ -4453,7 +4453,7 @@ pub fn send_project_messages(
         };
         let Some(role) = heads.get(slug) else {
             if !PROJECT_REPLY_WARNED.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                eprintln!(
+                mrgd_core::wall_eprintln!(
                     "[matrix-hs] hub-replic: WARNING project '{slug}' has no head role card in resources/ — operator messages there are NOT delivered"
                 );
             }
@@ -4512,7 +4512,7 @@ pub fn send_project_messages(
                         .and_then(|_| std::fs::write(&cursor, text))
                         .is_err()
                     {
-                        eprintln!(
+                        mrgd_core::wall_eprintln!(
                             "[matrix-hs] hub-replic: cannot write send cursor {}; sending nothing",
                             cursor.display()
                         );
@@ -4530,7 +4530,7 @@ pub fn send_project_messages(
             }
             // Record first: at-most-once beats at-least-once for a live hub.
             if append(&cursor, &format!("{id}\n")).is_err() {
-                eprintln!(
+                mrgd_core::wall_eprintln!(
                     "[matrix-hs] hub-replic: cannot record send cursor {}; stopping",
                     cursor.display()
                 );
@@ -4539,14 +4539,14 @@ pub fn send_project_messages(
             done.insert(id.clone());
             match run_send_cmd(cmd, role, &body, &from) {
                 Ok(()) => n += 1,
-                Err(e) => eprintln!(
+                Err(e) => mrgd_core::wall_eprintln!(
                     "[matrix-hs] hub-replic: send to hub failed for {id} in {slug} ({e}); not retried"
                 ),
             }
         }
     }
     if n > 0 {
-        eprintln!("[matrix-hs] hub-replic: sent {n} operator message(s) to project head roles");
+        mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: sent {n} operator message(s) to project head roles");
     }
     n
 }
@@ -4661,7 +4661,7 @@ pub fn ensure_agent_user(
                 .unwrap_or(0)
         );
         let Some(hash) = host.hash_password(&nonce) else {
-            eprintln!("[matrix-hs] hub-replic: hash for synthetic user {localpart} failed");
+            mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: hash for synthetic user {localpart} failed");
             return;
         };
         host.register_user(localpart, &hash, "");
@@ -4809,7 +4809,7 @@ impl JournalCursors {
             let path = JournalCursors::path(state_dir);
             let tmp = path.with_extension("tmp");
             if let Err(e) = std::fs::write(&tmp, s).and_then(|()| std::fs::rename(&tmp, &path)) {
-                eprintln!("[matrix-hs] hub-replic: save journal cursors {}: {e}", path.display());
+                mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: save journal cursors {}: {e}", path.display());
                 let _ = std::fs::remove_file(&tmp);
             }
         }
@@ -5582,7 +5582,7 @@ async fn notice_flush_due(
         .await
         .is_err()
         {
-            eprintln!(
+            mrgd_core::wall_eprintln!(
                 "[matrix-hs] hub-replic: service batch flush to {room_id} failed; retries next tick"
             );
         }
@@ -5805,7 +5805,7 @@ async fn publish_task_pdu(
     let bytes = match serde_json::to_vec(&content) {
         Ok(b) => b,
         Err(e) => {
-            eprintln!("[matrix-hs] hub-replic: encode task root {slug}: {e}");
+            mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: encode task root {slug}: {e}");
             return Err(());
         }
     };
@@ -5826,7 +5826,7 @@ async fn publish_task_pdu(
     {
         Ok(event_id) => Ok(event_id),
         Err(e) => {
-            eprintln!("[matrix-hs] hub-replic: publish task root to {slug}: {e}");
+            mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: publish task root to {slug}: {e}");
             Err(())
         }
     }
@@ -6197,7 +6197,7 @@ async fn publish_service_root(
         }),
     };
     let bytes = serde_json::to_vec(&content).map_err(|e| {
-        eprintln!("[matrix-hs] hub-replic: encode service root {slug}: {e}");
+        mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: encode service root {slug}: {e}");
     })?;
     let sender = format!("@hubd:{}", host.server_name());
     // The bridge identity's face: the service-day thread is its message (same
@@ -6217,7 +6217,7 @@ async fn publish_service_root(
         // The edit does not move the thread: the root stays the root.
         Ok(event_id) => Ok(root.map(str::to_string).unwrap_or(event_id)),
         Err(e) => {
-            eprintln!("[matrix-hs] hub-replic: publish service root {slug}: {e}");
+            mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: publish service root {slug}: {e}");
             Err(())
         }
     }
@@ -6242,7 +6242,7 @@ async fn publish_line_pdu(
     let bytes = match serde_json::to_vec(&content) {
         Ok(b) => b,
         Err(e) => {
-            eprintln!("[matrix-hs] hub-replic: encode journal line {slug}: {e}");
+            mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: encode journal line {slug}: {e}");
             return Ok(false);
         }
     };
@@ -6276,7 +6276,7 @@ async fn publish_line_pdu(
     {
         Ok(_) => Ok(true),
         Err(e) => {
-            eprintln!("[matrix-hs] hub-replic: publish journal line to {slug}: {e}");
+            mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: publish journal line to {slug}: {e}");
             Err(())
         }
     }
@@ -6378,7 +6378,7 @@ async fn publish_journal_line(
         Ok(v) => v,
         Err(e) => {
             // A corrupt line must not stall the tail: skip and move on.
-            eprintln!("[matrix-hs] hub-replic: {file}: unparseable journal line skipped ({e})");
+            mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: {file}: unparseable journal line skipped ({e})");
             return Ok(false);
         }
     };
@@ -6412,13 +6412,13 @@ async fn publish_journal_line(
         // is consumed (see the contract above); a revived project gets its room
         // back through the regular ensure step on the next line/tick. Say so:
         // a line that vanishes silently is how a frozen bridge went unnoticed.
-        eprintln!(
+        mrgd_core::wall_eprintln!(
             "[matrix-hs] hub-replic: {file}: project '{slug}' is not live (card older than the live window) - line not delivered to a room"
         );
         return Ok(false);
     }
     if line.len() > MAX_EVENT_BODY_BYTES {
-        eprintln!(
+        mrgd_core::wall_eprintln!(
             "[matrix-hs] hub-replic: {file}: journal line of {} bytes over the {} cap, skipped",
             line.len(),
             MAX_EVENT_BODY_BYTES
@@ -6722,7 +6722,7 @@ async fn ingest_journal(
                 // bridge's failure shape).
                 match cursors.adopt_rewrite(&name, ino, &text) {
                     Some(o) => {
-                        eprintln!(
+                        mrgd_core::wall_eprintln!(
                             "[matrix-hs] hub-replic: {name}: rewrote in place, offset {o} carried over (prefix verified)"
                         );
                         o
@@ -6730,7 +6730,7 @@ async fn ingest_journal(
                     None => {
                         let old = cursors.names.get(&name).map(|n| n.ino);
                         if old.is_some() {
-                            eprintln!(
+                            mrgd_core::wall_eprintln!(
                                 "[matrix-hs] hub-replic: {name}: rewrote in place, consumed prefix NOT found at old offset - re-reading from 0 (duplicates of the old window possible)"
                             );
                         }
@@ -6740,7 +6740,7 @@ async fn ingest_journal(
             }
         };
         if size < off {
-            eprintln!(
+            mrgd_core::wall_eprintln!(
                 "[matrix-hs] hub-replic: {name}: shrank below the cursor ({size} < {off}) - re-reading from 0"
             );
             off = 0;
@@ -6751,7 +6751,7 @@ async fn ingest_journal(
         }
         let start = off as usize;
         if start > text.len() || !text.is_char_boundary(start) {
-            eprintln!(
+            mrgd_core::wall_eprintln!(
                 "[matrix-hs] hub-replic: {name}: cursor {start} is not a line boundary - re-reading from 0"
             );
             cursors.set(&name, ino, 0, "");
@@ -7502,14 +7502,14 @@ async fn notify_conflicts(host: &dyn HubHost, cfg: &HubReplicConfig, events: &[V
         match host.insert_event(&room, &sender, "m.room.message", bytes, json_bytes(&json!({})), None).await {
             Ok(_) => {
                 if let Err(e) = append(&seen_path, &format!("{key}\n")) {
-                    eprintln!(
+                    mrgd_core::wall_eprintln!(
                         "[matrix-hs] hub-replic: conflict notice sent but not recorded ({e}); it may repeat after a restart"
                     );
                 } else {
                     seen.insert(key);
                 }
             }
-            Err(e) => eprintln!("[matrix-hs] hub-replic: conflict notice {room}: {e}"),
+            Err(e) => mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: conflict notice {room}: {e}"),
         }
     }
 }
@@ -7757,7 +7757,7 @@ fn apply_task_events(
             continue;
         }
         if !assembled.starts_with(&disk) {
-            eprintln!(
+            mrgd_core::wall_eprintln!(
                 "[matrix-hs] hub-replic: task log {rel}: local and room histories diverge; kept local"
             );
             continue;
@@ -7768,7 +7768,7 @@ fn apply_task_events(
         let tmp = path.with_extension("mrgdhub.tmp");
         if std::fs::write(&tmp, assembled.as_bytes()).is_err() || std::fs::rename(&tmp, &path).is_err()
         {
-            eprintln!("[matrix-hs] hub-replic: write task log {rel}");
+            mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: write task log {rel}");
         }
     }
 }
@@ -7849,7 +7849,7 @@ fn apply_journal_events(
             continue;
         }
         if !assembled.starts_with(&disk) {
-            eprintln!(
+            mrgd_core::wall_eprintln!(
                 "[matrix-hs] hub-replic: journal {rel}: local and room histories diverge; kept local"
             );
             continue;
@@ -7862,7 +7862,7 @@ fn apply_journal_events(
             jmem.files.insert(rel, reg);
             jmem.dirty = true;
         } else {
-            eprintln!("[matrix-hs] hub-replic: write journal {rel}");
+            mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: write journal {rel}");
         }
     }
 }
@@ -7926,7 +7926,7 @@ async fn notify_state_conflicts(host: &dyn HubHost, cfg: &HubReplicConfig, confl
                     seen.insert(key);
                 }
             }
-            Err(e) => eprintln!("[matrix-hs] hub-replic: state conflict notice {room}: {e}"),
+            Err(e) => mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: state conflict notice {room}: {e}"),
         }
     }
 }
@@ -8327,17 +8327,17 @@ async fn materialise(
     let need_write = rebuild || existing_set.as_ref() != Some(&all_set);
     if need_write {
         if let Err(e) = std::fs::create_dir_all(&cfg.state_dir) {
-            eprintln!("[matrix-hs] hub-replic: create host dir {}: {e}", cfg.state_dir.display());
+            mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: create host dir {}: {e}", cfg.state_dir.display());
         } else {
             let tmp = applied_path.with_extension("tmp");
             match std::fs::write(&tmp, all_ids.join("\n")) {
                 Ok(()) => {
                     if let Err(e) = std::fs::rename(&tmp, &applied_path) {
-                        eprintln!("[matrix-hs] hub-replic: rename applied {}: {e}", applied_path.display());
+                        mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: rename applied {}: {e}", applied_path.display());
                         let _ = std::fs::remove_file(&tmp);
                     }
                 }
-                Err(e) => eprintln!("[matrix-hs] hub-replic: write applied {}: {e}", applied_path.display()),
+                Err(e) => mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: write applied {}: {e}", applied_path.display()),
             }
         }
     }
@@ -8348,17 +8348,17 @@ async fn materialise(
         .and_then(|v| v.as_str())
     {
         if let Err(e) = std::fs::create_dir_all(&cfg.state_dir) {
-            eprintln!("[matrix-hs] hub-replic: create host dir {}: {e}", cfg.state_dir.display());
+            mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: create host dir {}: {e}", cfg.state_dir.display());
         } else {
             let tmp = cursor_path.with_extension("tmp");
             match std::fs::write(&tmp, id) {
                 Ok(()) => {
                     if let Err(e) = std::fs::rename(&tmp, &cursor_path) {
-                        eprintln!("[matrix-hs] hub-replic: rename cursor {}: {e}", cursor_path.display());
+                        mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: rename cursor {}: {e}", cursor_path.display());
                         let _ = std::fs::remove_file(&tmp);
                     }
                 }
-                Err(e) => eprintln!("[matrix-hs] hub-replic: write cursor {}: {e}", cursor_path.display()),
+                Err(e) => mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: write cursor {}: {e}", cursor_path.display()),
             }
         }
     }
@@ -8413,7 +8413,7 @@ pub async fn spawn(host: Arc<dyn HubHost>) -> bool {
 //   sideEffects: spawns a tokio task; reads/writes hub files
 // spawn_with:end
 pub fn spawn_with(host: Arc<dyn HubHost>, cfg: HubReplicConfig) -> bool {
-    eprintln!(
+    mrgd_core::wall_eprintln!(
         "[matrix-hs] hub-replic: hub {} as node '{}' (poll {} ms){}{}",
         cfg.hub_dir.display(),
         cfg.node,
@@ -8513,16 +8513,16 @@ pub fn spawn_with(host: Arc<dyn HubHost>, cfg: HubReplicConfig) -> bool {
         loop {
             tick_n += 1;
             if std::env::var("MATRIX_HS_DBG").is_ok() && tick_n <= 5 {
-                eprintln!("[matrix-hs] DBG hub-replic tick={} node={} start", tick_n, cfg.node);
+                mrgd_core::wall_eprintln!("[matrix-hs] DBG hub-replic tick={} node={} start", tick_n, cfg.node);
             }
             #[cfg(feature = "cluster")]
             host.drain_cluster().await;
             if std::env::var("MATRIX_HS_DBG").is_ok() && tick_n <= 5 {
-                eprintln!("[matrix-hs] DBG hub-replic tick={} node={} after_drain_cluster", tick_n, cfg.node);
+                mrgd_core::wall_eprintln!("[matrix-hs] DBG hub-replic tick={} node={} after_drain_cluster", tick_n, cfg.node);
             }
             let room = ensure_hub_room(host, &operators);
             if std::env::var("MATRIX_HS_DBG").is_ok() && tick_n <= 5 {
-                eprintln!("[matrix-hs] DBG hub-replic tick={} node={} after_ensure_hub_room room={}", tick_n, cfg.node, room);
+                mrgd_core::wall_eprintln!("[matrix-hs] DBG hub-replic tick={} node={} after_ensure_hub_room room={}", tick_n, cfg.node, room);
             }
             if !cfg.readonly {
                 materialise(host, &cfg, &mut mem, &mut smem, &mut tmem, &mut jmem).await;

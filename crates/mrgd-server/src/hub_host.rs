@@ -189,7 +189,7 @@ fn hub_store_media(state: &AppState, room_id: &str, data: Vec<u8>, content_type:
         &runtime::hub::sha256_hex(&data)[..16]
     );
     if let Err(e) = state.store_media(&id, content_type, data) {
-        eprintln!("[matrix-hs] hub-host: store media {id}: {e}");
+        mrgd_core::wall_eprintln!("[matrix-hs] hub-host: store media {id}: {e}");
         return String::new();
     }
     id
@@ -254,7 +254,7 @@ impl HubHost for HubState {
             };
             Box::pin(async move {
                 if let Err(e) = crate::routes::room_state::publish_state_event(&state, &ev).await {
-                    eprintln!("[matrix-hs] hub-replic: publish state {}: {e}", ev.event_id);
+                    mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: publish state {}: {e}", ev.event_id);
                 }
             })
         }
@@ -297,7 +297,7 @@ impl HubHost for HubState {
 
     fn store_media(&self, media_id: &str, data: Vec<u8>, content_type: &str) -> String {
         if let Err(e) = self.state.store_media(media_id, content_type, data) {
-            eprintln!("[matrix-hs] hub-host: store media {media_id}: {e}");
+            mrgd_core::wall_eprintln!("[matrix-hs] hub-host: store media {media_id}: {e}");
             return String::new();
         }
         format!("mxc://{}/{media_id}", self.state.server_name)
@@ -434,16 +434,16 @@ impl HubHost for HubState {
                 let Some(cluster) = cluster else { return };
                 let room = runtime::hub::hub_room_id();
                 if std::env::var("MATRIX_HS_DBG").is_ok() {
-                    eprintln!("[matrix-hs] DBG subscribe_inbound node={} room={} start", node, room);
+                    mrgd_core::wall_eprintln!("[matrix-hs] DBG subscribe_inbound node={} room={} start", node, room);
                 }
                 match cluster.sink_for(&room).await {
                     Ok(_) => {
                         if std::env::var("MATRIX_HS_DBG").is_ok() {
-                            eprintln!("[matrix-hs] DBG subscribe_inbound node={} room={} done (sink ready)", node, room);
+                            mrgd_core::wall_eprintln!("[matrix-hs] DBG subscribe_inbound node={} room={} done (sink ready)", node, room);
                         }
                     }
                     Err(e) => {
-                        eprintln!("[matrix-hs] hub-host: subscribe failed: {e}");
+                        mrgd_core::wall_eprintln!("[matrix-hs] hub-host: subscribe failed: {e}");
                     }
                 }
             })
@@ -484,7 +484,7 @@ impl HubHost for HubState {
                 crate::persist::sanitize_filename(room_id)
             ));
             if let Err(e) = std::fs::write(&path, secret) {
-                eprintln!("[matrix-hs] hub-host: selective: secret sidecar for {room_id}: {e}");
+                mrgd_core::wall_eprintln!("[matrix-hs] hub-host: selective: secret sidecar for {room_id}: {e}");
             }
             #[cfg(unix)]
             {

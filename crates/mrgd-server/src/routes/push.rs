@@ -133,20 +133,20 @@ pub fn dispatch_push(
                 {
                     Ok(c) => c,
                     Err(e) => {
-                        eprintln!("[matrix-hs] push dispatch: reqwest client build failed: {e}");
+                        mrgd_core::wall_eprintln!("[matrix-hs] push dispatch: reqwest client build failed: {e}");
                         return;
                     }
                 };
 
                 match client.post(&url).json(&notification).send().await {
                     Ok(resp) if !resp.status().is_success() => {
-                        eprintln!(
+                        mrgd_core::wall_eprintln!(
                             "[matrix-hs] push dispatch: gateway {url:?} returned {}",
                             resp.status()
                         );
                     }
                     Err(e) => {
-                        eprintln!("[matrix-hs] push dispatch: POST to {url:?} failed: {e}");
+                        mrgd_core::wall_eprintln!("[matrix-hs] push dispatch: POST to {url:?} failed: {e}");
                     }
                     Ok(_) => {}
                 }

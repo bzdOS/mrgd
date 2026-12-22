@@ -242,7 +242,7 @@ pub async fn post_create_room(
             crate::persist::sanitize_filename(&room_id)
         ));
         if let Err(e) = std::fs::write(&path, &room_secret) {
-            eprintln!("[matrix-hs] selective: secret sidecar for {room_id}: {e}");
+            mrgd_core::wall_eprintln!("[matrix-hs] selective: secret sidecar for {room_id}: {e}");
         }
         #[cfg(unix)]
         {

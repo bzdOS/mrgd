@@ -341,7 +341,7 @@ pub(crate) async fn fetch_media_cross_node(
                 state.max_media_upload_bytes() as usize,
             )
             .await?;
-        eprintln!(
+        mrgd_core::wall_eprintln!(
             "[matrix-hs] media {server_name}/{media_id}: fetched {} bytes from peer \
              (owner {})",
             entry.bytes.len(),
@@ -349,7 +349,7 @@ pub(crate) async fn fetch_media_cross_node(
         );
         if let Err(e) = state.cache_media_from_peer(media_id, &entry) {
             // Serving it still works; only the caching failed.
-            eprintln!("[matrix-hs] media {media_id}: cache write-through failed: {e}");
+            mrgd_core::wall_eprintln!("[matrix-hs] media {media_id}: cache write-through failed: {e}");
         }
         Some(entry)
     }

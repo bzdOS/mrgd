@@ -108,7 +108,7 @@ impl AppState {
         use std::sync::atomic::Ordering;
         let wall = now_ms();
         if remote > wall.saturating_add(HLC_MAX_DRIFT_MS) {
-            eprintln!(
+            mrgd_core::wall_eprintln!(
                 "[matrix-hs] hlc: ignoring peer timestamp {remote}, more than \
                  {HLC_MAX_DRIFT_MS} ms ahead of local time {wall} — a peer clock this \
                  far out would otherwise freeze ordering for everyone"
@@ -198,7 +198,7 @@ impl AppState {
             // permission: a node that may not set this state must not set it however
             // recent its clock claims to be.
             if !Self::may_set_state(room_vec, &ev) {
-                eprintln!(
+                mrgd_core::wall_eprintln!(
                     "[matrix-hs] DENY state {} (state_key {:?}) in {} from {}: \
                      insufficient power level",
                     ev.event_type, ev.state_key, ev.room_id, ev.sender
@@ -222,7 +222,7 @@ impl AppState {
                 });
             if let Some(cur) = existing {
                 if cur.event_id != ev.event_id && std::env::var("MATRIX_HS_DBG").is_ok() {
-                    eprintln!(
+                    mrgd_core::wall_eprintln!(
                         "[matrix-hs] DBG lww {}/{} room={}: new ts={} id={} vs cur ts={} id={}",
                         ev.event_type,
                         ev.state_key,

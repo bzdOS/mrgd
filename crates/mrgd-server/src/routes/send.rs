@@ -398,10 +398,10 @@ pub(crate) async fn deposit_to_relay(
                 })
             });
             if let Err(e) = put {
-                eprintln!("[matrix-hs] relay deposit put for {room_id}: {e}");
+                mrgd_core::wall_eprintln!("[matrix-hs] relay deposit put for {room_id}: {e}");
             }
         }
-        Err(e) => eprintln!("[matrix-hs] relay deposit seal for {room_id}: {e}"),
+        Err(e) => mrgd_core::wall_eprintln!("[matrix-hs] relay deposit seal for {room_id}: {e}"),
     }
 }
 

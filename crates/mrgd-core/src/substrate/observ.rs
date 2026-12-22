@@ -18,7 +18,7 @@
 // INTENT: Observability increment to diagnose CRDT data-plane publish/receive issues.
 //
 // DEPENDENCIES: std only
-// PUBLIC_API: enabled, emit, content_id
+// PUBLIC_API: enabled, emit, content_id, stamp, wall_format!, wall_eprintln!, wall_println!
 // END_AI_HEADER
 
 use std::sync::OnceLock;
@@ -78,6 +78,44 @@ pub fn wall_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
+// ── Wall mark on log lines ──────────────────────────────────────────────────────
+
+// stamp:start
+//   purpose: The one place a log line gets its absolute time: append
+//            " wall=<unix_secs>" so lines of one log, or of two nodes, can be put
+//            on a timeline after an incident.
+//   input:  line — the rendered line, no trailing newline
+//   output: String "<line> wall=<unix_secs>"
+//   sideEffects: reads the system clock
+// stamp:end
+pub fn stamp(line: impl std::fmt::Display) -> String {
+    format!("{line} wall={}", wall_unix_secs())
+}
+
+/// `format!` for a log line: the rendered line carries its wall mark.
+#[macro_export]
+macro_rules! wall_format {
+    ($($arg:tt)*) => {
+        $crate::substrate::observ::stamp(format_args!($($arg)*))
+    };
+}
+
+/// `eprintln!` for a server log line: same arguments, plus the wall mark.
+#[macro_export]
+macro_rules! wall_eprintln {
+    ($($arg:tt)*) => {
+        eprintln!("{}", $crate::wall_format!($($arg)*))
+    };
+}
+
+/// `println!` for a server log line: same arguments, plus the wall mark.
+#[macro_export]
+macro_rules! wall_println {
+    ($($arg:tt)*) => {
+        println!("{}", $crate::wall_format!($($arg)*))
+    };
+}
+
 // ── Node identity ─────────────────────────────────────────────────────────────
 
 // node_id:start
@@ -118,6 +156,16 @@ pub fn emit(event: &str, fields: &[(&str, &str)]) {
     if !enabled() {
         return;
     }
+    eprintln!("{}", event_line(event, fields));
+}
+
+// event_line:start
+//   purpose: Render the line emit() prints.
+//   input:  event, fields — as for emit()
+//   output: "OBSERV <event> node=<id> <k=v ...> mono=<millis> wall=<unix_secs>"
+//   sideEffects: reads the clocks and, once, the node id env
+// event_line:end
+fn event_line(event: &str, fields: &[(&str, &str)]) -> String {
     let mut buf = String::with_capacity(256);
     buf.push_str("OBSERV ");
     buf.push_str(event);
@@ -130,14 +178,8 @@ pub fn emit(event: &str, fields: &[(&str, &str)]) {
         buf.push_str(v);
     }
     buf.push_str(" mono=");
-    let ms = mono_millis();
-    let ms_str = ms.to_string();
-    buf.push_str(&ms_str);
-    buf.push_str(" wall=");
-    let wall = wall_unix_secs();
-    let wall_str = wall.to_string();
-    buf.push_str(&wall_str);
-    eprintln!("{buf}");
+    buf.push_str(&mono_millis().to_string());
+    stamp(buf)
 }
 
 // ── Content identifier ─────────────────────────────────────────────────────────
@@ -263,5 +305,39 @@ mod tests {
     fn wall_unix_secs_is_unix_epoch_seconds() {
         let w = wall_unix_secs();
         assert!(w > 1_500_000_000 && w < 4_000_000_000, "wall_unix_secs must be a unix epoch second: {w}");
+    }
+
+    // observ_wall_tests:start
+    //   purpose: Every line format of this module ends in " wall=<unix_secs>".
+    //   input:  stamp, wall_format!, event_line
+    //   output: assertions on the rendered suffix
+    //   sideEffects: none
+    // observ_wall_tests:end
+    fn assert_wall(line: &str, body: &str) {
+        let (head, wall) = line.rsplit_once(" wall=").expect("line has a wall mark");
+        assert!(head.starts_with(body), "body kept: {line}");
+        let w: u64 = wall.parse().expect("wall is a number");
+        assert!(w > 1_500_000_000 && w <= wall_unix_secs(), "wall is now: {line}");
+    }
+
+    #[test]
+    fn observ_wall_stamp_and_format() {
+        assert_wall(&stamp("[matrix-hs] hubd-bridge: x"), "[matrix-hs] hubd-bridge: x");
+        let label = "full";
+        assert_wall(
+            &crate::wall_format!("[matrix-hs] replic progress [{label}]: rooms={}", 3),
+            "[matrix-hs] replic progress [full]: rooms=3",
+        );
+        assert_wall(
+            &crate::wall_format!("cluster mode: {label}: {} room(s) answered", 1),
+            "cluster mode: full: 1 room(s) answered",
+        );
+    }
+
+    #[test]
+    fn observ_wall_event_line_keeps_mono() {
+        let line = event_line("crdt.test", &[("id", "ab12cd34")]);
+        assert_wall(&line, "OBSERV crdt.test node=");
+        assert!(line.contains(" id=ab12cd34 mono="), "{line}");
     }
 }

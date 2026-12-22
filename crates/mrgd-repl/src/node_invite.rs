@@ -116,7 +116,7 @@ fn now_ms() -> u64 {
 }
 
 fn invite_log(line: &str) {
-    eprintln!("[matrix-hs] invite: {line}");
+    mrgd_core::wall_eprintln!("[matrix-hs] invite: {line}");
 }
 
 // deliver_invite:start

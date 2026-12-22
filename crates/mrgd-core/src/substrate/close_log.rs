@@ -228,13 +228,13 @@ fn install_sigusr1_close(
                 while s.recv().await.is_some() {
                     initiated.store(true, std::sync::atomic::Ordering::Relaxed);
                     if let Err(e) = close_and_log(session.clone(), "signal", "sigusr1").await {
-                        eprintln!("[matrix-hs] CLOSE-REASON initiator signal: session close failed: {e}");
+                        crate::wall_eprintln!("[matrix-hs] CLOSE-REASON initiator signal: session close failed: {e}");
                     }
                 }
             });
         }
         Err(e) => {
-            eprintln!("[matrix-hs] SIGUSR1 listener unavailable ({e}); setting SIG_IGN");
+            crate::wall_eprintln!("[matrix-hs] SIGUSR1 listener unavailable ({e}); setting SIG_IGN");
             // SAFETY: SIG_IGN installation is async-signal-safe and done once at startup.
             unsafe {
                 libc::signal(libc::SIGUSR1, libc::SIG_IGN);

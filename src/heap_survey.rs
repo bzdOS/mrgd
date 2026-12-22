@@ -195,7 +195,7 @@ pub fn run(args: &[String]) {
 
     top_rooms.sort_by(|a, b| b.1.cmp(&a.1));
 
-    println!(
+    mrgd_core::wall_println!(
         "[matrix-hs] heap-survey profile=\"{label}\" dir={}",
         data_dir.display()
     );

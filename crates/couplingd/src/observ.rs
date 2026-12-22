@@ -9,7 +9,7 @@
 //          Design invariants:
 //            - BSDOS_OBSERV unset or empty → `enabled()` returns false (OnceLock, checked once).
 //            - All emit calls return immediately when !enabled() with NO heap allocation.
-//            - emit() prints ONE line: "OBSERV <event> node=<id> <k=v...> mono=<millis>".
+//            - emit() prints ONE line: "OBSERV <event> node=<id> <k=v...> mono=<millis> wall=<unix_secs>".
 //            - content_id() is a pure function of the bytes: same bytes → same id on any node.
 //            - No external crates; no unsafe; no unwrap() outside the OnceLock init helper.
 //
@@ -104,7 +104,7 @@ fn node_id() -> &'static str {
 
 // emit:start
 //   purpose: Write ONE structured line to stderr if observability is enabled.
-//            Format: "OBSERV <event> node=<id> <k=v ...> mono=<millis>"
+//            Format: "OBSERV <event> node=<id> <k=v ...> mono=<millis> wall=<unix_secs>"
 //            All k=v pairs are joined with spaces on a single line so the output
 //            is grep-friendly (each event == one line, no multi-line blobs).
 //            Returns immediately (no-op) when !enabled() — callers should also
@@ -119,6 +119,17 @@ pub fn emit(event: &str, fields: &[(&str, &str)]) {
     if !enabled() {
         return;
     }
+    // eprintln! adds a newline.
+    eprintln!("{}", event_line(event, fields));
+}
+
+// event_line:start
+//   purpose: Render the line emit() prints.
+//   input:  event, fields — as for emit()
+//   output: "OBSERV <event> node=<id> <k=v ...> mono=<millis> wall=<unix_secs>"
+//   sideEffects: reads the clocks and, once, the node id env
+// event_line:end
+fn event_line(event: &str, fields: &[(&str, &str)]) -> String {
     // Avoid a format String allocation per field by writing directly to a
     // stack-local buffer (typical event is well under 256 bytes).
     // We fall back to a heap String only if the buffer overflows (pathological).
@@ -138,8 +149,9 @@ pub fn emit(event: &str, fields: &[(&str, &str)]) {
     let ms = mono_millis();
     let ms_str = ms.to_string();
     buf.push_str(&ms_str);
-    // eprintln! adds a newline.
-    eprintln!("{buf}");
+    buf.push_str(" wall=");
+    buf.push_str(&wall_unix_secs().to_string());
+    buf
 }
 
 // ── Content identifier ─────────────────────────────────────────────────────────
@@ -261,5 +273,20 @@ mod tests {
         let t1 = mono_millis();
         let t2 = mono_millis();
         assert!(t2 >= t1, "mono_millis must be non-decreasing");
+    }
+
+    // observ_wall:start
+    //   purpose: The emitted line keeps mono and ends in its wall mark.
+    //   input:  one event with one field
+    //   output: assertions on the line
+    //   sideEffects: none
+    // observ_wall:end
+    #[test]
+    fn observ_wall_event_line_keeps_mono() {
+        let line = event_line("crdt.test", &[("id", "ab12cd34")]);
+        let (head, wall) = line.rsplit_once(" wall=").expect("wall mark");
+        assert!(head.starts_with("OBSERV crdt.test node="), "{line}");
+        assert!(head.contains(" id=ab12cd34 mono="), "{line}");
+        assert!(wall.parse::<u64>().expect("number") > 1_500_000_000, "{line}");
     }
 }

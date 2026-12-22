@@ -3077,6 +3077,7 @@ dependencies = [
  "jsonrpsee",
  "mlua",
  "mrgd",
+ "mrgd-core",
  "rand 0.9.5",
  "serde",
  "serde_json",

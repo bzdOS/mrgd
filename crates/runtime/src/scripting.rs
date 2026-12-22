@@ -546,7 +546,7 @@ fn load_package(lua: &Lua, pkg: &Path) -> mlua::Result<()> {
     let manifest = match parse_manifest(&text) {
         Ok(m) => m,
         Err(e) => {
-            eprintln!("[matrix-hs] scripting: package {}: {e}", pkg.display());
+            mrgd_core::wall_eprintln!("[matrix-hs] scripting: package {}: {e}", pkg.display());
             return Ok(());
         }
     };

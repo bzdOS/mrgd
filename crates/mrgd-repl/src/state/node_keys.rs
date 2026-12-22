@@ -25,7 +25,7 @@ pub(crate) fn build_signer(node_id: &str, data_dir: Option<&Path>) -> (Arc<NodeS
         Some(dir) => match NodeSigner::load_or_generate(dir, node_id.to_string()) {
             Ok(s) => s,
             Err(e) => {
-                eprintln!(
+                mrgd_core::wall_eprintln!(
                     "[matrix-hs] NodeSigner::load_or_generate({}) failed: {e} — \
                      falling back to a random ephemeral key for node_id={node_id:?}",
                     dir.display()

@@ -30,6 +30,8 @@ thiserror = { version = "1", optional = true }
 # The bus seam: the single inward contract the runtime is built on.
 bus = { path = "../bus" }
 hub-contract = { path = "../hub-contract" }
+# Only for the one log-line helper (wall mark); no server surface.
+mrgd-core = { path = "../mrgd-core" }
 sha1 = "0.10"
 sha2 = "0.10"
 base64 = "0.22"

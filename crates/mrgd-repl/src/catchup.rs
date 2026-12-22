@@ -243,7 +243,7 @@ fn merge_catchup_reply(
             in_set = try_promote_room_from_pdu_delta(state, room_id, &delta);
         }
         if !in_set {
-            eprintln!("[matrix-hs] selective drop: pdu for out-of-set room {room_id}");
+            mrgd_core::wall_eprintln!("[matrix-hs] selective drop: pdu for out-of-set room {room_id}");
             return CatchupReplyOutcome::Empty;
         }
         merge_catchup_delta(state, room_id, &delta, data_dir, stats);
@@ -258,7 +258,7 @@ fn merge_catchup_reply(
         // stays exactly the LWW snapshot merge (paging is transport, not semantics).
         let next = msg.next().cloned();
         let events = msg.into_events();
-        eprintln!(
+        mrgd_core::wall_eprintln!(
             "[matrix-hs] {label}: state reply on {reply_key}: {} event(s), {} bytes, more={}",
             events.len(),
             bytes.len(),
@@ -289,7 +289,7 @@ fn merge_catchup_reply(
             None => CatchupReplyOutcome::Merged,
         }
     } else {
-        eprintln!(
+        mrgd_core::wall_eprintln!(
             "[matrix-hs] {label}: malformed catch-up reply on {reply_key} ({} bytes), skipped",
             bytes.len()
         );
@@ -364,7 +364,7 @@ pub fn state_catchup_page(
         .map(|b| b.len())
         .unwrap_or(0);
         if max_bytes > 0 && size + ENVELOPE + NEXT_FIELD + cursor_len > max_bytes {
-            eprintln!(
+            mrgd_core::wall_eprintln!(
                 "[matrix-hs] state catch-up: slot {} ({:?}) in {} is {size} bytes, over the {max_bytes}-byte cap, skipped",
                 ev.event_type, ev.state_key, ev.room_id
             );
@@ -526,7 +526,7 @@ pub async fn catchup_pass(
                 let sample = match reply.result() {
                     Ok(s) => s,
                     Err(e) => {
-                        eprintln!("[matrix-hs] {label}: reply error: {e}");
+                        mrgd_core::wall_eprintln!("[matrix-hs] {label}: reply error: {e}");
                         continue;
                     }
                 };
@@ -545,12 +545,12 @@ pub async fn catchup_pass(
                     .and_then(|h| state.cluster.as_ref().and_then(|c| c.room_id_for_hash(h)))
                     .or_else(|| ClusterState::room_from_key(&reply_key, prefix, "history"))
                 else {
-                    eprintln!("[matrix-hs] {label}: unexpected or unowned reply key {reply_key}");
+                    mrgd_core::wall_eprintln!("[matrix-hs] {label}: unexpected or unowned reply key {reply_key}");
                     continue;
                 };
                 *answered.entry(room_id.clone()).or_insert(0) += 1;
                 let bytes = sample.payload().to_bytes();
-                eprintln!(
+                mrgd_core::wall_eprintln!(
                     "[matrix-hs] {label}: reply on {reply_key}: {} bytes",
                     bytes.len()
                 );
@@ -564,7 +564,7 @@ pub async fn catchup_pass(
                     } else {
                         format!("{} bytes > limit {max_response_bytes}", bytes.len())
                     };
-                    eprintln!(
+                    mrgd_core::wall_eprintln!(
                         "[matrix-hs] {label}: oversized catch-up history response on {reply_key} ({reason}), refused"
                     );
                     continue;
@@ -597,7 +597,7 @@ pub async fn catchup_pass(
                 }
             }
         }
-        Err(e) => eprintln!("[matrix-hs] {label}: GET {hist_key}: {e}"),
+        Err(e) => mrgd_core::wall_eprintln!("[matrix-hs] {label}: GET {hist_key}: {e}"),
     }
     }
 
@@ -624,7 +624,7 @@ pub async fn catchup_pass(
         match serde_json::to_vec(c) {
             Ok(payload) => get = get.payload(payload),
             Err(e) => {
-                eprintln!("[matrix-hs] {label} (state): cursor encode: {e}");
+                mrgd_core::wall_eprintln!("[matrix-hs] {label} (state): cursor encode: {e}");
                 break;
             }
         }
@@ -636,7 +636,7 @@ pub async fn catchup_pass(
                 let sample = match reply.result() {
                     Ok(s) => s,
                     Err(e) => {
-                        eprintln!("[matrix-hs] {label} (state): reply error: {e}");
+                        mrgd_core::wall_eprintln!("[matrix-hs] {label} (state): reply error: {e}");
                         continue;
                     }
                 };
@@ -654,11 +654,11 @@ pub async fn catchup_pass(
                     .and_then(|h| state.cluster.as_ref().and_then(|c| c.room_id_for_hash(h)))
                     .or_else(|| ClusterState::room_from_key(&reply_key, prefix, "state"))
                 else {
-                    eprintln!("[matrix-hs] {label} (state): unexpected or unowned reply key {reply_key}");
+                    mrgd_core::wall_eprintln!("[matrix-hs] {label} (state): unexpected or unowned reply key {reply_key}");
                     continue;
                 };
                 let bytes = sample.payload().to_bytes();
-                eprintln!(
+                mrgd_core::wall_eprintln!(
                     "[matrix-hs] {label}: reply on {reply_key}: {} bytes",
                     bytes.len()
                 );
@@ -672,7 +672,7 @@ pub async fn catchup_pass(
                     } else {
                         format!("{} bytes > limit {max_response_bytes}", bytes.len())
                     };
-                    eprintln!(
+                    mrgd_core::wall_eprintln!(
                         "[matrix-hs] {label}: oversized catch-up state response on {reply_key} ({reason}), refused"
                     );
                     continue;
@@ -713,7 +713,7 @@ pub async fn catchup_pass(
             }
         }
         Err(e) => {
-            eprintln!("[matrix-hs] {label} (state): GET {state_key}: {e}");
+            mrgd_core::wall_eprintln!("[matrix-hs] {label} (state): GET {state_key}: {e}");
             break;
         }
     }
@@ -722,7 +722,7 @@ pub async fn catchup_pass(
         None => break,
     }
     if page_no + 1 == STATE_CATCHUP_MAX_PAGES {
-        eprintln!(
+        mrgd_core::wall_eprintln!(
             "[matrix-hs] {label} (state): {STATE_CATCHUP_MAX_PAGES} pages on {state_key}, stopping"
         );
     }
@@ -749,7 +749,7 @@ pub async fn catchup_pass(
                 let sample = match reply.result() {
                     Ok(s) => s,
                     Err(e) => {
-                        eprintln!("[matrix-hs] {label}: reply error: {e}");
+                        mrgd_core::wall_eprintln!("[matrix-hs] {label}: reply error: {e}");
                         continue;
                     }
                 };
@@ -765,7 +765,7 @@ pub async fn catchup_pass(
                 let Some((key_hash, _leaf)) =
                     crate::substrate::keyexpr::room_hash_from_any_r_key(&reply_key, prefix)
                 else {
-                    eprintln!("[matrix-hs] {label}: catch-up reply on a foreign key {reply_key}");
+                    mrgd_core::wall_eprintln!("[matrix-hs] {label}: catch-up reply on a foreign key {reply_key}");
                     continue;
                 };
                 let key_hash = key_hash.to_string();
@@ -774,14 +774,14 @@ pub async fn catchup_pass(
                     .as_ref()
                     .and_then(|c| c.room_id_for_hash(&key_hash))
                 else {
-                    eprintln!(
+                    mrgd_core::wall_eprintln!(
                         "[matrix-hs] {label}: drop catch-up reply for unknown room hash {key_hash}"
                     );
                     continue;
                 };
                 *answered.entry(room_id.clone()).or_insert(0) += 1;
                 let bytes = sample.payload().to_bytes();
-                eprintln!(
+                mrgd_core::wall_eprintln!(
                     "[matrix-hs] {label}: reply on {reply_key}: {} bytes",
                     bytes.len()
                 );
@@ -795,7 +795,7 @@ pub async fn catchup_pass(
                     } else {
                         format!("{} bytes > limit {max_response_bytes}", bytes.len())
                     };
-                    eprintln!(
+                    mrgd_core::wall_eprintln!(
                         "[matrix-hs] {label}: oversized catch-up response on {reply_key} ({reason}), refused"
                     );
                     continue;
@@ -822,7 +822,7 @@ pub async fn catchup_pass(
                 }
             }
         }
-        Err(e) => eprintln!("[matrix-hs] {label}: GET {cu_key}: {e}"),
+        Err(e) => mrgd_core::wall_eprintln!("[matrix-hs] {label}: GET {cu_key}: {e}"),
     }
     }
 
@@ -872,7 +872,7 @@ pub async fn catchup_pass(
             _ => Some(round),
         };
         if let Some(agg) = printed {
-            eprintln!(
+            mrgd_core::wall_eprintln!(
                 "[matrix-hs] replic progress [{label}]: rooms={} asked={} answered={} merged={} {}",
                 agg.rooms,
                 agg.asked,
@@ -1089,7 +1089,7 @@ pub fn merge_catchup_delta(
                             })
                             .unwrap_or_default(),
                         Err(e) => {
-                            eprintln!("[matrix-hs] catch-up merge: timeline lock (known): {e}");
+                            mrgd_core::wall_eprintln!("[matrix-hs] catch-up merge: timeline lock (known): {e}");
                             return;
                         }
                     };
@@ -1123,7 +1123,7 @@ pub fn merge_catchup_delta(
                 ],
             );
         } else {
-            eprintln!(
+            mrgd_core::wall_eprintln!(
                 "[matrix-hs] catch-up merge room={room_id}: rejected={rejected} PDU(s) \
                  failed signature/sender-binding verification"
             );
@@ -1153,7 +1153,7 @@ pub fn merge_catchup_delta(
             })
             .collect();
         if std::env::var("MATRIX_HS_DBG").is_ok() {
-            eprintln!(
+            mrgd_core::wall_eprintln!(
                 "[matrix-hs] DBG merge {room_id}: pdus={} accepted={}",
                 delta.pdus.len(),
                 accepted.len()
@@ -1161,7 +1161,7 @@ pub fn merge_catchup_delta(
         }
         for pdu in accepted {
             if std::env::var("MATRIX_HS_DBG").is_ok() {
-                eprintln!(
+                mrgd_core::wall_eprintln!(
                     "[matrix-hs] DBG accepted pdu kind={} id={} ts={} sender={}",
                     pdu.kind, pdu.event_id, pdu.ts, pdu.sender
                 );
@@ -1195,11 +1195,11 @@ pub fn merge_catchup_delta(
             let ev_type = ev.event_type.clone();
             let ev_key = ev.state_key.clone();
             match state.apply_remote_state_event(ev) {
-                Ok(true) => eprintln!(
+                Ok(true) => mrgd_core::wall_eprintln!(
                     "[matrix-hs] catch-up state projection: applied {ev_type}/{ev_key} in {room_id}"
                 ),
                 Ok(false) => {}
-                Err(e) => eprintln!(
+                Err(e) => mrgd_core::wall_eprintln!(
                     "[matrix-hs] catch-up state projection: {ev_type}/{ev_key} in {room_id}: {e}"
                 ),
             }
@@ -1214,7 +1214,7 @@ pub fn merge_catchup_delta(
     let mut rt = match state.room_timeline.lock() {
         Ok(g) => g,
         Err(e) => {
-            eprintln!("[matrix-hs] catch-up merge: timeline lock (write): {e}");
+            mrgd_core::wall_eprintln!("[matrix-hs] catch-up merge: timeline lock (write): {e}");
             return;
         }
     };
@@ -1306,7 +1306,7 @@ pub fn merge_catchup_delta(
     // Timeline lock released — safe to take the redactions lock now.
     for (target, redaction_ev) in arrived_redactions {
         if let Err(e) = state.mark_redacted(&target, redaction_ev) {
-            eprintln!("[matrix-hs] caught-up redaction of {target}: {e}");
+            mrgd_core::wall_eprintln!("[matrix-hs] caught-up redaction of {target}: {e}");
         }
     }
 }
@@ -1366,7 +1366,7 @@ pub fn merge_state_catchup(
             }
         }
         if !promoted {
-            eprintln!("[matrix-hs] selective drop: state for out-of-set room {room_id}");
+            mrgd_core::wall_eprintln!("[matrix-hs] selective drop: state for out-of-set room {room_id}");
             return (0, 0, 0);
         }
         return merge_state_catchup(
@@ -1380,7 +1380,7 @@ pub fn merge_state_catchup(
     let mut denied = 0usize;
 
     for ev in events {
-        eprintln!(
+        mrgd_core::wall_eprintln!(
             "[matrix-hs] state catch-up candidate room={room_id} {}/{} ts={} id={}",
             ev.event_type, ev.state_key, ev.origin_server_ts, ev.event_id
         );
@@ -1389,12 +1389,12 @@ pub fn merge_state_catchup(
             Ok(false) => skipped += 1,
             Err(e) => {
                 denied += 1;
-                eprintln!("[matrix-hs] state catch-up error for {room_id}: {e}");
+                mrgd_core::wall_eprintln!("[matrix-hs] state catch-up error for {room_id}: {e}");
             }
         }
     }
 
-    eprintln!(
+    mrgd_core::wall_eprintln!(
         "[matrix-hs] state catch-up for {room_id}: applied {applied}, skipped {skipped}, denied {denied}"
     );
     (applied, skipped, denied)
@@ -1518,7 +1518,7 @@ pub async fn serve_queryables(
                         crate::substrate::keyexpr::encode_segment(&room_id)
                     );
                     if let Some(marker) = catchup_oversized_refusal(&payload, max_response_bytes) {
-                        eprintln!(
+                        mrgd_core::wall_eprintln!(
                             "[matrix-hs] catch-up history query for {room_id}: response {} bytes exceeds limit {max_response_bytes}, refusing with explicit marker",
                             payload.len()
                         );
@@ -1557,7 +1557,7 @@ pub async fn serve_queryables(
                 let known: Vec<String> = match state_clone.room_state.lock() {
                     Ok(rs) => rs.keys().cloned().collect(),
                     Err(e) => {
-                        eprintln!("[matrix-hs] state queryable: room_state lock: {e}");
+                        mrgd_core::wall_eprintln!("[matrix-hs] state queryable: room_state lock: {e}");
                         continue;
                     }
                 };
@@ -1589,7 +1589,7 @@ pub async fn serve_queryables(
                             None => Vec::new(),
                         },
                         Err(e) => {
-                            eprintln!("[matrix-hs] state queryable: room_state lock: {e}");
+                            mrgd_core::wall_eprintln!("[matrix-hs] state queryable: room_state lock: {e}");
                             continue;
                         }
                     };
@@ -1598,7 +1598,7 @@ pub async fn serve_queryables(
                         crate::substrate::keyexpr::encode_segment(&room_id)
                     );
                     if let Some(marker) = catchup_oversized_refusal(&state_bytes, max_response_bytes) {
-                        eprintln!(
+                        mrgd_core::wall_eprintln!(
                             "[matrix-hs] catch-up state query for {room_id}: response {} bytes exceeds limit {max_response_bytes}, refusing with explicit marker",
                             state_bytes.len()
                         );
@@ -1689,7 +1689,7 @@ pub async fn serve_queryables(
                     if let Some(marker) =
                         catchup_oversized_refusal(&state_bytes, max_response_bytes)
                     {
-                        eprintln!(
+                        mrgd_core::wall_eprintln!(
                             "[matrix-hs] new-layout state catch-up query for {room_id}: response {} bytes exceeds limit {max_response_bytes}, refusing",
                             state_bytes.len()
                         );
@@ -1794,13 +1794,13 @@ pub async fn serve_queryables(
                     // sentinel (WIRE 7.1).
                     let payload = if delta.is_empty() { vec![0u8; 4] } else { delta };
                     if std::env::var("MATRIX_HS_DBG").is_ok() {
-                        eprintln!(
+                        mrgd_core::wall_eprintln!(
                             "[matrix-hs] DBG serve catchup {room_id}: delta={} state_pending",
                             payload.len()
                         );
                     }
                     if let Some(marker) = catchup_oversized_refusal(&payload, max_response_bytes) {
-                        eprintln!(
+                        mrgd_core::wall_eprintln!(
                             "[matrix-hs] catch-up history query for {room_id}: response {} bytes exceeds limit {max_response_bytes}, refusing with explicit marker",
                             payload.len()
                         );
@@ -1819,7 +1819,7 @@ pub async fn serve_queryables(
                         Err(_) => Vec::new(),
                     };
                     if std::env::var("MATRIX_HS_DBG").is_ok() {
-                        eprintln!(
+                        mrgd_core::wall_eprintln!(
                             "[matrix-hs] DBG serve catchup {room_id}: state={} bytes",
                             state_bytes.len()
                         );
@@ -1830,7 +1830,7 @@ pub async fn serve_queryables(
                     if let Some(marker) =
                         catchup_oversized_refusal(&state_bytes, max_response_bytes)
                     {
-                        eprintln!(
+                        mrgd_core::wall_eprintln!(
                             "[matrix-hs] catch-up state query for {room_id}: response {} bytes exceeds limit {max_response_bytes}, refusing with explicit marker",
                             state_bytes.len()
                         );
@@ -1863,7 +1863,7 @@ pub async fn serve_queryables(
             let subscriber = match invite_session.declare_subscriber(&own_key).await {
                 Ok(sub) => sub,
                 Err(e) => {
-                    eprintln!("[matrix-hs] startup: declare_subscriber({own_key}): {e}");
+                    mrgd_core::wall_eprintln!("[matrix-hs] startup: declare_subscriber({own_key}): {e}");
                     return;
                 }
             };
@@ -2031,14 +2031,14 @@ pub async fn wait_for_mesh(
             }
             let waited = started.elapsed().as_millis() as u64;
             if !peers_seen && waited >= no_peer_wait_ms {
-                println!(
+                mrgd_core::wall_println!(
                     "cluster mode: no Zenoh peers after {no_peer_wait_ms} ms — \
                      nothing to catch up from"
                 );
                 break;
             }
             if peers_seen && waited >= key_wait_ms {
-                println!(
+                mrgd_core::wall_println!(
                     "cluster mode: peers found but no peer signing key after \
                      {key_wait_ms} ms — history catch-up will reject their events"
                 );
@@ -2082,7 +2082,7 @@ pub async fn startup_invite_discovery(
         return (0, 0);
     };
     let Ok(replies) = session.get(&own_key).timeout(cfg.timeout).await else {
-        eprintln!("[matrix-hs] startup invite discovery: GET {own_key} failed");
+        mrgd_core::wall_eprintln!("[matrix-hs] startup invite discovery: GET {own_key} failed");
         return (0, 0);
     };
     let mut n_replies = 0usize;
@@ -2099,7 +2099,7 @@ pub async fn startup_invite_discovery(
             n_accepted += 1;
         }
     }
-    eprintln!(
+    mrgd_core::wall_eprintln!(
         "[matrix-hs] startup invite discovery: scanned {n_replies} invite replies, accepted {n_accepted}"
     );
     (n_accepted, n_replies)
@@ -2148,7 +2148,7 @@ pub async fn startup_invite_discovery_retry(
             break;
         }
         if attempt < attempts {
-            eprintln!(
+            mrgd_core::wall_eprintln!(
                 "[matrix-hs] startup invite discovery: retry {attempt}/{attempts} accepted 0, rescanning in {}s",
                 interval.as_secs()
             );
@@ -2195,7 +2195,7 @@ pub async fn startup_pass(
     )
     .await;
     if !converged.is_empty() {
-        println!(
+        mrgd_core::wall_println!(
             "cluster mode: catch-up complete for {} rooms",
             converged.len()
         );
@@ -2265,7 +2265,7 @@ impl DiscoveryReady {
                 Some(v)
             }
             Err(e) => {
-                eprintln!("[matrix-hs] discovery subscriber declare failed: {e}");
+                mrgd_core::wall_eprintln!("[matrix-hs] discovery subscriber declare failed: {e}");
                 None
             }
         }
@@ -2298,17 +2298,17 @@ where
     Fut: std::future::Future<Output = Result<T, String>>,
 {
     if !queryables_up {
-        eprintln!("[matrix-hs] presence token not declared: queryables are not up");
+        mrgd_core::wall_eprintln!("[matrix-hs] presence token not declared: queryables are not up");
         return None;
     }
     match tokio::time::timeout(wait, ready.wait()).await {
         Ok(true) => {}
         Ok(false) => {
-            eprintln!("[matrix-hs] presence token not declared: discovery subscription failed");
+            mrgd_core::wall_eprintln!("[matrix-hs] presence token not declared: discovery subscription failed");
             return None;
         }
         Err(_) => {
-            eprintln!(
+            mrgd_core::wall_eprintln!(
                 "[matrix-hs] presence token not declared: discovery not ready after {} ms",
                 wait.as_millis()
             );
@@ -2318,7 +2318,7 @@ where
     match declare().await {
         Ok(v) => Some(v),
         Err(e) => {
-            eprintln!("[matrix-hs] presence token declare failed: {e}");
+            mrgd_core::wall_eprintln!("[matrix-hs] presence token declare failed: {e}");
             None
         }
     }
@@ -2525,13 +2525,13 @@ pub fn spawn_requery_loop(
                     )
                     .await;
                     if stats.is_systematic_reject() {
-                        println!(
+                        mrgd_core::wall_println!(
                             "cluster mode: re-query: systematic reject from {} peer(s), backing off",
                             peers.len()
                         );
                     }
                     if !converged.is_empty() {
-                        println!(
+                        mrgd_core::wall_println!(
                             "cluster mode: re-query (peer appeared): {} room(s) answered",
                             converged.len()
                         );
@@ -2552,7 +2552,7 @@ pub fn spawn_requery_loop(
             let sub = match session.liveliness().declare_subscriber(&wild).history(true).await {
                 Ok(s) => s,
                 Err(e) => {
-                    eprintln!("[matrix-hs] presence subscriber declare failed: {e}; fallback poll only");
+                    mrgd_core::wall_eprintln!("[matrix-hs] presence subscriber declare failed: {e}; fallback poll only");
                     return;
                 }
             };
@@ -2592,7 +2592,7 @@ pub fn spawn_requery_loop(
             let sub = match session.declare_subscriber(&wild).await {
                 Ok(s) => s,
                 Err(e) => {
-                    eprintln!("[matrix-hs] announce subscriber declare failed: {e}; dirty hints off");
+                    mrgd_core::wall_eprintln!("[matrix-hs] announce subscriber declare failed: {e}; dirty hints off");
                     return;
                 }
             };
@@ -2688,7 +2688,7 @@ pub fn spawn_requery_loop(
                 // it), and a node outside the set answers nothing at all. Drain here so
                 // convergence does not depend on a client being connected.
                 if let Err(e) = drain_cluster_state(state_bg).await {
-                    eprintln!("[matrix-hs] state inbox drain: {e}");
+                    mrgd_core::wall_eprintln!("[matrix-hs] state inbox drain: {e}");
                 }
                 let now: std::collections::HashSet<String> = session_bg
                     .info()
@@ -2808,13 +2808,13 @@ pub fn spawn_requery_loop(
                 planner.note_executed(plan.full_due);
                 let _ = dirty_tracker.update(room_fingerprints(&state_bg));
                 if backstop_secs > 0 && backoff.delay_secs() > backstop_secs {
-                    println!(
+                    mrgd_core::wall_println!(
                         "cluster mode: {label}: no progress in full re-query, next in {} s",
                         backoff.delay_secs()
                     );
                 }
                 if !converged.is_empty() {
-                    println!("cluster mode: {label}: {} room(s) answered", converged.len());
+                    mrgd_core::wall_println!("cluster mode: {label}: {} room(s) answered", converged.len());
                 }
             }
         }));
@@ -3030,7 +3030,7 @@ pub(crate) async fn drain_pending_invite_catchup(state: &Arc<AppState>) {
         if let Err(e) = cluster.ensure_subscribed(room_id).await {
             let no_secret = e == format!("no room secret for {room_id}");
             if !no_secret {
-                eprintln!("[matrix-hs] drain subscribe {room_id}: {e}");
+                mrgd_core::wall_eprintln!("[matrix-hs] drain subscribe {room_id}: {e}");
             }
         }
         let session = cluster.session();

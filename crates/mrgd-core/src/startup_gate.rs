@@ -149,7 +149,7 @@ impl StartupGate {
     pub fn check(&self) -> Result<(), u64> {
         if self.catchup_done.load(Ordering::SeqCst) && self.claims_synced.load(Ordering::SeqCst) {
             if !self.opened_logged.swap(true, Ordering::SeqCst) {
-                println!(
+                crate::wall_println!(
                     "cluster mode: grow-set gate open after {} ms (catch-up done, peer claims received)",
                     self.started.elapsed().as_millis()
                 );
@@ -158,7 +158,7 @@ impl StartupGate {
         }
         if self.started.elapsed() >= self.max_wait {
             if !self.timed_out_logged.swap(true, Ordering::SeqCst) {
-                eprintln!(
+                crate::wall_eprintln!(
                     "[matrix-hs] grow-set gate: no completed catch-up with the peer after {} ms \
                      (catchup_done={}, claims_synced={}) -- accepting grow-set writes anyway",
                     self.max_wait.as_millis(),

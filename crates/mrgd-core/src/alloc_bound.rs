@@ -117,7 +117,7 @@ pub fn release_retained_extents() {
     static WARNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     if retain_opt() == Some(true) {
         WARNED.get_or_init(|| {
-            eprintln!(
+            crate::wall_eprintln!(
                 "[matrix-hs] alloc-bound: opt.retain is true — the malloc_conf policy did not \
                  reach jemalloc; address space will stay reserved after peaks"
             );

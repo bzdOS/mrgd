@@ -963,7 +963,7 @@ pub(crate) async fn drain_cluster_deltas(state: &Arc<AppState>) -> Result<(), Hs
                 #[cfg(feature = "cluster")]
                 let bytes: &[u8] = if crate::relay::is_sealed_envelope(bytes) {
                     let Some(secret) = state.cluster.as_ref().and_then(|c| c.room_secret(room_id)) else {
-                        eprintln!(
+                        mrgd_core::wall_eprintln!(
                             "[matrix-hs] merge.apply reason=no_room_secret room_id={room_id} room_hash={room_hash} bytes={}",
                             bytes.len()
                         );
@@ -973,7 +973,7 @@ pub(crate) async fn drain_cluster_deltas(state: &Arc<AppState>) -> Result<(), Hs
                     match crate::relay::unseal(&secret, bytes) {
                         Ok(p) => { plain_bytes = p; &plain_bytes }
                         Err(_) => {
-                            eprintln!(
+                            mrgd_core::wall_eprintln!(
                                 "[matrix-hs] merge.apply reason=unseal_failed room_id={room_id} room_hash={room_hash} bytes={}",
                                 bytes.len()
                             );
@@ -990,7 +990,7 @@ pub(crate) async fn drain_cluster_deltas(state: &Arc<AppState>) -> Result<(), Hs
                 // signature check — a blob that will not parse is counted as a
                 // rejection and dropped, never allowed to abort this request.
                 let Some(delta) = delta_from_bytes(bytes) else {
-                    eprintln!(
+                    mrgd_core::wall_eprintln!(
                         "[matrix-hs] merge.apply reason=malformed_delta room_id={room_id} room_hash={room_hash} bytes={}",
                         bytes.len()
                     );
@@ -999,7 +999,7 @@ pub(crate) async fn drain_cluster_deltas(state: &Arc<AppState>) -> Result<(), Hs
                 };
                 let (accepted, rejected) = log.apply_delta_verified(&delta, &state.key_store);
                 if accepted > 0 || rejected > 0 {
-                    eprintln!(
+                    mrgd_core::wall_eprintln!(
                         "[matrix-hs] merge.apply reason=apply room_id={room_id} room_hash={room_hash} accepted={accepted} rejected={rejected}"
                     );
                 }
@@ -1017,7 +1017,7 @@ pub(crate) async fn drain_cluster_deltas(state: &Arc<AppState>) -> Result<(), Hs
                         ],
                     );
                 } else {
-                    eprintln!(
+                    mrgd_core::wall_eprintln!(
                         "[matrix-hs] drain_cluster_deltas room={room_id}: \
                          accepted={total_accepted} rejected={total_rejected} \
                          (rejected PDUs failed signature/sender-binding verification)"
@@ -1110,7 +1110,7 @@ pub(crate) async fn drain_cluster_deltas(state: &Arc<AppState>) -> Result<(), Hs
         }
         for (target, redaction_ev) in arrived_redactions {
             if let Err(e) = state.mark_redacted(&target, redaction_ev) {
-                eprintln!("[matrix-hs] remote redaction of {target}: {e}");
+                mrgd_core::wall_eprintln!("[matrix-hs] remote redaction of {target}: {e}");
             }
         }
     }
