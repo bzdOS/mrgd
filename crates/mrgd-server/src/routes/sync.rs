@@ -24,7 +24,11 @@
 // PUBLIC_API: get_sync
 // END_AI_HEADER
 
-use crate::{error::HsError, routes::rooms::state_event_to_json, state::AppState};
+use crate::{
+    error::HsError,
+    routes::rooms::state_event_to_json,
+    state::{AppState, StateEvent},
+};
 use axum::{
     extract::{Query, State},
     http::HeaderMap,
@@ -347,35 +351,18 @@ fn event_from_ignored_user(ev: &Value, ignored: &HashSet<String>, caller: &str) 
         .is_some_and(|s| s != caller && ignored.contains(s))
 }
 
-// state_minimum_type:start
-//   purpose: The non-member state-event types a filtered initial /sync keeps:
-//            the room's name. m.room.topic is withheld from the lazy initial
-//            skeleton (hub digest topics dominate the wire; backfill via
-//            /messages). The bulky skeleton events (create, power_levels,
-//            join_rules, history_visibility), avatar, canonical alias and
-//            space relations are withheld: they dominate the wire size, and
-//            the hub's own view carries the room identity and history comes
-//            from /messages.
-//   input:  et — the state event's "type"
-//   output: bool — keep this non-member state event
-//   sideEffects: none
-// state_minimum_type:end
-fn state_minimum_type(et: &str) -> bool {
-    matches!(et, "m.room.name")
-}
-
-// skeleton_state_envelope:start
-//   purpose: Trim redundant envelope fields of one retained filtered initial
-//            sync state event. room_id duplicates the rooms.join map key (the
-//            client derives the room from the map), and unsigned carries no
-//            skeleton data. Matrix CS identity fields event_id, sender,
-//            state_key and origin_server_ts plus type/content are untouched;
-//            no aggressive lazy-member compaction is done.
-//   input:  ev — one serialized state event Value retained by the lazy skeleton
+// trim_state_envelope:start
+//   purpose: Trim redundant envelope fields of one state event of a
+//            lazy-loading sync. room_id duplicates the rooms.join map key (the
+//            client derives the room from the map) and unsigned carries no data
+//            here. Matrix CS identity fields event_id, sender, state_key and
+//            origin_server_ts plus type/content are untouched.
+//   input:  ev — one serialized state event Value
 //   output: none (mutates the event object in place)
 //   sideEffects: removes room_id; empties an existing unsigned object
-// skeleton_state_envelope:end
-fn skeleton_state_envelope(ev: &mut Value) {
+// trim_state_envelope:end
+// START_TRIM_STATE_ENVELOPE
+fn trim_state_envelope(ev: &mut Value) {
     let Some(obj) = ev.as_object_mut() else {
         return;
     };
@@ -386,6 +373,51 @@ fn skeleton_state_envelope(ev: &mut Value) {
         }
     }
 }
+// END_TRIM_STATE_ENVELOPE
+
+// lazy_room_state:start
+//   purpose: The room state a lazy-loading sync carries. lazy_load_members
+//            narrows m.room.member events ONLY (Matrix CS spec): every other
+//            state event is delivered, so the client knows the room is
+//            encrypted, who may do what and how it is joined. Member events
+//            kept are those of the caller and of the timeline senders.
+//   input:  state_events — current room state; caller — the caller's MXID;
+//           senders — senders of the timeline events the client needs
+//   output: Vec<Value> — client events with the trimmed envelope
+//   sideEffects: none
+// lazy_room_state:end
+// START_LAZY_ROOM_STATE
+fn lazy_room_state(state_events: &[StateEvent], caller: &str, senders: &HashSet<&str>) -> Vec<Value> {
+    state_events
+        .iter()
+        .filter(|ev| {
+            ev.event_type != "m.room.member"
+                || ev.state_key == caller
+                || senders.contains(ev.state_key.as_str())
+        })
+        .map(|ev| {
+            let mut json = state_event_to_json(ev);
+            trim_state_envelope(&mut json);
+            json
+        })
+        .collect()
+}
+// END_LAZY_ROOM_STATE
+
+// event_senders:start
+//   purpose: The distinct senders of a list of client events.
+//   input:  events — client event Values
+//   output: HashSet of sender MXIDs borrowed from the events
+//   sideEffects: none
+// event_senders:end
+// START_EVENT_SENDERS
+fn event_senders(events: &[Value]) -> HashSet<&str> {
+    events
+        .iter()
+        .filter_map(|e| e.get("sender").and_then(Value::as_str))
+        .collect()
+}
+// END_EVENT_SENDERS
 
 // build_join_rooms:start
 //   purpose: Build the rooms.join map for the sync response.
@@ -489,9 +521,9 @@ fn build_join_rooms(
             None => {
                 // Initial sync: message events from timeline (filter out state events),
                 // capped to sync_filter.room_timeline_limit (default 10, per Matrix spec).
-                // NOTE: with lazy_load_members the snapshot below is a skeleton:
-                // the state minimum plus the caller's and timeline senders' member
-                // events, and no timeline at all (timeline.limited=true).
+                // NOTE: with lazy_load_members the snapshot carries the whole
+                // room state except the members nobody needs, and no timeline
+                // at all (timeline.limited=true).
                 let msgs: Vec<Value> = {
                     let candidates: Vec<Value> = timeline_entries
                         .iter()
@@ -511,40 +543,12 @@ fn build_join_rooms(
                 };
 
                 if sync_filter.lazy_load_members {
-                    // Lazy-load members (initial sync only): the state minimum
-                    // keeps the room's name (topic is withheld for the wire
-                    // budget) plus m.room.member events for the caller and for
-                    // senders of
-                    // the timeline that would have been returned. The bulky
-                    // skeleton events, avatar, alias and space relations are
-                    // withheld to keep the snapshot small. Invite/knock/leave
-                    // rooms use the full-state path elsewhere and are
-                    // unaffected.
-                    let senders: std::collections::HashSet<String> = msgs
-                        .iter()
-                        .filter_map(|e| e.get("sender").and_then(|v| v.as_str()))
-                        .map(|s| s.to_string())
-                        .collect();
-                    let mut state_evs: Vec<Value> = state_events
-                        .iter()
-                        .map(state_event_to_json)
-                        .filter(|ev| {
-                            let et = ev.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                            if et == "m.room.member" {
-                                let sk =
-                                    ev.get("state_key").and_then(|v| v.as_str()).unwrap_or("");
-                                sk == caller_user_id || senders.contains(sk)
-                            } else {
-                                state_minimum_type(et)
-                            }
-                        })
-                        .collect();
-                    for ev in &mut state_evs {
-                        skeleton_state_envelope(ev);
-                    }
-                    // The filtered snapshot carries no timeline at all: it is a
-                    // skeleton, and timeline.limited (set below) tells the
-                    // client there is history to page through /messages.
+                    // Members kept: the caller and the senders of the timeline
+                    // that would have been returned. The snapshot itself carries
+                    // no timeline: timeline.limited (set below) tells the client
+                    // there is history to page through /messages.
+                    let state_evs =
+                        lazy_room_state(state_events, caller_user_id, &event_senders(&msgs));
                     (Vec::new(), state_evs)
                 } else {
                     (msgs, state_events.iter().map(state_event_to_json).collect())
@@ -580,11 +584,9 @@ fn build_join_rooms(
                 // cap an initial sync would return. Found live 2026-08-24
                 // driving BareChat's real matrix-rust-sdk against this server.
                 let joined_now = state_evs.iter().any(|ev| {
-                    ev.get("event_type").and_then(|v| v.as_str()) == Some("m.room.member")
-                        || ev.get("type").and_then(|v| v.as_str()) == Some("m.room.member")
-                }) && state_evs.iter().any(|ev| {
-                    ev.get("state_key").and_then(|v| v.as_str()) == Some(caller_user_id)
-                        && ev.pointer("/content/membership").and_then(|v| v.as_str()) == Some("join")
+                    ev.get("type").and_then(Value::as_str) == Some("m.room.member")
+                        && ev.get("state_key").and_then(Value::as_str) == Some(caller_user_id)
+                        && ev.pointer("/content/membership").and_then(Value::as_str) == Some("join")
                 });
                 if joined_now && msgs.is_empty() {
                     msgs = timeline_entries
@@ -595,6 +597,38 @@ fn build_join_rooms(
                             state.apply_redaction(&j)
                         })
                         .collect();
+                }
+                // The same newly-joined room also needs its STATE: what was set
+                // before the since-token (encryption, power levels, ...) is in
+                // none of the new entries, and the client has never seen it.
+                if joined_now {
+                    state_evs = if sync_filter.lazy_load_members {
+                        lazy_room_state(state_events, caller_user_id, &event_senders(&msgs))
+                    } else {
+                        state_events.iter().map(state_event_to_json).collect()
+                    };
+                } else if sync_filter.lazy_load_members {
+                    // A lazy-loading client has been given no member it did
+                    // not need yet: send those of the new timeline senders.
+                    let mut senders = event_senders(&msgs);
+                    senders.retain(|s| *s == caller_user_id || !ignored.contains(*s));
+                    for ev in &state_evs {
+                        if ev.get("type").and_then(Value::as_str) == Some("m.room.member") {
+                            if let Some(sk) = ev.get("state_key").and_then(Value::as_str) {
+                                senders.remove(sk);
+                            }
+                        }
+                    }
+                    let mut members: Vec<Value> = state_events
+                        .iter()
+                        .filter(|ev| {
+                            ev.event_type == "m.room.member"
+                                && senders.contains(ev.state_key.as_str())
+                        })
+                        .map(state_event_to_json)
+                        .collect();
+                    members.iter_mut().for_each(trim_state_envelope);
+                    state_evs.append(&mut members);
                 }
                 (msgs, state_evs)
             }
@@ -669,12 +703,12 @@ fn build_join_rooms(
         } else {
             String::new()
         };
-        // The filtered initial snapshot returns no timeline events at all, so
+        // The lazy initial snapshot returns no timeline events at all, so
         // it is always "limited": there is history the client has not been
         // given and must page through /messages. A trimmed timeline is limited
         // for the same reason in every other mode.
-        let skeleton_snapshot = since_pos.is_none() && sync_filter.lazy_load_members;
-        let limited = trimmed || skeleton_snapshot;
+        let history_withheld = since_pos.is_none() && sync_filter.lazy_load_members;
+        let limited = trimmed || history_withheld;
 
         join_rooms.insert(
             room_id.clone(),
@@ -699,9 +733,11 @@ fn build_join_rooms(
 //            caller_user_id has a PENDING invite (membership=="invite") but has
 //            not joined. Per spec this uses "stripped state" (a small, unsigned
 //            subset of state events — just enough for a client to render an
-//            invite: create, name, join_rules, and the invite's own
-//            m.room.member event), not the full state/timeline a joined member
-//            gets. Previously hardcoded to {} — combined with build_join_rooms
+//            invite: the spec's list — create, name, avatar, topic, join_rules,
+//            canonical_alias, encryption — plus the member events of the invitee
+//            (the invite itself) and of the inviter, not the full state/timeline
+//            a joined member gets. State set by an ignored user stays (only the
+//            invite they send is dropped). Previously hardcoded to {} — combined with build_join_rooms
 //            having no membership filter at all, an invited-but-not-joined user
 //            saw the room as already fully joined instead of a pending invite
 //            (reproduced live via FluffyChat's invite flow).
@@ -737,11 +773,17 @@ fn build_invite_rooms(
         let stripped: Vec<Value> = state_events
             .iter()
             .filter(|ev| {
-                (ev.sender == caller_user_id || !ignored.contains(&ev.sender))
-                    && (matches!(
-                        ev.event_type.as_str(),
-                        "m.room.create" | "m.room.name" | "m.room.join_rules"
-                    ) || std::ptr::eq(*ev, invite_event))
+                matches!(
+                    ev.event_type.as_str(),
+                    "m.room.create"
+                        | "m.room.name"
+                        | "m.room.avatar"
+                        | "m.room.topic"
+                        | "m.room.join_rules"
+                        | "m.room.canonical_alias"
+                        | "m.room.encryption"
+                ) || (ev.event_type == "m.room.member"
+                    && (ev.state_key == caller_user_id || ev.state_key == invite_event.sender))
             })
             .map(state_event_to_json)
             .collect();

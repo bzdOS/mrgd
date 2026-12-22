@@ -8,7 +8,7 @@ mod common;
 //          sync filter JSON, returns full snapshots when no filter is given,
 //          and incremental sync does not duplicate events.
 // DEPENDENCIES: matrix-hs binary (common::matrix_hs_bin()), serde_json, std
-// PUBLIC_API: sync_initial_respects_filter_limit
+// PUBLIC_API: none (test binary)
 // END_AI_HEADER
 
 use std::io::{Read, Write};
@@ -526,18 +526,31 @@ fn ignored_user_hidden_then_restored() {
 
 // INITIAL_SYNC_WIRE_LIMIT:start
 //   purpose: The initial /sync wire budget of the hub's superset account, in
-//            bytes of the serialized HTTP response: a filtered
-//            (lazy_load_members) initial sync of an account joined to the hub's
-//            room set must fit in this. Provenance: measurement of 18.12 on the
-//            198-room superset account (the "741 gate"); the live stand read
-//            344818 B on 20.12 04:24Z, 3.4x over. The fixture below is that
-//            account's shape at >=190 rooms. Not to be raised for green: the
-//            live overshoot is tracked on its own.
+//            bytes of the HTTP response body as it travels (gzip): a
+//            lazy_load_members initial sync of an account joined to the hub's
+//            room set must fit in this, with the whole room state delivered.
+//            Provenance: measurement of 18.12 on the 198-room superset account
+//            (the "741 gate"). The fixture below is that account's shape at
+//            >=190 rooms. Not to be raised for green.
 //   input:  none
 //   output: usize
 //   sideEffects: none
 // INITIAL_SYNC_WIRE_LIMIT:end
 const INITIAL_SYNC_WIRE_LIMIT: usize = 102142;
+
+// fixture_event_id:start
+//   purpose: A deterministic event id with the entropy of a real one (a hash),
+//            so compression is not flattered by counter-shaped ids.
+//   input:  seq — fixture counter
+//   output: "$" + 43 base64url characters
+//   sideEffects: none
+// fixture_event_id:end
+fn fixture_event_id(seq: u64) -> String {
+    use base64::Engine;
+    use sha2::Digest;
+    let hash = sha2::Sha256::digest(seq.to_le_bytes());
+    format!("${}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(hash))
+}
 
 // seed_state_event:start
 //   purpose: One state event of the wire fixture, applied through the same
@@ -563,7 +576,7 @@ fn seed_state_event(
             state_key: state_key.to_string(),
             sender: user.to_string(),
             content,
-            event_id: format!("$fixture-{seq}"),
+            event_id: fixture_event_id(*seq),
             room_id: room.to_string(),
             origin_server_ts: *seq,
         })
@@ -574,8 +587,9 @@ fn seed_state_event(
 //   purpose: The hub's superset account: one user joined to the hub room set of
 //            the shape the live account holds — project hub rooms
 //            (!hub-<slug>:hubd), queue rooms (!hubd-queue-<role>:hubd) and
-//            fixture junk rooms. Room names and topics are the only bulky state
-//            besides membership; a history message per room is appended so the
+//            fixture junk rooms. Every room carries the state a created room has
+//            (create, power_levels, join_rules, history_visibility, encryption)
+//            besides membership, name and topic; a history message per room is appended so the
 //            timeline is not empty, as on the live account.
 //   input:  state; user; state_body_repeat — multiplies every name/topic body
 //           (1 = the fixture; the negative control runs it at 2)
@@ -596,6 +610,21 @@ fn seed_superset_account(state: &mrgd::AppState, user: &str, state_body_repeat: 
             serde_json::json!({ "membership": "join" }),
             &mut seq,
         );
+        for (event_type, content) in [
+            ("m.room.create", serde_json::json!({ "creator": user, "room_version": "10" })),
+            (
+                "m.room.power_levels",
+                serde_json::json!({
+                    "users": { user: 100 }, "users_default": 0, "events_default": 0,
+                    "state_default": 50, "ban": 50, "kick": 50, "redact": 50, "invite": 0
+                }),
+            ),
+            ("m.room.join_rules", serde_json::json!({ "join_rule": "invite" })),
+            ("m.room.history_visibility", serde_json::json!({ "history_visibility": "shared" })),
+            ("m.room.encryption", serde_json::json!({ "algorithm": "m.megolm.v1.aes-sha2" })),
+        ] {
+            seed_state_event(state, room, user, event_type, "", content, &mut seq);
+        }
         if let Some(name) = name {
             seed_state_event(
                 state,
@@ -622,7 +651,7 @@ fn seed_superset_account(state: &mrgd::AppState, user: &str, state_body_repeat: 
         state.append_room_timeline(
             room,
             serde_json::json!({
-                "event_id": format!("$fixture-msg-{seq}"),
+                "event_id": fixture_event_id(seq),
                 "type": "m.room.message",
                 "sender": user,
                 "room_id": room,
@@ -651,82 +680,196 @@ fn seed_superset_account(state: &mrgd::AppState, user: &str, state_body_repeat: 
     rooms
 }
 
-// superset_initial_sync_wire:start
-//   purpose: Serialize the initial /sync response an authenticated superset
-//            account receives with a lazy_load_members filter, exactly as the
-//            client gets it (the router's JSON body, re-serialized with
-//            serde_json::to_vec), and return (wire bytes, joined rooms).
-//   input:  state_body_repeat — see seed_superset_account (1 = the fixture)
-//   output: (usize wire bytes, usize joined rooms)
+// client_first_sync_filter:start
+//   purpose: The filter the real client sends on its first sync: timeline limit
+//            1 and lazy_load_members on both room.timeline and room.state.
+//   input:  none
+//   output: the filter JSON, URL-encoded
+//   sideEffects: none
+// client_first_sync_filter:end
+fn client_first_sync_filter() -> String {
+    let lazy = serde_json::json!({ "lazy_load_members": true });
+    let mut timeline = lazy.clone();
+    timeline["limit"] = serde_json::json!(1);
+    let filter = serde_json::json!({ "room": { "timeline": timeline, "state": lazy } });
+    urlencoding_encode(&filter.to_string())
+}
+
+/// What one initial /sync of the superset account put on the wire.
+struct SupersetSync {
+    wire: usize,
+    content_encoding: Option<String>,
+    body: serde_json::Value,
+    seeded: usize,
+}
+
+// superset_initial_sync:start
+//   purpose: The initial /sync an authenticated superset account receives for
+//            the client's filter, measured as it travels: the response bytes
+//            before any decoding.
+//   input:  gzip — whether the request offers Accept-Encoding: gzip
+//   output: SupersetSync — wire bytes, content-encoding, decoded body, seeded rooms
 //   sideEffects: in-process server state only; no process, no network, no data reuse
-// superset_initial_sync_wire:end
-async fn superset_initial_sync_wire(state_body_repeat: usize) -> (usize, usize) {
+// superset_initial_sync:end
+async fn superset_initial_sync(gzip: bool) -> SupersetSync {
     let state = mrgd::AppState::with_server_name("hubtest".to_string());
     let user = "@superset:hubtest";
     state
         .register_user("superset", &mrgd::auth::hash_password("pw").expect("hash"), "DEV1", false)
         .expect("register the superset account");
     let token = mrgd::auth::sign_token(&state.token_secret, user, "DEV1", 0);
-    let seeded = seed_superset_account(&state, user, state_body_repeat);
+    let seeded = seed_superset_account(&state, user, 1);
 
     let server = axum_test::TestServer::new(mrgd::router(state));
-    let filter = serde_json::json!({
-        "room": {
-            "timeline": { "limit": 10 },
-            "state": { "lazy_load_members": true }
-        }
-    });
-    let resp = server
-        .get(&format!(
-            "/_matrix/client/v3/sync?filter={}",
-            urlencoding_encode(&filter.to_string())
-        ))
+    let mut request = server
+        .get(&format!("/_matrix/client/v3/sync?filter={}", client_first_sync_filter()))
         .add_header(
-            axum::http::HeaderName::from_static("authorization"),
+            axum::http::header::AUTHORIZATION,
             axum::http::HeaderValue::from_str(&format!("Bearer {token}")).expect("bearer"),
-        )
-        .await;
+        );
+    if gzip {
+        request = request.add_header(
+            axum::http::header::ACCEPT_ENCODING,
+            axum::http::HeaderValue::from_static("gzip"),
+        );
+    }
+    let resp = request.await;
     resp.assert_status_ok();
-    let body: serde_json::Value = resp.json();
-    let joined = body["rooms"]["join"].as_object().map(|m| m.len()).unwrap_or(0);
-    assert_eq!(joined, seeded, "every seeded room must be joined in the response");
-    (serde_json::to_vec(&body).expect("serialize the sync body").len(), joined)
+    let content_encoding = resp
+        .maybe_header(axum::http::header::CONTENT_ENCODING)
+        .map(|v| v.to_str().expect("content-encoding").to_string());
+    let raw = resp.as_bytes();
+    let plain = if content_encoding.as_deref() == Some("gzip") {
+        let mut out = Vec::new();
+        flate2::read::GzDecoder::new(&raw[..])
+            .read_to_end(&mut out)
+            .expect("gunzip the sync body");
+        out
+    } else {
+        raw.to_vec()
+    };
+    let body = serde_json::from_slice(&plain).expect("sync body is JSON");
+    SupersetSync { wire: raw.len(), content_encoding, body, seeded }
+}
+
+// assert_every_room_has_mandatory_state:start
+//   purpose: Every seeded room is joined and carries the state the client needs
+//            to treat it correctly, encryption first of all.
+//   input:  sync — a decoded superset sync
+//   output: assertion
+//   sideEffects: none
+// assert_every_room_has_mandatory_state:end
+fn assert_every_room_has_mandatory_state(sync: &SupersetSync) {
+    let rooms = sync.body["rooms"]["join"].as_object().expect("rooms.join");
+    assert_eq!(rooms.len(), sync.seeded, "every seeded room must be joined in the response");
+    assert!(sync.seeded >= 190, "the fixture must model the superset account: {}", sync.seeded);
+    for (room_id, room) in rooms {
+        let events = room["state"]["events"].as_array().expect("state.events");
+        for kind in [
+            "m.room.create",
+            "m.room.encryption",
+            "m.room.power_levels",
+            "m.room.join_rules",
+            "m.room.history_visibility",
+        ] {
+            assert!(events.iter().any(|ev| ev["type"] == kind), "{room_id} lacks {kind}");
+        }
+    }
 }
 
 // test:initial_sync_of_the_superset_account_stays_under_the_wire_limit:start
-//   purpose: The /sync wire gate as a test: the superset account's filtered
-//            initial sync (>=190 rooms, lazy_load_members) serialized as the
-//            client receives it stays at or below INITIAL_SYNC_WIRE_LIMIT.
+//   purpose: The /sync wire gate as a test: the superset account's lazy initial
+//            sync (>=190 rooms, whole state) offered gzip stays at or below
+//            INITIAL_SYNC_WIRE_LIMIT bytes on the wire.
 //   input:  none (in-process server, deterministic fixture)
 //   output: assertion: wire bytes <= 102142 for >=190 joined rooms
 //   sideEffects: in-process server state only
 // test:initial_sync_of_the_superset_account_stays_under_the_wire_limit:end
 #[tokio::test]
 async fn initial_sync_of_the_superset_account_stays_under_the_wire_limit() {
-    let (wire, rooms) = superset_initial_sync_wire(1).await;
-    eprintln!("initial /sync wire: {wire} B for {rooms} rooms (limit {INITIAL_SYNC_WIRE_LIMIT})");
-    assert!(
-        rooms >= 190,
-        "the fixture must model the superset account: {rooms} rooms < 190"
-    );
+    let sync = superset_initial_sync(true).await;
+    assert_eq!(sync.content_encoding.as_deref(), Some("gzip"));
+    assert_every_room_has_mandatory_state(&sync);
+    let (wire, rooms) = (sync.wire, sync.seeded);
+    let plain = serde_json::to_vec(&sync.body).expect("serialize").len();
+    eprintln!("initial /sync wire: {wire} B gzip, {plain} B plain, {rooms} rooms (limit {INITIAL_SYNC_WIRE_LIMIT})");
     assert!(
         wire <= INITIAL_SYNC_WIRE_LIMIT,
-        "initial /sync of {rooms} rooms serialized to {wire} B, over the {INITIAL_SYNC_WIRE_LIMIT} B wire limit"
+        "initial /sync of {rooms} rooms took {wire} B on the wire, over the {INITIAL_SYNC_WIRE_LIMIT} B limit"
     );
 }
 
-// filtered_initial_sync_is_skeleton_without_timeline:start
-//   purpose: A filtered initial /sync returns the room identity only:
-//            name (topic withheld for the wire budget) plus the caller's membership;
-//            create/power_levels/join_rules/history_visibility, avatar,
-//            canonical_alias and space state are withheld, the timeline is
-//            empty and limited=true.
-//   input:  none (loopback matrix-hs on a free port with a room carrying all types)
-//   output: the name type present, topic and the bulky types absent, empty limited timeline
+// test:initial_sync_without_accept_encoding_is_plain_json:start
+//   purpose: A client that offers no encoding gets the same body, uncompressed.
+//   input:  none (in-process server, deterministic fixture)
+//   output: assertion: no content-encoding; the raw bytes parse as the sync
+//   sideEffects: in-process server state only
+// test:initial_sync_without_accept_encoding_is_plain_json:end
+#[tokio::test]
+async fn initial_sync_without_accept_encoding_is_plain_json() {
+    let sync = superset_initial_sync(false).await;
+    assert_eq!(sync.content_encoding, None);
+    assert_every_room_has_mandatory_state(&sync);
+}
+
+// test:compression_skips_media_and_small_answers:start
+//   purpose: Only sizeable JSON is compressed: media keeps its bytes and a
+//            short JSON answer is sent as is, both with gzip offered.
+//   input:  none (in-process server)
+//   output: assertion: no content-encoding; media bytes identical
+//   sideEffects: in-process server state only
+// test:compression_skips_media_and_small_answers:end
+#[tokio::test]
+async fn compression_skips_media_and_small_answers() {
+    let state = mrgd::AppState::with_server_name("hubtest".to_string());
+    state
+        .register_user("media", &mrgd::auth::hash_password("pw").expect("hash"), "DEV1", false)
+        .expect("register");
+    let token = mrgd::auth::sign_token(&state.token_secret, "@media:hubtest", "DEV1", 0);
+    let auth = axum::http::HeaderValue::from_str(&format!("Bearer {token}")).expect("bearer");
+    let gzip = axum::http::HeaderValue::from_static("gzip");
+    let server = axum_test::TestServer::new(mrgd::router(state));
+    let picture = vec![7u8; 64 * 1024];
+
+    let upload = server
+        .post("/_matrix/media/v3/upload")
+        .add_header(axum::http::header::AUTHORIZATION, auth.clone())
+        .content_type("image/png")
+        .bytes(picture.clone().into())
+        .await;
+    upload.assert_status_ok();
+    let uri = upload.json::<serde_json::Value>()["content_uri"].as_str().expect("content_uri").to_string();
+    let media_id = uri.strip_prefix("mxc://").expect("mxc uri");
+
+    let download = server
+        .get(&format!("/_matrix/client/v1/media/download/{media_id}"))
+        .add_header(axum::http::header::AUTHORIZATION, auth)
+        .add_header(axum::http::header::ACCEPT_ENCODING, gzip.clone())
+        .await;
+    download.assert_status_ok();
+    assert!(download.maybe_header(axum::http::header::CONTENT_ENCODING).is_none());
+    assert_eq!(download.as_bytes().to_vec(), picture);
+
+    let versions = server
+        .get("/_matrix/client/versions")
+        .add_header(axum::http::header::ACCEPT_ENCODING, gzip)
+        .await;
+    versions.assert_status_ok();
+    assert!(versions.as_bytes().len() < 1024, "pick a shorter answer for this check");
+    assert!(versions.maybe_header(axum::http::header::CONTENT_ENCODING).is_none());
+}
+
+// lazy_initial_sync_carries_full_state_without_extra_members:start
+//   purpose: A lazy initial /sync of an encrypted room carries m.room.encryption
+//            and the rest of the room state; of the members only the caller and
+//            the timeline sender; the timeline is empty and limited=true.
+//   input:  none (loopback matrix-hs; a room with all state types, two joined
+//           users and one invited)
+//   output: every state type present, the silent members absent, empty limited timeline
 //   sideEffects: spawns matrix-hs on loopback; child killed and reaped on drop
-// filtered_initial_sync_is_skeleton_without_timeline:end
+// lazy_initial_sync_carries_full_state_without_extra_members:end
 #[test]
-fn filtered_initial_sync_is_skeleton_without_timeline() {
+fn lazy_initial_sync_carries_full_state_without_extra_members() {
     let server = TestServer::spawn("state-min", "sync-state-min-token");
     let port = server.port;
     let token = register_user_token(port, "statemin", "sync-state-min-token");
@@ -744,6 +887,7 @@ fn filtered_initial_sync_is_skeleton_without_timeline() {
         ("m.room.topic", r#"{"topic":"card topic"}"#),
         ("m.room.avatar", r#"{"url":"mxc://hubd/avatar"}"#),
         ("m.room.canonical_alias", r##"{"alias":"#card:localhost"}"##),
+        ("m.room.encryption", r#"{"algorithm":"m.megolm.v1.aes-sha2"}"#),
     ] {
         put_ok(
             port,
@@ -758,18 +902,21 @@ fn filtered_initial_sync_is_skeleton_without_timeline() {
         r#"{"via":[]}"#,
         Some(&token),
     );
+    let caller = json_str(
+        &get_ok(port, "/_matrix/client/v3/account/whoami", Some(&token)),
+        "user_id",
+    );
+    put_ok(
+        port,
+        &format!("/_matrix/client/v3/rooms/{room_id}/state/m.room.member/@silent:localhost"),
+        r#"{"membership":"invite"}"#,
+        Some(&token),
+    );
     send_message(port, &token, &room_id, "card-msg");
 
-    let filter = serde_json::json!({
-        "room": {
-            "timeline": { "limit": 1 },
-            "state": { "lazy_load_members": true }
-        }
-    });
-    let filter_str = filter.to_string();
     let sync = get(
         port,
-        &format!("/_matrix/client/v3/sync?filter={}", urlencoding_encode(&filter_str)),
+        &format!("/_matrix/client/v3/sync?filter={}", client_first_sync_filter()),
         Some(&token),
     ).unwrap();
     let resp = body_json(&sync);
@@ -782,21 +929,28 @@ fn filtered_initial_sync_is_skeleton_without_timeline() {
         .filter_map(|ev| ev.get("type").and_then(|v| v.as_str()))
         .collect();
 
-    for keep in ["m.room.name", "m.room.member"] {
-        assert!(types.contains(&keep), "state minimum must keep {keep}; got {types:?}");
-    }
-    for drop in [
-        "m.room.topic",
+    for keep in [
         "m.room.create",
+        "m.room.encryption",
         "m.room.power_levels",
         "m.room.join_rules",
         "m.room.history_visibility",
+        "m.room.name",
+        "m.room.topic",
         "m.room.avatar",
         "m.room.canonical_alias",
         "m.space.child",
     ] {
-        assert!(!types.contains(&drop), "state minimum must drop {drop}; got {types:?}");
+        assert!(types.contains(&keep), "lazy sync must keep {keep}; got {types:?}");
     }
+    let members: Vec<&str> = state
+        .as_array()
+        .expect("state.events")
+        .iter()
+        .filter(|ev| ev["type"] == "m.room.member")
+        .filter_map(|ev| ev["state_key"].as_str())
+        .collect();
+    assert_eq!(members, [caller.as_str()], "only the needed members");
 
     let timeline = &room["timeline"];
     assert_eq!(
@@ -808,5 +962,79 @@ fn filtered_initial_sync_is_skeleton_without_timeline() {
         timeline["limited"],
         serde_json::json!(true),
         "an empty snapshot must tell the client the history is not complete; got {timeline}"
+    );
+}
+
+// invite_and_incremental_join_carry_room_state:start
+//   purpose: An invite shows that the room is encrypted; the incremental sync in
+//            which the room is first joined carries the state set before the
+//            since-token, and a lazy one the members of the timeline senders.
+//   input:  none (loopback matrix-hs, two registered users)
+//   output: m.room.encryption in invite_state and in the joined room's state
+//   sideEffects: spawns matrix-hs on loopback; child killed and reaped on drop
+// invite_and_incremental_join_carry_room_state:end
+#[test]
+fn invite_and_incremental_join_carry_room_state() {
+    let server = TestServer::spawn("join-state", "sync-join-state-token");
+    let port = server.port;
+    let owner = register_user_token(port, "owner", "sync-join-state-token");
+    std::fs::write(&server.tokfile, "sync-join-state-token-2").unwrap();
+    let guest = register_user_token(port, "guest", "sync-join-state-token-2");
+    let whoami = |t: &str| {
+        json_str(&get_ok(port, "/_matrix/client/v3/account/whoami", Some(t)), "user_id")
+    };
+    let (owner_id, guest_id) = (whoami(&owner), whoami(&guest));
+
+    let create = post_ok(port, "/_matrix/client/v3/createRoom", r#"{"name":"secret"}"#, Some(&owner));
+    let room_id = json_str(&create, "room_id");
+    put_ok(
+        port,
+        &format!("/_matrix/client/v3/rooms/{room_id}/state/m.room.encryption/"),
+        r#"{"algorithm":"m.megolm.v1.aes-sha2"}"#,
+        Some(&owner),
+    );
+    let sync = |since: Option<&str>| {
+        let since = since.map(|s| format!("&since={s}")).unwrap_or_default();
+        get_ok(
+            port,
+            &format!("/_matrix/client/v3/sync?timeout=0&filter={}{since}", client_first_sync_filter()),
+            Some(&guest),
+        )
+    };
+    let start = next_batch(&sync(None)).expect("next_batch");
+
+    post_ok(
+        port,
+        &format!("/_matrix/client/v3/rooms/{room_id}/invite"),
+        &format!(r#"{{"user_id":"{guest_id}"}}"#),
+        Some(&owner),
+    );
+    let invited = sync(None);
+    let invite_state = body_json(&invited)["rooms"]["invite"][&room_id]["invite_state"]["events"].clone();
+    assert!(
+        invite_state.as_array().is_some_and(|a| a.iter().any(|e| e["type"] == "m.room.encryption")),
+        "an invite must say the room is encrypted: {invited}"
+    );
+
+    post_ok(port, &format!("/_matrix/client/v3/rooms/{room_id}/join"), "{}", Some(&guest));
+    let joined = sync(Some(&start));
+    let joined_state = body_json(&joined)["rooms"]["join"][&room_id]["state"]["events"].clone();
+    let joined_state = joined_state.as_array().unwrap_or_else(|| panic!("no state: {joined}"));
+    for kind in ["m.room.create", "m.room.encryption", "m.room.name"] {
+        assert!(
+            joined_state.iter().any(|e| e["type"] == kind),
+            "a newly joined room must carry {kind}: {joined}"
+        );
+    }
+
+    let after_join = next_batch(&joined).expect("next_batch");
+    send_message(port, &owner, &room_id, "later");
+    let later = sync(Some(&after_join));
+    let later_state = body_json(&later)["rooms"]["join"][&room_id]["state"]["events"].clone();
+    assert!(
+        later_state.as_array().is_some_and(|a| a.iter().any(|e| {
+            e["type"] == "m.room.member" && e["state_key"] == owner_id.as_str()
+        })),
+        "a lazy sync must carry the member of a new timeline sender: {later}"
     );
 }

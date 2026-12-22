@@ -41,8 +41,11 @@ pub mod routes;
 pub mod test_util;
 
 use axum::extract::DefaultBodyLimit;
+use axum::http::{header, Extensions, HeaderMap, StatusCode, Version};
 use axum::Router;
 use std::sync::Arc;
+use tower_http::compression::predicate::{Predicate, SizeAbove};
+use tower_http::compression::CompressionLayer;
 
 // router:start
 //   purpose: Build the axum Router wiring all CS-API endpoints onto the shared AppState.
@@ -108,6 +111,32 @@ async fn observer_write_guard(
     }
     next.run(req).await
 }
+
+// json_compression:start
+//   purpose: gzip for the client JSON answers, negotiated by Accept-Encoding:
+//            a request that does not offer gzip is answered uncompressed. Only
+//            application/json bodies of at least COMPRESS_MIN_BYTES are
+//            compressed, so media (served with its own content type, usually
+//            already compressed) and streams pass through; a long-poll answer is
+//            one JSON body and is compressed when it is produced.
+//   input:  none
+//   output: the response compression layer
+//   sideEffects: none
+// json_compression:end
+// START_JSON_COMPRESSION
+const COMPRESS_MIN_BYTES: u16 = 1024;
+
+fn json_compression() -> CompressionLayer<impl Predicate> {
+    CompressionLayer::new().compress_when(SizeAbove::new(COMPRESS_MIN_BYTES).and(
+        |_: StatusCode, _: Version, headers: &HeaderMap, _: &Extensions| {
+            headers
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|t| t.starts_with("application/json"))
+        },
+    ))
+}
+// END_JSON_COMPRESSION
 
 pub fn router(state: Arc<AppState>) -> Router {
     use axum::routing::{get, post};
@@ -218,6 +247,8 @@ pub fn router(state: Arc<AppState>) -> Router {
             state.clone(),
             observer_write_guard,
         ))
+        // Outermost, so it sees the final body (contract: json_compression).
+        .layer(json_compression())
         .with_state(state)
 }
 
