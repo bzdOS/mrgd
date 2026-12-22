@@ -4043,6 +4043,10 @@ impl AppState {
     //            publish cross-node gossip unconditionally: the gossip may loop back to the
     //            publishing node's own subscriber (cluster feature) and would otherwise
     //            double-store the same message.
+    //
+    //            The position is minted UNDER the to_device_queue lock, so vec order
+    //            equals pos order (drain hands entries out in vec order). A msg_id
+    //            already in the queue is not pushed again.
     //   input:  target_user, target_device — recipient identity;
     //           sender — verified sender user_id;
     //           event_type — to-device event type (e.g. "m.room_key_request");
@@ -4106,7 +4110,6 @@ impl AppState {
             }
         }
 
-        let pos = self.stream_pos.fetch_add(1, Ordering::SeqCst);
         let ev = serde_json::json!({
             "sender":  sender,
             "type":    event_type,
@@ -4118,10 +4121,20 @@ impl AppState {
             .to_device_queue
             .lock()
             .map_err(|e| e.to_string())?;
-        queue
+        let pending = queue
             .entry((target_user.to_string(), target_device.to_string()))
-            .or_default()
-            .push((pos, msg_id.to_string(), ev));
+            .or_default();
+        // Dedup by msg id under the same lock: a message already queued must not take
+        // a second position. The seen set above drops it earlier; this keeps the queue
+        // itself free of duplicates.
+        if pending.iter().any(|(_, id, _)| id == msg_id) {
+            return Ok(());
+        }
+        // Mint the position INSIDE the queue lock. The queue is handed out in vec
+        // order, so a position minted before the lock lets a later writer push first
+        // and a device receive a lower-pos message after a higher one.
+        let pos = self.stream_pos.fetch_add(1, Ordering::SeqCst);
+        pending.push((pos, msg_id.to_string(), ev));
 
         // Persist UNDER the queue lock: fetch_add gave each message a distinct
         // pos, and the queue holds entries sorted by pos. If persist ran after
@@ -4832,15 +4845,17 @@ impl AppState {
     //                long-poll waiters via self.notify
     // AppState::mark_device_list_changed:end
     pub fn mark_device_list_changed(&self, user_id: &str) -> Result<u64, String> {
+        let mut guard = self
+            .e2ee
+            .device_list_changes
+            .lock()
+            .map_err(|e| e.to_string())?;
+        // Mint the position INSIDE the register lock: a position handed out before it
+        // can be inserted after a reader already took stream_pos as its since-token,
+        // and device_list_changes_since (pos >= since) then skips the change forever.
         let pos = self.stream_pos.fetch_add(1, Ordering::SeqCst);
-        {
-            let mut guard = self
-                .e2ee
-                .device_list_changes
-                .lock()
-                .map_err(|e| e.to_string())?;
-            guard.insert(user_id.to_string(), pos);
-        }
+        guard.insert(user_id.to_string(), pos);
+        drop(guard);
         self.notify.notify_waiters();
         Ok(pos)
     }
@@ -6883,5 +6898,84 @@ mod timeline_order_test {
             }
             last = Some(e.pos);
         }
+    }
+}
+
+#[cfg(test)]
+mod stream_pos_order_test {
+    use super::*;
+    use serde_json::json;
+    use std::sync::Barrier;
+    use std::time::Duration;
+
+    // Regression for a stream_pos minted OUTSIDE the lock that guards what it orders.
+    // to_device_queue is documented as an ordered Vec<(stream_pos, msg_id, event)> and
+    // drain_to_device hands entries out in vec order. When the position was minted
+    // before the queue lock, a later writer could push first: the queue was no longer
+    // in pos order and a device could receive a lower-pos message after a higher one.
+    #[test]
+    fn to_device_queue_positions_follow_push_order() {
+        let st = AppState::new();
+        let n = 8;
+        let barrier = Arc::new(Barrier::new(n));
+        let mut workers = Vec::new();
+        for w in 0..n {
+            let st = Arc::clone(&st);
+            let barrier = Arc::clone(&barrier);
+            workers.push(std::thread::spawn(move || {
+                barrier.wait();
+                for i in 0..500 {
+                    st.enqueue_to_device(
+                        "@order:localhost",
+                        "ORDERDEV",
+                        "@sender:localhost",
+                        "m.room_key",
+                        &json!({"body": "x"}),
+                        &format!("$w{w}-{i}"),
+                    )
+                    .expect("enqueue");
+                }
+            }));
+        }
+        for w in workers {
+            w.join().expect("writer thread");
+        }
+        let queue = st.to_device.to_device_queue.lock().unwrap();
+        let entries = queue
+            .get(&("@order:localhost".to_string(), "ORDERDEV".to_string()))
+            .expect("queue entries");
+        assert_eq!(entries.len(), n * 500);
+        let mut last: Option<u64> = None;
+        for (pos, _, _) in entries.iter() {
+            if let Some(prev) = last {
+                assert!(
+                    *pos > prev,
+                    "to-device queue positions must increase in push order: {pos} after {prev}"
+                );
+            }
+            last = Some(*pos);
+        }
+    }
+
+    // The device-list register has the same defect: a position minted before the
+    // register lock can be inserted after a reader already took stream_pos as its
+    // since-token, and device_list_changes_since (pos >= since) then skips the change
+    // forever. Hold the register lock so the writer is stuck between minting and
+    // inserting; a reader takes its token; the change must still be delivered.
+    #[test]
+    fn device_list_change_visible_below_its_since_token() {
+        let st = AppState::new();
+        let guard = st.e2ee.device_list_changes.lock().unwrap();
+        let st2 = Arc::clone(&st);
+        let writer = std::thread::spawn(move || st2.mark_device_list_changed("@order:localhost"));
+        std::thread::sleep(Duration::from_millis(200));
+        let since = st.stream_pos.load(Ordering::SeqCst);
+        drop(guard);
+        let pos = writer.join().expect("writer thread").expect("mark");
+        let changed = st.device_list_changes_since(since);
+        assert!(
+            changed.contains(&"@order:localhost".to_string()),
+            "device-list change pos {pos} is below since={since} and is skipped forever; changed={changed:?}"
+        );
     }
 }
