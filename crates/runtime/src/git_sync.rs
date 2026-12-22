@@ -522,6 +522,28 @@ pub(crate) struct Pack {
 // pack_since:end
 #[cfg(feature = "carrier")]
 pub(crate) fn pack_since(dir: &Path, branch: &str, have: &[Oid]) -> Result<Option<Pack>, String> {
+    let mut data = Vec::new();
+    let built = pack_into(dir, branch, have, None, &mut data)?;
+    Ok(built.map(|pack| Pack { data, ..pack }))
+}
+
+// pack_into:start
+//   purpose: pack_since, the pack written out as it is made instead of gathered
+//            in memory.
+//   input:  repository, branch ("" = the head's), commits held, a config file
+//           bounding the memory of the build (kept out of the repository's own
+//           config), where to write
+//   output: the pack without its data, or None when the tip is held
+//   sideEffects: writes to `out`
+// pack_into:end
+#[cfg(feature = "carrier")]
+pub(crate) fn pack_into(
+    dir: &Path,
+    branch: &str,
+    have: &[Oid],
+    limits: Option<&Path>,
+    out: &mut dyn Write,
+) -> Result<Option<Pack>, String> {
     let repo = open(dir)?;
     let branch = if branch.is_empty() {
         head_branch(dir)?
@@ -534,9 +556,14 @@ pub(crate) fn pack_since(dir: &Path, branch: &str, have: &[Oid]) -> Result<Optio
     if have.contains(&tip) {
         return Ok(None);
     }
+    if let Some(limits) = limits {
+        repo.config()
+            .and_then(|mut config| config.add_file(limits, git2::ConfigLevel::App, false))
+            .map_err(git_error("pack"))?;
+    }
     let mut builder = repo.packbuilder().map_err(git_error("pack"))?;
-    // Every core: a first load compresses the whole hub.
-    builder.set_threads(0);
+    // Every thread holds a delta window and an allocator arena of its own.
+    builder.set_threads(1);
     let mut boundary = Vec::new();
     if have.is_empty() {
         builder.insert_commit(tip).map_err(git_error("pack"))?;
@@ -568,12 +595,22 @@ pub(crate) fn pack_since(dir: &Path, branch: &str, have: &[Oid]) -> Result<Optio
         }
         builder.insert_walk(&mut walk).map_err(git_error("pack"))?;
     }
-    let mut buffer = git2::Buf::new();
-    builder.write_buf(&mut buffer).map_err(git_error("pack"))?;
+    let mut failed = None;
+    let written = builder.foreach(|chunk| match out.write_all(chunk) {
+        Ok(()) => true,
+        Err(e) => {
+            failed = Some(e);
+            false
+        }
+    });
+    if let Some(e) = failed {
+        return Err(format!("pack: {e}"));
+    }
+    written.map_err(git_error("pack"))?;
     Ok(Some(Pack {
         branch,
         tip,
-        data: buffer.to_vec(),
+        data: Vec::new(),
         boundary,
     }))
 }
@@ -592,16 +629,60 @@ pub(crate) fn store_pack(
     tip: Oid,
     boundary: &[Oid],
 ) -> Result<(), String> {
-    let git_dir = {
-        let repo = open(dir)?;
-        let odb = repo.odb().map_err(git_error("store pack"))?;
-        let mut writer = odb.packwriter().map_err(git_error("store pack"))?;
-        writer
-            .write_all(data)
-            .map_err(|e| format!("store pack: {e}"))?;
-        writer.commit().map_err(git_error("store pack"))?;
-        repo.path().to_path_buf()
+    index_pack(dir, |out| {
+        out.write_all(data).map_err(|e| format!("store pack: {e}"))
+    })?;
+    end_history(dir, tip, boundary)
+}
+
+// index_pack:start
+//   purpose: Index a pack while it is being produced, so that it is never held
+//            whole in memory.
+//   input:  repository, the producer writing the pack
+//   output: what the producer returned; the pack is kept only when it wrote one
+//           and succeeded
+//   sideEffects: writes a pack into the object store
+// index_pack:end
+#[cfg(feature = "carrier")]
+pub(crate) fn index_pack<T>(
+    dir: &Path,
+    fill: impl FnOnce(&mut dyn Write) -> Result<T, String>,
+) -> Result<T, String> {
+    struct Counted<'a>(&'a mut dyn Write, u64);
+    impl Write for Counted<'_> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            let n = self.0.write(bytes)?;
+            self.1 += n as u64;
+            Ok(n)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.0.flush()
+        }
+    }
+    let repo = open(dir)?;
+    let odb = repo.odb().map_err(git_error("store pack"))?;
+    let mut writer = odb.packwriter().map_err(git_error("store pack"))?;
+    let (value, written) = {
+        let mut counted = Counted(&mut writer, 0);
+        let value = fill(&mut counted)?;
+        (value, counted.1)
     };
+    if written > 0 {
+        writer.commit().map_err(git_error("store pack"))?;
+    }
+    Ok(value)
+}
+
+// end_history:start
+//   purpose: Record where the history of a received pack ends and check that the
+//            tip is there.
+//   input:  repository, expected tip, boundary commits
+//   output: Ok when the tip commit and its tree are readable
+//   sideEffects: writes the shallow file for a boundary
+// end_history:end
+#[cfg(feature = "carrier")]
+pub(crate) fn end_history(dir: &Path, tip: Oid, boundary: &[Oid]) -> Result<(), String> {
+    let git_dir = open(dir)?.path().to_path_buf();
     if !boundary.is_empty() {
         let path = git_dir.join("shallow");
         let mut ends = std::fs::read_to_string(&path).unwrap_or_default();
@@ -658,26 +739,6 @@ pub(crate) fn set_ref(dir: &Path, name: &str, target: Oid) -> Result<(), String>
         .reference(name, target, true, "mrgd")
         .map(|_| ())
         .map_err(git_error("set ref"))
-}
-
-// checkout_first:start
-//   purpose: Give a repository without commits its first branch and files.
-//   input:  worktree, branch, commit already in the object store
-//   output: Ok; an existing untracked file that differs is an error
-//   sideEffects: writes the worktree, the index, the branch and HEAD
-// checkout_first:end
-#[cfg(feature = "carrier")]
-pub(crate) fn checkout_first(dir: &Path, branch: &str, tip: Oid) -> Result<(), String> {
-    let repo = open(dir)?;
-    let commit = repo.find_commit(tip).map_err(git_error("checkout"))?;
-    let mut checkout = CheckoutBuilder::new();
-    checkout.safe();
-    repo.checkout_tree(commit.as_object(), Some(&mut checkout))
-        .map_err(git_error("checkout"))?;
-    let refname = format!("refs/heads/{branch}");
-    repo.reference(&refname, tip, true, "mrgd: join")
-        .map_err(git_error("checkout"))?;
-    repo.set_head(&refname).map_err(git_error("checkout"))
 }
 
 // init_mailbox:start
