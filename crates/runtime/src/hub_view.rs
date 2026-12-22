@@ -16,6 +16,7 @@ use crate::hub_scan::{self, Fields};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const TEXT_MAX_CHARS: usize = 400;
 const TITLE_MAX_CHARS: usize = 160;
@@ -318,7 +319,8 @@ pub(crate) fn journal_tail(dir: &Path, scope: &Scope, limit: usize) -> Vec<Value
 
 // CONTRACT: One row per agent, freshest first: presence/*.json, presence.jsonl,
 // presence.json and the per-node presence.<node>.json files (their "agents").
-pub(crate) fn presence(dir: &Path) -> Vec<Value> {
+// With `within`, only those whose last_seen is no older than that.
+pub(crate) fn presence(dir: &Path, within: Option<Duration>) -> Vec<Value> {
     fn take(rows: &mut Vec<Value>, v: Value) {
         match v {
             Value::Array(a) => a.into_iter().for_each(|v| take(rows, v)),
@@ -380,6 +382,13 @@ pub(crate) fn presence(dir: &Path) -> Vec<Value> {
             None => true,
         }
     });
+    if let Some(within) = within {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        let since = now.saturating_sub(within).as_millis();
+        rows.retain(|v| u128::from(hub_scan::stamp_ms(&seen(v))) >= since);
+    }
     rows.truncate(PEOPLE_MAX);
     rows.iter_mut().for_each(scrub);
     rows

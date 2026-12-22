@@ -275,6 +275,11 @@ fn at_ms(v: &Value) -> u64 {
         .unwrap_or(0)
 }
 
+// CONTRACT: A time written as a string, unix milliseconds, 0 when unreadable.
+pub(crate) fn stamp_ms(ts: &str) -> u64 {
+    at_ms(&serde_json::json!({ "ts": ts }))
+}
+
 // CONTRACT: One task event as the fold reads it.
 struct Event {
     at: u64,

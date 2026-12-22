@@ -54,7 +54,8 @@ fn view(tag: &str, room: &str) -> Value {
     );
     std::fs::write(
         hub.join("presence.two.json"),
-        r#"{"node":"two","agents":[{"agent":"ops","status":"on call","state":"turn","last_seen":"2026-01-01T12:00:00Z"}]}"#,
+        // One checked in within the day (never goes stale), one long ago.
+        r#"{"node":"two","agents":[{"agent":"ops","status":"on call","state":"turn","last_seen":"2999-01-01T12:00:00Z"},{"agent":"gone","state":"turn","last_seen":"2026-01-01T12:00:00Z"}]}"#,
     )
     .unwrap();
     let vocab = dir.join("VOCAB.md");
@@ -88,28 +89,62 @@ fn part<'a>(v: &'a Value, role: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("no part {role}"))
 }
 
+// CONTRACT: The cards of one kanban column; each column is its own part.
+fn column<'a>(v: &'a Value, name: &str) -> &'a Value {
+    v["widgets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|w| w["role"] == "kanban")
+        .find_map(|w| w["data"]["columns"].get(name))
+        .unwrap_or_else(|| panic!("no column {name}"))
+}
+
+#[test]
+fn open_tasks_and_the_journal_stand_above_the_reference_parts() {
+    let v = view("order", "!hub-alpha:hubd");
+    // The graph and the thread have no widget of their own: they stay fallbacks.
+    let drawn: Vec<(&str, bool, bool)> = v["widgets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|w| w["type"] != "HubFallback")
+        .map(|w| {
+            (
+                w["role"].as_str().unwrap(),
+                w["data"]["columns"].get("open").is_some(),
+                w["data"]["columns"].get("closed").is_some(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        drawn,
+        [
+            ("kanban", true, false),
+            ("journal", false, false),
+            ("kanban", false, true),
+            ("presence", false, false),
+            ("laws", false, false),
+        ]
+    );
+}
+
 #[test]
 fn kanban_cards_carry_what_the_client_draws() {
     let v = view("cards", "!hub-alpha:hubd");
     assert_eq!(
-        part(&v, "kanban")["columns"]["open"],
-        json!([{"id":"a2","title":"second task renamed","priority":"low","assignee":"ops","dep":"a1"}])
+        column(&v, "open"),
+        &json!([{"id":"a2","title":"second task renamed","priority":"low","assignee":"ops","dep":"a1"}])
     );
 }
 
 #[test]
 fn a_task_set_done_leaves_the_open_column() {
     let v = view("done", "!hub-alpha:hubd");
-    let closed = &part(&v, "kanban")["columns"]["closed"];
+    let closed = column(&v, "closed");
     assert_eq!(closed[0]["id"], "a1", "closed column: {closed}");
     assert_eq!(closed[0]["title"], "first task");
-    assert_eq!(
-        part(&v, "kanban")["columns"]["open"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
+    assert_eq!(column(&v, "open").as_array().unwrap().len(), 1);
 }
 
 #[test]

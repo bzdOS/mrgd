@@ -26,6 +26,17 @@ fn part(hub: &HubNode, room: &str, role: &str) -> Value {
         .unwrap_or_else(|| panic!("no part {role}"))
 }
 
+// Each kanban column is its own part; an empty one is not in the view.
+fn column(hub: &HubNode, room: &str, name: &str) -> Value {
+    parsed(hub.view(room))["widgets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|w| w["role"] == "kanban")
+        .find_map(|w| w["data"]["columns"].get(name).cloned())
+        .unwrap_or_else(|| json!([]))
+}
+
 fn titles(column: &Value) -> Vec<&str> {
     column
         .as_array()
@@ -51,15 +62,13 @@ fn an_empty_directory_becomes_a_working_hub() {
         .as_str()
         .unwrap()
         .to_string();
-    let columns = part(&hub, room, "kanban")["columns"].clone();
-    assert_eq!(titles(&columns["open"]), ["write the letter"]);
-    assert!(titles(&columns["closed"]).is_empty());
+    assert_eq!(titles(&column(&hub, room, "open")), ["write the letter"]);
+    assert!(titles(&column(&hub, room, "closed")).is_empty());
 
     let done = json!({"id": id, "status": "done"}).to_string();
     hub.call("task_set", &done).expect("task_set");
-    let columns = part(&hub, room, "kanban")["columns"].clone();
-    assert!(titles(&columns["open"]).is_empty());
-    assert_eq!(titles(&columns["closed"]), ["write the letter"]);
+    assert!(titles(&column(&hub, room, "open")).is_empty());
+    assert_eq!(titles(&column(&hub, room, "closed")), ["write the letter"]);
 
     hub.call("report", r#"{"text":"sent it"}"#).expect("report");
     hub.call("presence", r#"{"status":"here","state":"working"}"#)
