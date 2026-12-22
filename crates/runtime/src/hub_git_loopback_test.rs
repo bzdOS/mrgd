@@ -2,7 +2,7 @@
 // MODULE: crates/runtime/src/hub_git_loopback_test.rs
 // PURPOSE: Git-variant two-node hub-sync loopback scenario as a cargo test:
 //          two hub directories, each a git repo; transport is git (HubSync::sync
-//          + ensure_hub_git + git_sync), peers are bare git repos (no mesh).
+//          + ensure_hub_git + git_sync, in process), peers are bare git repos (no mesh).
 //          A's journal/task-event/card edits land in B and vice versa; B
 //          restarted mid-run catches up what shipped while it was down without
 //          duplicates; the two replicated manifests end equal.
@@ -12,7 +12,8 @@
 
 #[cfg(test)]
 mod tests {
-    use crate::git_sync::run_git;
+    use crate::git_sync::fixtures::*;
+    use crate::git_sync::{add_remote, head_branch, init_bare};
     use crate::hub_git::ensure_hub_git;
     use crate::hub_sync::HubSync;
     use sha2::{Digest, Sha256};
@@ -118,29 +119,27 @@ mod tests {
         // B empty of independent commits so histories stay linear.
 
         ensure_hub_git(&dir_a).unwrap();
-        let branch = run_git(&dir_a, &["symbolic-ref", "--short", "HEAD"]).unwrap();
+        let branch = head_branch(&dir_a).unwrap();
 
         let bare_a = root.join("a.git");
         let bare_b = root.join("b.git");
         let bare_a_s = bare_a.to_str().unwrap();
         let bare_b_s = bare_b.to_str().unwrap();
-        run_git(&root, &["init", "--bare", "-q", "-b", &branch, bare_a_s]).unwrap();
-        run_git(&root, &["init", "--bare", "-q", "-b", &branch, bare_b_s]).unwrap();
+        init_bare(Path::new(bare_a_s), &branch).unwrap();
+        init_bare(Path::new(bare_b_s), &branch).unwrap();
 
         // A publishes its catalog to both bare peers.
-        run_git(&dir_a, &["remote", "add", "bare-a", bare_a_s]).unwrap();
-        run_git(&dir_a, &["remote", "add", "bare-b", bare_b_s]).unwrap();
+        add_remote(&dir_a, "bare-a", bare_a_s).unwrap();
+        add_remote(&dir_a, "bare-b", bare_b_s).unwrap();
         let sync_a = HubSync::new(&dir_a);
         let st = sync_a.sync().unwrap();
         assert_eq!(st.state(), "synced", "A must publish to fresh peers");
 
         // B starts from A's published state (clone), so histories stay linear.
         let _ = std::fs::remove_dir_all(&dir_b);
-        run_git(&root, &["clone", "-q", bare_a_s, dir_b.to_str().unwrap()]).unwrap();
-        run_git(&dir_b, &["config", "user.name", "node-b"]).unwrap();
-        run_git(&dir_b, &["config", "user.email", "node-b@example.com"]).unwrap();
+        clone(Path::new(bare_a_s), &dir_b);
         // remotes: origin -> bare-a, plus bare-b
-        run_git(&dir_b, &["remote", "add", "bare-b", bare_b_s]).unwrap();
+        add_remote(&dir_b, "bare-b", bare_b_s).unwrap();
 
         // B → A round one.
         journal_line(&dir_b, "node-b", "B journal round one");
@@ -265,26 +264,24 @@ mod tests {
         task_event(&dir_a, "node-a", "t-1", "base task");
 
         ensure_hub_git(&dir_a).unwrap();
-        let branch = run_git(&dir_a, &["symbolic-ref", "--short", "HEAD"]).unwrap();
+        let branch = head_branch(&dir_a).unwrap();
 
         let bare_a = root.join("a.git");
         let bare_b = root.join("b.git");
         let bare_a_s = bare_a.to_str().unwrap();
         let bare_b_s = bare_b.to_str().unwrap();
-        run_git(&root, &["init", "--bare", "-q", "-b", &branch, bare_a_s]).unwrap();
-        run_git(&root, &["init", "--bare", "-q", "-b", &branch, bare_b_s]).unwrap();
+        init_bare(Path::new(bare_a_s), &branch).unwrap();
+        init_bare(Path::new(bare_b_s), &branch).unwrap();
 
-        run_git(&dir_a, &["remote", "add", "bare-a", bare_a_s]).unwrap();
-        run_git(&dir_a, &["remote", "add", "bare-b", bare_b_s]).unwrap();
+        add_remote(&dir_a, "bare-a", bare_a_s).unwrap();
+        add_remote(&dir_a, "bare-b", bare_b_s).unwrap();
         let st = HubSync::new(&dir_a).sync().unwrap();
         assert_eq!(st.state(), "synced", "A must publish the base task to fresh peers");
 
         // B starts from A's published state so the shared history is linear.
         let _ = std::fs::remove_dir_all(&dir_b);
-        run_git(&root, &["clone", "-q", bare_a_s, dir_b.to_str().unwrap()]).unwrap();
-        run_git(&dir_b, &["config", "user.name", "node-b"]).unwrap();
-        run_git(&dir_b, &["config", "user.email", "node-b@example.com"]).unwrap();
-        run_git(&dir_b, &["remote", "add", "bare-b", bare_b_s]).unwrap();
+        clone(Path::new(bare_a_s), &dir_b);
+        add_remote(&dir_b, "bare-b", bare_b_s).unwrap();
         assert!(
             file_has(&dir_b.join("tasks.node-a.events.jsonl"), "base task"),
             "B must hold A's seeded task after clone"

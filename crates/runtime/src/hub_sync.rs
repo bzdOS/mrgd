@@ -23,7 +23,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::SystemTime;
 
-use crate::git_sync::{fetch, push, run_git};
+use crate::git_sync::{
+    add_remote, ahead_behind, fast_forward, fetch, head_branch, head_oid, push, remote_names,
+};
+use git2::Oid;
 use crate::hub_git::{ensure_bare_git, ensure_hub_git};
 
 // HubSyncStatus:start
@@ -278,44 +281,40 @@ impl HubSync {
     // HubSync::sync_peers:end
     fn sync_peers(&self) -> Result<(bool, usize), String> {
         ensure_hub_git(&self.hub_dir)?;
-        let branch = run_git(&self.hub_dir, &["symbolic-ref", "--short", "HEAD"])?;
+        let branch = head_branch(&self.hub_dir)?;
         if let Some(bare) = &self.bare_dir {
             // The dedicated bare peer is bootstrapped here and registered once;
             // fetch/push below go through the same git_sync primitives as any
             // other remote. A live hub path is never registered or written.
             ensure_bare_git(bare, &branch)?;
-            let existing = run_git(&self.hub_dir, &["remote"])?;
-            if !existing.lines().any(|line| line.trim() == "node-bare") {
+            let existing = remote_names(&self.hub_dir)?;
+            if !existing.iter().any(|name| name == "node-bare") {
                 let target = bare
                     .to_str()
                     .ok_or_else(|| "bare dir path is not UTF-8".to_string())?;
-                run_git(&self.hub_dir, &["remote", "add", "node-bare", target])?;
+                add_remote(&self.hub_dir, "node-bare", target)?;
             }
         }
-        let remotes = run_git(&self.hub_dir, &["remote"])?;
-        let peers: Vec<&str> = remotes
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-            .collect();
+        let peers = remote_names(&self.hub_dir)?;
         let peer_count = peers.len();
         if peers.is_empty() {
             return Ok((false, 0));
         }
         let mut reconciled = false;
         let mut failures: Vec<String> = Vec::new();
-        for peer in peers {
+        for peer in &peers {
             match fetch(peer, &branch, &self.hub_dir) {
-                Ok(_) => match self.reconcile(peer, &branch) {
+                Ok(Some(theirs)) => match self.reconcile(peer, &branch, theirs) {
                     Ok(()) => reconciled = true,
                     Err(reason) => failures.push(reason),
                 },
                 // A peer that does not carry the catalog branch yet (fresh
                 // peer): publish ours instead of treating it as a failure.
-                Err(_) => match push(peer, &branch, &self.hub_dir) {
-                    Ok(_) => reconciled = true,
+                Ok(None) => match push(peer, &branch, &self.hub_dir) {
+                    Ok(()) => reconciled = true,
                     Err(reason) => failures.push(format!("peer {peer}: {reason}")),
                 },
+                Err(reason) => failures.push(format!("peer {peer}: {reason}")),
             }
         }
         if !failures.is_empty() {
@@ -329,22 +328,19 @@ impl HubSync {
     //            only this node has new commits, fast-forward when only the
     //            peer has them, nothing when equal. Diverged histories are
     //            refused rather than merged blindly.
-    //   input:  peer name, branch name
+    //   input:  peer name, branch name, the peer's fetched tip
     //   output: Ok(()) or Err(reason)
     //   sideEffects: may push to the peer or fast-forward the catalog
     // HubSync::reconcile:end
-    fn reconcile(&self, peer: &str, branch: &str) -> Result<(), String> {
-        let local = run_git(&self.hub_dir, &["rev-parse", "HEAD"])?;
-        let theirs = run_git(&self.hub_dir, &["rev-parse", "FETCH_HEAD"])?;
+    fn reconcile(&self, peer: &str, branch: &str, theirs: Oid) -> Result<(), String> {
+        let local = head_oid(&self.hub_dir)?;
         if local == theirs {
             return Ok(());
         }
-        let ahead = commit_count(&self.hub_dir, &format!("{theirs}..{local}"))?;
-        let behind = commit_count(&self.hub_dir, &format!("{local}..{theirs}"))?;
-        match (ahead, behind) {
+        match ahead_behind(&self.hub_dir, local, theirs)? {
             (0, 0) => Ok(()),
-            (_, 0) => push(peer, branch, &self.hub_dir).map(|_| ()),
-            (0, _) => run_git(&self.hub_dir, &["merge", "--ff-only", &theirs]).map(|_| ()),
+            (_, 0) => push(peer, branch, &self.hub_dir),
+            (0, _) => fast_forward(&self.hub_dir, theirs),
             _ => Err(format!("hub history diverged from peer {peer}")),
         }
     }
@@ -377,21 +373,11 @@ fn last_success(hub_dir: &Path) -> Option<SystemTime> {
         .ok()
 }
 
-// commit_count:start
-//   purpose: Number of commits in one range, for the ahead/behind decision.
-//   input:  hub_dir, range (e.g. "a..b")
-//   output: u64
-//   sideEffects: none
-// commit_count:end
-fn commit_count(hub_dir: &Path, range: &str) -> Result<u64, String> {
-    run_git(hub_dir, &["rev-list", "--count", range])?
-        .parse()
-        .map_err(|e| format!("hub catalog: bad commit count: {e}"))
-}
-
 #[cfg(test)]
 mod hub_sync_tests {
     use super::*;
+    use crate::git_sync::fixtures::*;
+    use crate::git_sync::init_bare;
     use std::fs;
     use std::path::PathBuf;
 
@@ -406,11 +392,6 @@ mod hub_sync_tests {
         let _ = std::fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         d
-    }
-
-    fn ok(cwd: &Path, args: &[&str]) -> String {
-        run_git(cwd, args)
-            .unwrap_or_else(|e| panic!("catalog command {args:?} in {} failed: {e}", cwd.display()))
     }
 
     // hub_sync_call_statuses:start
@@ -437,11 +418,11 @@ mod hub_sync_tests {
         assert_eq!(sync.status(), HubSyncStatus::Offline);
 
         // The bare peer gets the catalog's own branch name.
-        let branch = ok(&hub, &["symbolic-ref", "--short", "HEAD"]);
+        let branch = head_branch(&hub).unwrap();
         let peer = root.join("peer.git");
         let peer_s = peer.to_str().unwrap();
-        ok(&root, &["init", "--bare", "-q", "-b", &branch, peer_s]);
-        ok(&hub, &["remote", "add", "origin", peer_s]);
+        init_bare(Path::new(peer_s), &branch).unwrap();
+        add_remote(&hub, "origin", peer_s).unwrap();
 
         // First call publishes the catalog to the fresh peer.
         let first = sync.sync().unwrap();
@@ -456,13 +437,10 @@ mod hub_sync_tests {
 
         // The peer advances; the call fast-forwards the catalog.
         let work = root.join("peer-work");
-        ok(&root, &["clone", "-q", peer_s, work.to_str().unwrap()]);
-        ok(&work, &["config", "user.name", "peer"]);
-        ok(&work, &["config", "user.email", "peer@example.com"]);
+        clone(Path::new(peer_s), Path::new(work.to_str().unwrap()));
         fs::write(work.join("projects").join("card.md"), "v2-peer").unwrap();
-        ok(&work, &["add", "-A"]);
-        ok(&work, &["commit", "-q", "-m", "peer: v2"]);
-        ok(&work, &["push", "-q", "origin", &branch]);
+        commit(&work, "peer", "peer: v2");
+        push("origin", &branch, &work).unwrap();
 
         let second = sync.sync().unwrap();
         assert_eq!(second.state(), "synced");
@@ -478,17 +456,16 @@ mod hub_sync_tests {
 
         // A local commit is published back to the peer.
         fs::write(hub.join("projects").join("card.md"), "v3-local").unwrap();
-        ok(&hub, &["add", "-A"]);
-        ok(&hub, &["commit", "-q", "-m", "node: v3"]);
+        commit(&hub, "node", "node: v3");
         assert_eq!(sync.sync().unwrap().state(), "synced");
         assert_eq!(
-            ok(&peer, &["show", &format!("{branch}:projects/card.md")]),
+            show(&peer, &format!("{branch}:projects/card.md")),
             "v3-local",
             "the node's own catalog commit must reach the peer"
         );
 
         // A failed call turns the status offline until one succeeds again.
-        ok(&hub, &["remote", "set-url", "origin", root.join("gone.git").to_str().unwrap()]);
+        set_url(&hub, "origin", root.join("gone.git").to_str().unwrap());
         assert!(sync.sync().is_err(), "an unreachable peer is an error");
         assert_eq!(sync.status(), HubSyncStatus::Offline);
 
@@ -514,23 +491,21 @@ mod hub_sync_tests {
         let sync = HubSync::new(&hub);
         // Bootstrap the catalog, then learn its branch name.
         assert_eq!(sync.sync().unwrap(), HubSyncStatus::Offline);
-        let branch = ok(&hub, &["symbolic-ref", "--short", "HEAD"]);
-        ok(&hub, &["config", "user.name", "node"]);
-        ok(&hub, &["config", "user.email", "node@example.com"]);
+        let branch = head_branch(&hub).unwrap();
 
         let a = root.join("a.git");
         let b = root.join("b.git");
         let (a_s, b_s) = (a.to_str().unwrap(), b.to_str().unwrap());
-        ok(&root, &["init", "--bare", "-q", "-b", &branch, a_s]);
-        ok(&root, &["init", "--bare", "-q", "-b", &branch, b_s]);
-        ok(&hub, &["remote", "add", "a", a_s]);
-        ok(&hub, &["remote", "add", "b", b_s]);
+        init_bare(Path::new(a_s), &branch).unwrap();
+        init_bare(Path::new(b_s), &branch).unwrap();
+        add_remote(&hub, "a", a_s).unwrap();
+        add_remote(&hub, "b", b_s).unwrap();
 
         // Fresh peers: the catalog is published to both.
         assert_eq!(sync.sync().unwrap().state(), "synced");
         for peer in [&a, &b] {
             assert_eq!(
-                ok(peer, &["show", &format!("{branch}:projects/card.md")]),
+                show(peer, &format!("{branch}:projects/card.md")),
                 "v1",
                 "the catalog must reach {}",
                 peer.display()
@@ -539,13 +514,10 @@ mod hub_sync_tests {
 
         // Peer a advances: the catalog fast-forwards and publishes to b.
         let wa = root.join("wa");
-        ok(&root, &["clone", "-q", a_s, wa.to_str().unwrap()]);
-        ok(&wa, &["config", "user.name", "peer-a"]);
-        ok(&wa, &["config", "user.email", "peer-a@example.com"]);
+        clone(Path::new(a_s), Path::new(wa.to_str().unwrap()));
         fs::write(wa.join("projects").join("card.md"), "v2").unwrap();
-        ok(&wa, &["add", "-A"]);
-        ok(&wa, &["commit", "-q", "-m", "peer a: v2"]);
-        ok(&wa, &["push", "-q", "origin", &branch]);
+        commit(&wa, "peer-a", "peer a: v2");
+        push("origin", &branch, &wa).unwrap();
 
         assert_eq!(sync.sync().unwrap().state(), "synced");
         assert_eq!(
@@ -553,7 +525,7 @@ mod hub_sync_tests {
             "v2"
         );
         assert_eq!(
-            ok(&b, &["show", &format!("{branch}:projects/card.md")]),
+            show(&b, &format!("{branch}:projects/card.md")),
             "v2"
         );
 
@@ -561,13 +533,10 @@ mod hub_sync_tests {
         // the peers are walked in name order: the first pulls b's commit into
         // the catalog, the second publishes it to a.
         let wb = root.join("wb");
-        ok(&root, &["clone", "-q", b_s, wb.to_str().unwrap()]);
-        ok(&wb, &["config", "user.name", "peer-b"]);
-        ok(&wb, &["config", "user.email", "peer-b@example.com"]);
+        clone(Path::new(b_s), Path::new(wb.to_str().unwrap()));
         fs::write(wb.join("projects").join("card.md"), "v3").unwrap();
-        ok(&wb, &["add", "-A"]);
-        ok(&wb, &["commit", "-q", "-m", "peer b: v3"]);
-        ok(&wb, &["push", "-q", "origin", &branch]);
+        commit(&wb, "peer-b", "peer b: v3");
+        push("origin", &branch, &wb).unwrap();
 
         assert_eq!(sync.sync().unwrap().state(), "synced");
         assert_eq!(
@@ -576,18 +545,17 @@ mod hub_sync_tests {
         );
         assert_eq!(sync.sync().unwrap().state(), "synced");
         assert_eq!(
-            ok(&a, &["show", &format!("{branch}:projects/card.md")]),
+            show(&a, &format!("{branch}:projects/card.md")),
             "v3"
         );
 
         // The catalog's own commit is published to both peers.
         fs::write(hub.join("projects").join("card.md"), "v4").unwrap();
-        ok(&hub, &["add", "-A"]);
-        ok(&hub, &["commit", "-q", "-m", "node: v4"]);
+        commit(&hub, "node", "node: v4");
         assert_eq!(sync.sync().unwrap().state(), "synced");
         for peer in [&a, &b] {
             assert_eq!(
-                ok(peer, &["show", &format!("{branch}:projects/card.md")]),
+                show(peer, &format!("{branch}:projects/card.md")),
                 "v4",
                 "the node's own commit must reach {}",
                 peer.display()
@@ -614,23 +582,15 @@ mod hub_sync_tests {
 
         let sync = HubSync::new(&hub);
         assert_eq!(sync.sync().unwrap(), HubSyncStatus::Offline);
-        let branch = ok(&hub, &["symbolic-ref", "--short", "HEAD"]);
+        let branch = head_branch(&hub).unwrap();
 
         let live = root.join("live.git");
         let live_s = live.to_str().unwrap();
-        ok(&root, &["init", "--bare", "-q", "-b", &branch, live_s]);
+        init_bare(Path::new(live_s), &branch).unwrap();
         // "dead" sorts before "live": the live peer is reached only when the
         // call keeps going after the dead one.
-        ok(
-            &hub,
-            &[
-                "remote",
-                "add",
-                "dead",
-                root.join("gone.git").to_str().unwrap(),
-            ],
-        );
-        ok(&hub, &["remote", "add", "live", live_s]);
+        add_remote(&hub, "dead", root.join("gone.git").to_str().unwrap()).unwrap();
+        add_remote(&hub, "live", live_s).unwrap();
 
         assert!(
             sync.sync().is_err(),
@@ -638,13 +598,13 @@ mod hub_sync_tests {
         );
         assert_eq!(sync.status(), HubSyncStatus::Offline);
         assert_eq!(
-            ok(&live, &["show", &format!("{branch}:projects/card.md")]),
+            show(&live, &format!("{branch}:projects/card.md")),
             "v1",
             "the live peer must be reconciled despite the dead one"
         );
 
         // With the dead peer gone the same catalog syncs again.
-        ok(&hub, &["remote", "remove", "dead"]);
+        remove_remote(&hub, "dead");
         assert_eq!(sync.sync().unwrap().state(), "synced");
 
         let _ = fs::remove_dir_all(&root);
@@ -671,27 +631,19 @@ mod hub_sync_tests {
         let first = sync.sync().expect("first trigger must bootstrap and publish");
         assert_eq!(first.state(), "synced");
         assert_eq!(sync.transport_summary(), "bare/1");
-        let branch = ok(&catalog, &["symbolic-ref", "--short", "HEAD"]);
+        let branch = head_branch(&catalog).unwrap();
         assert_eq!(
-            ok(&bare, &["show", &format!("{branch}:projects/card.md")]),
+            show(&bare, &format!("{branch}:projects/card.md")),
             "v1",
             "the first trigger must publish the catalog to the bare peer"
         );
-        ok(&catalog, &["config", "user.name", "node"]);
-        ok(&catalog, &["config", "user.email", "node@example.com"]);
 
         // A commit made in the bare peer arrives in the catalog on the trigger.
         let work = root.join("peer-work");
-        ok(
-            &root,
-            &["clone", "-q", bare.to_str().unwrap(), work.to_str().unwrap()],
-        );
-        ok(&work, &["config", "user.name", "peer"]);
-        ok(&work, &["config", "user.email", "peer@example.com"]);
+        clone(Path::new(bare.to_str().unwrap()), Path::new(work.to_str().unwrap()));
         fs::write(work.join("projects").join("card.md"), "v2-peer").unwrap();
-        ok(&work, &["add", "-A"]);
-        ok(&work, &["commit", "-q", "-m", "peer: v2"]);
-        ok(&work, &["push", "-q", "origin", &branch]);
+        commit(&work, "peer", "peer: v2");
+        push("origin", &branch, &work).unwrap();
         assert_eq!(sync.sync().unwrap().state(), "synced");
         assert_eq!(
             fs::read_to_string(catalog.join("projects").join("card.md")).unwrap(),
@@ -701,11 +653,10 @@ mod hub_sync_tests {
 
         // A catalog commit is published back to the bare on the trigger.
         fs::write(catalog.join("projects").join("card.md"), "v3-local").unwrap();
-        ok(&catalog, &["add", "-A"]);
-        ok(&catalog, &["commit", "-q", "-m", "node: v3"]);
+        commit(&catalog, "node", "node: v3");
         assert_eq!(sync.sync().unwrap().state(), "synced");
         assert_eq!(
-            ok(&bare, &["show", &format!("{branch}:projects/card.md")]),
+            show(&bare, &format!("{branch}:projects/card.md")),
             "v3-local",
             "the trigger must push the catalog's commit to the bare peer"
         );

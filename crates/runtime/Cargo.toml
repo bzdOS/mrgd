@@ -18,6 +18,8 @@ mcp = ["dep:jsonrpsee", "dep:thiserror"]
 cluster = []
 
 [dependencies]
+# Git in process (the node runs no external program); no TLS/SSH: the node carries the network.
+git2 = { version = "0.21", default-features = false, features = ["vendored-libgit2"] }
 # `send` makes mlua types Send+Sync (the host is shared behind an Arc).
 # `vendored` builds Lua 5.4 from source, so no system liblua dev package is needed.
 mlua = { version = "0.10", features = ["lua54", "vendored", "send"], optional = true }

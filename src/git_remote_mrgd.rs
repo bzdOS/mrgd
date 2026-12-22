@@ -4,14 +4,19 @@
 //          through a Matrix transport room on a loopback homeserver. Supports two
 //          modes: SERVE (refs announcer + FETCH-REQ responder) and FETCH (git-remote
 //          helper stdin/stdout protocol). Object transfer is a git bundle over mxc media.
-// DEPENDENCIES: tokio, serde, serde_json, reqwest, base64, std::process::{Command,Stdio}, std::fs
-// PUBLIC_API: run() (git-remote mode of matrix-hs)
+// DEPENDENCIES: tokio, serde, serde_json, reqwest, runtime::hub_git (in-process
+//          repository operations; no external program is run)
+// PUBLIC_API: run() (git-remote mode of matrix-hs), register_hub_carrier()
+//          (mrgd:// peers of the node's own hub sync)
 // END_AI_HEADER
 
+use runtime::hub_git::{
+    ingest_bundle, list_refs, make_bundle, ref_target, register_peer_carrier,
+};
 use serde::{Deserialize, Serialize};
-use std::fs;
 use std::io::{self, BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
 
 // ── Transport-room message types ──────────────────────────────────────────────
@@ -126,101 +131,24 @@ async fn download_mxc(mxc: &str) -> Result<Vec<u8>, String> {
     Ok(bytes.to_vec())
 }
 
-/// Get current config reference (thread-local style via cell pattern not needed here
-/// since config is loaded once at start and all functions are single-threaded).
-static mut CONFIG: Option<Config> = None;
-fn config_ref<'a>() -> &'a Config {
-    // SAFETY: CONFIG is set in main() before any async work begins.
-    unsafe { CONFIG.as_ref().expect("config not initialized") }
+/// Configuration of this process's transport, read from the environment once.
+static CONFIG: OnceLock<Config> = OnceLock::new();
+fn config_ref() -> &'static Config {
+    CONFIG.get().expect("config not initialized")
 }
 
-// ── Git operations ────────────────────────────────────────────────────────────
-
-// list_refs:start
-//   purpose: Head refs of a repo as git-helper list lines "<sha1> <refname>".
-//            Uses for-each-ref so packed refs are covered (a bare walk of
-//            .git/refs misses them).
-//   input:  repo_dir (worktree or .git dir)
-//   output: Vec of "<sha1> refs/heads/<name>"; empty when the repo is unreadable
-//   sideEffects: runs git for-each-ref
-// list_refs:end
-fn list_refs(repo_dir: &PathBuf) -> Vec<String> {
-    let out = std::process::Command::new("git")
-        .args(["-C", &repo_dir.to_string_lossy(), "for-each-ref",
-               "--format=%(objectname) %(refname)", "refs/heads"])
-        .output();
-    match out {
-        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
-            .lines().map(|l| l.to_string()).collect(),
-        _ => Vec::new(),
-    }
-}
+// ── Repository operations: runtime::hub_git, in process ───────────────────────
 
 /// Resolve what the local repo already holds for a remote ref name:
 /// first the remote-tracking ref of this remote, then the local branch.
-fn local_have(remote_name: &str, refname: &str) -> Option<String> {
-    let tail = refname.strip_prefix("refs/heads/").unwrap_or("");
-    let mut cands: Vec<String> = Vec::new();
-    if !remote_name.is_empty() && !tail.is_empty() {
-        cands.push(format!("refs/remotes/{remote_name}/{tail}"));
-    }
-    if !tail.is_empty() {
-        cands.push(format!("refs/heads/{tail}"));
-    }
-    for c in cands {
-        let out = std::process::Command::new("git")
-            .args(["rev-parse", "--verify", "--quiet", &c])
-            .output();
-        if let Ok(o) = out {
-            if o.status.success() {
-                let sha = String::from_utf8_lossy(&o.stdout).trim().to_string();
-                if sha.len() == 40 {
-                    return Some(sha);
-                }
-            }
+fn local_have(repo_dir: &Path, remote_name: &str, refname: &str) -> Option<String> {
+    let tail = refname.strip_prefix("refs/heads/")?;
+    if !remote_name.is_empty() {
+        if let Some(sha) = ref_target(repo_dir, &format!("refs/remotes/{remote_name}/{tail}")) {
+            return Some(sha);
         }
     }
-    None
-}
-
-// make_bundle:start
-//   purpose: Bundle the objects of `want` (or HEAD) the peer lacks: "^have want"
-//            when have is a real object, plain `want` otherwise. Ok(None) means
-//            nothing new to send (git refuses an empty bundle).
-//   input:  repo_dir, optional have sha1, want refname ("refs/heads/main")
-//   output: Ok(Some(bundle bytes)) | Ok(None) up-to-date | Err(bundle failure)
-//   sideEffects: runs git bundle create
-// make_bundle:end
-fn make_bundle(repo_dir: &PathBuf, have: Option<&str>, want: &str) -> Result<Option<Vec<u8>>, String> {
-    let refspec = if want.is_empty() { "HEAD" } else { want };
-    let run = |have_arg: Option<&str>| -> Result<Option<std::process::Output>, String> {
-        let mut args: Vec<String> = vec!["-C".into(), repo_dir.to_string_lossy().into_owned(),
-                                         "bundle".into(), "create".into(), "-".into()];
-        if let Some(h) = have_arg {
-            args.push(format!("^{h}"));
-        }
-        args.push(refspec.into());
-        let out = std::process::Command::new("git").args(&args).output()
-            .map_err(|e| format!("git bundle create: {e}"))?;
-        Ok(Some(out))
-    };
-    if let Some(h) = have.filter(|h| *h != "0000000000000000000000000000000000000000") {
-        let out = run(Some(h))?.unwrap();
-        if out.status.success() {
-            return Ok(Some(out.stdout));
-        }
-        let err = String::from_utf8_lossy(&out.stderr).to_lowercase();
-        if err.contains("empty bundle") {
-            return Ok(None);
-        }
-        // have unknown to this repo (peer diverged) — send the full ref
-    }
-    let out = run(None)?.unwrap();
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("git bundle failed: {err}"));
-    }
-    Ok(Some(out.stdout))
+    ref_target(repo_dir, refname)
 }
 
 // upload_bundle:start
@@ -256,44 +184,6 @@ async fn upload_bundle(bundle: &[u8]) -> Result<String, String> {
         .ok_or("no content_uri in upload response")?
         .to_string();
     Ok(mxc)
-}
-
-// ingest_bundle:start
-//   purpose: Move bundle objects into the LOCAL object store: write the bundle to
-//            a temp file and run `git fetch <bundle> <refname>` for each fetched
-//            ref, then verify every expected sha1 resolves — the caller may only
-//            report the batch complete after that.
-//   input:  bundle bytes, Vec of (expected sha1, refname)
-//   output: Ok when all sha1s exist locally
-//   sideEffects: temp file (removed), objects written under $GIT_DIR/objects
-// ingest_bundle:end
-fn ingest_bundle(data: &[u8], pairs: &[(String, String)]) -> Result<(), String> {
-    let path = std::env::temp_dir().join(format!("mrgd-bundle-{}.git", next_seq()));
-    fs::write(&path, data).map_err(|e| format!("bundle temp write: {e}"))?;
-    let p = path.to_string_lossy().into_owned();
-    let mut result = Ok(());
-    for (sha, name) in pairs {
-        let f = std::process::Command::new("git")
-            .args(["fetch", "-q", "--no-tags", &p, name])
-            .output();
-        match f {
-            Ok(o) if o.status.success() => {}
-            Ok(o) => {
-                result = Err(format!("git fetch bundle {name}: {}", String::from_utf8_lossy(&o.stderr)));
-                break;
-            }
-            Err(e) => { result = Err(format!("git fetch bundle spawn: {e}")); break; }
-        }
-        let c = std::process::Command::new("git")
-            .args(["cat-file", "-e", sha])
-            .output();
-        if !matches!(c, Ok(o) if o.status.success()) {
-            result = Err(format!("object {sha} missing after bundle ingest"));
-            break;
-        }
-    }
-    let _ = fs::remove_file(&path);
-    result
 }
 
 // post_room_message:start
@@ -765,14 +655,15 @@ async fn list_from_room(
 //            into the local object store. Ok only after every expected sha1
 //            resolves locally — the caller prints the batch terminator only
 //            then. An offer with mxc=null means the peer has nothing new.
-//   input:  Config, room_id, Vec of (expected sha1, refname), remote name for the
-//           have lookup, since-token (in/out)
+//   input:  Config, repository dir, room_id, Vec of (expected sha1, refname),
+//           remote name for the have lookup, since-token (in/out)
 //   output: Ok when the object store holds every expected sha1
-//   sideEffects: posts FETCH-REQ; media download; temp bundle file; objects added
-//                to the local odb; advances since-token
+//   sideEffects: posts FETCH-REQ; media download; objects added to the local
+//                odb; advances since-token
 // run_fetch:end
 async fn run_fetch(
     config: &Config,
+    repo_dir: &Path,
     room_id: &str,
     pairs: &[(String, String)],
     remote_name: &str,
@@ -780,7 +671,7 @@ async fn run_fetch(
 ) -> Result<(), String> {
     let names: Vec<String> = pairs.iter().map(|(_, n)| n.clone()).collect();
     let have: Vec<String> = names.iter()
-        .filter_map(|n| local_have(remote_name, n))
+        .filter_map(|n| local_have(repo_dir, remote_name, n))
         .collect();
     let seq = next_seq();
     let fetch_req = RoomMessage {
@@ -819,7 +710,7 @@ async fn run_fetch(
     eprintln!("FETCH: PACK-OFFER mxc={mxc}");
     let bundle = download_mxc(&mxc).await?;
     eprintln!("FETCH: downloaded {} bundle bytes", bundle.len());
-    ingest_bundle(&bundle, pairs)
+    ingest_bundle(repo_dir, &bundle, pairs)
 }
 
 // ── Main entry point ──────────────────────────────────────────────────────────
@@ -842,8 +733,7 @@ async fn run_fetch(
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Initialize global config
     let config = load_config()?;
-    // SAFETY: single-threaded program, config set once before async
-    unsafe { CONFIG = Some(config); }
+    let _ = CONFIG.set(config);
 
     // ONE Runtime on a plain OS thread: the caller (tokio::main thread) already
     // rides a runtime, so block_on on this thread would panic; the spawned thread
@@ -871,6 +761,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             .filter(|a| !a.contains("://"))
             .cloned()
             .unwrap_or_default();
+
+        // git names the repository the helper works on in GIT_DIR.
+        let git_dir = std::env::var_os("GIT_DIR").map_or_else(|| PathBuf::from("."), PathBuf::from);
 
         // git sends `capabilities` as the first command and reads the block until
         // the blank line; answer it there (see gitremote-helpers INPUT FORMAT).
@@ -916,7 +809,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     if !pairs.is_empty() {
                         let rid = room_id_lazy(&rt, cfg, &mut room);
-                        if let Err(e) = rt.block_on(run_fetch(cfg, rid, &pairs, &remote_name, &mut since)) {
+                        if let Err(e) = rt.block_on(run_fetch(cfg, &git_dir, rid, &pairs, &remote_name, &mut since)) {
                             fatal(e);
                         }
                         eprintln!("fetch done");
@@ -939,6 +832,61 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     }).join()
     .map_err(|_| -> Box<dyn std::error::Error> { "git-remote-mrgd: runtime thread panicked".into() })?
     .map_err(|e| e as Box<dyn std::error::Error>)
+}
+
+// carrier_fetch:start
+//   purpose: The fetch leg without git and without a helper process: learn the
+//            peer's refs from the transport room and bring `branch` into the
+//            repository. Errors are returned, never fatal: this runs inside the
+//            node.
+//   input:  repository dir, remote name, branch; env MRGD_GIT_* as for run()
+//   output: Ok(Some(peer tip)) | Ok(None) the peer has no such branch | Err
+//   sideEffects: transport room traffic, media download, objects in the odb
+// carrier_fetch:end
+fn carrier_fetch(repo_dir: &Path, remote_name: &str, branch: &str) -> Result<Option<String>, String> {
+    if CONFIG.get().is_none() {
+        let loaded = load_config()?;
+        let _ = CONFIG.set(loaded);
+    }
+    let config = config_ref();
+    // Own thread and runtime: the caller may already ride one.
+    std::thread::scope(|scope| {
+        let work = scope.spawn(|| {
+            let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+            rt.block_on(async {
+                let room_id = ensure_room(config).await?;
+                let mut since: Option<String> = None;
+                let refs = list_from_room(&room_id, &config.self_node, &mut since).await?;
+                let wanted = format!("refs/heads/{branch}");
+                let Some(sha) = refs.iter().find_map(|line| {
+                    line.split_once(' ')
+                        .filter(|(_, name)| *name == wanted)
+                        .map(|(sha, _)| sha.to_string())
+                }) else {
+                    return Ok(None);
+                };
+                if ref_target(repo_dir, &wanted).as_deref() != Some(sha.as_str()) {
+                    let pairs = [(sha.clone(), wanted)];
+                    run_fetch(config, repo_dir, &room_id, &pairs, remote_name, &mut since).await?;
+                }
+                Ok(Some(sha))
+            })
+        });
+        work.join()
+            .unwrap_or_else(|_| Err("mrgd transport thread panicked".to_string()))
+    })
+}
+
+// register_hub_carrier:start
+//   purpose: Make mrgd:// remotes of the hub catalog fetch in this process.
+//   input:  none
+//   output: none
+//   sideEffects: registers the runtime's peer carrier
+// register_hub_carrier:end
+pub fn register_hub_carrier() {
+    register_peer_carrier(Arc::new(|repo_dir, remote_name, _url, branch| {
+        carrier_fetch(repo_dir, remote_name, branch)
+    }));
 }
 
 // room_id_lazy:start

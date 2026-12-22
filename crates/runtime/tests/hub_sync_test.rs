@@ -15,7 +15,8 @@ mod tests {
     use axum_test::TestServer;
     use serde_json::Value;
     use std::path::{Path, PathBuf};
-    use std::process::Command;
+    use runtime::hub_git::{ref_target, register_peer_carrier};
+    use std::sync::Arc;
 
     // tmp:start
     //   purpose: unique throwaway root under the system temp dir
@@ -33,25 +34,39 @@ mod tests {
         dir
     }
 
-    // git:start
-    //   purpose: one git command in a fixture repo, stdout trimmed
-    //   input:   cwd, argv
-    //   output:  stdout on exit 0
-    //   sideEffects: whatever the command does in the fixture dir
-    // git:end
-    fn git(cwd: &Path, args: &[&str]) -> String {
-        let out = Command::new("git")
-            .args(args)
-            .current_dir(cwd)
-            .output()
+    // Fixtures on the same in-process git library the node uses.
+    fn init(dir: &Path, bare: bool) {
+        let mut options = git2::RepositoryInitOptions::new();
+        options.bare(bare).initial_head("main");
+        git2::Repository::init_opts(dir, &options).unwrap();
+    }
+
+    fn add_remote(dir: &Path, name: &str, url: &str) {
+        git2::Repository::open(dir)
+            .unwrap()
+            .remote(name, url)
             .unwrap();
-        assert!(
-            out.status.success(),
-            "git {args:?} in {}: {}",
-            cwd.display(),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn commit_all(dir: &Path, message: &str) {
+        let repo = git2::Repository::open(dir).unwrap();
+        let mut index = repo.index().unwrap();
+        index
+            .add_all(["*"], git2::IndexAddOption::DEFAULT, None)
+            .unwrap();
+        index.write().unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let who = git2::Signature::now("node", "node@example.com").unwrap();
+        let parent = repo.head().unwrap().peel_to_commit().unwrap();
+        repo.commit(Some("HEAD"), &who, &who, message, &tree, &[&parent])
+            .unwrap();
+    }
+
+    fn show(dir: &Path, spec: &str) -> String {
+        let repo = git2::Repository::open(dir).unwrap();
+        let blob = repo.revparse_single(spec).unwrap().peel_to_blob().unwrap();
+        let text = String::from_utf8_lossy(blob.content()).into_owned();
+        text
     }
 
     // bearer:start
@@ -121,7 +136,7 @@ mod tests {
         let hub = root.join("hub");
         std::fs::create_dir_all(hub.join("projects")).unwrap();
         std::fs::write(hub.join("projects").join("card.md"), "v1").unwrap();
-        git(&hub, &["init", "-q", "-b", "main"]);
+        init(&hub, false);
 
         let state = AppState::new();
         state.set_hub_dir(Some(hub.clone()));
@@ -145,8 +160,8 @@ mod tests {
         // A local bare peer; the call publishes the catalog to it.
         let peer = root.join("peer.git");
         let peer_s = peer.to_str().unwrap();
-        git(&root, &["init", "--bare", "-q", "-b", "main", peer_s]);
-        git(&hub, &["remote", "add", "origin", peer_s]);
+        init(&peer, true);
+        add_remote(&hub, "origin", peer_s);
 
         let (name, value) = bearer(&token);
         let response = server
@@ -167,38 +182,23 @@ mod tests {
         assert!(read["last_success_ms"].as_u64().unwrap() >= at);
 
         // A local commit leaves the catalog ahead of the peer, so the next
-        // call must publish. The peer's pre-receive hook holds that publish
-        // until the test releases it, which is the in-flight window.
+        // call must publish. A second peer on the node's own transport, walked
+        // after "origin", holds the call until the test releases it, which is
+        // the in-flight window.
         std::fs::write(hub.join("projects").join("card.md"), "v2-local").unwrap();
-        git(&hub, &["add", "-A"]);
-        git(
-            &hub,
-            &[
-                "-c",
-                "user.name=node",
-                "-c",
-                "user.email=node@example.com",
-                "commit",
-                "-q",
-                "-m",
-                "node: v2",
-            ],
-        );
-        let marker = root.join("release-hook");
-        let hook = peer.join("hooks").join("pre-receive");
-        std::fs::write(
-            &hook,
-            format!(
-                "#!/bin/sh\ncat >/dev/null\ni=0\nwhile [ ! -f '{}' ] && [ $i -lt 400 ]; do sleep 0.05; i=$((i+1)); done\nexit 0\n",
-                marker.display()
-            ),
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        commit_all(&hub, "node: v2");
+        let marker = root.join("release-peer");
+        let release = marker.clone();
+        register_peer_carrier(Arc::new(move |repo, _remote, _url, branch| {
+            for _ in 0..400 {
+                if release.exists() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Ok(ref_target(repo, &format!("refs/heads/{branch}")))
+        }));
+        add_remote(&hub, "slow", "mrgd://slow");
 
         let call_token = token.clone();
         let call = tokio::spawn(async move {
@@ -225,10 +225,7 @@ mod tests {
         assert_eq!(status(&probe, &token).await["state"], "synced");
 
         // The node's commit reached the peer.
-        assert_eq!(
-            git(&peer, &["show", "main:projects/card.md"]),
-            "v2-local"
-        );
+        assert_eq!(show(&peer, "main:projects/card.md"), "v2-local");
 
         let _ = std::fs::remove_dir_all(&root);
     }

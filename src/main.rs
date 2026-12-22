@@ -483,6 +483,9 @@ fn spawn_hub_sync(state: std::sync::Arc<AppState>) -> bool {
         return false;
     };
     let hub_path = sync.hub_dir().to_path_buf();
+    // mrgd:// peers are fetched by this process, not by an external program.
+    #[cfg(feature = "http-client")]
+    git_remote_mrgd::register_hub_carrier();
     let self_node = std::env::var("MRGD_NODE_ID")
         .or_else(|_| std::env::var("MATRIX_HS_NODE_ID"))
         .unwrap_or_default();
