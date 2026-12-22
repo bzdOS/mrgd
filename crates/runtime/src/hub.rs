@@ -43,6 +43,8 @@ use hub_contract::cards_matrix::{
 };
 use hub_contract::{HubProjection, RoomSink};
 
+use crate::catalog::{CatalogError, WitnessLog, WITNESS_ROOM_ID};
+
 /// Wall clock in epoch milliseconds (the projection's fallback timestamp).
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -7138,6 +7140,107 @@ fn room_events(host: &dyn HubHost) -> Vec<Value> {
             Some(ev)
         })
         .collect()
+}
+
+// BusWitnessRoom:start
+//   purpose: The production WitnessLog: the catalog head-witness room carried
+//            by the SAME Bus the hub projection already runs on (Bus is not
+//            extended; this is one more consumer of its existing methods).
+//            append_witness stores one signed envelope as a room event in
+//            WITNESS_ROOM_ID; witness_events reads that room's log back as
+//            envelope JSON in room order, so every node holding the room sees
+//            one shared witness history.
+//   input:  Arc<dyn HubHost> (the server's Bus handle)
+//   output: WitnessLog (append / events)
+//   sideEffects: appends one event to the service room; reads its timeline
+// BusWitnessRoom:end
+pub struct BusWitnessRoom {
+    host: Arc<dyn HubHost>,
+}
+
+/// The room event kind carrying a catalog witness envelope; other events in
+/// the shared service room are not witnesses.
+pub const WITNESS_EVENT_KIND: &str = "m.catalog.witness";
+
+impl BusWitnessRoom {
+    pub fn new(host: Arc<dyn HubHost>) -> Self {
+        Self { host }
+    }
+}
+
+impl WitnessLog for BusWitnessRoom {
+    fn append_witness(&self, envelope_json: &str) -> Result<(), CatalogError> {
+        let host = self.host.clone();
+        let sender = format!("@hubd:{}", host.server_name());
+        let payload = envelope_json.as_bytes().to_vec();
+        let fut = async move {
+            host.ensure_room(WITNESS_ROOM_ID);
+            host.insert_event(
+                WITNESS_ROOM_ID,
+                &sender,
+                WITNESS_EVENT_KIND,
+                payload,
+                b"{}".to_vec(),
+                None,
+            )
+            .await
+        };
+        witness_block_on(fut)
+            .map(|_id| ())
+            .map_err(|e| CatalogError(format!("witness room append: {e}")))
+    }
+
+    fn witness_events(&self) -> Result<Vec<String>, CatalogError> {
+        // room_log, not room_events: a host's timeline may hand back only the
+        // event content, while the log keeps kind and content apart, so the
+        // witness kind filter is exact on every Bus implementation.
+        let Some(log) = self.host.room_log(WITNESS_ROOM_ID) else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        for ev in log {
+            if ev.kind != WITNESS_EVENT_KIND {
+                continue;
+            }
+            if let Ok(line) = String::from_utf8(ev.content) {
+                out.push(line);
+            }
+        }
+        Ok(out)
+    }
+}
+
+// witness_block_on:start
+//   purpose: Drive the Bus's async insert_event from the sync WitnessLog port.
+//            With a runtime present the future is handed to a scoped thread
+//            that re-enters that SAME runtime (Handle::block_on), so it keeps
+//            its driver while the caller only parks on join; with no runtime
+//            the thread builds a small current-thread runtime. block_in_place
+//            is deliberately not used: it needs the multi-thread feature and
+//            panics on a current-thread runtime.
+//   input:  one Send + 'static future
+//   output: its output
+//   sideEffects: spawns one short-lived thread
+// witness_block_on:end
+fn witness_block_on<F>(fut: F) -> F::Output
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send,
+{
+    let handle = tokio::runtime::Handle::try_current().ok();
+    std::thread::scope(|scope| {
+        scope
+            .spawn(move || match handle {
+                Some(h) => h.block_on(fut),
+                None => tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("witness room runtime")
+                    .block_on(fut),
+            })
+            .join()
+            .expect("witness room driver thread")
+    })
 }
 
 // SectionEv:start

@@ -17,8 +17,14 @@
 
 use crate::routes::send::insert_pdu;
 use crate::state::AppState;
-use runtime::hub::{HubHost, LogEvent, StateEvent as HubStateEvent};
+use ed25519_dalek::SigningKey;
+use runtime::catalog::{
+    install_package_witnessed, CatalogError, CatalogIndex, InstalledPackage,
+};
+use runtime::hub::{BusWitnessRoom, HubHost, LogEvent, StateEvent as HubStateEvent};
+use runtime::manifest::Manifest;
 use serde_json::{json, Value};
+use std::path::Path;
 use std::sync::Arc;
 
 fn jbytes(value: &Value) -> Vec<u8> {
@@ -64,6 +70,50 @@ impl HubState {
 
     pub fn state(&self) -> &Arc<AppState> {
         &self.state
+    }
+
+    // install_plugin_witnessed:start
+    //   purpose: Production entry to a witness-gated catalog install: the
+    //            witness room is this node's own Bus (HubState), so publish,
+    //            collect and divergence run over the real room WITNESS_ROOM_ID
+    //            instead of a test loopback. No policy lives here; verification
+    //            and the single install path stay in runtime::catalog.
+    //   input:  package dir, plugins dir, catalog index, rights confirm
+    //           closure, this node's catalog head (id/head/seq) and witness
+    //           key/id.
+    //   output: InstalledPackage on success; CatalogError on witness fork or
+    //           rollback, room failure, or the underlying install refusal.
+    //   sideEffects: appends one witness event to the room; on success copies
+    //                the package under plugins_dir.
+    // install_plugin_witnessed:end
+    pub fn install_plugin_witnessed<F>(
+        self: Arc<Self>,
+        src: &Path,
+        plugins_dir: &Path,
+        index: &CatalogIndex,
+        confirm: F,
+        catalog_id: &str,
+        head: &str,
+        seq: u64,
+        node_key: &SigningKey,
+        node_key_id: &str,
+    ) -> Result<InstalledPackage, CatalogError>
+    where
+        F: FnOnce(&Manifest) -> bool,
+    {
+        let room = BusWitnessRoom::new(self);
+        install_package_witnessed(
+            src,
+            plugins_dir,
+            index,
+            confirm,
+            &room,
+            catalog_id,
+            head,
+            seq,
+            node_key,
+            node_key_id,
+        )
     }
 }
 
