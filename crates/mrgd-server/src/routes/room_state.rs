@@ -64,7 +64,9 @@ use axum::{
     Json,
 };
 use serde_json::{json, Value};
-use crate::state::{selective_secret, state_delta_wire};
+use crate::state::selective_secret;
+#[cfg(feature = "cluster")]
+use crate::state::state_delta_wire;
 #[cfg(feature = "cluster")]
 pub use crate::state::{state_event_from_wire, StateCatchupMsg};
 pub use crate::state::{is_local_user, selective_in_set, selective_note_invite};
