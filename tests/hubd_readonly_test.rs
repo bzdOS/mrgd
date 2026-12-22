@@ -124,26 +124,39 @@ mod tests {
         out
     }
 
-    /// chmod -R a-w (or chflags uchg when running as root, which ignores modes).
+    /// A tree nobody can write to, root included: chmod -R a-w for an ordinary
+    /// user; root ignores modes, so it takes the immutable flag of the file
+    /// system (chattr +i on Linux, chflags uchg on macOS and BSD).
     struct Locked(PathBuf);
     impl Locked {
-        // CONTRACT: Lock a path read-only (apply with lock=true) and remember it for unlocking on drop.
-        fn new(p: &Path) -> Self {
-            Self::apply(p, true);
-            Locked(p.to_path_buf())
+        // CONTRACT: Lock a path read-only and remember it for unlocking on drop;
+        //    None when this file system or this root cannot make it read-only.
+        fn new(p: &Path) -> Option<Self> {
+            let applied = Self::apply(p, true);
+            let locked = Locked(p.to_path_buf());
+            let probe = p.join(".write-probe");
+            if applied && std::fs::write(&probe, b"").is_err() {
+                return Some(locked);
+            }
+            let _ = std::fs::remove_file(probe);
+            None
         }
-        // CONTRACT: Lock or unlock recursively: chmod for ordinary users, chflags uchg/nouchg when running as
-        //    root.
-        fn apply(p: &Path, lock: bool) {
+        // CONTRACT: Lock or unlock recursively; false when the tool refused.
+        fn apply(p: &Path, lock: bool) -> bool {
             let root = unsafe { libc::geteuid() } == 0;
-            let (prog, args): (&str, Vec<&str>) = match (root, lock) {
-                (false, true) => ("chmod", vec!["-R", "a-w"]),
-                (false, false) => ("chmod", vec!["-R", "u+w"]),
-                (true, true) => ("chflags", vec!["-R", "uchg"]),
-                (true, false) => ("chflags", vec!["-R", "nouchg"]),
+            let (prog, flag) = match (root, lock) {
+                (false, true) => ("chmod", "a-w"),
+                (false, false) => ("chmod", "u+w"),
+                (true, true) if cfg!(target_os = "linux") => ("chattr", "+i"),
+                (true, false) if cfg!(target_os = "linux") => ("chattr", "-i"),
+                (true, true) => ("chflags", "uchg"),
+                (true, false) => ("chflags", "nouchg"),
             };
-            let st = std::process::Command::new(prog).args(&args).arg(p).status().expect(prog);
-            assert!(st.success(), "{prog} failed");
+            std::process::Command::new(prog)
+                .args(["-R", flag])
+                .arg(p)
+                .status()
+                .is_ok_and(|st| st.success())
         }
     }
     impl Drop for Locked {
@@ -272,7 +285,13 @@ mod tests {
         assert!(b.state_dir.starts_with(root.join("data")), "{:?}", b.state_dir);
         assert!(r.state_dir.starts_with(root.join("data")), "{:?}", r.state_dir);
 
-        let _lock = Locked::new(&hub(&root));
+        let Some(_lock) = Locked::new(&hub(&root)) else {
+            eprintln!(
+                "SKIP: {} cannot be made read-only here (root without the immutable flag)",
+                hub(&root).display()
+            );
+            return;
+        };
         let state = AppState::new();
         assert!(spawn_with(state.clone(), b.clone()));
         assert!(runtime::hub::spawn_with(std::sync::Arc::new(mrgd::hub_host::HubState::new(state.clone())), r.clone()));
