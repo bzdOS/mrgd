@@ -9,6 +9,11 @@
 //         (contract c). The files keep a hash of the code, never the code, and
 //         nothing here prints a code or a key: the invite itself is the only
 //         place a code appears.
+//          Where contract c/d' is silent: the invite is {v, carriers, node_id,
+//          pub, hub, code, expires}, the serving node first in carriers; a
+//          device admitted by a code has source "tofu"; a revocation is {at,
+//          sig} in the device's row; times are unix seconds. The carrier kind is
+//          passed through unchecked: it is the carriers' own vocabulary.
 // DEPENDENCIES: mrgd_core::{carriers, node_auth}, sha2, serde
 // PUBLIC_API: Invite, Refusal, Device, issue, parse, redeem, admits, revoke,
 //          devices, command
