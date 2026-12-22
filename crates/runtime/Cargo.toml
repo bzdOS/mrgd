@@ -18,7 +18,7 @@ mcp = ["dep:jsonrpsee", "dep:thiserror"]
 cluster = []
 # Node-to-node hub transfer over the node's own zenoh carriers. Apart from
 # `cluster`, so an application can link it without the server.
-carrier = ["mrgd-core/cluster", "dep:zenoh", "tokio/rt-multi-thread"]
+carrier = ["mrgd-core/cluster", "dep:zenoh", "dep:snow", "tokio/rt-multi-thread"]
 
 [dependencies]
 # Git in process (the node runs no external program); no TLS/SSH: the node carries the network.
@@ -46,11 +46,8 @@ base64 = "0.22"
 ed25519-dalek = "2"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
 rand = "0.9"
-
-[[bin]]
-name = "mrgd-hub-peer"
-path = "src/bin/mrgd-hub-peer.rs"
-required-features = ["carrier"]
+# Noise handshake and records of the hub exchange between nodes.
+snow = { version = "0.10", default-features = false, features = ["std", "default-resolver", "use-chacha20poly1305", "use-curve25519", "use-sha2", "use-getrandom"], optional = true }
 
 [dev-dependencies]
 # The seam tests live with the runtime (the owner of the hub rules); the server

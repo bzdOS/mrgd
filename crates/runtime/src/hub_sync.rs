@@ -29,6 +29,8 @@ use crate::git_sync::{
 use git2::Oid;
 
 #[cfg(feature = "carrier")]
+mod channel;
+#[cfg(feature = "carrier")]
 pub mod peer;
 use crate::hub_git::{ensure_bare_git, ensure_hub_git};
 

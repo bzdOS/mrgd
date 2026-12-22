@@ -185,3 +185,38 @@ fn no_secrets_in_output_or_log() {
     }
     std::fs::remove_dir_all(&state).unwrap();
 }
+
+// test:invite_names_what_the_node_listens_on:start
+//   purpose: Without --kind and --addr the command names the carrier the node
+//            served on; before it served, it says so instead of guessing.
+//   input:  a node dir under the temp dir
+//   output: assertions
+//   sideEffects: writes under the test's own directory
+// test:invite_names_what_the_node_listens_on:end
+#[test]
+fn invite_names_what_the_node_listens_on() {
+    let state = dir("listen");
+    let args: Vec<String> = [
+        "issue",
+        "--state",
+        state.to_str().unwrap(),
+        "--node",
+        "node",
+        "--hub",
+        "fleet",
+    ]
+    .map(String::from)
+    .to_vec();
+    let early = invite::command(&args).unwrap_err();
+    assert!(early.contains("has not served"), "{early}");
+    invite::record_listening(&state, "stub", "127.0.0.1:7").unwrap();
+    let carrier = invite::parse(&invite::command(&args).unwrap())
+        .unwrap()
+        .carriers
+        .remove(0);
+    assert_eq!(
+        (carrier.kind, carrier.addr),
+        ("stub".into(), "127.0.0.1:7".into())
+    );
+    std::fs::remove_dir_all(&state).unwrap();
+}

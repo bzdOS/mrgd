@@ -190,6 +190,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
         return Ok(());
     }
+    // `matrix-hs hub-serve ...`: give this node's hub to the admitted devices.
+    #[cfg(feature = "cluster")]
+    if args.len() >= 2 && args[1] == "hub-serve" {
+        match runtime::hub_sync::peer::serve_command(&args[2..]) {
+            Ok(_server) => {
+                println!("serving the hub");
+                std::future::pending::<()>().await;
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+    }
     if args.len() >= 2 && args[1] == "probe" {
         let (name, tail) = probe_tail(&args);
         #[cfg(feature = "cluster")]

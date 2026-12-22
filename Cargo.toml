@@ -71,7 +71,7 @@ flate2      = "1"
 
 [features]
 default  = ["scripting", "http-client"]
-cluster  = ["dep:zenoh", "runtime/cluster", "mrgd-core/cluster", "mrgd-repl/cluster", "mrgd-server/cluster"]
+cluster  = ["dep:zenoh", "runtime/cluster", "runtime/carrier", "mrgd-core/cluster", "mrgd-repl/cluster", "mrgd-server/cluster"]
 scripting   = ["runtime/scripting", "mrgd-repl/scripting", "mrgd-server/scripting"]
 http-client = ["dep:reqwest", "mrgd-repl/http-client", "mrgd-server/http-client"]
 
