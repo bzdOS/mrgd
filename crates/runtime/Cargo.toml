@@ -47,7 +47,7 @@ ed25519-dalek = "2"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
 rand = "0.9"
 # Noise handshake and records of the hub exchange between nodes.
-snow = { version = "0.10", default-features = false, features = ["std", "default-resolver", "use-chacha20poly1305", "use-curve25519", "use-sha2", "use-getrandom"], optional = true }
+snow = { version = "0.9", default-features = false, features = ["default-resolver"], optional = true }
 
 [dev-dependencies]
 # The seam tests live with the runtime (the owner of the hub rules); the server
