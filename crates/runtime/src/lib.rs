@@ -36,6 +36,7 @@
 
 pub mod catalog;
 pub mod hub;
+pub mod hub_view;
 pub(crate) mod git_sync;
 pub mod hub_git;
 pub mod hub_sync;

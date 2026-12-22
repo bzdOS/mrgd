@@ -50,6 +50,8 @@
 // END_AI_HEADER
 
 #[cfg(feature = "scripting")]
+use crate::hub_view;
+#[cfg(feature = "scripting")]
 use mlua::{Function, Lua, Value as LuaValue};
 #[cfg(feature = "scripting")]
 use std::path::{Path, PathBuf};
@@ -489,6 +491,23 @@ impl Scripting {
             run.map_err(|e| e.to_string())
         })
     }
+
+    // CONTRACT: The whole-hub package the plugin room shows, with the widget-set
+    // version of the loaded hub package; None when no hub package is loaded or
+    // the view failed to build (logged).
+    pub fn hub_view_publication(&self) -> Option<(Vec<u8>, String)> {
+        let version: String = {
+            let guard = self.lua.read().ok()?;
+            guard.as_ref()?.globals().get("hub_widget_set_version").ok()?
+        };
+        match self.hub_view_package(&crate::hub::hub_room_id(), &version, "HubFallback")? {
+            Ok((bytes, pointer)) => Some((bytes, pointer.widget_set_version)),
+            Err(e) => {
+                eprintln!("[matrix-hs] hub-view: build failed: {e}");
+                None
+            }
+        }
+    }
 }
 
 // load_scripts_into:start
@@ -550,6 +569,10 @@ fn load_package(lua: &Lua, pkg: &Path) -> mlua::Result<()> {
             return Ok(());
         }
     };
+    if manifest.name == "hub" {
+        lua.globals()
+            .set("hub_widget_set_version", manifest.min_widget_set.version.clone())?;
+    }
     match manifest.entry {
         EntryPoint::LuaModule { module } => {
             let src_path = pkg.join(format!("{module}.lua"));
@@ -607,11 +630,8 @@ fn register_hub_surface(
         let Some(dir) = hub_dir_path(&h) else {
             return Ok(table);
         };
-        let Some(slug) = crate::hub::project_slug_from_room_id(&room_id) else {
-            return Ok(table);
-        };
-        let lines = read_room_json_lines(&dir, slug, "tasks.", ".events.jsonl");
-        for (i, ev) in lines.iter().enumerate() {
+        let scope = hub_view::scope_of(&room_id, false);
+        for (i, ev) in hub_view::task_events(&dir, &scope).iter().enumerate() {
             table.set(i + 1, json_to_lua(lua, ev)?)?;
         }
         Ok(table)
@@ -624,13 +644,9 @@ fn register_hub_surface(
         let Some(dir) = hub_dir_path(&h) else {
             return Ok(table);
         };
-        let Some(slug) = crate::hub::project_slug_from_room_id(&room_id) else {
-            return Ok(table);
-        };
-        let mut lines = read_room_json_lines(&dir, slug, "journal.", ".jsonl");
-        let take = limit.unwrap_or(HUB_JOURNAL_TAIL_DEFAULT).min(lines.len());
-        let start = lines.len() - take;
-        for (i, ev) in lines.split_off(start).iter().enumerate() {
+        let scope = hub_view::scope_of(&room_id, false);
+        let take = limit.unwrap_or(HUB_JOURNAL_TAIL_DEFAULT);
+        for (i, ev) in hub_view::journal_tail(&dir, &scope, take).iter().enumerate() {
             table.set(i + 1, json_to_lua(lua, ev)?)?;
         }
         Ok(table)
@@ -651,16 +667,28 @@ fn register_hub_surface(
         let Some(dir) = hub_dir_path(&h) else {
             return Ok(table);
         };
-        let slug = crate::hub::project_slug_from_room_id(&arg)
-            .map(|s| s.to_string())
-            .unwrap_or(arg);
-        let lines = read_room_json_lines(&dir, &slug, "tasks.", ".events.jsonl");
-        for (i, ev) in lines.iter().enumerate() {
+        let scope = hub_view::scope_of(&arg, true);
+        for (i, ev) in hub_view::task_events(&dir, &scope).iter().enumerate() {
             table.set(i + 1, json_to_lua(lua, ev)?)?;
         }
         Ok(table)
     })?;
     globals.set("hub_tasks", tasks)?;
+
+    // CONTRACT: hub_task_cards(room|slug) -> { total, items = {card...} }: the
+    // tasks folded from their events, bounded (see hub_view::task_cards).
+    let h = Arc::clone(&hub);
+    let cards = lua.create_function(move |lua, arg: String| {
+        let out = lua.create_table()?;
+        let (total, items) = match hub_dir_path(&h) {
+            Some(dir) => hub_view::task_cards(&dir, &hub_view::scope_of(&arg, true)),
+            None => (0, Vec::new()),
+        };
+        out.set("total", total)?;
+        out.set("items", json_to_lua(lua, &serde_json::Value::Array(items))?)?;
+        Ok(out)
+    })?;
+    globals.set("hub_task_cards", cards)?;
 
     // presence_surface:start
     //   purpose: Read-only presence of agents on this node: reads the
@@ -676,57 +704,8 @@ fn register_hub_surface(
         let Some(dir) = hub_dir_path(&h) else {
             return Ok(table);
         };
-        let mut rows: Vec<serde_json::Value> = Vec::new();
-        // presence/<name>.json (object or array)
-        let pres_dir = dir.join("presence");
-        if let Ok(rd) = std::fs::read_dir(&pres_dir) {
-            let mut files: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-            files.sort();
-            for f in files {
-                if !f.is_file() {
-                    continue;
-                }
-                let Ok(text) = std::fs::read_to_string(&f) else {
-                    continue;
-                };
-                let trimmed = text.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
-                    match v {
-                        serde_json::Value::Array(arr) => rows.extend(arr),
-                        other => rows.push(other),
-                    }
-                }
-            }
-        }
-        // presence.jsonl
-        if let Ok(text) = std::fs::read_to_string(dir.join("presence.jsonl")) {
-            for line in text.lines() {
-                let line = line.trim();
-                if line.is_empty() {
-                    continue;
-                }
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
-                    rows.push(v);
-                }
-            }
-        }
-        // presence.json
-        if let Ok(text) = std::fs::read_to_string(dir.join("presence.json")) {
-            let trimmed = text.trim();
-            if !trimmed.is_empty() {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
-                    match v {
-                        serde_json::Value::Array(arr) => rows.extend(arr),
-                        other => rows.push(other),
-                    }
-                }
-            }
-        }
-        for (i, v) in rows.iter().enumerate() {
-            table.set(i + 1, json_to_lua(lua, v)?)?;
+        for (i, row) in hub_view::presence(&dir).iter().enumerate() {
+            table.set(i + 1, json_to_lua(lua, row)?)?;
         }
         Ok(table)
     })?;
@@ -745,40 +724,11 @@ fn register_hub_surface(
         let Some(dir) = hub_dir_path(&h) else {
             return Ok(table);
         };
-        let slug = crate::hub::project_slug_from_room_id(&arg)
-            .map(|s| s.to_string())
-            .unwrap_or(arg);
-        let card_path = dir.join("projects").join(format!("{}.md", slug));
-        let Ok(text) = std::fs::read_to_string(&card_path) else {
-            return Ok(table);
+        let laws_out: Vec<String> = match hub_view::scope_of(&arg, true) {
+            hub_view::Scope::Project(slug) => project_laws(&dir, &slug),
+            hub_view::Scope::All => all_laws(&dir),
+            hub_view::Scope::Nothing => Vec::new(),
         };
-        let mut in_laws = false;
-        let mut laws_out: Vec<String> = Vec::new();
-        for line in text.lines() {
-            let trimmed = line.trim();
-            if trimmed.starts_with("## ") {
-                if in_laws {
-                    break;
-                }
-                if trimmed.eq_ignore_ascii_case("## laws") {
-                    in_laws = true;
-                }
-                continue;
-            }
-            if in_laws {
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let law = trimmed
-                    .trim_start_matches("- ")
-                    .trim_start_matches("* ")
-                    .trim()
-                    .to_string();
-                if !law.is_empty() {
-                    laws_out.push(law);
-                }
-            }
-        }
         for (i, law) in laws_out.iter().enumerate() {
             table.set(i + 1, law.clone())?;
         }
@@ -980,52 +930,42 @@ fn read_project_rooms(dir: &Path) -> Vec<(String, String)> {
     out
 }
 
-// read_room_json_lines:start
-//   purpose: JSON lines of the room's project across the hub's append files:
-//            every `<prefix>*<suffix>` file in the hub root (sorted by name,
-//            line order inside), keeping only objects whose "project" field is
-//            the room's slug. Lines without a project belong to no room.
-//   input:  hub directory, project slug, file-name prefix and suffix
-//   output: parsed line objects in read order
-//   sideEffects: filesystem reads only; unparseable lines are skipped
-// read_room_json_lines:end
+// CONTRACT: The "## Laws" bullet lines of one project card, secrets cut.
 #[cfg(feature = "scripting")]
-fn read_room_json_lines(
-    dir: &Path,
-    slug: &str,
-    prefix: &str,
-    suffix: &str,
-) -> Vec<serde_json::Value> {
-    let mut files: Vec<PathBuf> = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(dir) {
-        for ent in rd.flatten() {
-            let name = ent.file_name();
-            let Some(name) = name.to_str() else { continue };
-            if name.starts_with(prefix) && name.ends_with(suffix) && ent.path().is_file() {
-                files.push(ent.path());
-            }
-        }
-    }
-    files.sort();
-    let mut out = Vec::new();
-    for file in files {
-        let Ok(text) = std::fs::read_to_string(&file) else {
-            continue;
-        };
-        for line in text.lines() {
-            let line = line.trim();
-            if line.is_empty() {
-                continue;
-            }
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
-                continue;
-            };
-            if v.get("project").and_then(|p| p.as_str()) == Some(slug) {
-                out.push(v);
-            }
-        }
-    }
-    out
+fn project_laws(dir: &Path, slug: &str) -> Vec<String> {
+    let card = dir.join("projects").join(format!("{slug}.md"));
+    let text = std::fs::read_to_string(card).unwrap_or_default();
+    text.lines()
+        .map(str::trim)
+        .skip_while(|l| !l.eq_ignore_ascii_case("## laws"))
+        .skip(1)
+        .take_while(|l| !l.starts_with("## "))
+        .map(|l| l.trim_start_matches("- ").trim_start_matches("* ").trim())
+        .filter(|l| !l.is_empty())
+        .map(crate::hub::redact_secrets)
+        .collect()
+}
+
+// CONTRACT: Every project's laws for the whole-hub view, each named by its
+// project, bounded so the package stays under the client limit.
+#[cfg(feature = "scripting")]
+fn all_laws(dir: &Path) -> Vec<String> {
+    let mut slugs: Vec<String> = std::fs::read_dir(dir.join("projects"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.strip_suffix(".md").map(str::to_string))
+        .collect();
+    slugs.sort();
+    slugs
+        .iter()
+        .flat_map(|slug| {
+            project_laws(dir, slug)
+                .into_iter()
+                .map(move |law| format!("{slug}: {}", law.chars().take(400).collect::<String>()))
+        })
+        .take(100)
+        .collect()
 }
 
 // json_to_lua:start
@@ -1150,6 +1090,11 @@ impl Scripting {
         _widget_set_version: &str,
         _fallback_text: &str,
     ) -> Option<Result<(Vec<u8>, crate::manifest::Pointer), String>> {
+        None
+    }
+
+    /// No view without the `scripting` feature.
+    pub fn hub_view_publication(&self) -> Option<(Vec<u8>, String)> {
         None
     }
 }
@@ -1414,9 +1359,9 @@ mod tests {
             local by = {}
             for _, w in ipairs(view.widgets) do by[w.role] = w.data end
             assert(by.kanban.tasks == 3, "kanban tasks: " .. tostring(by.kanban.tasks))
-            assert(by.kanban.columns.open[1] == "t2" and by.kanban.columns.open[2] == "t3",
+            assert(by.kanban.columns.open[1].id == "t3" and by.kanban.columns.open[2].id == "t2",
                 "kanban open cards")
-            assert(by.kanban.columns.closed[1] == "t1", "kanban closed cards")
+            assert(by.kanban.columns.closed[1].id == "t1", "kanban closed cards")
             assert(#by.graph.nodes == 3, "graph nodes: " .. #by.graph.nodes)
             assert(#by.graph.edges == 1 and by.graph.critical_path == 2,
                 "graph edges/critical: " .. #by.graph.edges .. "/" ..
@@ -1815,12 +1760,12 @@ mod tests {
                 .and_then(|c| c.as_array())
                 .map(|a| {
                     a.iter()
-                        .map(|v| v.as_str().unwrap_or("").to_string())
+                        .map(|v| v["id"].as_str().unwrap_or("").to_string())
                         .collect()
                 })
                 .unwrap_or_default()
         };
-        assert_eq!(column("open"), ["t2", "t3"], "open column, first-seen order");
+        assert_eq!(column("open"), ["t3", "t2"], "open column, newest first");
         assert_eq!(column("closed"), ["t1"], "closed column");
 
         for w in widgets {
