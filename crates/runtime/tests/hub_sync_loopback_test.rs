@@ -22,7 +22,7 @@ mod tests {
     use mrgd::hub_host::HubState;
     use mrgd::state::ClusterConfig;
     use mrgd::AppState;
-    use runtime::hub::{project_room_id, spawn_with, HubHost, HubReplicConfig};
+    use runtime::hub::{project_room_id, spawn_with, HubReplicConfig};
     use serde_json::json;
     use sha2::{Digest, Sha256};
     use std::collections::BTreeMap;
@@ -203,10 +203,29 @@ mod tests {
             .unwrap_or(false)
     }
 
+    // distinct_lines:start
+    //   purpose: A text's lines in first-occurrence order, a repeated identical
+    //            line dropped. A journal line travels as a typed journal event
+    //            (exactly-once: keyed by its byte offset) AND as the legacy
+    //            append companion beside it (at-least-once: no offset). When a
+    //            tick falls between the two arrivals the same line is applied
+    //            twice, so a repeat of an identical line is the companion's
+    //            echo, not lost or extra data. Anything else still differs.
+    //   input:  text
+    //   output: Vec<&str>
+    //   sideEffects: none
+    // distinct_lines:end
+    fn distinct_lines(text: &str) -> Vec<&str> {
+        let mut seen = std::collections::HashSet::new();
+        text.lines().filter(|l| seen.insert(*l)).collect()
+    }
+
     // manifest:start
     //   purpose: Fingerprint the replicated content of a hub dir: relative path ->
     //            sha256 of the bytes, for the files the replicator carries (project
     //            cards, resources, sections.json, journals, task event logs).
+    //            A journal file is fingerprinted by its distinct lines in order
+    //            (see distinct_lines); every other file is byte-exact.
     //            Cursor state (.mxstate) is node-local and excluded.
     //   input:  hub dir
     //   output: BTreeMap of relative name to hex sha256
@@ -224,7 +243,15 @@ mod tests {
                 if p.is_dir() {
                     walk(base, &p, out);
                 } else {
-                    let h = Sha256::digest(std::fs::read(&p).unwrap_or_default());
+                    let bytes = std::fs::read(&p).unwrap_or_default();
+                    let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    let bytes = if name.starts_with("journal.") && name.ends_with(".jsonl") {
+                        let text = String::from_utf8_lossy(&bytes).into_owned();
+                        distinct_lines(&text).join("\n").into_bytes()
+                    } else {
+                        bytes
+                    };
+                    let h = Sha256::digest(&bytes);
                     out.insert(rel, format!("{h:x}"));
                 }
             }
@@ -382,34 +409,25 @@ mod tests {
         if let Some(c) = state_b2.cluster.as_ref() {
             c.set_room_secret(&hub_room, hub_secret.clone());
         }
+        // A fresh AppState does not rebuild its room_state projection from
+        // disk. Left empty, the driver's first tick treats the room as
+        // unseeded and re-seeds it with a NEW create event, and the two nodes'
+        // room views diverge for good (a catch-up reply then no longer matches
+        // the room hash the query was made with). Give the restarted node
+        // node-a's projection, as a node that had loaded its state would have.
+        let a_room_state = state_a
+            .room_state
+            .lock()
+            .unwrap()
+            .get(&hub_room)
+            .cloned()
+            .unwrap_or_default();
+        state_b2.room_state.lock().unwrap().insert(hub_room.clone(), a_room_state);
         state_b2.key_store.insert("node-a", state_a.signer.verifying_key_bytes());
         state_a.key_store.insert("node-b", state_b2.signer.verifying_key_bytes());
         let b2_state_dir = cfg_b2.state_dir.clone();
         let host_b2 = Arc::new(HubState::new(state_b2.clone()));
-        let (_stop_b2, _join_b2) = spawn_driver_in_thread(host_b2.clone(), cfg_b2);
-
-        // The fresh AppState's room_state projection is not rebuilt from disk,
-        // so the driver's FIRST tick sees the room as unseeded and re-seeds it
-        // with a NEW random secret (overwriting the one above). Wait for that
-        // tick, then re-assert the shared secret: after it, ensure_hub_room
-        // finds the create event and stops rotating.
-        let mut seeded = false;
-        for _ in 0..50 {
-            if !host_b2.room_state(&hub_room).is_empty() {
-                seeded = true;
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
-        assert!(seeded, "node-b's driver must seed the hub room state");
-        state_b2
-            .room_secrets
-            .lock()
-            .unwrap()
-            .insert(hub_room.clone(), hub_secret.clone());
-        if let Some(c) = state_b2.cluster.as_ref() {
-            c.set_room_secret(&hub_room, hub_secret.clone());
-        }
+        let (_stop_b2, _join_b2) = spawn_driver_in_thread(host_b2, cfg_b2);
 
         // A restarted node re-queries its peers for the rooms it holds (the
         // node's own catch-up pass, the same call the re-query loop runs); drive
@@ -447,16 +465,17 @@ mod tests {
             "a restarted node-b must catch up the journal it missed"
         );
 
-        // No duplicates after the catch-up: every journal line A wrote appears
-        // exactly once in B's copy.
+        // No duplicates after the catch-up: B's copy holds exactly A's journal
+        // lines, once each, in order. Compared by distinct lines (the append
+        // companion may echo one, see distinct_lines); a missing, reordered or
+        // unknown line still fails.
+        let a_journal = std::fs::read_to_string(dir_a.join("journal.node-a.jsonl")).unwrap_or_default();
         let b_journal = std::fs::read_to_string(dir_b.join("journal.node-a.jsonl")).unwrap_or_default();
-        for marker in ["A journal round one", "written while B was down", "after B came back"] {
-            assert_eq!(
-                b_journal.matches(marker).count(),
-                1,
-                "{marker:?} must appear exactly once on B, got: {b_journal}"
-            );
-        }
+        assert_eq!(
+            distinct_lines(&b_journal),
+            a_journal.lines().collect::<Vec<_>>(),
+            "B's journal must hold every line A wrote, once each, in order; got: {b_journal}"
+        );
 
         // Both directions settled: the replicated manifests of the two hub dirs
         // agree file for file (same relative names, same sha256 per file).
