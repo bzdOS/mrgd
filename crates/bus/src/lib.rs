@@ -265,9 +265,6 @@ pub trait Bus: Send + Sync {
     fn store_media(&self, media_id: &str, data: Vec<u8>, content_type: &str) -> String;
     /// Fetch an attachment by uri.
     fn get_media(&self, uri: &str) -> Option<(String, Vec<u8>)>;
-    /// Forget an attachment this node stored and no longer points at. A host
-    /// without a media store keeps the default.
-    fn drop_media(&self, _uri: &str) {}
     /// Fetch an attachment by uri, pulling it from a peer and caching it
     /// locally when this node does not hold it (cluster). The default is the
     /// local lookup, so a host with no mesh degrades to `get_media`.

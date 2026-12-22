@@ -3588,7 +3588,7 @@ pub(crate) fn room_avatar_mxc(host: &dyn HubHost, kind: &str, name: &str) -> Str
 //   output: none
 //   sideEffects: may insert one host event
 // upsert_room_state_event:end
-pub(crate) fn upsert_room_state_event(
+fn upsert_room_state_event(
     host: &dyn HubHost,
     room_id: &str,
     ty: &str,

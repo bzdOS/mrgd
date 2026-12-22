@@ -559,23 +559,6 @@ impl Scripting {
         })
         .ok_or_else(|| format!("the plugin has no {hook}"))?
     }
-
-    // CONTRACT: The whole-hub package the plugin room shows, with the widget-set
-    // version of the loaded hub package; None when no hub package is loaded or
-    // the view failed to build (logged).
-    pub fn hub_view_publication(&self) -> Option<(Vec<u8>, String)> {
-        let version: String = {
-            let guard = self.lua.read().ok()?;
-            guard.as_ref()?.globals().get("hub_widget_set_version").ok()?
-        };
-        match self.hub_view_package(&crate::hub::hub_room_id(), &version, "HubFallback")? {
-            Ok((bytes, pointer)) => Some((bytes, pointer.widget_set_version)),
-            Err(e) => {
-                eprintln!("[matrix-hs] hub-view: build failed: {e}");
-                None
-            }
-        }
-    }
 }
 
 // load_scripts_into:start
@@ -748,12 +731,13 @@ fn register_hub_surface(
     let h = Arc::clone(&hub);
     let cards = lua.create_function(move |lua, arg: String| {
         let out = lua.create_table()?;
-        let (total, items) = match hub_dir_path(&h) {
+        let cards = match hub_dir_path(&h) {
             Some(dir) => hub_view::task_cards(&dir, &hub_view::scope_of(&arg, true)),
-            None => (0, Vec::new()),
+            None => hub_view::Kanban::default(),
         };
-        out.set("total", total)?;
-        out.set("items", json_to_lua(lua, &serde_json::Value::Array(items))?)?;
+        out.set("total", cards.total)?;
+        out.set("open", cards.open)?;
+        out.set("items", json_to_lua(lua, &serde_json::Value::Array(cards.items))?)?;
         Ok(out)
     })?;
     globals.set("hub_task_cards", cards)?;
@@ -966,6 +950,15 @@ fn hub_dir_path(hub: &Arc<RwLock<Option<PathBuf>>>) -> Option<PathBuf> {
     hub.read().ok().and_then(|guard| guard.clone())
 }
 
+// CONTRACT: The lines of a file, one at a time; none when it cannot be read.
+#[cfg(feature = "scripting")]
+fn lines_of(path: &Path) -> impl Iterator<Item = String> {
+    use std::io::BufRead;
+    std::fs::File::open(path)
+        .into_iter()
+        .flat_map(|f| std::io::BufReader::new(f).lines().map_while(Result::ok))
+}
+
 // read_project_rooms:start
 //   purpose: The hub's project rooms as (room id, display name): one row per
 //            projects/*.md card, id from hub::project_room_id(role_slug(stem)),
@@ -992,9 +985,7 @@ pub(crate) fn read_project_rooms(dir: &Path) -> Vec<(String, String)> {
             };
             let slug = crate::hub::role_slug(stem);
             let id = crate::hub::project_room_id(&slug);
-            let text = std::fs::read_to_string(&path).unwrap_or_default();
-            let name = text
-                .lines()
+            let name = lines_of(&path)
                 .find(|l| l.starts_with("# "))
                 .map(|l| l[2..].trim().to_string())
                 .filter(|s| !s.is_empty())
@@ -1010,15 +1001,16 @@ pub(crate) fn read_project_rooms(dir: &Path) -> Vec<(String, String)> {
 #[cfg(feature = "scripting")]
 fn project_laws(dir: &Path, slug: &str) -> Vec<String> {
     let card = dir.join("projects").join(format!("{slug}.md"));
-    let text = std::fs::read_to_string(card).unwrap_or_default();
-    text.lines()
-        .map(str::trim)
+    lines_of(&card)
+        .map(|l| l.trim().to_string())
         .skip_while(|l| !l.eq_ignore_ascii_case("## laws"))
         .skip(1)
         .take_while(|l| !l.starts_with("## "))
-        .map(|l| l.trim_start_matches("- ").trim_start_matches("* ").trim())
+        .map(|l| l.trim_start_matches("- ").trim_start_matches("* ").trim().to_string())
         .filter(|l| !l.is_empty())
-        .map(crate::hub::redact_secrets)
+        .take(100)
+        .map(|l| l.chars().take(2000).collect::<String>())
+        .map(|l| crate::hub::redact_secrets(&l).chars().take(400).collect())
         .collect()
 }
 
@@ -1038,7 +1030,7 @@ fn all_laws(dir: &Path) -> Vec<String> {
         .flat_map(|slug| {
             project_laws(dir, slug)
                 .into_iter()
-                .map(move |law| format!("{slug}: {}", law.chars().take(400).collect::<String>()))
+                .map(move |law| format!("{slug}: {law}"))
         })
         .take(100)
         .collect()
@@ -1166,11 +1158,6 @@ impl Scripting {
         _widget_set_version: &str,
         _fallback_text: &str,
     ) -> Option<Result<(Vec<u8>, crate::manifest::Pointer), String>> {
-        None
-    }
-
-    /// No view without the `scripting` feature.
-    pub fn hub_view_publication(&self) -> Option<(Vec<u8>, String)> {
         None
     }
 }

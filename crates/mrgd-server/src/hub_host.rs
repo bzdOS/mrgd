@@ -303,10 +303,6 @@ impl HubHost for HubState {
         format!("mxc://{}/{media_id}", self.state.server_name)
     }
 
-    fn drop_media(&self, uri: &str) {
-        self.state.drop_media(uri.rsplit('/').next().unwrap_or(uri));
-    }
-
     fn get_media(&self, uri: &str) -> Option<(String, Vec<u8>)> {
         let id = uri.rsplit('/').next().unwrap_or(uri);
         let entry = self.state.get_media(id)?;

@@ -1436,15 +1436,6 @@ impl AppState {
     }
     // AppState::persist_media_blob:end
 
-    // CONTRACT: Remove the two files persist_media_blob wrote; absent files and
-    // disabled persistence are not errors.
-    pub fn unpersist_media_blob(&self, media_id: &str) {
-        let Some(dir) = &self.persist.data_dir else { return };
-        let filename = sanitize_filename(media_id);
-        let _ = fs::remove_file(dir.join("media").join(&filename));
-        let _ = fs::remove_file(dir.join("media").join(format!("{filename}.ct")));
-    }
-
     // AppState::persist_room_key_version_create:start
     //   purpose: Append a "create" record to room_key_versions.jsonl for one new
     //            E2EE key-backup version. No-op when persistence is disabled.

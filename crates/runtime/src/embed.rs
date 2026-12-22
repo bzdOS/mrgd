@@ -117,6 +117,11 @@ impl HubNode {
         self.sync.sync().map(|s| status_json(&s))
     }
 
+    /// Connect the hub of another node from its invite. Not implemented here.
+    pub fn join(&self, _invite_json: &str) -> Result<String, String> {
+        Err("hub: join: not implemented".into())
+    }
+
     /// `{"state":"offline"|"synced"|"syncing","at":<unix secs|null>}`
     pub fn status(&self) -> String {
         status_json(&self.sync.status())
@@ -181,13 +186,12 @@ fn stamp() -> String {
 
 // CONTRACT: The next free id of this node, "<node>-<n>".
 fn next_id(dir: &Path, node: &str) -> String {
-    let own = std::fs::read_to_string(dir.join(format!("tasks.{node}.events.jsonl")))
-        .unwrap_or_default();
     let prefix = format!("{node}-");
-    let last = own
-        .lines()
-        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-        .filter_map(|ev| ev.get("id")?.as_str()?.strip_prefix(&prefix)?.parse::<u64>().ok())
+    let folded = crate::hub_scan::tasks(dir);
+    let last = folded
+        .events
+        .iter()
+        .filter_map(|ev| ev.task.strip_prefix(&prefix)?.parse::<u64>().ok())
         .max()
         .unwrap_or(0);
     format!("{prefix}{}", last + 1)
@@ -216,7 +220,10 @@ fn register_writes(lua: &Lua, dir: &Path, node: &str) -> mlua::Result<()> {
     globals.set("hub_node", lua.create_function(move |_, ()| Ok(n.clone()))?)?;
     globals.set("hub_now", lua.create_function(|_, ()| Ok(stamp()))?)?;
     let (d, n) = (dir.to_path_buf(), node.to_string());
-    globals.set("hub_new_id", lua.create_function(move |_, ()| Ok(next_id(&d, &n)))?)?;
+    globals.set(
+        "hub_new_id",
+        lua.create_function(move |_, ()| Ok(next_id(&d, &n)))?,
+    )?;
 
     let d = dir.to_path_buf();
     let project = lua.create_function(move |_, name: String| {
@@ -257,16 +264,18 @@ fn register_writes(lua: &Lua, dir: &Path, node: &str) -> mlua::Result<()> {
             json!(format!("{y:04}-{mo:02}-{day:02}T{h:02}:{mi:02}:{s:02}Z")),
         );
         std::fs::create_dir_all(d.join("presence")).map_err(io)?;
-        std::fs::write(d.join("presence").join(file), Value::Object(row).to_string()).map_err(io)
+        std::fs::write(
+            d.join("presence").join(file),
+            Value::Object(row).to_string(),
+        )
+        .map_err(io)
     })?;
     globals.set("hub_write_presence", presence)?;
 
     let d = dir.to_path_buf();
-    let card = lua.create_function(move |lua, id: String| {
-        match hub_view::task_card(&d, &id) {
-            Some(card) => json_to_lua(lua, &card),
-            None => Ok(LuaValue::Nil),
-        }
+    let card = lua.create_function(move |lua, id: String| match hub_view::task_card(&d, &id) {
+        Some(card) => json_to_lua(lua, &card),
+        None => Ok(LuaValue::Nil),
     })?;
     globals.set("hub_task_card", card)
 }

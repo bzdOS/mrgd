@@ -4435,20 +4435,6 @@ impl AppState {
         Ok(())
     }
 
-    // AppState::drop_media:start
-    //   purpose: Forget one stored blob: the in-memory entry and, when persisted,
-    //            its two files. For blobs this node made itself and superseded.
-    //   input:  media_id
-    //   output: none
-    //   sideEffects: removes from self.media.media and <data_dir>/media/
-    // AppState::drop_media:end
-    pub fn drop_media(&self, media_id: &str) {
-        if let Ok(mut guard) = self.media.media.lock() {
-            guard.remove(media_id);
-        }
-        self.unpersist_media_blob(media_id);
-    }
-
     // AppState::get_media:start
     //   purpose: Look up a stored media blob by media_id. Local-node only — does NOT
     //            attempt any cross-node fetch (see routes/media.rs module header for the

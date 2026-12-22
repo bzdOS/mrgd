@@ -333,14 +333,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // No-op unless MATRIX_HS_HUBD_HUB_DIR is set.
     {
         let adapter = std::sync::Arc::new(mrgd::hub_host::HubState::new(state.clone()));
-        // The client's hub page is drawn from the plugin room's view pointer.
-        if std::env::var("MATRIX_HS_HUBD_HUB_DIR").is_ok_and(|d| !d.trim().is_empty()) {
-            let source = state.clone();
-            runtime::hub_view::spawn_view_publisher(
-                adapter.clone(),
-                std::sync::Arc::new(move || source.scripting.hub_view_publication()),
-            );
-        }
         tokio::spawn(async move {
             runtime::hub::spawn(adapter).await;
         });

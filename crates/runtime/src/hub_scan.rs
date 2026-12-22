@@ -1,0 +1,570 @@
+// START_AI_HEADER
+// MODULE: crates/runtime/src/hub_scan.rs
+// PURPOSE: Streamed reading of a hub's append-only logs: a small record per line
+//          (where it is, when, what it changes), the fold of task events into
+//          tasks, and the re-read of only the lines a view shows.
+// INTENT: A working hub holds hundreds of megabytes of logs; a view must cost
+//         neither their size in memory nor a full parse on every call. So a file
+//         is parsed once, later only what was appended, and line bodies are
+//         never kept.
+// DEPENDENCIES: hub_contract::timestamps, serde_json
+// PUBLIC_API: (crate) tasks, journal_tail, line_at
+// END_AI_HEADER
+
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::hash::{Hash, Hasher};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
+
+/// Kept of a task's title or text: enough to redact and then cut to a title.
+const TEXT_KEPT_CHARS: usize = 240;
+/// How much of an indexed file's end is compared before only the rest is read.
+const SEAM_BYTES: u64 = 4096;
+
+// CONTRACT: Where one line lies, and the hash that tells a repeated line.
+#[derive(Clone, Copy)]
+pub(crate) struct Span {
+    offset: u64,
+    len: u32,
+    hash: u64,
+}
+
+// CONTRACT: One line of a log: its place and what the reader needs of it.
+struct Row<T> {
+    span: Span,
+    data: T,
+}
+
+// CONTRACT: One file read so far; its records come in the chunks they were
+// read in, shared with the index that preceded it.
+struct FileIndex<T> {
+    len: u64,
+    modified: Option<SystemTime>,
+    consumed: u64,
+    seam: u64,
+    chunks: Vec<Arc<Vec<Row<T>>>>,
+}
+
+impl<T> FileIndex<T> {
+    fn rows(&self) -> impl Iterator<Item = &Row<T>> {
+        self.chunks.iter().flat_map(|c| c.iter())
+    }
+}
+
+type Cache<T> = Mutex<HashMap<PathBuf, Arc<FileIndex<T>>>>;
+
+fn hash_of(bytes: &[u8]) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut h);
+    h.finish()
+}
+
+fn seam_hash(file: &mut File, end: u64) -> Option<u64> {
+    let start = end.saturating_sub(SEAM_BYTES);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut buf = Vec::with_capacity((end - start) as usize);
+    file.take(end - start).read_to_end(&mut buf).ok()?;
+    Some(hash_of(&buf))
+}
+
+// index_file:start
+//   purpose: The records of one log file, from the cache when it did not change,
+//            from the appended part when it only grew, else read anew.
+//   input:  cache, file path, line reader
+//   output: the file's index; None when the file cannot be read
+//   sideEffects: reads the file; replaces the cache entry
+// index_file:end
+fn index_file<T: Send + Sync>(
+    cache: &Cache<T>,
+    path: &Path,
+    parse: fn(Value) -> Option<T>,
+) -> Option<Arc<FileIndex<T>>> {
+    let meta = std::fs::metadata(path).ok()?;
+    let (len, modified) = (meta.len(), meta.modified().ok());
+    let old = cache.lock().ok()?.get(path).cloned();
+    if let Some(old) = old
+        .as_ref()
+        .filter(|o| o.len == len && o.modified == modified)
+    {
+        return Some(Arc::clone(old));
+    }
+    let mut file = File::open(path).ok()?;
+    let grown =
+        old.filter(|o| len >= o.consumed && seam_hash(&mut file, o.consumed) == Some(o.seam));
+    let (mut chunks, mut at) = grown.map_or((Vec::new(), 0), |o| (o.chunks.clone(), o.consumed));
+    let mut rows = Vec::new();
+    file.seek(SeekFrom::Start(at)).ok()?;
+    let mut reader = BufReader::with_capacity(1 << 16, &mut file);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let n = reader.read_until(b'\n', &mut line).ok()?;
+        // A line still being written is left for the next reading.
+        if n == 0 || line.last() != Some(&b'\n') {
+            break;
+        }
+        let body = line.trim_ascii();
+        if let Some(data) = serde_json::from_slice::<Value>(body).ok().and_then(parse) {
+            let span = Span {
+                offset: at,
+                len: n as u32,
+                hash: hash_of(body),
+            };
+            rows.push(Row { span, data });
+        }
+        at += n as u64;
+    }
+    drop(reader);
+    if !rows.is_empty() {
+        rows.shrink_to_fit();
+        chunks.push(Arc::new(rows));
+    }
+    let index = Arc::new(FileIndex {
+        len,
+        modified,
+        consumed: at,
+        seam: seam_hash(&mut file, at)?,
+        chunks,
+    });
+    cache
+        .lock()
+        .ok()?
+        .insert(path.to_path_buf(), Arc::clone(&index));
+    Some(index)
+}
+
+// CONTRACT: The `<prefix>*<suffix>` files of the hub root, sorted by name.
+fn log_files(dir: &Path, prefix: &str, suffix: &str) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with(prefix) && n.ends_with(suffix))
+        })
+        .map(|e| e.path())
+        .collect();
+    files.sort();
+    files
+}
+
+// CONTRACT: The indexes of the files, in their order, read on several threads.
+fn index_all<T: Send + Sync>(
+    cache: &Cache<T>,
+    files: &[PathBuf],
+    parse: fn(Value) -> Option<T>,
+) -> Vec<Option<Arc<FileIndex<T>>>> {
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(8);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let out: Vec<OnceLock<Option<Arc<FileIndex<T>>>>> =
+        files.iter().map(|_| OnceLock::new()).collect();
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(path) = files.get(i) else { break };
+                let _ = out[i].set(index_file(cache, path, parse));
+            });
+        }
+    });
+    out.into_iter().map(|c| c.into_inner().flatten()).collect()
+}
+
+// CONTRACT: The node a log file belongs to: the month archives rotated out of a
+// node's log carry its name plus "-YYYY-MM[.n]".
+fn node_of(path: &Path, prefix: &str, suffix: &str) -> String {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let node = name
+        .strip_prefix(prefix)
+        .and_then(|n| n.strip_suffix(suffix))
+        .unwrap_or("");
+    let base = match node.rsplit_once('.') {
+        Some((head, n)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => head,
+        _ => node,
+    };
+    let b = base.as_bytes();
+    let dated = b.len() > 8 && {
+        let t = &b[b.len() - 8..];
+        t[0] == b'-' && t[5] == b'-' && [1, 2, 3, 4, 6, 7].iter().all(|i| t[*i].is_ascii_digit())
+    };
+    base[..base.len() - if dated { 8 } else { 0 }].to_string()
+}
+
+pub(crate) fn id_text(v: Option<&Value>) -> Option<String> {
+    match v? {
+        Value::String(s) if !s.is_empty() => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+// CONTRACT: The fields of a task one event sets.
+#[derive(Default, Clone)]
+pub(crate) struct Fields {
+    pub(crate) project: Option<Box<str>>,
+    pub(crate) title: Option<Box<str>>,
+    pub(crate) text: Option<Box<str>>,
+    pub(crate) importance: Option<Box<str>>,
+    pub(crate) assignee: Option<Box<str>>,
+    pub(crate) depends_on: Option<Vec<String>>,
+    pub(crate) status: Option<Box<str>>,
+}
+
+impl Fields {
+    // CONTRACT: Read the known fields of one object; `text` only when the object
+    // is the task itself, not the note of an event.
+    fn take(&mut self, v: &Value, of_task: bool) {
+        let get = |key: &str| {
+            v.get(key).and_then(Value::as_str).map(|s| {
+                let line = s.lines().next().unwrap_or("");
+                Box::<str>::from(line.chars().take(TEXT_KEPT_CHARS).collect::<String>())
+            })
+        };
+        self.project = get("project").or(self.project.take());
+        self.title = get("title").or(self.title.take());
+        if of_task {
+            self.text = get("text").or(self.text.take());
+        }
+        self.importance = get("importance").or(self.importance.take());
+        self.assignee = get("assignee").or(self.assignee.take());
+        self.status = get("status")
+            .filter(|s| !s.is_empty())
+            .or(self.status.take());
+        if let Some(deps) = v.get("depends_on") {
+            let list = deps.as_array().map(Vec::as_slice).unwrap_or_default();
+            self.depends_on = Some(list.iter().filter_map(|d| id_text(Some(d))).collect());
+        }
+    }
+
+    fn apply(&mut self, patch: &Fields) {
+        macro_rules! over {
+            ($($f:ident),*) => { $( if patch.$f.is_some() { self.$f = patch.$f.clone(); } )* };
+        }
+        over!(project, title, text, importance, assignee, depends_on, status);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Add,
+    Set,
+    Del,
+    /// A record about a task (attempt, review, retro): it changes nothing.
+    Note,
+    /// A flat line carrying the fields itself.
+    Flat,
+}
+
+// CONTRACT: One task event as the fold reads it.
+struct Event {
+    ts: Box<str>,
+    kind: Kind,
+    id: String,
+    node: Option<Box<str>>,
+    keyed_origin: bool,
+    done: Option<bool>,
+    /// Absent when the event sets nothing.
+    fields: Option<Box<Fields>>,
+}
+
+fn parse_event(v: Value) -> Option<Event> {
+    let id = id_text(v.get("id")).or_else(|| id_text(v.get("task")))?;
+    let ev = v.get("ev").and_then(Value::as_str).unwrap_or("");
+    let (task, patch) = (v.get("t"), v.get("patch"));
+    let kind = match ev {
+        "add" => Kind::Add,
+        "del" => Kind::Del,
+        "attempt" | "review" | "retro" => Kind::Note,
+        "set" => Kind::Set,
+        _ => Kind::Flat,
+    };
+    let mut fields = Fields::default();
+    match kind {
+        Kind::Note | Kind::Del => {}
+        _ => match task.or(patch) {
+            Some(of_task) => fields.take(of_task, true),
+            None => fields.take(&v, false),
+        },
+    }
+    if kind == Kind::Add {
+        // The project of a task may be said beside it.
+        if fields.project.is_none() {
+            fields.project = v.get("project").and_then(Value::as_str).map(Box::from);
+        }
+    }
+    let done = match ev {
+        "close" | "done" => Some(true),
+        "reopen" => Some(false),
+        _ => None,
+    };
+    Some(Event {
+        ts: v
+            .get("ts")
+            .map_or_else(String::new, |t| match t {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            })
+            .into(),
+        kind,
+        id,
+        node: v
+            .get("node")
+            .and_then(Value::as_str)
+            .filter(|n| !n.is_empty())
+            .map(Box::from),
+        keyed_origin: v.get("keyed").and_then(Value::as_str) == Some("origin"),
+        done,
+        fields: (!matches!(kind, Kind::Note | Kind::Del)).then(|| Box::new(fields)),
+    })
+}
+
+// CONTRACT: One task after the fold; `seq` grows with its last event.
+pub(crate) struct Task {
+    pub(crate) fields: Fields,
+    pub(crate) seq: usize,
+}
+
+// CONTRACT: One event of the fold, in time order: where its line is, which task
+// it speaks of and the project it names itself.
+pub(crate) struct EventRef {
+    pub(crate) file: u32,
+    pub(crate) span: Span,
+    pub(crate) task: Box<str>,
+    pub(crate) project: Option<Box<str>>,
+}
+
+pub(crate) struct Folded {
+    stamp: Vec<(PathBuf, u64, Option<SystemTime>)>,
+    pub(crate) files: Vec<PathBuf>,
+    pub(crate) tasks: HashMap<String, Task>,
+    pub(crate) events: Vec<EventRef>,
+}
+
+// fold:start
+//   purpose: Tasks from the events of every node, by hubd's rules: time order
+//            (then node, then line), a colliding id of an `add` takes the next
+//            number, `set`/`del` name the live id unless keyed by origin.
+//   input:  file indexes in file-name order, node of every file
+//   output: tasks by final id and the events in that order
+//   sideEffects: none
+// fold:end
+fn fold(
+    files: &[PathBuf],
+    indexes: &[Option<Arc<FileIndex<Event>>>],
+) -> (HashMap<String, Task>, Vec<EventRef>) {
+    let nodes: Vec<String> = files
+        .iter()
+        .map(|f| node_of(f, "tasks.", ".events.jsonl"))
+        .collect();
+    let mut seen_lines: HashSet<(&str, u64, u32)> = HashSet::new();
+    let mut count: HashMap<&str, usize> = HashMap::new();
+    let mut all: Vec<(&Event, &str, &str, usize, u32, Span)> = Vec::new();
+    for (file, index) in indexes.iter().enumerate() {
+        let Some(index) = index else { continue };
+        let family = nodes[file].as_str();
+        for row in index.rows() {
+            if !seen_lines.insert((family, row.span.hash, row.span.len)) {
+                continue;
+            }
+            let idx = count.entry(family).or_default();
+            let node = row.data.node.as_deref().unwrap_or(family);
+            all.push((&row.data, node, family, *idx, file as u32, row.span));
+            *idx += 1;
+        }
+    }
+    all.sort_by(|a, b| (&a.0.ts, a.1, a.3).cmp(&(&b.0.ts, b.1, b.3)));
+
+    let mut tasks: HashMap<String, Task> = HashMap::new();
+    let mut remap: HashMap<(&str, &str), String> = HashMap::new();
+    let mut used: HashSet<String> = HashSet::new();
+    let mut top: u64 = 0;
+    let mut events = Vec::with_capacity(all.len());
+    for (seq, (ev, node, family, _, file, span)) in all.into_iter().enumerate() {
+        let key = (node, ev.id.as_str());
+        let origin_keyed = ev.keyed_origin || ev.node.as_deref().is_some_and(|n| n != family);
+        let remapped = || remap.get(&key).cloned().unwrap_or_else(|| ev.id.clone());
+        let task = match ev.kind {
+            Kind::Add => {
+                let prior = remap.get(&key).cloned();
+                let taken = tasks.contains_key(&ev.id) || used.contains(&ev.id);
+                let id = prior.unwrap_or_else(|| {
+                    if taken {
+                        (top + 1).to_string()
+                    } else {
+                        ev.id.clone()
+                    }
+                });
+                let mut fields = ev.fields.as_deref().cloned().unwrap_or_default();
+                fields.status.get_or_insert_with(|| "open".into());
+                tasks.insert(id.clone(), Task { fields, seq });
+                used.insert(id.clone());
+                remap.insert(key, id.clone());
+                top = top.max(id.parse().unwrap_or(0));
+                id
+            }
+            Kind::Set | Kind::Del => {
+                let id = if origin_keyed || !tasks.contains_key(&ev.id) {
+                    remapped()
+                } else {
+                    ev.id.clone()
+                };
+                if ev.kind == Kind::Del {
+                    tasks.remove(&id);
+                } else if let Some(task) = tasks.get_mut(&id) {
+                    if let Some(f) = &ev.fields {
+                        task.fields.apply(f);
+                    }
+                    task.seq = seq;
+                }
+                id
+            }
+            Kind::Note => remapped(),
+            Kind::Flat => {
+                let task = tasks.entry(ev.id.clone()).or_insert_with(|| {
+                    let mut fields = Fields::default();
+                    fields.status = Some("open".into());
+                    Task { fields, seq }
+                });
+                if let Some(f) = &ev.fields {
+                    task.fields.apply(f);
+                }
+                task.seq = seq;
+                ev.id.clone()
+            }
+        };
+        if let Some(done) = ev.done {
+            if let Some(t) = tasks.get_mut(&task) {
+                t.fields.status = Some(if done { "done" } else { "open" }.into());
+            }
+        }
+        let project = ev.fields.as_ref().and_then(|f| f.project.clone());
+        events.push(EventRef {
+            file,
+            span,
+            task: task.into(),
+            project,
+        });
+    }
+    (tasks, events)
+}
+
+// CONTRACT: The folded tasks of the hub, folded anew only when a task log
+// changed.
+pub(crate) fn tasks(dir: &Path) -> Arc<Folded> {
+    static LINES: OnceLock<Cache<Event>> = OnceLock::new();
+    static FOLDS: OnceLock<Mutex<HashMap<PathBuf, Arc<Folded>>>> = OnceLock::new();
+    let folds = FOLDS.get_or_init(Default::default);
+    let files = log_files(dir, "tasks.", ".events.jsonl");
+    let stamp: Vec<_> = files
+        .iter()
+        .map(|f| {
+            let m = std::fs::metadata(f).ok();
+            (
+                f.clone(),
+                m.as_ref().map_or(0, |m| m.len()),
+                m.and_then(|m| m.modified().ok()),
+            )
+        })
+        .collect();
+    if let Some(folded) = folds.lock().ok().and_then(|c| c.get(dir).cloned()) {
+        if folded.stamp == stamp {
+            return folded;
+        }
+    }
+    let indexes = index_all(LINES.get_or_init(Default::default), &files, parse_event);
+    let (tasks, events) = fold(&files, &indexes);
+    let folded = Arc::new(Folded {
+        stamp,
+        files,
+        tasks,
+        events,
+    });
+    if let Ok(mut c) = folds.lock() {
+        c.insert(dir.to_path_buf(), Arc::clone(&folded));
+    }
+    folded
+}
+
+// CONTRACT: The line a span points at, parsed; None when the file has changed
+// under it.
+pub(crate) fn line_at(path: &Path, span: Span) -> Option<Value> {
+    let mut file = File::open(path).ok()?;
+    file.seek(SeekFrom::Start(span.offset)).ok()?;
+    let mut buf = vec![0; span.len as usize];
+    file.read_exact(&mut buf).ok()?;
+    serde_json::from_slice(buf.trim_ascii()).ok()
+}
+
+// CONTRACT: One journal line: its time and the hash of its project's name, so
+// hundreds of thousands of entries hold no strings.
+struct Entry {
+    at: u64,
+    project: Option<u64>,
+}
+
+// An entry marked private never leaves its machine, so no view shows it.
+fn parse_entry(v: Value) -> Option<Entry> {
+    if v.get("private").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    Some(Entry {
+        at: hub_contract::timestamps::journal_line_ts(&v).unwrap_or(0),
+        project: v
+            .get("project")
+            .and_then(Value::as_str)
+            .map(|p| hash_of(p.as_bytes())),
+    })
+}
+
+/// How a journal entry names a project: see `journal_tail`.
+pub(crate) fn project_key(name: &str) -> u64 {
+    hash_of(name.as_bytes())
+}
+
+// CONTRACT: The newest `limit` journal lines whose project (as `project_key`)
+// passes `wanted`, oldest first (equal or absent stamps keep file order). A line
+// repeated in one node's logs counts once.
+pub(crate) fn journal_tail(
+    dir: &Path,
+    limit: usize,
+    wanted: impl Fn(Option<u64>) -> bool,
+) -> Vec<Value> {
+    static LINES: OnceLock<Cache<Entry>> = OnceLock::new();
+    let files = log_files(dir, "journal.", ".jsonl");
+    let indexes = index_all(LINES.get_or_init(Default::default), &files, parse_entry);
+    let mut families: Vec<String> = Vec::new();
+    // (time, file, position, family, line)
+    let mut rows: Vec<(u64, u32, u32, u32, Span)> = Vec::new();
+    for (file, index) in indexes.iter().enumerate() {
+        let Some(index) = index else { continue };
+        let name = node_of(&files[file], "journal.", ".jsonl");
+        let family = families.iter().position(|f| *f == name).unwrap_or_else(|| {
+            families.push(name);
+            families.len() - 1
+        });
+        for (n, row) in index.rows().enumerate() {
+            if wanted(row.data.project) {
+                rows.push((row.data.at, file as u32, n as u32, family as u32, row.span));
+            }
+        }
+    }
+    // Newest first, so only as many lines as asked for are told apart.
+    rows.sort_unstable_by_key(|r| std::cmp::Reverse((r.0, r.1, r.2)));
+    let mut seen: HashSet<(u32, u64, u32)> = HashSet::new();
+    let mut tail: Vec<Value> = rows
+        .iter()
+        .filter(|r| seen.insert((r.3, r.4.hash, r.4.len)))
+        .take(limit)
+        .filter_map(|r| line_at(&files[r.1 as usize], r.4))
+        .collect();
+    tail.reverse();
+    tail
+}
