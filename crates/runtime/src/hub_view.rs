@@ -14,7 +14,7 @@
 use crate::hub::{hub_room_id, project_slug_from_room_id, redact_secrets};
 use crate::hub_scan::{self, Fields};
 use serde_json::{json, Map, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 const TEXT_MAX_CHARS: usize = 400;
@@ -239,6 +239,50 @@ pub(crate) fn task_cards(dir: &Path, scope: &Scope) -> Kanban {
             .map(|(c, _)| c.to_value())
             .collect(),
     }
+}
+
+// CONTRACT: What tells one project of the list from another: its open tasks and
+// the time of its newest task event or journal line, unix seconds. Every name an
+// alias gives the project counts, as in its view.
+pub(crate) fn activity(dir: &Path, slugs: &[String]) -> Vec<(usize, Option<u64>)> {
+    let folded = hub_scan::tasks(dir);
+    let mut open: HashMap<&str, usize> = HashMap::new();
+    for (id, t) in &folded.tasks {
+        let card = Card {
+            id,
+            fields: &t.fields,
+        };
+        if let Some(project) = t.fields.project.as_deref().filter(|_| !card.closed()) {
+            *open.entry(project).or_default() += 1;
+        }
+    }
+    let mut touched: HashMap<&str, u64> = HashMap::new();
+    for e in &folded.events {
+        let of_task = || folded.tasks.get(&*e.task)?.fields.project.as_deref();
+        if let Some(project) = e.project.as_deref().or_else(of_task) {
+            let at = touched.entry(project).or_default();
+            *at = e.at.max(*at);
+        }
+    }
+    let written = hub_scan::journal_latest(dir);
+    slugs
+        .iter()
+        .map(|slug| {
+            let names = Members::of(dir, &Scope::Project(slug.clone()));
+            let names = names.0.iter().flatten().map(String::as_str);
+            let (mut count, mut at) = (0, 0);
+            for name in names {
+                count += open.get(name).copied().unwrap_or(0);
+                at = at.max(touched.get(name).copied().unwrap_or(0)).max(
+                    written
+                        .get(&hub_scan::project_key(name))
+                        .copied()
+                        .unwrap_or(0),
+                );
+            }
+            (count, (at > 0).then_some(at / 1000))
+        })
+        .collect()
 }
 
 // CONTRACT: The folded card of one task, however old or closed; None if unknown.

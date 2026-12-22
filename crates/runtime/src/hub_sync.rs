@@ -301,11 +301,12 @@ impl HubSync {
     }
 
     // HubSync::details:start
-    //   purpose: What a joined hub adds to the status: the bytes of a running
+    //   purpose: What the status says about the fleet: "joined", whether the hub
+    //            was taken from a node, and for such a hub the bytes of a running
     //            load ("done", "total"), whether something has not reached the
     //            fleet node ("unsent") and the hub side's answer ("verdict").
     //   input:  none
-    //   output: JSON object, empty for a hub without a fleet node
+    //   output: JSON object, only "joined" for a hub without a fleet node
     //   sideEffects: none
     // HubSync::details:end
     pub fn details(&self) -> serde_json::Map<String, serde_json::Value> {
@@ -313,6 +314,10 @@ impl HubSync {
         let mut details = serde_json::Map::new();
         #[cfg(feature = "carrier")]
         {
+            // The remote is added last, so a load that failed leaves none.
+            let joined = crate::git_sync::open(&self.hub_dir)
+                .is_ok_and(|repo| repo.find_remote(peer::REMOTE).is_ok());
+            details.insert("joined".into(), joined.into());
             if let Some((done, total)) = peer::progress(&self.hub_dir) {
                 details.insert("done".into(), done.into());
                 details.insert("total".into(), total.into());
@@ -328,6 +333,8 @@ impl HubSync {
                 }
             }
         }
+        #[cfg(not(feature = "carrier"))]
+        details.insert("joined".into(), false.into());
         details
     }
 

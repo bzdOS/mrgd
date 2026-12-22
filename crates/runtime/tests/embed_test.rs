@@ -27,7 +27,12 @@ fn part(hub: &HubNode, room: &str, role: &str) -> Value {
 }
 
 fn titles(column: &Value) -> Vec<&str> {
-    column.as_array().unwrap().iter().map(|c| c["title"].as_str().unwrap()).collect()
+    column
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["title"].as_str().unwrap())
+        .collect()
 }
 
 #[test]
@@ -36,7 +41,10 @@ fn an_empty_directory_becomes_a_working_hub() {
     let _ = std::fs::remove_dir_all(&dir);
     let hub = HubNode::open(&dir, "phone").expect("open");
     let rooms = parsed(hub.rooms());
-    assert_eq!(rooms, json!([{"id":"!hub-home:hubd","slug":"home","name":"Home"}]));
+    assert_eq!(
+        rooms,
+        json!([{"id":"!hub-home:hubd","slug":"home","name":"Home","open":0,"at":null}])
+    );
     let room = rooms[0]["id"].as_str().unwrap();
 
     let id = parsed(hub.call("task_add", r#"{"title":"write the letter"}"#))["id"]
@@ -54,13 +62,22 @@ fn an_empty_directory_becomes_a_working_hub() {
     assert_eq!(titles(&columns["closed"]), ["write the letter"]);
 
     hub.call("report", r#"{"text":"sent it"}"#).expect("report");
-    hub.call("presence", r#"{"status":"here","state":"working"}"#).expect("presence");
+    hub.call("presence", r#"{"status":"here","state":"working"}"#)
+        .expect("presence");
     assert_eq!(part(&hub, room, "journal")["entries"][0]["text"], "sent it");
     assert_eq!(part(&hub, room, "presence")["people"][0]["name"], "phone");
-    assert_eq!(parsed(hub.call("whatsnew", "{}"))["journal"][0]["text"], "sent it");
-    assert!(hub.call("task_set", r#"{"id":"nobody-1","status":"done"}"#).is_err());
+    assert_eq!(
+        parsed(hub.call("whatsnew", "{}"))["journal"][0]["text"],
+        "sent it"
+    );
+    assert!(hub
+        .call("task_set", r#"{"id":"nobody-1","status":"done"}"#)
+        .is_err());
     assert!(hub.call("no_such_tool", "{}").is_err());
-    assert_eq!(parsed(Ok(hub.status())), json!({"state":"offline","at":null}));
+    assert_eq!(
+        parsed(Ok(hub.status())),
+        json!({"state":"offline","at":null,"joined":false})
+    );
 
     let view = hub.view(room).unwrap();
     drop(hub);

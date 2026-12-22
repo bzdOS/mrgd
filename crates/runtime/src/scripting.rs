@@ -1401,7 +1401,7 @@ mod tests {
             r#"
             local view = hub_widget_view("!hub-alpha:hubd")
             assert(view.data.view == "HubWhole", "view name")
-            assert(#view.widgets == 10, "one widget per role: " .. #view.widgets)
+            assert(#view.widgets == 7, "one widget per filled role: " .. #view.widgets)
             local vocab = hub_widgets_vocab()
             local allowed = { HubFallback = true }
             for _, n in ipairs(vocab.names) do allowed[n] = true end
@@ -1413,11 +1413,8 @@ mod tests {
             assert(view.data.by_role.graph == "FakeMesh", "graph role")
             assert(view.data.by_role.journal == "FakeLog", "journal role")
             assert(view.data.by_role.attempts == "FakeAttempts", "attempts role")
-            assert(view.data.by_role.presence == "FakePresenceChip",
-                "presence now has a data source: " ..
-                tostring(view.data.by_role.presence))
-            assert(view.data.by_role.laws == "HubFallback",
-                "role outside vocab must fall back: " .. tostring(view.data.by_role.laws))
+            assert(view.data.by_role.presence == nil, "nobody is here: no presence part")
+            assert(view.data.by_role.laws == nil, "no laws: no laws part")
             assert(view.data.by_role.thread == "HubFallback", "thread falls back")
             local by = {}
             for _, w in ipairs(view.widgets) do by[w.role] = w.data end
@@ -1538,7 +1535,7 @@ mod tests {
             .get("widgets")
             .and_then(|w| w.as_array())
             .expect("package has a widgets array");
-        assert_eq!(widgets.len(), 10, "one widget per VIEW_ROLES");
+        assert_eq!(widgets.len(), 6, "one widget per role with content");
         for w in widgets {
             let ty = w.get("type").and_then(|t| t.as_str()).unwrap_or("");
             assert!(!ty.is_empty(), "every widget has a type: {w}");
@@ -1588,7 +1585,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let hub = dir.join("hub");
         std::fs::create_dir_all(hub.join("projects")).unwrap();
-        std::fs::write(hub.join("projects").join("alpha.md"), "# Alpha Project\n").unwrap();
+        std::fs::write(
+            hub.join("projects").join("alpha.md"),
+            "# Alpha Project\n\n## Laws\n- keep it small\n",
+        )
+        .unwrap();
+        std::fs::write(
+            hub.join("presence.nodeone.json"),
+            r#"{"agents":[{"agent":"dev","last_seen":"2026-01-01T12:00:00Z"}]}"#,
+        )
+        .unwrap();
         std::fs::write(
             hub.join("tasks.nodeone.events.jsonl"),
             [
@@ -1605,6 +1611,7 @@ mod tests {
             [
                 r#"{"ts":100,"project":"alpha","kind":"note","text":"a1"}"#,
                 r#"{"ts":101,"project":"alpha","kind":"done","text":"a2"}"#,
+                r#"{"ts":102,"project":"alpha","kind":"attempt","text":"a3"}"#,
             ]
             .join("\n")
                 + "\n",
@@ -1846,12 +1853,16 @@ mod tests {
         fallback_roles.sort();
         assert_eq!(
             fallback_roles,
-            [
-                "agenda", "attempts", "graph", "journal", "laws", "morning", "thread",
-                "whatsnew"
-            ],
-            "roles without vocabulary are HubFallback, one by one"
+            ["graph", "journal", "morning", "thread", "whatsnew"],
+            "roles with content and no vocabulary are HubFallback, one by one"
         );
+
+        for role in ["agenda", "attempts", "laws", "presence"] {
+            assert!(
+                widgets.iter().all(|w| w["role"] != role),
+                "{role} has nothing to show"
+            );
+        }
 
         assert_eq!(pointer.sha256, crate::hub::sha256_hex(&bytes));
         assert_eq!(pointer.widget_set_version, version);

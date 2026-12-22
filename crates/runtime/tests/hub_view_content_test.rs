@@ -179,3 +179,85 @@ fn two_nodes_one_id_and_an_alias() {
     assert_eq!(open(), 1);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+// CONTRACT: The roles of the parts in the view.
+fn roles(v: &Value) -> Vec<&str> {
+    v["widgets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["role"].as_str().unwrap())
+        .collect()
+}
+
+#[test]
+fn a_part_with_nothing_to_show_is_not_in_the_view() {
+    let dir = std::env::temp_dir().join(format!("hub-empty-parts-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("projects")).unwrap();
+    std::fs::write(dir.join("projects/alpha.md"), "# Alpha\n").unwrap();
+    let node = runtime::embed::HubNode::open(&dir, "view").unwrap();
+    let view = || serde_json::from_str::<Value>(&node.view("!hub-alpha:hubd").unwrap()).unwrap();
+    let empty = view();
+    assert_eq!(roles(&empty), Vec::<&str>::new(), "{empty}");
+    assert!(!empty.to_string().contains("null"), "{empty}");
+    node.call("task_add", r#"{"title":"one","project":"alpha"}"#)
+        .unwrap();
+    // The graph and the thread have no widget of their own: they stay fallbacks.
+    assert_eq!(roles(&view()), ["kanban", "graph", "thread"]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn projects_come_freshest_first_with_open_tasks_and_the_last_write() {
+    let dir = std::env::temp_dir().join(format!("hub-rooms-order-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("projects")).unwrap();
+    for name in ["alpha", "beta", "gamma", "silent"] {
+        std::fs::write(dir.join(format!("projects/{name}.md")), "").unwrap();
+    }
+    std::fs::write(dir.join("project-aliases.json"), r#"{"old":"gamma"}"#).unwrap();
+    let add = |id: &str, project: &str, ts: &str| {
+        format!(
+            r#"{{"ev":"add","id":"{id}","node":"a","ts":"{ts}","t":{{"id":"{id}","project":"{project}","text":"t","status":"open"}}}}"#
+        )
+    };
+    let tasks = [
+        add("1", "alpha", "2026-01-01 10:00"),
+        add("2", "alpha", "2026-01-01 10:01"),
+        add("3", "beta", "2026-01-01 10:02"),
+        // A change names no project of its own: it counts for the task's.
+        r#"{"ev":"set","id":"2","node":"a","ts":"2026-01-03T00:00:00Z","patch":{"status":"done"}}"#
+            .to_string(),
+    ];
+    std::fs::write(dir.join("tasks.a.events.jsonl"), tasks.join("\n") + "\n").unwrap();
+    std::fs::write(
+        dir.join("journal.a.jsonl"),
+        "{\"ts\":\"2026-01-02 00:00\",\"project\":\"old\",\"text\":\"x\"}\n",
+    )
+    .unwrap();
+    let node = runtime::embed::HubNode::open(&dir, "view").unwrap();
+    let rooms: Value = serde_json::from_str(&node.rooms().unwrap()).unwrap();
+    let got: Vec<(&str, u64, Option<u64>)> = rooms
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            (
+                r["slug"].as_str().unwrap(),
+                r["open"].as_u64().unwrap(),
+                r["at"].as_u64(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("alpha", 1, Some(1_767_398_400)),
+            ("gamma", 0, Some(1_767_312_000)),
+            ("beta", 1, Some(1_767_261_720)),
+            ("silent", 0, None),
+        ]
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}

@@ -80,13 +80,39 @@ impl HubNode {
         })
     }
 
-    /// `[{"id": "!hub-<slug>:hubd", "slug": "...", "name": "..."}]`
+    // HubNode::rooms:start
+    //   purpose: The projects, the one written to last first:
+    //            `[{"id","slug","name","open","at"}]`, "open" its open tasks and
+    //            "at" the time of its newest record in unix seconds, null for a
+    //            project nothing was written about.
+    //   input:  none
+    //   output: JSON array
+    //   sideEffects: reads the hub files
+    // HubNode::rooms:end
     pub fn rooms(&self) -> Result<String, String> {
-        let rooms: Vec<Value> = read_project_rooms(&self.dir)
+        let (ids, names): (Vec<String>, Vec<String>) =
+            read_project_rooms(&self.dir).into_iter().unzip();
+        let slugs: Vec<String> = ids
+            .iter()
+            .map(|id| {
+                crate::hub::project_slug_from_room_id(id)
+                    .unwrap_or_default()
+                    .to_string()
+            })
+            .collect();
+        let activity = hub_view::activity(&self.dir, &slugs);
+        let mut rows: Vec<_> = ids
             .into_iter()
-            .map(|(id, name)| {
-                let slug = crate::hub::project_slug_from_room_id(&id).unwrap_or_default();
-                json!({ "id": id, "slug": slug, "name": name })
+            .zip(slugs)
+            .zip(names)
+            .zip(activity)
+            .collect();
+        // Stable: projects written to at the same time stay in name order.
+        rows.sort_by_key(|(_, (_, at))| std::cmp::Reverse(*at));
+        let rooms: Vec<Value> = rows
+            .into_iter()
+            .map(|(((id, slug), name), (open, at))| {
+                json!({ "id": id, "slug": slug, "name": name, "open": open, "at": at })
             })
             .collect();
         Ok(Value::Array(rooms).to_string())
@@ -137,7 +163,8 @@ impl HubNode {
         }
     }
 
-    /// `{"state":"offline"|"synced"|"syncing","at":<unix secs|null>}`, and for a
+    /// `{"state":"offline"|"synced"|"syncing","at":<unix secs|null>,
+    /// "joined":<taken from a fleet node>}`, and for a
     /// hub taken from a fleet node also "done"/"total" (a running load),
     /// "unsent" and "verdict" (`{"node","head","ok","reason"}`, the hub side's
     /// answer about this device's commits).

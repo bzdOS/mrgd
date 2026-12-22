@@ -8,7 +8,7 @@
 //         is parsed once, later only what was appended, and line bodies are
 //         never kept.
 // DEPENDENCIES: hub_contract::timestamps, serde_json
-// PUBLIC_API: (crate) tasks, journal_tail, line_at
+// PUBLIC_API: (crate) tasks, journal_tail, journal_latest, line_at
 // END_AI_HEADER
 
 use serde_json::Value;
@@ -263,8 +263,21 @@ enum Kind {
     Flat,
 }
 
+// CONTRACT: When a line was written, unix milliseconds, 0 when it does not say:
+// the hub's stamp, a number, or "YYYY-MM-DDTHH:MM:SSZ" some writers use.
+fn at_ms(v: &Value) -> u64 {
+    use hub_contract::timestamps::{journal_line_ts, parse_timestamp_ms};
+    journal_line_ts(v)
+        .or_else(|| {
+            let minute = v.get("ts")?.as_str()?.get(..16)?;
+            parse_timestamp_ms(&minute.replace('T', " "))
+        })
+        .unwrap_or(0)
+}
+
 // CONTRACT: One task event as the fold reads it.
 struct Event {
+    at: u64,
     ts: Box<str>,
     kind: Kind,
     id: String,
@@ -306,6 +319,7 @@ fn parse_event(v: Value) -> Option<Event> {
         _ => None,
     };
     Some(Event {
+        at: at_ms(&v),
         ts: v
             .get("ts")
             .map_or_else(String::new, |t| match t {
@@ -337,6 +351,8 @@ pub(crate) struct Task {
 pub(crate) struct EventRef {
     pub(crate) file: u32,
     pub(crate) span: Span,
+    /// Unix milliseconds, 0 when the line does not say.
+    pub(crate) at: u64,
     pub(crate) task: Box<str>,
     pub(crate) project: Option<Box<str>>,
 }
@@ -449,6 +465,7 @@ fn fold(
         events.push(EventRef {
             file,
             span,
+            at: ev.at,
             task: task.into(),
             project,
         });
@@ -516,7 +533,7 @@ fn parse_entry(v: Value) -> Option<Entry> {
         return None;
     }
     Some(Entry {
-        at: hub_contract::timestamps::journal_line_ts(&v).unwrap_or(0),
+        at: at_ms(&v),
         project: v
             .get("project")
             .and_then(Value::as_str)
@@ -529,6 +546,29 @@ pub(crate) fn project_key(name: &str) -> u64 {
     hash_of(name.as_bytes())
 }
 
+// CONTRACT: The journal logs of the hub and what was read of each.
+fn journal_index(dir: &Path) -> (Vec<PathBuf>, Vec<Option<Arc<FileIndex<Entry>>>>) {
+    static LINES: OnceLock<Cache<Entry>> = OnceLock::new();
+    let files = log_files(dir, "journal.", ".jsonl");
+    let indexes = index_all(LINES.get_or_init(Default::default), &files, parse_entry);
+    (files, indexes)
+}
+
+// CONTRACT: The time of the newest journal line of every project (as
+// `project_key`), unix milliseconds.
+pub(crate) fn journal_latest(dir: &Path) -> HashMap<u64, u64> {
+    let mut latest = HashMap::new();
+    for index in journal_index(dir).1.iter().flatten() {
+        for row in index.rows() {
+            if let Some(project) = row.data.project {
+                let at = latest.entry(project).or_insert(0);
+                *at = row.data.at.max(*at);
+            }
+        }
+    }
+    latest
+}
+
 // CONTRACT: The newest `limit` journal lines whose project (as `project_key`)
 // passes `wanted`, oldest first (equal or absent stamps keep file order). A line
 // repeated in one node's logs counts once.
@@ -537,9 +577,7 @@ pub(crate) fn journal_tail(
     limit: usize,
     wanted: impl Fn(Option<u64>) -> bool,
 ) -> Vec<Value> {
-    static LINES: OnceLock<Cache<Entry>> = OnceLock::new();
-    let files = log_files(dir, "journal.", ".jsonl");
-    let indexes = index_all(LINES.get_or_init(Default::default), &files, parse_entry);
+    let (files, indexes) = journal_index(dir);
     let mut families: Vec<String> = Vec::new();
     // (time, file, position, family, line)
     let mut rows: Vec<(u64, u32, u32, u32, Span)> = Vec::new();
