@@ -1411,6 +1411,7 @@ mod section_state_v3_guard {
             fallback_text: String::new(),
             pointer: None,
             task: None,
+            appended: false,
         };
         let reg = |version: u64, body: &str| SectionReg {
             body: body.into(),
@@ -1636,6 +1637,8 @@ mod task_state_v3_guard {
 //            instead of the line (with the fallback as the body), and a
 //            rebuild keeps a local journal tail that is not published yet
 //            while the per-file register takes the published version.
+//            A line that arrives as a typed event in one pass and as its append
+//            event in a later one is in the file once.
 //   input:  none (payloads and a temp hub dir)
 //   output: assertions
 //   sideEffects: temp dir only
@@ -1644,7 +1647,8 @@ mod task_state_v3_guard {
 mod journal_state_v3_guard {
     use super::{
         decode_hub_event, hub_room_id, journal_draft, journal_entry_content, journal_raw_of,
-        materialise_for_test, sha256_hex, HubHost, HubReplicConfig, JournalEntry, TestHub,
+        materialise_for_test, publish_consumer_append, sha256_hex, task_draft, task_edit_content,
+        task_edit_of, HubHost, HubReplicConfig, JournalEntry, TaskReg, TestHub,
         CARD_EVENT_MAX_BYTES, HUB_CONTENT_KEY, JOURNAL_EVENT_TYPE,
     };
     use serde_json::Value;
@@ -1776,6 +1780,51 @@ mod journal_state_v3_guard {
             "the register takes the published version so the local line ships as a new one"
         );
     }
+
+    // A peer's line arrives as two events; the pass between them must not leave
+    // the file with the line twice.
+    #[tokio::test]
+    async fn typed_event_and_its_append_in_separate_passes_write_one_line() {
+        let dir = tmp("journal_one_writer");
+        let hub = TestHub::new("hubtest");
+        let c = cfg(&dir);
+        let room = hub_room_id();
+        let task_rel = "tasks.other.events.jsonl";
+        let journal_rel = "journal.other.jsonl";
+        // A first pass, so the later ones apply incrementally.
+        assert!(publish_consumer_append(&hub, &room, "seed.other.jsonl", "seed\n", "other").await);
+        materialise_for_test(&hub, &c).await;
+
+        let task = r#"{"ev":"add","id":"demo-1","project":"demo","text":"one"}"#;
+        let note = r#"{"ts":1742000000000,"project":"demo","agent":"agent-lead","kind":"note","text":"one"}"#;
+        let t = task_draft(task_rel, task, &TaskReg::default()).expect("task draft");
+        let j = journal_draft(journal_rel, note, 0);
+        for (kind, content) in [
+            (
+                "m.room.message",
+                task_edit_content(&task_edit_of(&t, "$root"), &t.raw),
+            ),
+            (JOURNAL_EVENT_TYPE, journal_entry_content(&j.entry, &j.raw)),
+        ] {
+            let bytes = serde_json::to_vec(&content).unwrap();
+            hub.insert_event(&room, "@hubd:hubtest", kind, bytes, b"{}".to_vec(), None)
+                .await
+                .expect("insert typed event");
+        }
+        materialise_for_test(&hub, &c).await;
+        for (rel, line) in [(task_rel, task), (journal_rel, note)] {
+            assert!(publish_consumer_append(&hub, &room, rel, &format!("{line}\n"), "other").await);
+        }
+        materialise_for_test(&hub, &c).await;
+        materialise_for_test(&hub, &c).await;
+        for (rel, line) in [(task_rel, task), (journal_rel, note)] {
+            assert_eq!(
+                std::fs::read_to_string(dir.join(rel)).unwrap(),
+                format!("{line}\n"),
+                "{rel}"
+            );
+        }
+    }
 }
 
 
@@ -1832,7 +1881,9 @@ async fn publish_event(
 //            (m.room.message with net.hubd.hub {kind append, path, node,
 //            hash} and the payload in body). It rides ALONGSIDE the typed
 //            event, never instead of it, and goes away when the consumer
-//            reads the typed carrier.
+//            reads the typed carrier. A peer writes the file from THIS event
+//            only: the typed carrier says `appended` and its apply updates the
+//            registers without writing the bytes a second time.
 //   input:  host, room_id, relative file path, payload text, node
 //   output: bool (true on success)
 //   sideEffects: inserts a PDU
@@ -2251,7 +2302,9 @@ const TASK_RAW_MEDIA_TYPE: &str = "application/json";
 // TaskRaw:start
 //   purpose: The carrier of one task-log line: its file, and either the line
 //            itself or - when the event budget does not fit it - an mxc pointer
-//            to the stored bytes with their sha256 and size.
+//            to the stored bytes with their sha256 and size. `appended` says the
+//            same bytes also travel as a legacy append event, which is then
+//            the one writer of the file (publish_consumer_append).
 //   input:  built by task_draft
 //   output: plain data (serde)
 //   sideEffects: none
@@ -2259,6 +2312,8 @@ const TASK_RAW_MEDIA_TYPE: &str = "application/json";
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct TaskRaw {
     path: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    appended: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     line: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2428,6 +2483,7 @@ fn task_draft(path: &str, line: &str, reg: &TaskReg) -> Option<TaskDraft> {
     };
     let mut raw = TaskRaw {
         path: path.to_string(),
+        appended: true,
         line: Some(line.to_string()),
         pointer: None,
     };
@@ -2604,7 +2660,9 @@ const JOURNAL_ENTRY_TEXT_MAX: usize = 2000;
 //            line starts at (so a peer reassembles the append-only log in file
 //            order whatever room order the lines arrived in), and either the
 //            line itself or - when the event budget does not fit it - an mxc
-//            pointer to the stored bytes with their sha256 and size.
+//            pointer to the stored bytes with their sha256 and size. `appended`
+//            says the same bytes also travel as a legacy append event, which is
+//            then the one writer of the file (publish_consumer_append).
 //   input:  built by journal_draft
 //   output: plain data (serde)
 //   sideEffects: none
@@ -2613,6 +2671,8 @@ const JOURNAL_ENTRY_TEXT_MAX: usize = 2000;
 struct JournalRaw {
     path: String,
     off: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    appended: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     line: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2701,7 +2761,13 @@ fn journal_draft(path: &str, line: &str, off: u64) -> JournalDraft {
         text: clip(&text, JOURNAL_ENTRY_TEXT_MAX),
         fallback_text,
     };
-    let mut raw = JournalRaw { path: path.to_string(), off, line: Some(redact_secrets(line)), pointer: None };
+    let mut raw = JournalRaw {
+        path: path.to_string(),
+        off,
+        appended: true,
+        line: Some(redact_secrets(line)),
+        pointer: None,
+    };
     let mut media = None;
     if journal_content_len(&entry, &raw) > CARD_EVENT_MAX_BYTES {
         let inline = raw.line.take().unwrap_or_default();
@@ -3093,6 +3159,7 @@ fn ingest_decisions(
                 fallback_text: String::new(),
                 pointer: None,
                 task: None,
+                appended: false,
             };
             if let Err(e) = apply_event_to_disk(&cfg.hub_dir, &view) {
                 mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: decision append {room_id}: {e}");
@@ -3225,6 +3292,7 @@ fn ingest_replies(
                 fallback_text: String::new(),
                 pointer: None,
                 task: None,
+                appended: false,
             };
             if let Err(e) = apply_event_to_disk(&cfg.hub_dir, &view) {
                 mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: reply append {room_id}: {e}");
@@ -3305,6 +3373,7 @@ fn apply_plugin_outbox(
             fallback_text: String::new(),
             pointer: None,
             task: None,
+            appended: false,
         };
         if let Err(e) = apply_event_to_disk(&cfg.hub_dir, &view) {
             mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: plugin outbox append: {e}");
@@ -6988,6 +7057,9 @@ pub struct HubEventView {
     pub pointer: Option<SectionPointer>,
     /// Task id of a typed task event.
     pub task: Option<String>,
+    /// Task-log carriers only: a legacy append event carries the same line and
+    /// writes it, so the typed apply must not.
+    pub appended: bool,
 }
 
 // decode_hub_event:start
@@ -7037,6 +7109,10 @@ pub fn decode_hub_event(ev: &Value) -> Option<HubEventView> {
             fallback_text,
             pointer,
             task: meta.get("task").and_then(|t| t.as_str()).map(str::to_string),
+            appended: raw
+                .get("appended")
+                .and_then(|a| a.as_bool())
+                .unwrap_or(false),
         });
     }
     let pointer = meta
@@ -7061,6 +7137,7 @@ pub fn decode_hub_event(ev: &Value) -> Option<HubEventView> {
         fallback_text,
         pointer,
         task: None,
+        appended: false,
     })
 }
 
@@ -7680,7 +7757,11 @@ fn apply_section_state(
 //            version, so the next ingest ships a local edit as a newer
 //            version. A file whose local tail is ahead of the room (an
 //            unpublished edit) is kept, never truncated; a register already
-//            holding a higher version is not regressed.
+//            holding a higher version is not regressed. A line whose carrier says
+//            `appended` is written by its append event, never here (two writers
+//            put it in the file twice whenever the two events arrive in
+//            different passes): from the first such line on, this apply only
+//            updates the registers.
 //   input:  cfg, task memory, timeline events (id, view), state events (id, view)
 //   output: none
 //   sideEffects: writes task log files; updates task memory
@@ -7691,7 +7772,7 @@ fn apply_task_events(
     timeline: &[(String, HubEventView)],
     state: &[(String, HubEventView)],
 ) {
-    let mut files: HashMap<String, Vec<String>> = HashMap::new();
+    let mut files: HashMap<String, Vec<(String, bool)>> = HashMap::new();
     let mut order: Vec<String> = Vec::new();
     let mut maxv: HashMap<String, u64> = HashMap::new();
     for (id, h) in timeline {
@@ -7700,7 +7781,10 @@ fn apply_task_events(
         if !files.contains_key(&rel) {
             order.push(rel.clone());
         }
-        files.entry(rel).or_default().push(format!("{}\n", h.body));
+        files
+            .entry(rel)
+            .or_default()
+            .push((format!("{}\n", h.body), h.appended));
         let e = maxv.entry(task.clone()).or_insert(0);
         if h.version > *e {
             *e = h.version;
@@ -7729,10 +7813,10 @@ fn apply_task_events(
         let lines = files.entry(rel).or_default();
         let carried = format!("{}\n", h.body);
         let seen = maxv.get(&task).copied().unwrap_or(0);
-        if h.version >= seen && !lines.iter().any(|l| l == &carried) {
+        if h.version >= seen && !lines.iter().any(|(l, _)| l == &carried) {
             // The timeline did not carry this version (or lost its event):
             // the state fills the gap.
-            lines.push(carried);
+            lines.push((carried, h.appended));
         }
         let mut next = reg;
         next.version = h.version;
@@ -7743,7 +7827,15 @@ fn apply_task_events(
         tmem.dirty = true;
     }
     for rel in order {
-        let assembled: String = files.get(&rel).map(|v| v.concat()).unwrap_or_default();
+        let lines = files.remove(&rel).unwrap_or_default();
+        let mut assembled: String = lines.iter().map(|(l, _)| l.as_str()).collect();
+        // The bytes this apply may write: those before the first line that has
+        // an append event of its own.
+        let own: usize = lines
+            .iter()
+            .take_while(|(_, appended)| !appended)
+            .map(|(l, _)| l.len())
+            .sum();
         if assembled.is_empty() {
             continue;
         }
@@ -7760,6 +7852,10 @@ fn apply_task_events(
             mrgd_core::wall_eprintln!(
                 "[matrix-hs] hub-replic: task log {rel}: local and room histories diverge; kept local"
             );
+            continue;
+        }
+        assembled.truncate(own);
+        if disk.len() >= assembled.len() {
             continue;
         }
         if let Some(parent) = path.parent() {
@@ -7783,7 +7879,9 @@ fn apply_task_events(
 //            last contiguous byte. One write per file per pass with the
 //            synced guard: a local tail the room does not have is kept, never
 //            truncated, and a register already holding a higher version is
-//            not regressed.
+//            not regressed. A line whose carrier says `appended` is written by
+//            its append event, never here: from the first such line on, this
+//            apply only updates the register once the file holds the lines.
 //   input:  cfg, journal memory, the room's events (client-event JSON), host
 //           (media store for pointer carriers)
 //   output: none
@@ -7795,7 +7893,7 @@ fn apply_journal_events(
     jmem: &mut JournalMem,
     events: &[Value],
 ) {
-    let mut files: HashMap<String, Vec<(u64, String, String)>> = HashMap::new();
+    let mut files: HashMap<String, Vec<(u64, String, String, bool)>> = HashMap::new();
     for ev in events {
         let Some(meta) = ev.get(HUB_CONTENT_KEY) else { continue };
         if meta.get("kind").and_then(|k| k.as_str()) != Some(card_kind::JOURNAL) {
@@ -7805,23 +7903,32 @@ fn apply_journal_events(
         let Ok(raw) = serde_json::from_value::<JournalRaw>(raw.clone()) else { continue };
         let id = ev.get("event_id").and_then(|v| v.as_str()).unwrap_or_default().to_string();
         let Some(line) = journal_raw_line(host, &raw) else { continue };
-        files.entry(raw.path).or_default().push((raw.off, line, id));
+        files
+            .entry(raw.path)
+            .or_default()
+            .push((raw.off, line, id, raw.appended));
     }
     for (rel, mut items) in files {
         let Some(rel) = sanitize_rel_path(&rel) else { continue };
-        items.sort_by_key(|(off, _, _)| *off);
+        items.sort_by_key(|(off, _, _, _)| *off);
         // A retried publish repeats the same offset: the line applies once.
-        items.dedup_by_key(|(off, _, _)| *off);
+        items.dedup_by_key(|(off, _, _, _)| *off);
         let mut assembled = String::new();
         let mut version = 0u64;
         let mut last_id = String::new();
         let mut last_line = String::new();
-        for (off, line, id) in items {
+        // The bytes this apply may write: those before the first line that has
+        // an append event of its own.
+        let mut own: Option<usize> = None;
+        for (off, line, id, appended) in items {
             if off < assembled.len() as u64 {
                 continue; // an overlapping re-read of the same bytes
             }
             if off > assembled.len() as u64 {
                 break; // a gap: the contiguous prefix is all the room proves
+            }
+            if appended {
+                own.get_or_insert(assembled.len());
             }
             assembled.push_str(&line);
             assembled.push('\n');
@@ -7853,6 +7960,12 @@ fn apply_journal_events(
                 "[matrix-hs] hub-replic: journal {rel}: local and room histories diverge; kept local"
             );
             continue;
+        }
+        if let Some(own) = own {
+            assembled.truncate(own);
+            if disk.len() >= assembled.len() {
+                continue;
+            }
         }
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -8139,6 +8252,7 @@ async fn materialise(
                 fallback_text: String::new(),
                 pointer: None,
                 task: None,
+                appended: false,
             };
             if apply_event_to_disk(&cfg.hub_dir, &view).is_ok() {
                 if let Some(path_regs) = regs.get(&rel) {

@@ -203,29 +203,10 @@ mod tests {
             .unwrap_or(false)
     }
 
-    // distinct_lines:start
-    //   purpose: A text's lines in first-occurrence order, a repeated identical
-    //            line dropped. A journal line travels as a typed journal event
-    //            (exactly-once: keyed by its byte offset) AND as the legacy
-    //            append companion beside it (at-least-once: no offset). When a
-    //            tick falls between the two arrivals the same line is applied
-    //            twice, so a repeat of an identical line is the companion's
-    //            echo, not lost or extra data. Anything else still differs.
-    //   input:  text
-    //   output: Vec<&str>
-    //   sideEffects: none
-    // distinct_lines:end
-    fn distinct_lines(text: &str) -> Vec<&str> {
-        let mut seen = std::collections::HashSet::new();
-        text.lines().filter(|l| seen.insert(*l)).collect()
-    }
-
     // manifest:start
     //   purpose: Fingerprint the replicated content of a hub dir: relative path ->
     //            sha256 of the bytes, for the files the replicator carries (project
     //            cards, resources, sections.json, journals, task event logs).
-    //            A journal file is fingerprinted by its distinct lines in order
-    //            (see distinct_lines); every other file is byte-exact.
     //            Cursor state (.mxstate) is node-local and excluded.
     //   input:  hub dir
     //   output: BTreeMap of relative name to hex sha256
@@ -244,13 +225,6 @@ mod tests {
                     walk(base, &p, out);
                 } else {
                     let bytes = std::fs::read(&p).unwrap_or_default();
-                    let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                    let bytes = if name.starts_with("journal.") && name.ends_with(".jsonl") {
-                        let text = String::from_utf8_lossy(&bytes).into_owned();
-                        distinct_lines(&text).join("\n").into_bytes()
-                    } else {
-                        bytes
-                    };
                     let h = Sha256::digest(&bytes);
                     out.insert(rel, format!("{h:x}"));
                 }
@@ -259,6 +233,29 @@ mod tests {
         let mut out = BTreeMap::new();
         walk(dir, dir, &mut out);
         out
+    }
+
+    // differences:start
+    //   purpose: Name every file whose fingerprint differs between two hub dirs
+    //            and quote both contents, so a failed convergence says what
+    //            diverged.
+    //   input:  the two hub dirs
+    //   output: one block per differing file
+    //   sideEffects: reads both trees
+    // differences:end
+    fn differences(a: &Path, b: &Path) -> String {
+        let (ma, mb) = (manifest(a), manifest(b));
+        let text = |dir: &Path, name: &str| match std::fs::read(dir.join(name)) {
+            Ok(bytes) => format!("{:?}", String::from_utf8_lossy(&bytes)),
+            Err(e) => format!("<{}>", e.kind()),
+        };
+        ma.keys()
+            .chain(mb.keys())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .filter(|name| ma.get(*name) != mb.get(*name))
+            .map(|name| format!("\n{name}\n  a: {}\n  b: {}", text(a, name), text(b, name)))
+            .collect()
     }
 
     // manifest_sha:start
@@ -466,14 +463,11 @@ mod tests {
         );
 
         // No duplicates after the catch-up: B's copy holds exactly A's journal
-        // lines, once each, in order. Compared by distinct lines (the append
-        // companion may echo one, see distinct_lines); a missing, reordered or
-        // unknown line still fails.
+        // lines, once each, in order.
         let a_journal = std::fs::read_to_string(dir_a.join("journal.node-a.jsonl")).unwrap_or_default();
         let b_journal = std::fs::read_to_string(dir_b.join("journal.node-a.jsonl")).unwrap_or_default();
         assert_eq!(
-            distinct_lines(&b_journal),
-            a_journal.lines().collect::<Vec<_>>(),
+            b_journal, a_journal,
             "B's journal must hold every line A wrote, once each, in order; got: {b_journal}"
         );
 
@@ -483,13 +477,9 @@ mod tests {
         let (ma, mb) = (manifest(&dir_a), manifest(&dir_b));
         assert!(
             settled,
-            "the two hub dirs must converge to one manifest; a-only: {:?}, b-only: {:?}",
-            ma.keys().filter(|k| !mb.contains_key(*k)).collect::<Vec<_>>(),
-            mb.keys().filter(|k| !ma.contains_key(*k)).collect::<Vec<_>>()
+            "the two hub dirs must converge to one manifest; differing files:{}",
+            differences(&dir_a, &dir_b)
         );
-        for (name, ha) in &ma {
-            assert_eq!(mb.get(name), Some(ha), "{name} must be byte-identical on both nodes");
-        }
         let (sha_a, sha_b) = (manifest_sha(&ma), manifest_sha(&mb));
         println!("MANIFEST_A_SHA256={sha_a} MANIFEST_B_SHA256={sha_b} EQUAL={}", sha_a == sha_b);
         assert_eq!(sha_a, sha_b, "the two hub dir manifests must fingerprint equal");
