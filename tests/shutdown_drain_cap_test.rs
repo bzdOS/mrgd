@@ -17,6 +17,8 @@ use std::net::{TcpListener, TcpStream};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use crate::common::retry::retry;
+
 fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
@@ -60,32 +62,16 @@ fn body_json(raw: &str) -> serde_json::Value {
     serde_json::from_str(body).unwrap_or(serde_json::Value::Null)
 }
 
-// retry: setup/probe requests repeat the ATTEMPT (30 s deadline, 100 ms step)
-// until the answer carries what the step needs; the read timeout of one attempt
-// stays as it is in get()/post(). A measured request is never wrapped in it.
-fn retry<T>(what: &str, mut attempt: impl FnMut() -> Option<T>) -> T {
-    let t0 = Instant::now();
-    loop {
-        if let Some(v) = attempt() {
-            return v;
-        }
-        assert!(t0.elapsed() < Duration::from_secs(30), "{what}: no valid answer within 30s");
-        std::thread::sleep(Duration::from_millis(100));
-    }
-}
-
 fn wait_up(child: &mut crate::common::test_child::ChildGuard, port: u16) {
-    let t0 = Instant::now();
-    loop {
+    common::retry::retry("server did not start", || {
         if get(port, "/_matrix/client/versions", None)
             .is_some_and(|r| r.lines().next().is_some_and(|l| l.contains(" 200")))
         {
-            return;
+            return Some(());
         }
         assert!(child.try_wait().unwrap().is_none(), "process exited before serving");
-        assert!(t0.elapsed() < Duration::from_secs(30), "server did not start");
-        std::thread::sleep(Duration::from_millis(100));
-    }
+        None
+    });
 }
 
 // drain_cap_bounds_open_longpoll:start

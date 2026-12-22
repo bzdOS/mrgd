@@ -65,9 +65,8 @@ fn body_json(raw: &str) -> serde_json::Value {
 // step) until the response carries the field the step needs. The read timeout of
 // one attempt stays as it is in post()/get().
 fn post_retry(port: u16, path: &str, body: &str, token: Option<&str>, field: &str, what: &str) -> Result<serde_json::Value, String> {
-    let t0 = Instant::now();
     let mut last = String::from("<no response>");
-    loop {
+    common::retry::retry_result(|| {
         if let Some(raw) = post(port, path, body, token) {
             let v = body_json(&raw);
             if v.get(field).is_some() {
@@ -75,17 +74,13 @@ fn post_retry(port: u16, path: &str, body: &str, token: Option<&str>, field: &st
             }
             last = raw;
         }
-        if t0.elapsed() >= Duration::from_secs(30) {
-            return Err(format!("{what}: no {field} within 30s, last response: {last}"));
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
+        Err(format!("{what}: no {field} within 30s, last response: {last}"))
+    })
 }
 
 fn get_retry(port: u16, path: &str, token: Option<&str>, field: &str, what: &str) -> Result<serde_json::Value, String> {
-    let t0 = Instant::now();
     let mut last = String::from("<no response>");
-    loop {
+    common::retry::retry_result(|| {
         if let Some(raw) = get(port, path, token, Duration::from_secs(5)) {
             let v = body_json(&raw);
             if v.get(field).is_some() {
@@ -93,11 +88,8 @@ fn get_retry(port: u16, path: &str, token: Option<&str>, field: &str, what: &str
             }
             last = raw;
         }
-        if t0.elapsed() >= Duration::from_secs(30) {
-            return Err(format!("{what}: no {field} within 30s, last response: {last}"));
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
+        Err(format!("{what}: no {field} within 30s, last response: {last}"))
+    })
 }
 
 // register_token: register through the one-time token gate. The whole attempt
@@ -106,9 +98,8 @@ fn get_retry(port: u16, path: &str, token: Option<&str>, field: &str, what: &str
 // consumed the one-time token, so a refused retry is answered by logging in as
 // the same account instead of retrying the consumed token.
 fn register_token(port: u16) -> Result<String, String> {
-    let t0 = Instant::now();
     let mut last = String::from("<no response>");
-    loop {
+    common::retry::retry_result(|| {
         if let Some(raw) =
             post(port, "/_matrix/client/v3/register", r#"{"username":"budgetu","password":"pw"}"#, None)
         {
@@ -138,25 +129,20 @@ fn register_token(port: u16) -> Result<String, String> {
             }
             last = raw;
         }
-        if t0.elapsed() >= Duration::from_secs(30) {
-            return Err(format!("register access_token: none within 30s, last response: {last}"));
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
+        Err(format!("register access_token: none within 30s, last response: {last}"))
+    })
 }
 
 fn wait_up(child: &mut crate::common::test_child::ChildGuard, port: u16) {
-    let t0 = Instant::now();
-    loop {
+    common::retry::retry("server did not start", || {
         if get(port, "/_matrix/client/versions", None, Duration::from_secs(2))
             .is_some_and(|l| l.contains(" 200"))
         {
-            return;
+            return Some(());
         }
         assert!(child.try_wait().unwrap().is_none(), "process exited before serving");
-        assert!(t0.elapsed() < Duration::from_secs(30), "server did not start");
-        std::thread::sleep(Duration::from_millis(100));
-    }
+        None
+    });
 }
 
 // longpoll_timeout30_responds_within_budget:start
@@ -214,7 +200,7 @@ fn longpoll_timeout30_responds_within_budget() {
 
 fn run_budget_case(
     port: u16,
-    tokfile: &std::path::Path,
+    _tokfile: &std::path::Path,
     _dir: &std::path::Path,
     _child: &mut crate::common::test_child::ChildGuard,
 ) -> Result<(), String> {

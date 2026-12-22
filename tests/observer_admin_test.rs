@@ -22,7 +22,9 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use crate::common::retry::{retry, retry_until};
 
 // free_port:start
 //   purpose: Ask the kernel for an unused loopback port.
@@ -78,8 +80,7 @@ fn child_stderr(child: &mut Child) -> String {
 //   sideEffects: connects to the loopback port repeatedly
 // wait_up:end
 fn wait_up(child: &mut crate::common::test_child::ChildGuard, port: u16) {
-    let t0 = Instant::now();
-    loop {
+    retry("server did not start", || {
         // Soft probe: the listener may not exist yet, which is not an error here.
         if let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)) {
             let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
@@ -88,7 +89,7 @@ fn wait_up(child: &mut crate::common::test_child::ChildGuard, port: u16) {
             let mut b = String::new();
             let _ = s.read_to_string(&mut b);
             if b.lines().next().unwrap_or("").contains(" 200") {
-                return;
+                return Some(());
             }
         }
         match child.try_wait() {
@@ -96,9 +97,8 @@ fn wait_up(child: &mut crate::common::test_child::ChildGuard, port: u16) {
             Ok(None) => {}
             Err(e) => panic!("wait_up: try_wait failed: {e}"),
         }
-        assert!(t0.elapsed() < Duration::from_secs(30), "server did not start");
-        std::thread::sleep(Duration::from_millis(100));
-    }
+        None
+    });
 }
 
 // admin_mints_observer_token_to_600_file_and_server_accepts_it:start
@@ -281,24 +281,6 @@ fn spawn_stand_server(
     child
 }
 
-// retry:start
-//   purpose: Repeat a setup ATTEMPT (30 s deadline, 100 ms step) until it yields a
-//            value; one attempt keeps the 5 s read timeout of request()/json_request().
-//   input:  what — label for the panic; attempt — closure returning Some(value) on success
-//   output: the first value produced within the deadline
-//   sideEffects: whatever one attempt does
-// retry:end
-fn retry<T>(what: &str, mut attempt: impl FnMut() -> Option<T>) -> T {
-    let t0 = Instant::now();
-    loop {
-        if let Some(v) = attempt() {
-            return v;
-        }
-        assert!(t0.elapsed() < Duration::from_secs(30), "{what}: no valid answer within 30s");
-        std::thread::sleep(Duration::from_millis(100));
-    }
-}
-
 // register_with_token:start
 //   purpose: Two-step UIA registration on a server whose gate is
 //            RegistrationGate::TokenFile: first POST gets the challenge with
@@ -463,16 +445,14 @@ fn admin_double_is_writable_and_joins_owner_rooms() {
     // 3. Restart: the joins replay into the room state, so the double is a member.
     let port2 = free_port();
     let mut child2 = spawn_stand_server(&dir, &secret, &reg_file, port2);
-    let t0 = Instant::now();
-    loop {
+    let mut last = String::new();
+    let listed = retry_until(|| {
         let (st, body) = request("GET", port2, "/_matrix/client/v3/sync", Some(&double_token));
         assert!(st.contains(" 200"), "double /sync must pass; got {st}");
-        if body.contains(&room1) && body.contains(&room2) {
-            break;
-        }
-        assert!(t0.elapsed() < Duration::from_secs(30), "double /sync never listed the joined rooms; last: {body}");
-        std::thread::sleep(Duration::from_millis(200));
-    }
+        last = body;
+        (last.contains(&room1) && last.contains(&room2)).then_some(())
+    });
+    assert!(listed.is_some(), "double /sync never listed the joined rooms; last: {last}");
     let (st, body) = request("GET", port2, "/_matrix/client/v3/account/whoami", Some(&double_token));
     assert!(st.contains(" 200"), "whoami must answer 200 for the double; got {st}");
     assert!(body.contains("@double:test.local"), "whoami must name the double; got {body}");

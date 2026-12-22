@@ -69,15 +69,13 @@ fn stop(mut child: crate::common::test_child::ChildGuard, dir: std::path::PathBu
 }
 
 fn wait_up(child: &mut crate::common::test_child::ChildGuard, port: u16) {
-    let t0 = Instant::now();
-    loop {
+    crate::common::retry::retry("server did not start", || {
         if versions_status(port).is_some_and(|l| l.contains(" 200")) {
-            return;
+            return Some(());
         }
         assert!(child.try_wait().unwrap().is_none(), "process exited before serving");
-        assert!(t0.elapsed() < Duration::from_secs(30), "server did not start");
-        std::thread::sleep(Duration::from_millis(100));
-    }
+        None
+    });
 }
 
 fn test_psk() -> String {

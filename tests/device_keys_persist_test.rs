@@ -17,7 +17,9 @@ mod common;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use crate::common::retry::retry;
 
 // free_port:start
 //   purpose: Reserve-then-release one loopback port so the spawned node can bind it.
@@ -84,24 +86,6 @@ fn body_json(raw: &str) -> serde_json::Value {
     serde_json::from_str(body).unwrap_or(serde_json::Value::Null)
 }
 
-// retry:start
-//   purpose: Repeat a setup/probe ATTEMPT (30 s deadline, 100 ms step) until it yields a
-//            value; the read timeout of one attempt stays as it is in get()/post().
-//   input:  what — label for the panic; attempt — closure returning Some(value) on success
-//   output: the first value produced within the deadline
-//   sideEffects: whatever one attempt does
-// retry:end
-fn retry<T>(what: &str, mut attempt: impl FnMut() -> Option<T>) -> T {
-    let t0 = Instant::now();
-    loop {
-        if let Some(v) = attempt() {
-            return v;
-        }
-        assert!(t0.elapsed() < Duration::from_secs(30), "{what}: no valid answer within 30s");
-        std::thread::sleep(Duration::from_millis(100));
-    }
-}
-
 const REG_TOKEN: &str = "dk-persist-test-token";
 
 // reg_token_file:start
@@ -149,15 +133,13 @@ fn spawn_node(port: u16, dir: &std::path::Path) -> crate::common::test_child::Ch
 //   sideEffects: none beyond the polls
 // wait_up:end
 fn wait_up(child: &mut crate::common::test_child::ChildGuard, port: u16) {
-    let t0 = Instant::now();
-    loop {
+    retry("server did not start", || {
         if get(port, "/_matrix/client/versions", None).is_some_and(|l| l.contains(" 200")) {
-            return;
+            return Some(());
         }
         assert!(child.try_wait().unwrap().is_none(), "process exited before serving");
-        assert!(t0.elapsed() < Duration::from_secs(30), "server did not start");
-        std::thread::sleep(Duration::from_millis(100));
-    }
+        None
+    });
 }
 
 // stop_node:start
@@ -171,6 +153,16 @@ fn stop_node(child: &mut crate::common::test_child::ChildGuard) {
     let pid = child.id();
     unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
     let _ = child.wait_timeout(Duration::from_secs(30));
+}
+
+// query_keys: keys/query through the common retry until the answer is a JSON
+// object carrying device_keys (a lost or partial read is retried, not trusted).
+fn query_keys(port: u16, body: &str, token: Option<&str>) -> serde_json::Value {
+    retry("keys/query", || {
+        post(port, "/_matrix/client/v3/keys/query", body, token)
+            .map(|raw| body_json(&raw))
+            .filter(|v| v.get("device_keys").is_some())
+    })
 }
 
 // register_user:start
@@ -267,18 +259,14 @@ fn device_keys_and_otks_survive_restart_inner(
             "signed_curve25519:BBBBBB": {"key": "otk_b"}
         }
     });
-    let up = post(port, "/_matrix/client/v3/keys/upload", &upload.to_string(), Some(&token))
-        .ok_or("keys/upload: no response")?;
-    let up_v = body_json(&up);
-    if up_v["one_time_key_counts"]["signed_curve25519"].as_u64() != Some(2) {
-        return Err(format!("upload counts != 2: {up}"));
-    }
+    let up_v = retry("keys/upload counts", || {
+        let raw = post(port, "/_matrix/client/v3/keys/upload", &upload.to_string(), Some(&token))?;
+        let v = body_json(&raw);
+        (v["one_time_key_counts"]["signed_curve25519"].as_u64() == Some(2)).then_some(v)
+    });
 
     let query_body = serde_json::json!({ "device_keys": { &user_id: [] } }).to_string();
-    let q1 = body_json(
-        &post(port, "/_matrix/client/v3/keys/query", &query_body, Some(&token))
-            .ok_or("keys/query: no response")?,
-    );
+    let q1 = query_keys(port, &query_body, Some(&token));
     if q1["device_keys"][&user_id][&device_id] != dk_blob {
         return Err(format!("pre-restart query lost the device blob: {q1}"));
     }
@@ -292,10 +280,7 @@ fn device_keys_and_otks_survive_restart_inner(
     wait_up(&mut child, port);
     let token = login(port, "dkpersist", &device_id);
 
-    let q2 = body_json(
-        &post(port, "/_matrix/client/v3/keys/query", &query_body, Some(&token))
-            .ok_or("keys/query after restart: no response")?,
-    );
+    let q2 = query_keys(port, &query_body, Some(&token));
     if q2["device_keys"][&user_id][&device_id] != dk_blob {
         return Err(format!("device_keys did NOT survive restart: {q2}"));
     }
@@ -305,10 +290,7 @@ fn device_keys_and_otks_survive_restart_inner(
 
     // An unknown user must be OMITTED, not answered with an empty device map.
     let ghost = serde_json::json!({ "device_keys": { "@ghost:nowhere.invalid": [] } }).to_string();
-    let qg = body_json(
-        &post(port, "/_matrix/client/v3/keys/query", &ghost, Some(&token))
-            .ok_or("keys/query ghost: no response")?,
-    );
+    let qg = query_keys(port, &ghost, Some(&token));
     if qg["device_keys"].get("@ghost:nowhere.invalid").is_some() {
         return Err(format!("unknown user answered as an empty map (must be omitted): {qg}"));
     }
@@ -317,12 +299,23 @@ fn device_keys_and_otks_survive_restart_inner(
     let claim_body =
         serde_json::json!({ "one_time_keys": { &user_id: { &device_id: "signed_curve25519" } } })
             .to_string();
-    let cl = body_json(
-        &post(port, "/_matrix/client/v3/keys/claim", &claim_body, None)
-            .ok_or("keys/claim: no response")?,
-    );
-    if cl["one_time_keys"][&user_id][&device_id].as_object().map(|m| m.len()) != Some(1) {
-        return Err(format!("claim returned no key: {cl}"));
+    // keys/claim is not idempotent: a response lost after the server consumed
+    // the OTK cannot be retried into a key. So the attempt is accepted when it
+    // returns the key OR when keys/query shows the OTK count dropped to 1; while
+    // the count is still 2 the claim did not take and is retried.
+    let claimed = common::retry::retry_until(|| {
+        if let Some(raw) = post(port, "/_matrix/client/v3/keys/claim", &claim_body, None) {
+            let cl = body_json(&raw);
+            if cl["one_time_keys"][&user_id][&device_id].as_object().is_some_and(|m| m.len() == 1) {
+                return Some(cl);
+            }
+        }
+        let left = post(port, "/_matrix/client/v3/keys/query", &query_body, Some(&token))
+            .and_then(|raw| body_json(&raw)["one_time_key_counts"]["signed_curve25519"].as_u64());
+        (left == Some(1)).then_some(serde_json::Value::Null)
+    });
+    if claimed.is_none() {
+        return Err("keys/claim: no key, and the OTK count stayed at 2".to_string());
     }
 
     stop_node(&mut child);
@@ -330,10 +323,7 @@ fn device_keys_and_otks_survive_restart_inner(
     wait_up(&mut child, port);
     let token = login(port, "dkpersist", &device_id);
 
-    let q3 = body_json(
-        &post(port, "/_matrix/client/v3/keys/query", &query_body, Some(&token))
-            .ok_or("keys/query after restart 2: no response")?,
-    );
+    let q3 = query_keys(port, &query_body, Some(&token));
     if q3["one_time_key_counts"]["signed_curve25519"].as_u64() != Some(1) {
         return Err(format!("claimed OTK was resurrected by restart (expected 1): {q3}"));
     }

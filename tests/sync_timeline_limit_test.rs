@@ -16,7 +16,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Serializes process start-up in this module. The three tests run as parallel
 /// threads of one process; free_port() alone lets two of them pick the same
@@ -95,6 +95,27 @@ fn body_json(raw: &str) -> serde_json::Value {
     serde_json::from_str(body).unwrap_or(serde_json::Value::Null)
 }
 
+// Setup requests repeat the ATTEMPT through the common retry (30 s deadline,
+// 100 ms step); the read timeout of one attempt stays 60 s in get()/post()/put().
+// Measured /sync calls are never wrapped.
+fn post_ok(port: u16, path: &str, body: &str, token: Option<&str>) -> String {
+    crate::common::retry::retry(&format!("POST {path} 200"), || {
+        post(port, path, body, token).filter(|raw| raw.lines().next().is_some_and(|l| l.contains(" 200")))
+    })
+}
+
+fn put_ok(port: u16, path: &str, body: &str, token: Option<&str>) -> String {
+    crate::common::retry::retry(&format!("PUT {path} 200"), || {
+        put(port, path, body, token).filter(|raw| raw.lines().next().is_some_and(|l| l.contains(" 200")))
+    })
+}
+
+fn get_ok(port: u16, path: &str, token: Option<&str>) -> String {
+    crate::common::retry::retry(&format!("GET {path} 200"), || {
+        get(port, path, token).filter(|raw| raw.lines().next().is_some_and(|l| l.contains(" 200")))
+    })
+}
+
 // json_str:start
 //   purpose: One string field of an HTTP JSON response, or a panic that carries the raw response.
 //   input:  raw — the HTTP response text; field — the JSON key to read.
@@ -117,18 +138,18 @@ fn json_str(raw: &str, field: &str) -> String {
 // register_user_token:end
 fn register_user_token(port: u16, username: &str, token_value: &str) -> String {
     let step1 = format!(r#"{{"username":"{username}","password":"pw"}}"#);
-    let ch = post(port, "/_matrix/client/v3/register", &step1, None)
-        .unwrap_or_else(|| panic!("register step1 {username}: no HTTP response (connect/post failed)"));
-    let sess = body_json(&ch)["session"].as_str().map(str::to_string).unwrap_or_else(|| {
-        panic!("register step1 {username}: no session in UIA challenge; raw HTTP response:\n{ch}")
+    let sess = crate::common::retry::retry(&format!("register step1 {username} session"), || {
+        body_json(&post(port, "/_matrix/client/v3/register", &step1, None)?)["session"]
+            .as_str()
+            .map(str::to_string)
     });
     let step2 = format!(
         r#"{{"username":"{username}","password":"pw","auth":{{"type":"m.login.registration_token","token":"{token_value}","session":"{sess}"}}}}"#
     );
-    let reg = post(port, "/_matrix/client/v3/register", &step2, None)
-        .unwrap_or_else(|| panic!("register step2 {username}: no HTTP response (connect/post failed)"));
-    body_json(&reg)["access_token"].as_str().map(str::to_string).unwrap_or_else(|| {
-        panic!("register step2 {username}: no access_token after token UIA; raw HTTP response:\n{reg}")
+    crate::common::retry::retry(&format!("register step2 {username} access_token"), || {
+        body_json(&post(port, "/_matrix/client/v3/register", &step2, None)?)["access_token"]
+            .as_str()
+            .map(str::to_string)
     })
 }
 
@@ -187,19 +208,17 @@ impl TestServer {
     fn wait_up(&mut self) {
         let port = self.port;
         let child = self.child.as_mut().unwrap();
-        let t0 = Instant::now();
-        loop {
+        crate::common::retry::retry("server did not start", || {
             if get(port, "/_matrix/client/versions", None).is_some_and(|l| l.contains(" 200")) {
-                return;
+                return Some(());
             }
             match child.try_wait() {
                 Ok(Some(_)) => panic!("process exited before serving; child stderr:\n{}", child_stderr(child.child())),
                 Ok(None) => {}
                 Err(e) => panic!("wait_up: try_wait failed: {e}"),
             }
-            assert!(t0.elapsed() < Duration::from_secs(30), "server did not start");
-            std::thread::sleep(Duration::from_millis(100));
-        }
+            None
+        });
     }
 }
 
@@ -221,13 +240,12 @@ fn send_message(port: u16, token: &str, room_id: &str, msg_body: &str) {
     );
     // PUT not POST; requires txnId in path.
     let txn_id = format!("txn-{}", msg_body.replace('-', "_"));
-    put(
+    put_ok(
         port,
         &format!("/_matrix/client/v3/rooms/{room_id}/send/m.room.message/{txn_id}"),
         &ev,
         Some(token),
-    )
-    .expect("send message failed");
+    );
 }
 
 /// Count timeline.events in a join room of the sync response.
@@ -272,12 +290,12 @@ fn sync_initial_filtered_returns_no_timeline() {
     let token = register_user_token(port, "syncu", "sync-filter-test-token");
 
     // Create a room.
-    let create = post(
+    let create = post_ok(
         port,
         "/_matrix/client/v3/createRoom",
         r#"{"name":"filter-test-room"}"#,
         Some(&token),
-    ).unwrap();
+    );
     let room_id = json_str(&create, "room_id");
 
     // Send 5 messages.
@@ -345,12 +363,12 @@ fn sync_initial_no_filter_returns_full() {
     let token = register_user_token(port, "fullu", "sync-full-test-token");
 
     // Create room + send 3 messages.
-    let create = post(
+    let create = post_ok(
         port,
         "/_matrix/client/v3/createRoom",
         r#"{"name":"full-snapshot-room"}"#,
         Some(&token),
-    ).unwrap();
+    );
     let room_id = json_str(&create, "room_id");
     for i in 1..=3 {
         send_message(port, &token, &room_id, &format!("full-msg-{i}"));
@@ -382,12 +400,12 @@ fn sync_incremental_no_duplicates() {
     let token = register_user_token(port, "incru", "sync-incr-test-token");
 
     // Create room.
-    let create = post(
+    let create = post_ok(
         port,
         "/_matrix/client/v3/createRoom",
         r#"{"name":"incr-no-dup-room"}"#,
         Some(&token),
-    ).unwrap();
+    );
     let room_id = json_str(&create, "room_id");
 
     // Initial sync to get since token.
@@ -427,43 +445,43 @@ fn ignored_user_hidden_then_restored() {
     std::fs::write(&server.tokfile, "sync-ignore-test-token-2").unwrap();
     let other = register_user_token(port, "ignoreother", "sync-ignore-test-token-2");
 
-    let who = get(port, "/_matrix/client/v3/account/whoami", Some(&viewer)).unwrap();
+    let who = get_ok(port, "/_matrix/client/v3/account/whoami", Some(&viewer));
     let viewer_id = json_str(&who, "user_id");
-    let who = get(port, "/_matrix/client/v3/account/whoami", Some(&other)).unwrap();
+    let who = get_ok(port, "/_matrix/client/v3/account/whoami", Some(&other));
     let other_id = json_str(&who, "user_id");
 
-    let create = post(
+    let create = post_ok(
         port,
         "/_matrix/client/v3/createRoom",
         r#"{"name":"ignore-room"}"#,
         Some(&viewer),
-    ).unwrap();
+    );
     let room_id = json_str(&create, "room_id");
 
-    post(
+    post_ok(
         port,
         &format!("/_matrix/client/v3/rooms/{room_id}/invite"),
         &format!(r#"{{"user_id":"{other_id}"}}"#),
         Some(&viewer),
-    ).unwrap();
-    post(
+    );
+    post_ok(
         port,
         &format!("/_matrix/client/v3/rooms/{room_id}/join"),
         "{}",
         Some(&other),
-    ).unwrap();
+    );
 
     send_message(port, &other, &room_id, "from-ignored");
 
     let ignore_path = format!(
         "/_matrix/client/v3/user/{viewer_id}/account_data/m.ignored_user_list"
     );
-    put(
+    put_ok(
         port,
         &ignore_path,
         &format!(r#"{{"ignored_users":{{"{other_id}":{{}}}}}}"#),
         Some(&viewer),
-    ).unwrap();
+    );
 
     let hidden = get(port, "/_matrix/client/v3/sync?timeout=0", Some(&viewer)).unwrap();
     assert!(
@@ -479,12 +497,12 @@ fn ignored_user_hidden_then_restored() {
         "state events from an ignored sender must still be delivered; response: {hidden}"
     );
 
-    put(
+    put_ok(
         port,
         &ignore_path,
         r#"{"ignored_users":{}}"#,
         Some(&viewer),
-    ).unwrap();
+    );
 
     let restored = get(port, "/_matrix/client/v3/sync?timeout=0", Some(&viewer)).unwrap();
     assert!(
@@ -493,12 +511,12 @@ fn ignored_user_hidden_then_restored() {
     );
 
     // Lenient: an older client may still write the array form. It must hide too.
-    put(
+    put_ok(
         port,
         &ignore_path,
         &format!(r#"{{"ignored_users":["{other_id}"]}}"#),
         Some(&viewer),
-    ).unwrap();
+    );
     let lenient = get(port, "/_matrix/client/v3/sync?timeout=0", Some(&viewer)).unwrap();
     assert!(
         !lenient.contains("from-ignored"),
@@ -713,12 +731,12 @@ fn filtered_initial_sync_is_skeleton_without_timeline() {
     let port = server.port;
     let token = register_user_token(port, "statemin", "sync-state-min-token");
 
-    let create = post(
+    let create = post_ok(
         port,
         "/_matrix/client/v3/createRoom",
         r#"{"name":"card-room"}"#,
         Some(&token),
-    ).unwrap();
+    );
     let room_id = json_str(&create, "room_id");
 
     for (kind, body) in [
@@ -727,19 +745,19 @@ fn filtered_initial_sync_is_skeleton_without_timeline() {
         ("m.room.avatar", r#"{"url":"mxc://hubd/avatar"}"#),
         ("m.room.canonical_alias", r##"{"alias":"#card:localhost"}"##),
     ] {
-        put(
+        put_ok(
             port,
             &format!("/_matrix/client/v3/rooms/{room_id}/state/{kind}/"),
             body,
             Some(&token),
-        ).unwrap();
+        );
     }
-    put(
+    put_ok(
         port,
         &format!("/_matrix/client/v3/rooms/{room_id}/state/m.space.child/!child:localhost"),
         r#"{"via":[]}"#,
         Some(&token),
-    ).unwrap();
+    );
     send_message(port, &token, &room_id, "card-msg");
 
     let filter = serde_json::json!({

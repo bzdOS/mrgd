@@ -1,3 +1,4 @@
+pub mod retry;
 pub mod test_child;
 
 // matrix_hs_bin:start

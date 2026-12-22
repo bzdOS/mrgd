@@ -14,7 +14,9 @@ mod common;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use crate::common::retry::retry;
 
 // CONTRACT: GET /_matrix/client/versions on 127.0.0.1:port; returns the HTTP status line or None.
 fn versions_status(port: u16) -> Option<String> {
@@ -42,31 +44,15 @@ fn sigusr2_without_memprobe_keeps_process_alive() {
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
     let mut child = crate::common::test_child::ChildGuard::spawn(&mut c);
-    let t0 = Instant::now();
-    while versions_status(port).is_none() {
-        assert!(t0.elapsed() < Duration::from_secs(30), "server did not start");
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    retry("server did not start", || versions_status(port));
     let pid = child.id() as libc::pid_t;
     for _ in 0..3 {
         assert_eq!(unsafe { libc::kill(pid, libc::SIGUSR2) }, 0);
         std::thread::sleep(Duration::from_millis(300));
     }
     let alive = child.try_wait().unwrap().is_none();
-    let status = if alive {
-        let t1 = Instant::now();
-        loop {
-            match versions_status(port) {
-                Some(s) => break Some(s),
-                None => {
-                    assert!(t1.elapsed() < Duration::from_secs(30), "server stopped answering /versions after SIGUSR2");
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-            }
-        }
-    } else {
-        None
-    };
+    let status =
+        if alive { Some(retry("server stopped answering /versions after SIGUSR2", || versions_status(port))) } else { None };
     unsafe { libc::kill(pid, libc::SIGTERM) };
     // Take the pipe before the wait: a timed-out wait_timeout() terminates and
     // reaps the Child, and child() would then panic "child already taken".
