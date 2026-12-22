@@ -28,7 +28,8 @@
 //            hub_room_events(room_id) -> {event, ...}  task events of that room
 //            hub_journal_tail(room_id, n?) -> {line, ...} journal tail of the room
 //            hub_tasks(room_id|slug) -> {event, ...}   tasks of one project
-//            hub_presence() -> {presence, ...}         agents present on the node
+//            hub_presence(secs?) -> {presence, ...}    agents present on the node,
+//              with secs only those seen within that many seconds
 //            hub_laws(room_id|slug) -> {string, ...}  laws of one project
 //            hub_widgets_vocab() -> {names={...}, by_role={role={...}}}
 //              widget vocabulary parsed from the Markdown file bound via
@@ -581,8 +582,11 @@ fn load_scripts_into(lua: &Lua, dir: &str) -> mlua::Result<()> {
     let Ok(entries) = std::fs::read_dir(root) else {
         return Ok(());
     };
-    for ent in entries.flatten() {
-        let path = ent.path();
+    // Name order: a later script replaces a hook of the same name, and the
+    // order a directory lists its entries in differs between file systems.
+    let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    for path in paths {
         if path.is_dir() {
             if path.join("manifest.toml").is_file() {
                 load_package(lua, &path)?;
@@ -746,17 +750,18 @@ fn register_hub_surface(
     //   purpose: Read-only presence of agents on this node: reads the
     //            presence/ directory (and presence.jsonl / presence.json) of
     //            the hub dir. Only reads; missing dir degrades to empty.
-    //   input:  none
+    //   input:  optional age limit in seconds on a row's last_seen
     //   output: array of presence objects
     //   sideEffects: file reads only
     // presence_surface:end
     let h = Arc::clone(&hub);
-    let presence = lua.create_function(move |lua, ()| {
+    let presence = lua.create_function(move |lua, within: Option<u64>| {
         let table = lua.create_table()?;
         let Some(dir) = hub_dir_path(&h) else {
             return Ok(table);
         };
-        for (i, row) in hub_view::presence(&dir).iter().enumerate() {
+        let within = within.map(std::time::Duration::from_secs);
+        for (i, row) in hub_view::presence(&dir, within).iter().enumerate() {
             table.set(i + 1, json_to_lua(lua, row)?)?;
         }
         Ok(table)
@@ -1401,7 +1406,7 @@ mod tests {
             r#"
             local view = hub_widget_view("!hub-alpha:hubd")
             assert(view.data.view == "HubWhole", "view name")
-            assert(#view.widgets == 7, "one widget per filled role: " .. #view.widgets)
+            assert(#view.widgets == 8, "one widget per filled part: " .. #view.widgets)
             local vocab = hub_widgets_vocab()
             local allowed = { HubFallback = true }
             for _, n in ipairs(vocab.names) do allowed[n] = true end
@@ -1417,11 +1422,18 @@ mod tests {
             assert(view.data.by_role.laws == nil, "no laws: no laws part")
             assert(view.data.by_role.thread == "HubFallback", "thread falls back")
             local by = {}
-            for _, w in ipairs(view.widgets) do by[w.role] = w.data end
+            -- the kanban role is two parts, one per column
+            local columns = {}
+            for _, w in ipairs(view.widgets) do
+                by[w.role] = w.data
+                if w.role == "kanban" then
+                    for name, cards in pairs(w.data.columns) do columns[name] = cards end
+                end
+            end
             assert(by.kanban.tasks == 3, "kanban tasks: " .. tostring(by.kanban.tasks))
-            assert(by.kanban.columns.open[1].id == "t3" and by.kanban.columns.open[2].id == "t2",
+            assert(columns.open[1].id == "t3" and columns.open[2].id == "t2",
                 "kanban open cards")
-            assert(by.kanban.columns.closed[1].id == "t1", "kanban closed cards")
+            assert(columns.closed[1].id == "t1", "kanban closed cards")
             assert(#by.graph.nodes == 3, "graph nodes: " .. #by.graph.nodes)
             assert(#by.graph.edges == 1 and by.graph.critical_path == 2,
                 "graph edges/critical: " .. #by.graph.edges .. "/" ..
@@ -1535,7 +1547,7 @@ mod tests {
             .get("widgets")
             .and_then(|w| w.as_array())
             .expect("package has a widgets array");
-        assert_eq!(widgets.len(), 6, "one widget per role with content");
+        assert_eq!(widgets.len(), 7, "one widget per part with content");
         for w in widgets {
             let ty = w.get("type").and_then(|t| t.as_str()).unwrap_or("");
             assert!(!ty.is_empty(), "every widget has a type: {w}");
@@ -1592,7 +1604,7 @@ mod tests {
         .unwrap();
         std::fs::write(
             hub.join("presence.nodeone.json"),
-            r#"{"agents":[{"agent":"dev","last_seen":"2026-01-01T12:00:00Z"}]}"#,
+            r#"{"agents":[{"agent":"dev","last_seen":"2999-01-01T12:00:00Z"}]}"#,
         )
         .unwrap();
         std::fs::write(
@@ -1824,10 +1836,12 @@ mod tests {
         );
         let data = kanban.get("data").expect("kanban screen carries data");
         assert_eq!(data.get("tasks").and_then(|t| t.as_i64()), Some(3));
+        // Each column is its own part of the kanban role.
         let column = |name: &str| -> Vec<String> {
-            data.get("columns")
-                .and_then(|c| c.get(name))
-                .and_then(|c| c.as_array())
+            widgets
+                .iter()
+                .filter(|w| w["role"] == "kanban")
+                .find_map(|w| w["data"]["columns"][name].as_array())
                 .map(|a| {
                     a.iter()
                         .map(|v| v["id"].as_str().unwrap_or("").to_string())

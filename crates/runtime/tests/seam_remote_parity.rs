@@ -27,6 +27,8 @@ mod parity {
     //   purpose: The hook half of the plugin fixture: named callbacks over the
     //            read-only hub surface, including one that queues an outgoing
     //            message, so the named result carries both answers and events.
+    //            Loaded after the package, so its hooks replace the package's
+    //            hooks of the same name.
     //   input:  none (Lua source text).
     //   output: the Lua source of the hook file.
     //   sideEffects: none.
@@ -60,8 +62,8 @@ end
     //   output: relative path to file text, in the on-disk hub format.
     //   sideEffects: none.
     // fixture_files:end
-// START_mrgd
-// END_mrgd
+    // START_mrgd
+    // END_mrgd
     fn fixture_files() -> BTreeMap<String, String> {
         let mut files = BTreeMap::new();
         files.insert(
@@ -132,7 +134,8 @@ end
         let package = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/hub/hub.lua");
         let module = std::fs::read_to_string(&package).expect("read the hub package module");
         std::fs::write(dir.join("hub.lua"), module).expect("write the hub package module");
-        std::fs::write(dir.join("fixture_hooks.lua"), fixture_hooks_lua())
+        // Scripts load in name order and the last definition of a hook wins.
+        std::fs::write(dir.join("zz_fixture_hooks.lua"), fixture_hooks_lua())
             .expect("write the hook fixture");
         dir
     }
@@ -149,9 +152,15 @@ end
         let mut out = BTreeMap::new();
         match s.hub_view_package(room, WIDGET_VERSION, FALLBACK) {
             Some(Ok((bytes, pointer))) => {
-                out.insert("view.json".to_string(), String::from_utf8_lossy(&bytes).into_owned());
+                out.insert(
+                    "view.json".to_string(),
+                    String::from_utf8_lossy(&bytes).into_owned(),
+                );
                 out.insert("view.sha256".to_string(), pointer.sha256);
-                out.insert("view.widget_set_version".to_string(), pointer.widget_set_version);
+                out.insert(
+                    "view.widget_set_version".to_string(),
+                    pointer.widget_set_version,
+                );
                 out.insert("view.fallback_text".to_string(), pointer.fallback_text);
             }
             Some(Err(err)) => {
@@ -260,10 +269,19 @@ end
         }
 
         fn catch_up(&self) -> BTreeMap<String, String> {
-            let body = self.origin.get(SNAPSHOT_PATH).expect("origin serves a snapshot");
-            let answer = self.peer.post(SNAPSHOT_PATH, &body).expect("peer accepts a snapshot");
+            let body = self
+                .origin
+                .get(SNAPSHOT_PATH)
+                .expect("origin serves a snapshot");
+            let answer = self
+                .peer
+                .post(SNAPSHOT_PATH, &body)
+                .expect("peer accepts a snapshot");
             assert_eq!(answer, "ok", "catch-up answer");
-            let text = self.peer.get(SNAPSHOT_PATH).expect("peer serves its snapshot");
+            let text = self
+                .peer
+                .get(SNAPSHOT_PATH)
+                .expect("peer serves its snapshot");
             serde_json::from_str(&text).expect("peer snapshot is JSON")
         }
     }
@@ -307,6 +325,11 @@ end
         fn scripting(&self) -> Scripting {
             let s = Scripting::default();
             s.set_hub_dir(&self.hub_dir);
+            // Without the package's vocabulary the view is one fallback widget
+            // that carries no hub data at all.
+            s.set_widgets_vocab(
+                &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/hub/widgets.md"),
+            );
             s.load_dir(self.scripts_dir.to_str().expect("scripts path is utf8"))
                 .expect("the plugin loads on both carriers");
             s
@@ -345,10 +368,17 @@ end
         let remote = Carrier::remote(&base, files);
         let local_results = named_results(&local.scripting(), ROOM);
         let remote_results = named_results(&remote.scripting(), ROOM);
-        assert!(
-            !local_results.is_empty(),
-            "the fixture plugin must produce named results"
-        );
+        // Equal answers prove nothing unless the hub data reached them.
+        for (key, part) in [
+            ("view.json", "demo-1"),
+            ("message", "true"),
+            ("sends", "seen:2"),
+        ] {
+            assert!(
+                local_results.get(key).is_some_and(|v| v.contains(part)),
+                "{key} must carry the fixture data: {local_results:#?}"
+            );
+        }
         let differences = diff_named(&local_results, &remote_results);
         assert!(
             differences.is_empty(),
@@ -370,9 +400,11 @@ end
             !differences.is_empty(),
             "a diverged remote bus must FAIL with a named list"
         );
-        assert!(
-            differences.iter().any(|line| line.starts_with("view.") || line.starts_with("message")),
-            "the divergence must name the hook keys that changed: {differences:#?}"
-        );
+        for key in ["view.json:", "message:", "sends:"] {
+            assert!(
+                differences.iter().any(|line| line.starts_with(key)),
+                "the divergence must name {key} {differences:#?}"
+            );
+        }
     }
 }
