@@ -96,6 +96,10 @@ mod wake_e0;
 mod git_remote_mrgd;
 #[cfg(feature = "cluster")]
 mod heap_survey;
+// One retained-bytes walk shared by the allocator probe (FreeBSD) and the
+// heap-survey profile (cluster): compiled when either consumer is.
+#[cfg(any(target_os = "freebsd", feature = "cluster"))]
+mod map_gauges;
 mod growset_converge;
 mod mrgd_admin;
 mod project_reply_probe;
