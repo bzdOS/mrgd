@@ -37,6 +37,9 @@ pub struct HubNode {
     node: Arc<RwLock<String>>,
     widget_set_version: String,
     writing: Arc<Mutex<()>>,
+    /// Held while this process is the hub's writer, see hub_sync::recover.
+    #[cfg(feature = "hub-git")]
+    _owner: Option<std::fs::File>,
 }
 
 impl HubNode {
@@ -57,6 +60,10 @@ impl HubNode {
         }
         let fail = |e: std::io::Error| format!("hub: {}: {e}", dir.display());
         crate::hub_write::create_dir_all(&dir.join("projects")).map_err(fail)?;
+        // Before anything reads or writes the repository.
+        #[cfg(feature = "hub-git")]
+        let owner =
+            crate::hub_sync::recover::own(dir, crate::hub_sync::remote::history_is_ours(dir))?;
         if read_project_rooms(dir).is_empty() {
             ensure_project(dir, FIRST_PROJECT).map_err(fail)?;
         }
@@ -80,6 +87,8 @@ impl HubNode {
             dir: dir.to_path_buf(),
             node,
             widget_set_version,
+            #[cfg(feature = "hub-git")]
+            _owner: owner,
         })
     }
 
@@ -181,8 +190,11 @@ impl HubNode {
     /// `{"state":"offline"|"synced"|"syncing","at":<unix secs|null>,
     /// "joined":<taken from a fleet node>}`, and for a
     /// hub taken from a fleet node also "done"/"total" (a running load),
-    /// "unsent" and "verdict" (`{"node","head","ok","reason"}`, the hub side's
-    /// answer about this device's commits).
+    /// "unsent" and "verdict" (`{"node","head","ok","reason","kind"}`, what
+    /// became of this device's commits). "kind" is there when "ok" is false:
+    /// "revoked" (the key is not accepted), "refused" (the repository refused,
+    /// "reason" as it said) or "offline" (not reached, no room, network). It
+    /// stays across restarts until an exchange succeeds.
     pub fn status(&self) -> String {
         self.status_json(&self.sync.status())
     }

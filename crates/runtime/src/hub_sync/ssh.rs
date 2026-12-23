@@ -11,7 +11,7 @@
 // PUBLIC_API (crate): Identity, with
 // END_AI_HEADER
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Once};
@@ -37,21 +37,25 @@ pub(crate) struct Identity {
 thread_local! {
     static CURRENT: RefCell<Option<Identity>> = const { RefCell::new(None) };
     static SAID: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static KEY_REFUSED: Cell<bool> = const { Cell::new(false) };
 }
 
 // with:start
 //   purpose: Run git calls whose ssh:// remotes use `identity`.
 //   input:  identity (None for an address that needs none), the calls
-//   output: what the calls returned, and what the server wrote on stderr
+//   output: what the calls returned, what the server wrote on stderr, and
+//           whether it did not accept the device's key
 //   sideEffects: registers the ssh transport once per process
 // with:end
-pub(crate) fn with<T>(identity: Option<Identity>, work: impl FnOnce() -> T) -> (T, String) {
+pub(crate) fn with<T>(identity: Option<Identity>, work: impl FnOnce() -> T) -> (T, String, bool) {
     register();
     CURRENT.set(identity);
     SAID.take();
+    KEY_REFUSED.set(false);
     let value = work();
     CURRENT.set(None);
-    (value, String::from_utf8_lossy(&SAID.take()).into_owned())
+    let said = String::from_utf8_lossy(&SAID.take()).into_owned();
+    (value, said, KEY_REFUSED.get())
 }
 
 // register:start
@@ -275,6 +279,7 @@ async fn connect(
         .await
         .map_err(|e| format!("ssh authentication: {e}"))?;
     if !auth.success() {
+        KEY_REFUSED.set(true);
         return Err("ssh: the server does not accept this device's key".into());
     }
     let channel = session.channel_open_session().await.map_err(|e| format!("ssh channel: {e}"))?;

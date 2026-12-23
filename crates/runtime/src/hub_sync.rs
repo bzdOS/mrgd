@@ -34,6 +34,7 @@ mod channel;
 mod direct;
 #[cfg(feature = "carrier")]
 pub mod peer;
+pub(crate) mod recover;
 #[cfg(feature = "hub-git")]
 pub(crate) mod remote;
 #[cfg(feature = "hub-git")]
@@ -136,11 +137,16 @@ impl HubSync {
     //   sideEffects: none on construction
     // HubSync::with_bare:end
     pub fn with_bare(hub_dir: impl Into<PathBuf>, bare_dir: Option<PathBuf>) -> Self {
+        let hub_dir = hub_dir.into();
+        #[cfg(feature = "hub-git")]
+        let left_failed = remote::unfinished(&hub_dir);
+        #[cfg(not(feature = "hub-git"))]
+        let left_failed = false;
         HubSync {
-            hub_dir: hub_dir.into(),
+            hub_dir,
             bare_dir,
             syncing: AtomicBool::new(false),
-            last_failed: AtomicBool::new(false),
+            last_failed: AtomicBool::new(left_failed),
             last_ok: Mutex::new(None),
             last_transport: Mutex::new(None),
             files: Arc::default(),

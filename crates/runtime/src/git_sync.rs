@@ -138,6 +138,7 @@ pub(crate) fn commit_all(
     message: &str,
 ) -> Result<bool, String> {
     let repo = open_to_write(dir)?;
+    let _writing = crate::hub_sync::recover::writing(&repo)?;
     let mut index = repo.index().map_err(git_error("index"))?;
     index
         .add_all(["*"], IndexAddOption::DEFAULT, None)
@@ -189,8 +190,9 @@ pub(crate) fn remote_names(dir: &Path) -> Result<Vec<String>, String> {
 //   sideEffects: writes the repository config
 // add_remote:end
 pub(crate) fn add_remote(dir: &Path, name: &str, url: &str) -> Result<(), String> {
-    open_to_write(dir)?
-        .remote(name, url)
+    let repo = open_to_write(dir)?;
+    let _writing = crate::hub_sync::recover::writing(&repo)?;
+    repo.remote(name, url)
         .map(|_| ())
         .map_err(git_error("remote add"))
 }
@@ -243,6 +245,7 @@ fn open_remote<'r>(repo: &'r Repository, remote: &str) -> Result<Remote<'r>, Str
 // fetch:end
 pub(crate) fn fetch(remote: &str, branch: &str, cwd: &Path) -> Result<Option<Oid>, String> {
     let repo = open_to_write(cwd)?;
+    let _writing = crate::hub_sync::recover::writing(&repo)?;
     let url = remote_url(&repo, remote);
     if url.starts_with(NODE_SCHEME) {
         #[cfg(feature = "carrier")]
@@ -314,6 +317,7 @@ fn fetch_over_carrier(
 // push:end
 pub(crate) fn push(remote: &str, branch: &str, cwd: &Path) -> Result<(), String> {
     let repo = open_to_write(cwd)?;
+    let _writing = crate::hub_sync::recover::writing(&repo)?;
     let url = remote_url(&repo, remote);
     if url.starts_with(NODE_SCHEME) {
         #[cfg(feature = "carrier")]
@@ -380,18 +384,21 @@ pub(crate) fn ahead_behind(dir: &Path, local: Oid, theirs: Oid) -> Result<(usize
 // fast_forward:end
 pub(crate) fn fast_forward(dir: &Path, target: Oid) -> Result<(), String> {
     let repo = open_to_write(dir)?;
+    let _writing = crate::hub_sync::recover::writing(&repo)?;
     let commit = repo
         .find_commit(target)
         .map_err(git_error("fast-forward"))?;
     let mut checkout = CheckoutBuilder::new();
     checkout.safe();
-    repo.checkout_tree(commit.as_object(), Some(&mut checkout))
-        .map_err(git_error("fast-forward"))?;
-    let mut branch = repo.head().map_err(git_error("fast-forward"))?;
-    branch
-        .set_target(target, "merge: fast-forward")
-        .map_err(git_error("fast-forward"))?;
-    Ok(())
+    crate::hub_sync::recover::checkout_marked(&repo, commit.tree_id(), || {
+        repo.checkout_tree(commit.as_object(), Some(&mut checkout))
+            .map_err(git_error("fast-forward"))?;
+        let mut branch = repo.head().map_err(git_error("fast-forward"))?;
+        branch
+            .set_target(target, "merge: fast-forward")
+            .map_err(git_error("fast-forward"))?;
+        Ok(())
+    })
 }
 
 // merge:start
@@ -411,6 +418,7 @@ pub(crate) fn merge(
     email: &str,
 ) -> Result<Vec<String>, String> {
     let repo = open_to_write(dir)?;
+    let _writing = crate::hub_sync::recover::writing(&repo)?;
     let ours = repo
         .head()
         .and_then(|head| head.peel_to_commit())
@@ -473,18 +481,20 @@ pub(crate) fn merge(
     let tree = repo.find_tree(tree_id).map_err(git_error("merge tree"))?;
     let mut checkout = CheckoutBuilder::new();
     checkout.safe();
-    repo.checkout_tree(tree.as_object(), Some(&mut checkout))
-        .map_err(git_error("merge checkout"))?;
     let who = Signature::now(name, email).map_err(git_error("signature"))?;
-    repo.commit(
-        Some("HEAD"),
-        &who,
-        &who,
-        "merge: fleet hub into this node\n",
-        &tree,
-        &[&ours, &theirs],
-    )
-    .map_err(git_error("merge commit"))?;
+    crate::hub_sync::recover::checkout_marked(&repo, tree_id, || {
+        repo.checkout_tree(tree.as_object(), Some(&mut checkout))
+            .map_err(git_error("merge checkout"))?;
+        repo.commit(
+            Some("HEAD"),
+            &who,
+            &who,
+            "merge: fleet hub into this node\n",
+            &tree,
+            &[&ours, &theirs],
+        )
+        .map_err(git_error("merge commit"))
+    })?;
     Ok(lost)
 }
 
@@ -690,7 +700,9 @@ pub(crate) fn index_pack<T>(
 // end_history:end
 #[cfg(feature = "carrier")]
 pub(crate) fn end_history(dir: &Path, tip: Oid, boundary: &[Oid]) -> Result<(), String> {
-    let git_dir = open_to_write(dir)?.path().to_path_buf();
+    let repo = open_to_write(dir)?;
+    let _writing = crate::hub_sync::recover::writing(&repo)?;
+    let git_dir = repo.path().to_path_buf();
     if !boundary.is_empty() {
         let path = git_dir.join("shallow");
         let mut ends = std::fs::read_to_string(&path).unwrap_or_default();
@@ -743,8 +755,9 @@ pub(crate) fn read_ref_file(dir: &Path, name: &str, path: &str) -> Result<Option
 
 #[cfg(feature = "carrier")]
 pub(crate) fn set_ref(dir: &Path, name: &str, target: Oid) -> Result<(), String> {
-    open_to_write(dir)?
-        .reference(name, target, true, "mrgd")
+    let repo = open_to_write(dir)?;
+    let _writing = crate::hub_sync::recover::writing(&repo)?;
+    repo.reference(name, target, true, "mrgd")
         .map(|_| ())
         .map_err(git_error("set ref"))
 }

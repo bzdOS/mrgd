@@ -26,7 +26,7 @@ use std::time::Duration;
 use git2::{ObjectType, Oid, Repository, TreeWalkMode, TreeWalkResult};
 use russh::keys::{Algorithm, PrivateKey, PublicKey};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 
 use super::{ssh, unpack};
 use crate::{git_sync, hub_write};
@@ -37,6 +37,12 @@ const BRANCH: &str = "main";
 const STATE_DIR: &str = "mrgd-remote";
 const HELD_DIR: &str = "pre-join";
 const CHECKING_OUT: &str = "join-checkout";
+/// Beside link.json while an exchange has not finished: empty, or why it failed.
+const EXCHANGE: &str = "exchange.json";
+// What the status says about such an exchange, as "verdict.kind".
+const REVOKED: &str = "revoked";
+const REFUSED_KIND: &str = "refused";
+const OFFLINE: &str = "offline";
 // The first project card and the ignore file that opening an empty hub makes.
 const PLACEHOLDER_CARD: (&str, &str) = ("projects/home.md", "# Home\n");
 const PLACEHOLDER_IGNORE: (&str, &str) = (".gitignore", ".mxstate/\n");
@@ -82,6 +88,73 @@ struct Verdict {
     ok: bool,
     #[serde(default)]
     reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kind: Option<String>,
+}
+
+// CONTRACT: Why an exchange failed: the kind a client acts on, the reason it
+// shows, and the error the call returns.
+struct Failed {
+    kind: &'static str,
+    reason: String,
+    message: String,
+}
+
+impl From<String> for Failed {
+    fn from(message: String) -> Failed {
+        Failed {
+            kind: OFFLINE,
+            reason: message.clone(),
+            message,
+        }
+    }
+}
+
+// CONTRACT: The kind of a failure to talk to the repository side.
+fn not_reached(message: String, said: &str, key_refused: bool) -> Failed {
+    if key_refused {
+        return Failed {
+            kind: REVOKED,
+            ..Failed::from(message)
+        };
+    }
+    match device_reason(&format!("{said}\n{message}")) {
+        Some(reason) => Failed {
+            kind: REFUSED_KIND,
+            reason,
+            message,
+        },
+        None => Failed::from(message),
+    }
+}
+
+// noted:start
+//   purpose: Run one exchange and keep on disk that it did not finish, so that
+//            the next start of the application does not call it synced.
+//   input:  hub directory with its state directory, the exchange
+//   output: what the exchange returned
+//   sideEffects: exchange.json beside link.json, removed on success
+// noted:end
+fn noted<T>(hub_dir: &Path, exchange: impl FnOnce() -> Result<T, Failed>) -> Result<T, String> {
+    let path = state_dir(hub_dir).join(EXCHANGE);
+    hub_write::write(&path, "{}").map_err(at(&path))?;
+    match exchange() {
+        Ok(done) => {
+            hub_write::remove_file(&path).map_err(at(&path))?;
+            Ok(done)
+        }
+        Err(failure) => {
+            let text = json!({"kind": failure.kind, "reason": failure.reason}).to_string();
+            // Where this cannot be written the empty record says "offline".
+            let _ = hub_write::write(&path, text);
+            Err(failure.message)
+        }
+    }
+}
+
+/// Whether the last exchange with the repository did not finish.
+pub(crate) fn unfinished(hub_dir: &Path) -> bool {
+    state_dir(hub_dir).join(EXCHANGE).exists()
 }
 
 fn failed(what: &str) -> impl Fn(git2::Error) -> String + '_ {
@@ -213,7 +286,7 @@ fn write_private(path: &Path, content: &[u8]) -> Result<(), String> {
 fn online<T: Send>(
     identity: Option<ssh::Identity>,
     work: impl FnOnce() -> Result<T, String> + Send,
-) -> (Result<T, String>, String) {
+) -> (Result<T, String>, String, bool) {
     std::thread::scope(|scope| {
         scope
             .spawn(move || ssh::with(identity, work))
@@ -234,8 +307,8 @@ fn fetch_main(
     link: &Link,
     identity: Option<ssh::Identity>,
     depth: i32,
-) -> Result<(Option<Oid>, Option<Oid>), String> {
-    let (result, said) = online(identity, || {
+) -> Result<(Option<Oid>, Option<Oid>), Failed> {
+    let (result, said, key_refused) = online(identity, || {
         let repo = git_sync::open_to_write(hub_dir)?;
         let mut remote = repo.remote_anonymous(&link.url).map_err(failed("fetch"))?;
         let mut callbacks = git2::RemoteCallbacks::new();
@@ -267,7 +340,7 @@ fn fetch_main(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(hub_dir);
-    result.map_err(|e| with_said(e, &said))
+    result.map_err(|e| not_reached(with_said(e, &said), &said, key_refused))
 }
 
 fn with_said(error: String, said: &str) -> String {
@@ -288,8 +361,8 @@ fn device_reason(text: &str) -> Option<String> {
 // send:start
 //   purpose: Put the local main under this device's ref and record the answer.
 //   input:  hub directory, link, identity, the commit main is at
-//   output: Ok for an accepted and for a refused commit; Err when no answer
-//           came
+//   output: Ok for an accepted commit and for one refused by a "device:" line;
+//           Err when no answer came or the repository could not take it
 //   sideEffects: network; the verdict file, and the tracking ref of an
 //           accepted commit
 // send:end
@@ -298,10 +371,10 @@ fn send(
     link: &Link,
     identity: Option<ssh::Identity>,
     head: Oid,
-) -> Result<(), String> {
+) -> Result<(), Failed> {
     let mut server = Vec::new();
     let mut status = None::<String>;
-    let (result, said) = online(identity, || {
+    let (result, said, key_refused) = online(identity, || {
         let repo = git_sync::open(hub_dir)?;
         let mut remote = repo.remote_anonymous(&link.url).map_err(failed("send"))?;
         let mut callbacks = git2::RemoteCallbacks::new();
@@ -325,9 +398,14 @@ fn send(
     // A refusal is an answer whether the library reports it or fails on it.
     let refused = match (result, status, reason) {
         (_, _, Some(reason)) => Some(reason),
-        (Ok(()), Some(status), None) => Some(status),
+        // Without a "device:" line the repository side judged nothing: it could
+        // not take the commit (a full disk, a broken ref), and it is sent again.
+        (Ok(()), Some(status), None) => {
+            let e = format!("hub sync: send: the repository did not take the commit: {status}");
+            return Err(with_said(e, &said).into());
+        }
         (Ok(()), None, None) => None,
-        (Err(e), _, None) => return Err(with_said(e, &said)),
+        (Err(e), _, None) => return Err(not_reached(with_said(e, &said), &server, key_refused)),
     };
     record(hub_dir, link, head, refused.as_deref())?;
     let mut answered = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
@@ -352,6 +430,7 @@ fn record(hub_dir: &Path, link: &Link, head: Oid, refused: Option<&str>) -> Resu
         head: head.to_string(),
         ok: refused.is_none(),
         reason: refused.unwrap_or_default().to_string(),
+        kind: refused.map(|_| REFUSED_KIND.to_string()),
     };
     let path = state_dir(hub_dir).join("verdict.json");
     let text = serde_json::to_string(&verdict).map_err(|e| e.to_string())?;
@@ -398,13 +477,25 @@ fn take(hub_dir: &Path, node: &str, theirs: Oid) -> Result<Vec<String>, String> 
 pub(crate) fn sync(hub_dir: &Path, files: &Mutex<()>) -> Result<(), String> {
     hub_write::check(hub_dir).map_err(|e| format!("hub sync: {e}"))?;
     let link = link(hub_dir).ok_or("hub sync: this hub has not joined")?;
-    let identity = keys(hub_dir, &link)?;
+    let lost = noted(hub_dir, || exchange(hub_dir, files, &link))?;
+    if lost.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "both sides changed {}: the repository's version is kept, the local one is in the history",
+        lost.join(", ")
+    ))
+}
+
+// CONTRACT: The steps of one sync; returns the paths where main won.
+fn exchange(hub_dir: &Path, files: &Mutex<()>, link: &Link) -> Result<Vec<String>, Failed> {
+    let identity = keys(hub_dir, link)?;
     {
         let _writers = lock(files);
         commit(hub_dir, &link.node)?;
     }
-    let (main, there) = fetch_main(hub_dir, &link, identity.clone(), 0)?;
-    let main = main.ok_or("hub sync: the repository has no main")?;
+    let (main, there) = fetch_main(hub_dir, link, identity.clone(), 0)?;
+    let main = main.ok_or("hub sync: the repository has no main".to_string())?;
     let (lost, head) = {
         let _writers = lock(files);
         commit(hub_dir, &link.node)?;
@@ -412,7 +503,7 @@ pub(crate) fn sync(hub_dir: &Path, files: &Mutex<()>) -> Result<(), String> {
         (lost, git_sync::head_oid(hub_dir)?)
     };
     let repo = git_sync::open_to_write(hub_dir)?;
-    let tracking = node_tracking(&link);
+    let tracking = node_tracking(link);
     match there {
         Some(oid) if repo.find_commit(oid).is_ok() => {
             repo.reference(&tracking, oid, true, "fetch")
@@ -430,17 +521,11 @@ pub(crate) fn sync(hub_dir: &Path, files: &Mutex<()>) -> Result<(), String> {
         .get(hub_dir)
         .copied();
     if there == Some(head) {
-        record(hub_dir, &link, head, None)?;
+        record(hub_dir, link, head, None)?;
     } else if refused != Some(head) {
-        send(hub_dir, &link, identity, head)?;
+        send(hub_dir, link, identity, head)?;
     }
-    if lost.is_empty() {
-        return Ok(());
-    }
-    Err(format!(
-        "both sides changed {}: the repository's version is kept, the local one is in the history",
-        lost.join(", ")
-    ))
+    Ok(lost)
 }
 
 // join:start
@@ -452,7 +537,8 @@ pub(crate) fn sync(hub_dir: &Path, files: &Mutex<()>) -> Result<(), String> {
 //           written under, connection record
 //           {"url","host_key","node","key"}; a local path or file:// needs
 //           neither key
-//   output: Ok once the files are checked out
+//   output: Ok once the files are checked out and the first sync is done; a
+//           failure of that sync is returned, the hub stays joined
 //   sideEffects: network; replaces the repository of the hub, writes the key,
 //           the worktree and the node name
 // join:end
@@ -491,18 +577,27 @@ pub(crate) fn join(
     }
     // The local transport of libgit2 has no shallow fetch.
     let depth = i32::from(!local);
-    let (main, _) = fetch_main(hub_dir, &link, identity, depth)?;
-    let main = main.ok_or("hub: join: the repository has no main")?;
-    {
+    noted(hub_dir, || {
+        let (main, _) = fetch_main(hub_dir, &link, identity, depth)?;
+        let main = main.ok_or("hub: join: the repository has no main".to_string())?;
         let _writers = lock(files);
         check_out(hub_dir, &link.node, main)?;
         *writer.write().unwrap_or_else(|e| e.into_inner()) = link.node.clone();
         git_sync::add_remote(hub_dir, REMOTE, &link.url)?;
-    }
-    // The hub is here; a repository that does not take the ref yet shows as
-    // unsent and is tried again by the next sync.
-    let _ = sync(hub_dir, files);
-    Ok(())
+        Ok(())
+    })?;
+    // The hub is here either way. A refusal of the repository side is in the
+    // verdict; anything else (a full disk, no answer) is said, not swallowed.
+    sync(hub_dir, files)
+        .map_err(|e| format!("hub: joined and loaded, but the first sync failed: {e}"))
+}
+
+// CONTRACT: Whether the repository under the hub is this application's: joined
+// by it, made by its own syncs, or not there yet. Anything unreadable is not.
+pub(crate) fn history_is_ours(hub_dir: &Path) -> bool {
+    !hub_dir.join(".git").exists()
+        || state_dir(hub_dir).join("link.json").exists()
+        || matches!(has_own_history(hub_dir), Ok(false))
 }
 
 // CONTRACT: A remote, or a commit anything but a sync of an unjoined hub made.
@@ -714,9 +809,14 @@ pub(crate) fn details(hub_dir: &Path, syncing: bool, answer: &mut Map<String, Va
         answer.insert("done".into(), done.into());
         answer.insert("total".into(), total.into());
     }
+    let failure = (!syncing).then(|| last_failure(hub_dir)).flatten();
+    let failed = failure.is_some();
+    if let Some(failure) = failure {
+        answer.insert("verdict".into(), failure);
+    }
     let Some(link) = link(hub_dir) else {
         answer.insert("joined".into(), false.into());
-        return progress.is_some();
+        return progress.is_some() || failed;
     };
     answer.insert("joined".into(), true.into());
     if !syncing && unsent(hub_dir, &link).unwrap_or(false) {
@@ -725,10 +825,30 @@ pub(crate) fn details(hub_dir: &Path, syncing: bool, answer: &mut Map<String, Va
     let verdict = std::fs::read_to_string(state_dir(hub_dir).join("verdict.json"))
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok());
-    if let Some(verdict) = verdict {
+    if let Some(verdict) = verdict.filter(|_| !failed) {
         answer.insert("verdict".into(), verdict);
     }
     true
+}
+
+// CONTRACT: The verdict of an exchange that did not finish, in the form of the
+// repository side's own.
+fn last_failure(hub_dir: &Path) -> Option<Value> {
+    let state = state_dir(hub_dir);
+    let read = |name: &str| {
+        let text = std::fs::read_to_string(state.join(name)).ok()?;
+        Some(serde_json::from_str::<Value>(&text).unwrap_or_default())
+    };
+    let failure = read(EXCHANGE)?;
+    let field =
+        |value: &Value, name: &str, or: &str| value[name].as_str().unwrap_or(or).to_string();
+    Some(json!({
+        "node": field(&read("link.json").unwrap_or_default(), "node", ""),
+        "head": git_sync::head_oid(hub_dir).map(|head| head.to_string()).unwrap_or_default(),
+        "ok": false,
+        "kind": field(&failure, "kind", OFFLINE),
+        "reason": field(&failure, "reason", "the last exchange did not finish"),
+    }))
 }
 
 fn unsent(hub_dir: &Path, link: &Link) -> Result<bool, String> {

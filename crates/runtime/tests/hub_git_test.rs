@@ -25,6 +25,8 @@ fn run(program: &str, dir: &Path, args: &[&str]) -> String {
     let out = Command::new(program)
         .current_dir(dir)
         .args(args)
+        // The hook tells a device from the server by it.
+        .env_remove("SSH_CONNECTION")
         .env("GIT_AUTHOR_NAME", "server")
         .env("GIT_AUTHOR_EMAIL", "server@example.invalid")
         .env("GIT_COMMITTER_NAME", "server")
@@ -40,7 +42,11 @@ fn run(program: &str, dir: &Path, args: &[&str]) -> String {
 }
 
 fn keygen(dir: &Path, name: &str) -> (String, String) {
-    run("ssh-keygen", dir, &["-q", "-t", "ed25519", "-N", "", "-C", "", "-f", name]);
+    run(
+        "ssh-keygen",
+        dir,
+        &["-q", "-t", "ed25519", "-N", "", "-C", "", "-f", name],
+    );
     let read = |p: PathBuf| std::fs::read_to_string(p).expect("key file");
     (
         read(dir.join(name)),
@@ -81,7 +87,11 @@ impl Server {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("work/projects")).expect("dirs");
 
-        run("git", &dir, &["init", "-q", "--bare", "-b", "main", "repo.git"]);
+        run(
+            "git",
+            &dir,
+            &["init", "-q", "--bare", "-b", "main", "repo.git"],
+        );
         let work = dir.join("work");
         run("git", &work, &["init", "-q", "-b", "main"]);
         std::fs::write(work.join("projects/alpha.md"), "# Alpha\n").expect("card");
@@ -114,15 +124,20 @@ impl Server {
         script(
             &forced,
             &format!(
-                "#!/bin/sh\ncase \"$SSH_ORIGINAL_COMMAND\" in\n  \"git-upload-pack '{0}'\") exec git-upload-pack '{0}' ;;\n  \"git-receive-pack '{0}'\") exec git-receive-pack '{0}' ;;\n  *) echo 'not allowed' >&2; exit 1 ;;\nesac\n",
-                dir.join("repo.git").display()
+                "#!/bin/sh\ncase \"$SSH_ORIGINAL_COMMAND\" in\n  \"git-upload-pack '{0}'\") exec git-upload-pack '{0}' ;;\n  \"git-receive-pack '{0}'\") [ -e '{1}/hangup' ] && exit 1; exec git-receive-pack '{0}' ;;\n  *) echo 'not allowed' >&2; exit 1 ;;\nesac\n",
+                dir.join("repo.git").display(),
+                dir.display()
             ),
         );
 
         let (_, host_key) = keygen(&dir, "host");
         // The server offers more keys than the one a device pins.
         for (name, kind) in [("host_ecdsa", "ecdsa"), ("host_rsa", "rsa")] {
-            run("ssh-keygen", &dir, &["-q", "-t", kind, "-N", "", "-C", "", "-f", name]);
+            run(
+                "ssh-keygen",
+                &dir,
+                &["-q", "-t", kind, "-N", "", "-C", "", "-f", name],
+            );
         }
         let (device_key, device_public) = keygen(&dir, "device");
         let port = free_port();
@@ -163,8 +178,7 @@ impl Server {
     }
 
     fn pushes(&self) -> usize {
-        std::fs::read_to_string(self.dir.join("pushes"))
-            .map_or(0, |text| text.lines().count())
+        std::fs::read_to_string(self.dir.join("pushes")).map_or(0, |text| text.lines().count())
     }
 
     fn allow(&self, yes: bool) {
@@ -201,9 +215,23 @@ impl Server {
     // into main.
     fn merge_devices(&self) {
         let work = self.dir.join("work");
-        run("git", &work, &["fetch", "-q", "origin", "main", "+refs/nodes/*:refs/remotes/nodes/*"]);
+        run(
+            "git",
+            &work,
+            &[
+                "fetch",
+                "-q",
+                "origin",
+                "main",
+                "+refs/nodes/*:refs/remotes/nodes/*",
+            ],
+        );
         run("git", &work, &["merge", "-q", "--ff-only", "origin/main"]);
-        let refs = run("git", &work, &["for-each-ref", "--format=%(refname)", "refs/remotes/nodes"]);
+        let refs = run(
+            "git",
+            &work,
+            &["for-each-ref", "--format=%(refname)", "refs/remotes/nodes"],
+        );
         for name in refs.lines() {
             run("git", &work, &["merge", "-q", "--no-edit", name]);
         }
@@ -280,7 +308,10 @@ fn two_devices_converge_and_write_only_their_own_refs() {
     without_key(&status.to_string(), &server.device_key);
     join(&b, &server.record(B));
 
-    assert!(a_dir.join(".git/shallow").exists(), "the first load took all history");
+    assert!(
+        a_dir.join(".git/shallow").exists(),
+        "the first load took all history"
+    );
     assert!(!a_dir.join("projects/home.md").exists());
     {
         use std::os::unix::fs::PermissionsExt;
@@ -290,14 +321,21 @@ fn two_devices_converge_and_write_only_their_own_refs() {
             .mode();
         assert_eq!(mode & 0o777, 0o600);
     }
-    assert!(a.join(&server.record(A).to_string()).is_err(), "joined twice");
+    assert!(
+        a.join(&server.record(A).to_string()).is_err(),
+        "joined twice"
+    );
 
     add(&a, "from a");
     assert_eq!(parsed(Ok(a.status()))["unsent"], true);
     let status = parsed(a.sync());
     assert_eq!(status["verdict"]["ok"], true, "{status}");
     assert!(status.get("unsent").is_none(), "{status}");
-    assert_eq!(server.git(&["rev-parse", "main"]), main, "a device wrote main");
+    assert_eq!(
+        server.git(&["rev-parse", "main"]),
+        main,
+        "a device wrote main"
+    );
     add(&b, "from b");
     b.sync().expect("sync b");
 
@@ -356,8 +394,12 @@ fn wrong_host_key_revoked_key_and_a_refused_push() {
     without_key(&error, &server.device_key);
 
     server.allow(false);
-    let error = a.join(&server.record(A).to_string()).expect_err("a revoked key");
+    let error = a
+        .join(&server.record(A).to_string())
+        .expect_err("a revoked key");
     without_key(&error, &server.device_key);
+    let status = parsed(Ok(a.status()));
+    assert_eq!(status["verdict"]["kind"], "revoked", "{status}");
     server.allow(true);
     join(&a, &server.record(A));
 
@@ -368,12 +410,16 @@ fn wrong_host_key_revoked_key_and_a_refused_push() {
     let status = parsed(Ok(a.status()));
     assert_eq!(status["state"], "offline", "{status}");
     assert_eq!(status["unsent"], true, "{status}");
+    assert_eq!(status["verdict"]["ok"], false, "{status}");
+    assert_eq!(status["verdict"]["kind"], "revoked", "{status}");
+    without_key(&status.to_string(), &server.device_key);
     server.allow(true);
 
     std::fs::write(server.dir.join("refuse"), "not your file").expect("refuse");
     let status = parsed(a.sync());
     assert_eq!(status["verdict"]["ok"], false, "{status}");
     assert_eq!(status["verdict"]["reason"], "not your file", "{status}");
+    assert_eq!(status["verdict"]["kind"], "refused", "{status}");
     assert_eq!(status["unsent"], true, "{status}");
     let pushes = server.pushes();
     a.sync().expect("sync with a refused commit");
@@ -389,6 +435,7 @@ fn wrong_host_key_revoked_key_and_a_refused_push() {
     add(&a, "and another");
     let status = parsed(a.sync());
     assert_eq!(status["verdict"]["ok"], true, "{status}");
+    assert!(status["verdict"].get("kind").is_none(), "{status}");
     assert!(status.get("unsent").is_none(), "{status}");
 }
 
@@ -460,7 +507,9 @@ fn a_load_cut_off_midway_is_finished_by_the_next_join() {
     let status = join(&a, &record);
     assert_eq!(status["joined"], true, "{status}");
     assert_eq!(
-        std::fs::metadata(a_dir.join("noise.bin")).expect("filler").len(),
+        std::fs::metadata(a_dir.join("noise.bin"))
+            .expect("filler")
+            .len(),
         3 << 20
     );
     run("git", &a_dir, &["fsck", "--full"]);
@@ -471,13 +520,15 @@ fn a_local_path_joins_and_keeps_what_was_written_before() {
     let server = Server::start("local", 1000);
     let (a, a_dir) = server.device("a");
     parsed(a.call("task_add", r#"{"title":"before joining"}"#));
-    a.call("report", r#"{"text":"noted before"}"#).expect("report");
+    a.call("report", r#"{"text":"noted before"}"#)
+        .expect("report");
     a.call("presence", r#"{"status":"here","state":"working"}"#)
         .expect("presence");
 
     // Syncs before joining commit what is there; none of that bars the join.
     a.sync().expect("unjoined sync");
-    a.call("report", r#"{"text":"noted later"}"#).expect("report");
+    a.call("report", r#"{"text":"noted later"}"#)
+        .expect("report");
     a.sync().expect("unjoined sync");
 
     let path = server.dir.join("repo.git");
@@ -495,7 +546,16 @@ fn a_local_path_joins_and_keeps_what_was_written_before() {
     assert!(!a_dir.join("tasks.phone.events.jsonl").exists());
     // presence/ is each device's local state.
     assert!(a_dir.join("presence/phone.json").exists());
-    assert_eq!(server.git(&["ls-tree", "-r", "--name-only", &format!("refs/nodes/{A}"), "presence"]), "");
+    assert_eq!(
+        server.git(&[
+            "ls-tree",
+            "-r",
+            "--name-only",
+            &format!("refs/nodes/{A}"),
+            "presence"
+        ]),
+        ""
+    );
 
     let (b, _) = server.device("b");
     let url = format!("file://{}", path.display());
@@ -538,15 +598,145 @@ fn a_read_only_hub_is_neither_joined_nor_synced() {
     runtime::hub_write::seal(&a_dir);
     runtime::hub_write::seal(&b_dir);
 
-    let refused = [
-        a.sync(),
-        b.join(&server.record(B).to_string()),
-        b.sync(),
-    ];
+    let refused = [a.sync(), b.join(&server.record(B).to_string()), b.sync()];
     for answer in refused {
         let why = answer.expect_err("a read-only hub was joined or synced");
         assert!(why.contains("read-only"), "{why}");
     }
     assert_eq!(server.pushes(), pushes);
-    assert!((listing(&a_dir), listing(&b_dir)) == before, "the hub was written");
+    assert!(
+        (listing(&a_dir), listing(&b_dir)) == before,
+        "the hub was written"
+    );
+}
+
+// CONTRACT: The process a_hub_killed_mid_write_syncs_on_the_next_start kills.
+#[test]
+fn child_that_syncs() {
+    let Ok(dir) = std::env::var("HUBGIT_CHILD") else {
+        return;
+    };
+    let _ = HubNode::open(Path::new(&dir), "phone")
+        .expect("open")
+        .sync();
+}
+
+fn joined_by_path(server: &Server) -> PathBuf {
+    let (a, a_dir) = server.device("a");
+    join(&a, &json!({"url": server.dir.join("repo.git"), "node": A}));
+    a_dir
+}
+
+#[test]
+fn a_hub_killed_mid_write_syncs_on_the_next_start() {
+    let server = Server::start("killed", 1000);
+    let a_dir = joined_by_path(&server);
+    std::fs::create_dir_all(a_dir.join("many")).expect("dir");
+    for n in 0..30000 {
+        std::fs::write(a_dir.join(format!("many/{n}.md")), format!("{n}\n")).expect("record");
+    }
+    let lock = a_dir.join(".git/index.lock");
+    let mut child = Command::new(std::env::current_exe().expect("test binary"))
+        .args(["--exact", "child_that_syncs"])
+        .env("HUBGIT_CHILD", &a_dir)
+        .spawn()
+        .expect("child");
+    while !lock.exists() {
+        assert!(
+            child.try_wait().expect("child").is_none(),
+            "ended before the write"
+        );
+        std::hint::spin_loop();
+    }
+    child.kill().expect("kill");
+    child.wait().expect("wait");
+    assert!(lock.exists(), "the kill came after the write");
+    let status = parsed(HubNode::open(&a_dir, "phone").expect("open").sync());
+    assert!(status.get("unsent").is_none(), "{status}");
+}
+
+#[test]
+fn a_cut_checkout_is_not_sent_as_the_devices_change() {
+    let server = Server::start("cutco", 1000);
+    let a_dir = joined_by_path(&server);
+    let lines: String = (0..4000).map(|n| format!("{{\"n\":{n}}}\n")).collect();
+    server.commit("zz.jsonl", &lines);
+    // What a kill inside the checkout of that commit leaves.
+    run("git", &a_dir, &["fetch", "-q", "fleet", "main"]);
+    let tree = server.git(&["rev-parse", "main^{tree}"]);
+    std::fs::write(a_dir.join("zz.jsonl"), &lines[..lines.len() - 5]).expect("cut file");
+    std::fs::write(a_dir.join(".git/mrgd-checkout"), tree).expect("marker");
+    std::fs::write(a_dir.join(".git/objects/pack/pack_git2_cut"), "half").expect("pack");
+    parsed(HubNode::open(&a_dir, "phone").expect("open").sync());
+    assert_eq!(
+        std::fs::read_to_string(a_dir.join("zz.jsonl")).expect("file"),
+        lines
+    );
+    assert!(!a_dir.join(".git/objects/pack/pack_git2_cut").exists());
+}
+
+#[test]
+fn locks_of_a_live_writer_and_of_a_foreign_repository_stay() {
+    let server = Server::start("locks", 1000);
+    let a_dir = joined_by_path(&server);
+    let lock = a_dir.join(".git/index.lock");
+    let held = HubNode::open(&a_dir, "phone").expect("open");
+    std::fs::write(&lock, "").expect("lock");
+    let _second = HubNode::open(&a_dir, "phone").expect("second");
+    assert!(lock.exists(), "a live writer lost its lock");
+    drop((held, _second));
+
+    let foreign = server.dir.join("work");
+    let lock = foreign.join(".git/index.lock");
+    std::fs::write(&lock, "").expect("lock");
+    HubNode::open(&foreign, "phone").expect("open");
+    assert!(lock.exists(), "a repository of its own was touched");
+}
+
+#[test]
+fn a_repository_that_cannot_take_the_commit_is_an_error_not_a_verdict() {
+    let server = Server::start("notaken", 1000);
+    let (a, _) = server.device("a");
+    join(&a, &server.record(A));
+    add(&a, "kept here");
+    // The ref of the device cannot be written: nobody judged the commit.
+    let nodes = server.dir.join("repo.git/refs/nodes");
+    std::fs::remove_dir_all(&nodes).expect("refs");
+    std::fs::write(&nodes, "").expect("obstacle");
+    let error = a.sync().expect_err("a commit the repository did not take");
+    assert!(error.contains("hub sync: send"), "{error}");
+    assert_eq!(parsed(Ok(a.status()))["state"], "offline");
+    std::fs::remove_file(&nodes).expect("repaired");
+    let status = parsed(a.sync());
+    assert_eq!(status["state"], "synced", "{status}");
+    assert!(status.get("unsent").is_none(), "{status}");
+}
+
+#[test]
+fn join_says_why_its_first_sync_failed() {
+    let server = Server::start("joinfail", 1000);
+    let (a, dir) = server.device("a");
+    parsed(a.call("task_add", r#"{"title":"before joining"}"#));
+    // The repository side goes away without an answer to the push.
+    std::fs::write(server.dir.join("hangup"), "").expect("hangup");
+    let error = a
+        .join(&server.record(A).to_string())
+        .expect_err("an unsent first sync");
+    assert!(error.contains("first sync failed"), "{error}");
+    without_key(&error, &server.device_key);
+    let status = parsed(Ok(a.status()));
+    assert_eq!(status["joined"], true, "{status}");
+    assert_eq!(status["state"], "offline", "{status}");
+    assert_eq!(status["unsent"], true, "{status}");
+    assert_eq!(status["verdict"]["kind"], "offline", "{status}");
+    // The next start of the application does not call it synced either.
+    drop(a);
+    let a = HubNode::open(&dir, "phone").expect("open again");
+    let status = parsed(Ok(a.status()));
+    assert_eq!(status["state"], "offline", "{status}");
+    assert_eq!(status["verdict"]["kind"], "offline", "{status}");
+    std::fs::remove_file(server.dir.join("hangup")).expect("back");
+    let status = parsed(a.sync());
+    assert_eq!(status["state"], "synced", "{status}");
+    assert_eq!(status["verdict"]["ok"], true, "{status}");
 }
