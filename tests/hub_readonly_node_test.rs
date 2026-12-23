@@ -110,10 +110,9 @@ fn ok(port: u16, method: &str, path: &str, token: &str, body: Value) -> Value {
     serde_json::from_str(&answer).unwrap()
 }
 
-// CONTRACT: Log the operator in, ask for the view, and type into the queue room
-// and the project room. Returns the token.
-fn use_the_node(port: u16, txn: &str) -> String {
-    let token = ok(
+// CONTRACT: Log the operator in. Returns the token.
+fn log_in(port: u16) -> String {
+    ok(
         port,
         "POST",
         "/_matrix/client/v3/login",
@@ -123,7 +122,13 @@ fn use_the_node(port: u16, txn: &str) -> String {
     )["access_token"]
         .as_str()
         .unwrap()
-        .to_string();
+        .to_string()
+}
+
+// CONTRACT: Log the operator in, ask for the view, and type into the queue room
+// and the project room. Returns the token.
+fn use_the_node(port: u16, txn: &str) -> String {
+    let token = log_in(port);
     ok(port, "GET", "/_mrgd/hub_state", &token, json!({}));
     for (n, room) in ["!hubd-queue-sec:hubd", "!hub-p:hubd"].iter().enumerate() {
         ok(
@@ -145,9 +150,24 @@ fn use_the_node(port: u16, txn: &str) -> String {
     token
 }
 
-#[test]
-fn a_read_only_node_writes_nothing_but_the_owner_records() {
-    let root = std::env::temp_dir().join(format!("mrgd-ro-node-{}", std::process::id()));
+// CONTRACT: Where the node keeps the secret of a hub room.
+fn secret(root: &Path, room: &str) -> PathBuf {
+    root.join(format!("data/rooms/%21{room}%3ahubd.secret"))
+}
+
+// CONTRACT: Returns once the file is there.
+fn wait_for(path: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !path.exists() {
+        assert!(Instant::now() < deadline, "no {}", path.display());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+// CONTRACT: A hub with a queue and a project, and a node that has run over it:
+// the account and the rooms are in the node's data.
+fn a_hub_the_node_has_served(name: &str) -> PathBuf {
+    let root = std::env::temp_dir().join(format!("mrgd-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let hub = root.join("srv/hub");
     for dir in ["srv/hub/queues", "srv/hub/projects", "data"] {
@@ -165,9 +185,14 @@ fn a_read_only_node_writes_nothing_but_the_owner_records() {
     .unwrap();
     std::fs::write(hub.join("projects/p.md"), "# P\n").unwrap();
 
-    // A writable run makes the account and the rooms in the node's own data.
+    make_the_rooms(&root);
+    root
+}
+
+// CONTRACT: A writable run makes the account and the rooms.
+fn make_the_rooms(root: &Path) {
     {
-        let (_node, port) = start(&root, &[]);
+        let (_node, port) = start(root, &[]);
         let register = "/_matrix/client/v3/register";
         let account = json!({"username": "alice", "password": "a-long-test-password"});
         let (status, answer) = http(port, "POST", register, "", &account.to_string()).unwrap();
@@ -176,8 +201,16 @@ fn a_read_only_node_writes_nothing_but_the_owner_records() {
         proven["auth"] = json!({"type": "m.login.dummy",
             "session": serde_json::from_str::<Value>(&answer).unwrap()["session"]});
         ok(port, "POST", register, "", proven);
-        std::thread::sleep(Duration::from_secs(3));
+        // The secret is the last thing a new room writes.
+        wait_for(&secret(root, "hubd-queue-sec"));
+        wait_for(&secret(root, "hub-p"));
     }
+}
+
+#[test]
+fn a_read_only_node_writes_nothing_but_the_owner_records() {
+    let root = a_hub_the_node_has_served("ro-node");
+    let hub = root.join("srv/hub");
     // What it left of a repository must not hide a sync that runs later.
     let _ = std::fs::remove_dir_all(hub.join(".git"));
     let _ = std::fs::remove_file(hub.join(".gitignore"));
@@ -216,5 +249,53 @@ fn a_read_only_node_writes_nothing_but_the_owner_records() {
         let text = std::fs::read_to_string(hub.join(&journal)).unwrap();
         assert!(text.contains("reply: from=@alice:localhost"), "{text}");
     }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+// CONTRACT: A node still reading its rooms says it is up and nothing else: a
+// request waits instead of being told a saved room is missing, and nothing
+// seeds rooms. A journal that is a pipe holds the reading for as long as needed.
+#[test]
+fn nothing_touches_the_rooms_before_they_are_read() {
+    let root = a_hub_the_node_has_served("replay-gate");
+    let kept = secret(&root, "hub-p");
+    let before = std::fs::read(&kept).unwrap();
+    let pipe = root.join("data/rooms/held.jsonl");
+    assert!(Command::new("mkfifo")
+        .arg(&pipe)
+        .status()
+        .unwrap()
+        .success());
+
+    let (_node, port) = start(&root, &[]);
+    // Opening returns when the node has come to read it.
+    let writer = std::fs::OpenOptions::new().write(true).open(&pipe).unwrap();
+    std::fs::remove_file(&pipe).unwrap();
+    std::fs::write(root.join("srv/hub/queues/late.alpha.queue.md"), "").unwrap();
+    let asked = std::thread::spawn(move || {
+        let join = "/_matrix/client/v3/join/!hub-p:hubd";
+        ok(port, "POST", join, &log_in(port), json!({}));
+    });
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(!asked.is_finished(), "answered before the rooms were read");
+    assert!(
+        !secret(&root, "hubd-queue-late").exists(),
+        "a room was seeded"
+    );
+
+    drop(writer);
+    asked.join().unwrap();
+    wait_for(&secret(&root, "hubd-queue-late"));
+    assert_eq!(
+        std::fs::read(&kept).unwrap(),
+        before,
+        "a saved room was seeded again"
+    );
+    let journal = root.join("data/rooms/%21hub-p%3ahubd.jsonl");
+    let creations = std::fs::read_to_string(journal)
+        .unwrap()
+        .matches("m.room.create")
+        .count();
+    assert_eq!(creations, 1, "a saved room was seeded again");
     let _ = std::fs::remove_dir_all(&root);
 }

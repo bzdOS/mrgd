@@ -4,15 +4,20 @@
 //          deadline kept by an OS thread of its own, which needs neither the
 //          node's runtime nor any of its locks; an orderly stop leaves through
 //          main() before it without taking the node's state apart.
-// PUBLIC_API: run, serve, exit_within, shutdown_signal
+// PUBLIC_API: run, serve, hold_until, exit_within, shutdown_signal
 // DEPENDENCIES: tokio (rt, signal), axum, libc, crate::state::AppState
 // END_AI_HEADER
 
 use crate::state::AppState;
+use axum::extract::Request;
+use axum::http::StatusCode;
+use axum::middleware::Next;
+use axum::response::IntoResponse;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::watch;
 
 /// How long the runtime's threads are given to finish once the node is done.
 const TEARDOWN: Duration = Duration::from_secs(1);
@@ -85,6 +90,30 @@ pub fn exit_within(cap: Duration, report: impl FnOnce() -> String + Send + 'stat
         .expect("the shutdown thread");
 }
 // END_EXIT_WITHIN
+
+// hold_until:start
+//   purpose: Keep requests waiting until the node has read its rooms, so that none
+//            is told a saved room does not exist. Discovery and /versions answer
+//            at once: they say the node is up.
+//   input:  router, a channel that turns true when the rooms are read
+//   output: the router with the wait in front; 503 if the reader died
+//   sideEffects: none
+// hold_until:end
+// START_HOLD_UNTIL
+pub fn hold_until(app: axum::Router, ready: watch::Receiver<bool>) -> axum::Router {
+    app.layer(axum::middleware::from_fn(move |request: Request, next: Next| {
+        let mut ready = ready.clone();
+        async move {
+            let path = request.uri().path();
+            let at_once = path == "/_matrix/client/versions" || path.starts_with("/.well-known/");
+            if !at_once && ready.wait_for(|done| *done).await.is_err() {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
+            next.run(request).await
+        }
+    }))
+}
+// END_HOLD_UNTIL
 
 // serve:start
 //   purpose: Serve the router until a stop is asked for and the accepted

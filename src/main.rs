@@ -373,6 +373,66 @@ async fn node() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         mrgd_core::wall_eprintln!("[matrix-hs] scripting: load_dir: {e}");
     }
 
+    // Until its journal is read a room looks absent: a request would answer 404 for
+    // it, and a driver would seed it again over the saved one. So with the replay in
+    // the background both wait for its end.
+    let replay_sync = std::env::var("MATRIX_HS_REPLAY_SYNC").map(|v| v == "1").unwrap_or(false);
+    let replay_dir = if replay_sync { None } else { state.persist.data_dir.clone() };
+    if replay_dir.is_none() {
+        start_room_drivers(state.clone());
+    }
+    let (replayed, rooms_ready) = tokio::sync::watch::channel(replay_dir.is_none());
+    let node_state = state.clone();
+
+    let app = lifecycle::hold_until(router(state.clone()), rooms_ready);
+
+    println!("matrix-hs listening on http://{listen}");
+
+    // Periodic RSS/swap self-report (gamma-33): matrix-hs went silent for two
+    // days on a node while leaking 20 GiB, and the journal held exactly one
+    // line — nothing to correlate a regression against. Ten minutes of
+    // quiet-node memory numbers are a few kB of journal and turn "it got slow
+    // sometime last week" into a curve. Linux-only path; other OSes skip.
+    tokio::spawn(async_loop_report_rss());
+
+    let listener = tokio::net::TcpListener::bind(listen).await?;
+    // Streaming room replay: deferred until the listener is bound so /versions
+    // answers while room journals are still being replayed (stand guard).
+    if let Some(dir) = replay_dir {
+        tokio::spawn(async move {
+            // A node short of its rooms would seed them anew, so it does not go on.
+            if let Err(e) = replay_rooms_from_dir(&state, &dir, Some(REPLAY_CHUNK_FILES)).await {
+                eprintln!("persistence: room replay failed: {e}");
+                std::process::exit(1);
+            }
+            println!("persistence: room replay finished");
+            // The rooms to subscribe are those replayed (design section 5, restart).
+            #[cfg(feature = "cluster")]
+            mrgd::node_invite::build_startup_set(&state).await;
+            start_room_drivers(state);
+            replayed.send_replace(true);
+            println!("persistence: compacting journals after replay");
+            compact_all(&dir);
+        });
+    }
+    // Serve starts accepting at startup and stays up until a shutdown signal
+    // arrives; the whole stop is then capped, so that neither an open long-poll
+    // /sync nor a stuck task or lock can hang the exit past
+    // SHUTDOWN_DRAIN_SECS. The cap clock starts at the signal, not at startup,
+    // so a live mesh is not killed by uptime.
+    let cap = std::time::Duration::from_secs(shutdown_drain_secs());
+    lifecycle::serve(listener, app, node_state, cap).await?;
+    Ok(())
+}
+
+// start_room_drivers:start
+//   purpose: Start what reads and seeds rooms on its own, once the rooms are read.
+//   input:  state
+//   output: none
+//   sideEffects: spawns the queue bridge, the push gateway, hub replication and
+//                the catalog sync
+// start_room_drivers:end
+fn start_room_drivers(state: std::sync::Arc<AppState>) {
     // hubd queue bridge: mirror queues/<role>.<node>.queue.md into well-known rooms
     // and remote rooms back into per-host files. No-op unless
     // MATRIX_HS_HUBD_QUEUES_DIR is set — see src/hubd_bridge.rs.
@@ -402,49 +462,6 @@ async fn node() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // /_mrgd/hub_sync surface (one handle shared by both). No-op unless
     // MATRIX_HS_HUBD_HUB_DIR is set.
     spawn_hub_sync(state.clone());
-
-    let replay_state_for_spawn = state.clone();
-    let node_state = state.clone();
-
-    let app = router(state);
-
-    println!("matrix-hs listening on http://{listen}");
-
-    // Periodic RSS/swap self-report (gamma-33): matrix-hs went silent for two
-    // days on a node while leaking 20 GiB, and the journal held exactly one
-    // line — nothing to correlate a regression against. Ten minutes of
-    // quiet-node memory numbers are a few kB of journal and turn "it got slow
-    // sometime last week" into a curve. Linux-only path; other OSes skip.
-    tokio::spawn(async_loop_report_rss());
-
-    let listener = tokio::net::TcpListener::bind(listen).await?;
-    // Streaming room replay: deferred until the listener is bound so /versions
-    // answers while room journals are still being replayed (stand guard).
-    let replay_sync = std::env::var("MATRIX_HS_REPLAY_SYNC").map(|v| v == "1").unwrap_or(false);
-    if !replay_sync {
-        if let Some(dir) = replay_state_for_spawn.persist.data_dir.clone() {
-            let replay_state = replay_state_for_spawn.clone();
-            let replay_dir = dir.clone();
-            tokio::spawn(async move {
-                match replay_rooms_from_dir(&replay_state, &replay_dir, Some(REPLAY_CHUNK_FILES)).await {
-                    Ok(()) => {
-                        println!("persistence: room replay finished");
-                        println!("persistence: compacting journals after replay");
-                        compact_all(&replay_dir);
-                    }
-                    Err(e) => eprintln!("persistence: room replay failed: {e}"),
-                }
-            });
-        }
-    }
-    // Serve starts accepting at startup and stays up until a shutdown signal
-    // arrives; the whole stop is then capped, so that neither an open long-poll
-    // /sync nor a stuck task or lock can hang the exit past
-    // SHUTDOWN_DRAIN_SECS. The cap clock starts at the signal, not at startup,
-    // so a live mesh is not killed by uptime.
-    let cap = std::time::Duration::from_secs(shutdown_drain_secs());
-    lifecycle::serve(listener, app, node_state, cap).await?;
-    Ok(())
 }
 
 // shutdown_drain_secs:start
