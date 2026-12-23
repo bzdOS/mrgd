@@ -219,10 +219,16 @@ fn append_line(path: &Path, row: &Value) -> std::io::Result<()> {
 
 // CONTRACT: Now in UTC as (year, month, day, hour, minute, second).
 fn utc_now() -> (i64, u64, u64, u64, u64, u64) {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    civil(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+    )
+}
+
+// CONTRACT: Unix seconds in UTC as (year, month, day, hour, minute, second).
+fn civil(secs: u64) -> (i64, u64, u64, u64, u64, u64) {
     let (days, rest) = ((secs / 86_400) as i64, secs % 86_400);
     // Civil date from days since 1970-01-01, counted from 0000-03-01.
     let z = days + 719_468;
@@ -239,8 +245,34 @@ fn utc_now() -> (i64, u64, u64, u64, u64, u64) {
 
 /// The hub's stamp form, "YYYY-MM-DD HH:MM".
 fn stamp() -> String {
-    let (y, mo, d, h, mi, _) = utc_now();
+    minute(utc_now())
+}
+
+fn minute((y, mo, d, h, mi, _): (i64, u64, u64, u64, u64, u64)) -> String {
     format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}")
+}
+
+// stamp_after:start
+//   purpose: The stamp of a change to a task this node has already read: one
+//            that the fold, here and on every node, puts after what was read,
+//            also within one minute and when the other clock is ahead.
+//   input:  the task's latest event, this node's name, the clock's stamp
+//   output: the clock's stamp, or the latest one, or the minute after it
+//   sideEffects: none
+// stamp_after:end
+fn stamp_after(last: &crate::hub_scan::Stamp, node: &str, now: String) -> String {
+    let ts: &str = &last.ts;
+    if now.as_str() > ts {
+        return now;
+    }
+    // The same minute goes by node name, then by line within one node's log.
+    if node > &*last.node || (node == &*last.node && node == &*last.family) {
+        return ts.to_string();
+    }
+    match crate::hub_scan::stamp_ms(ts) {
+        0 => now,
+        ms => minute(civil(ms / 1000 + 60)),
+    }
 }
 
 // CONTRACT: The next free id of this node, "<node>-<n>".
@@ -300,7 +332,16 @@ fn register_writes(lua: &Lua, dir: &Path, node: &Arc<RwLock<String>>) -> mlua::R
         let n = name(&n);
         let mut row = row_of(&ev)?;
         row.insert("node".into(), json!(n));
-        row.insert("ts".into(), json!(stamp()));
+        let folded = crate::hub_scan::tasks(&d);
+        let ts = match row
+            .get("id")
+            .and_then(Value::as_str)
+            .and_then(|id| folded.tasks.get(id))
+        {
+            Some(task) => stamp_after(&task.last, &n, stamp()),
+            None => stamp(),
+        };
+        row.insert("ts".into(), json!(ts));
         let path = d.join(format!("tasks.{n}.events.jsonl"));
         append_line(&path, &Value::Object(row)).map_err(io)
     })?;
@@ -342,4 +383,33 @@ fn register_writes(lua: &Lua, dir: &Path, node: &Arc<RwLock<String>>) -> mlua::R
         None => Ok(LuaValue::Nil),
     })?;
     globals.set("hub_task_card", card)
+}
+
+#[cfg(test)]
+mod stamp_tests {
+    use super::stamp_after;
+    use crate::hub_scan::Stamp;
+    use serde_json::Value;
+
+    // The cases where the writing node sorts under its own name: the others
+    // are writes by origin, which only hubd makes.
+    #[test]
+    fn the_stamps_of_the_fixture() {
+        let fixture: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/hub_fold.json")).unwrap();
+        for case in fixture["stamps"].as_array().unwrap() {
+            if case["node"] != case["log"] {
+                continue;
+            }
+            let part = |i: &str| case["last"][i].as_str().unwrap_or("").into();
+            let last = Stamp {
+                ts: part("ts"),
+                node: part("node"),
+                family: part("log"),
+            };
+            let text = |k: &str| case[k].as_str().unwrap();
+            let got = stamp_after(&last, text("node"), text("clock").to_string());
+            assert_eq!(got, text("ts"), "{}", text("name"));
+        }
+    }
 }

@@ -349,6 +349,34 @@ fn parse_event(v: Value) -> Option<Event> {
 pub(crate) struct Task {
     pub(crate) fields: Fields,
     pub(crate) seq: usize,
+    /// The latest place in time order among the events applied to the task.
+    pub(crate) last: Stamp,
+}
+
+// CONTRACT: Where the latest event of a task stands in the fold's order: its
+// stamp, the node it sorts under and the node whose log holds it, "" when
+// several logs tie.
+#[derive(Default, Clone)]
+pub(crate) struct Stamp {
+    pub(crate) ts: Box<str>,
+    pub(crate) node: Box<str>,
+    pub(crate) family: Box<str>,
+}
+
+impl Stamp {
+    fn saw(&mut self, ts: &str, node: &str, family: &str) {
+        match (ts, node).cmp(&(&self.ts, &self.node)) {
+            std::cmp::Ordering::Greater => {
+                *self = Stamp {
+                    ts: ts.into(),
+                    node: node.into(),
+                    family: family.into(),
+                }
+            }
+            std::cmp::Ordering::Equal if &*self.family != family => self.family = "".into(),
+            _ => {}
+        }
+    }
 }
 
 // CONTRACT: One event of the fold, in time order: where its line is, which task
@@ -369,10 +397,62 @@ pub(crate) struct Folded {
     pub(crate) events: Vec<EventRef>,
 }
 
+// CONTRACT: One event with where it came from: (event, node it sorts under,
+// node of its log, line number in that node's logs, file, span).
+type Item<'a> = (&'a Event, &'a str, &'a str, usize, u32, Span);
+
+// causes_first:start
+//   purpose: Put no event of a task before the `add` that creates it, whatever
+//            the clocks and node names say: an event whose task is not created
+//            yet in time order waits and follows its `add`.
+//   input:  events in time order
+//   output: the same events; only those that would have found no task move
+//   sideEffects: none
+// causes_first:end
+fn causes_first(all: Vec<Item<'_>>) -> Vec<Item<'_>> {
+    let adds = || all.iter().filter(|i| i.0.kind == Kind::Add);
+    let keys: HashSet<(&str, &str)> = adds().map(|i| (i.1, i.0.id.as_str())).collect();
+    let ids: HashSet<&str> = adds().map(|i| i.0.id.as_str()).collect();
+    let mut made_key: HashSet<(&str, &str)> = HashSet::new();
+    let mut made_id: HashSet<&str> = HashSet::new();
+    // Each with its place in time order, to leave the waiting ones in it.
+    let mut wait_key: HashMap<(&str, &str), Vec<(usize, Item)>> = HashMap::new();
+    let mut wait_id: HashMap<&str, Vec<(usize, Item)>> = HashMap::new();
+    let mut out = Vec::with_capacity(all.len());
+    for (at, item) in all.into_iter().enumerate() {
+        let (ev, node, family) = (item.0, item.1, item.2);
+        let key = (node, ev.id.as_str());
+        if ev.kind == Kind::Add {
+            made_key.insert(key);
+            made_id.insert(key.1);
+            out.push(item);
+            let mut due = wait_key.remove(&key).unwrap_or_default();
+            due.extend(wait_id.remove(key.1).unwrap_or_default());
+            due.sort_by_key(|(at, _)| *at);
+            out.extend(due.into_iter().map(|(_, item)| item));
+            continue;
+        }
+        let origin_keyed = ev.keyed_origin || ev.node.as_deref().is_some_and(|n| n != family);
+        // A flat line without a verdict makes its task itself.
+        let needs_task = ev.kind != Kind::Flat || ev.done.is_some();
+        if !needs_task || made_key.contains(&key) || (!origin_keyed && made_id.contains(key.1)) {
+            out.push(item);
+        } else if keys.contains(&key) {
+            wait_key.entry(key).or_default().push((at, item));
+        } else if !origin_keyed && ids.contains(key.1) {
+            wait_id.entry(key.1).or_default().push((at, item));
+        } else {
+            out.push(item);
+        }
+    }
+    out
+}
+
 // fold:start
 //   purpose: Tasks from the events of every node, by hubd's rules: time order
-//            (then node, then line), a colliding id of an `add` takes the next
-//            number, `set`/`del` name the live id unless keyed by origin.
+//            (then node, then line) with no event before its task's `add`, a
+//            colliding id of an `add` takes the next number, `set`/`del` name
+//            the live id unless keyed by origin.
 //   input:  file indexes in file-name order, node of every file
 //   output: tasks by final id and the events in that order
 //   sideEffects: none
@@ -387,7 +467,7 @@ fn fold(
         .collect();
     let mut seen_lines: HashSet<(&str, u64, u32)> = HashSet::new();
     let mut count: HashMap<&str, usize> = HashMap::new();
-    let mut all: Vec<(&Event, &str, &str, usize, u32, Span)> = Vec::new();
+    let mut all: Vec<Item> = Vec::new();
     for (file, index) in indexes.iter().enumerate() {
         let Some(index) = index else { continue };
         let family = nodes[file].as_str();
@@ -402,6 +482,7 @@ fn fold(
         }
     }
     all.sort_by(|a, b| (&a.0.ts, a.1, a.3).cmp(&(&b.0.ts, b.1, b.3)));
+    let all = causes_first(all);
 
     let mut tasks: HashMap<String, Task> = HashMap::new();
     let mut remap: HashMap<(&str, &str), String> = HashMap::new();
@@ -425,7 +506,8 @@ fn fold(
                 });
                 let mut fields = ev.fields.as_deref().cloned().unwrap_or_default();
                 fields.status.get_or_insert_with(|| "open".into());
-                tasks.insert(id.clone(), Task { fields, seq });
+                let last = Stamp::default();
+                tasks.insert(id.clone(), Task { fields, seq, last });
                 used.insert(id.clone());
                 remap.insert(key, id.clone());
                 top = top.max(id.parse().unwrap_or(0));
@@ -452,7 +534,8 @@ fn fold(
                 let task = tasks.entry(ev.id.clone()).or_insert_with(|| {
                     let mut fields = Fields::default();
                     fields.status = Some("open".into());
-                    Task { fields, seq }
+                    let last = Stamp::default();
+                    Task { fields, seq, last }
                 });
                 if let Some(f) = &ev.fields {
                     task.fields.apply(f);
@@ -464,6 +547,11 @@ fn fold(
         if let Some(done) = ev.done {
             if let Some(t) = tasks.get_mut(&task) {
                 t.fields.status = Some(if done { "done" } else { "open" }.into());
+            }
+        }
+        if ev.kind != Kind::Note {
+            if let Some(t) = tasks.get_mut(&task) {
+                t.last.saw(&ev.ts, node, family);
             }
         }
         let project = ev.fields.as_ref().and_then(|f| f.project.clone());
