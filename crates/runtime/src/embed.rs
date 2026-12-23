@@ -325,12 +325,6 @@ fn register_writes(lua: &Lua, dir: &Path, node: &Arc<RwLock<String>>) -> mlua::R
         let n = name(&n);
         let mut row = row_of(&row)?;
         let agent = row.get("agent").and_then(Value::as_str).unwrap_or(&n);
-        // A repository takes only this device's own presence file from it.
-        #[cfg(feature = "hub-git")]
-        let agent = match crate::hub_sync::remote::linked_node(&d) {
-            Some(_) => n.as_str(),
-            None => agent,
-        };
         let file = format!("{}.json", crate::hub::role_slug(agent));
         let (y, mo, day, h, mi, s) = utc_now();
         row.insert("node".into(), json!(n));

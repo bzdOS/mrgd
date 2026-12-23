@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use git2::transport::{Service, SmartSubtransport, SmartSubtransportStream, Transport};
 use russh::client::{self, Handle, Msg};
-use russh::keys::{PrivateKey, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
+use russh::keys::{Algorithm, PrivateKey, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
 use russh::{ChannelMsg, ChannelReadHalf, ChannelWriteHalf};
 
 // Most of what the server writes about a failure that is kept.
@@ -254,6 +254,9 @@ async fn connect(
     let mut config = client::Config::default();
     config.keepalive_interval = Some(Duration::from_secs(15));
     config.keepalive_max = 4;
+    // Ask for the pinned key's algorithm only (a connection pins an ed25519
+    // key): of a server's several keys the one compared must be the one proven.
+    config.preferred.key = vec![Algorithm::Ed25519].into();
     let config = Arc::new(config);
     let refused = Arc::new(AtomicBool::new(false));
     let check = HostCheck { expected: identity.host_key, refused: refused.clone() };

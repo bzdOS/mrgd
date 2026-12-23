@@ -106,7 +106,7 @@ impl Server {
         script(
             &hook,
             &format!(
-                "#!/bin/sh\nwhile read old new ref; do\n  case \"$SSH_CONNECTION:$ref\" in\n    :*) ;;\n    *:refs/nodes/bc-*) ;;\n    *) echo \"device: only its own ref\" >&2; exit 1 ;;\n  esac\ndone\nif [ -e '{0}/refuse' ]; then echo \"device: $(cat '{0}/refuse')\" >&2; exit 1; fi\n",
+                "#!/bin/sh\nwhile read old new ref; do\n  case \"$SSH_CONNECTION:$ref\" in\n    :*) ;;\n    *:refs/nodes/bc-*) ;;\n    *) echo \"device: only its own ref\" >&2; exit 1 ;;\n  esac\ndone\necho push >> '{0}/pushes'\nif [ -e '{0}/refuse' ]; then echo \"device: $(cat '{0}/refuse')\" >&2; exit 1; fi\n",
                 dir.display()
             ),
         );
@@ -120,12 +120,16 @@ impl Server {
         );
 
         let (_, host_key) = keygen(&dir, "host");
+        // The server offers more keys than the one a device pins.
+        for (name, kind) in [("host_ecdsa", "ecdsa"), ("host_rsa", "rsa")] {
+            run("ssh-keygen", &dir, &["-q", "-t", kind, "-N", "", "-C", "", "-f", name]);
+        }
         let (device_key, device_public) = keygen(&dir, "device");
         let port = free_port();
         std::fs::write(
             dir.join("sshd_config"),
             format!(
-                "Port {port}\nListenAddress 127.0.0.1\nHostKey {0}/host\nAuthorizedKeysFile {0}/authorized\nPidFile none\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nUsePAM no\nStrictModes no\n",
+                "Port {port}\nListenAddress 127.0.0.1\nHostKey {0}/host_rsa\nHostKey {0}/host_ecdsa\nHostKey {0}/host\nAuthorizedKeysFile {0}/authorized\nPidFile none\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nUsePAM no\nStrictModes no\n",
                 dir.display()
             ),
         )
@@ -156,6 +160,11 @@ impl Server {
             "sshd did not start: {}",
             std::fs::read_to_string(server.dir.join("sshd.log")).unwrap_or_default()
         );
+    }
+
+    fn pushes(&self) -> usize {
+        std::fs::read_to_string(self.dir.join("pushes"))
+            .map_or(0, |text| text.lines().count())
     }
 
     fn allow(&self, yes: bool) {
@@ -366,7 +375,18 @@ fn wrong_host_key_revoked_key_and_a_refused_push() {
     assert_eq!(status["verdict"]["ok"], false, "{status}");
     assert_eq!(status["verdict"]["reason"], "not your file", "{status}");
     assert_eq!(status["unsent"], true, "{status}");
+    let pushes = server.pushes();
+    a.sync().expect("sync with a refused commit");
+    let status = parsed(a.sync());
+    assert_eq!(server.pushes(), pushes, "a refused commit was sent again");
+    assert_eq!(status["verdict"]["ok"], false, "{status}");
+    assert_eq!(status["unsent"], true, "{status}");
+    add(&a, "another");
+    a.sync().expect("sync with a new commit");
+    assert_eq!(server.pushes(), pushes + 1);
+
     std::fs::remove_file(server.dir.join("refuse")).expect("accept again");
+    add(&a, "and another");
     let status = parsed(a.sync());
     assert_eq!(status["verdict"]["ok"], true, "{status}");
     assert!(status.get("unsent").is_none(), "{status}");
@@ -412,6 +432,19 @@ fn relay(to: u16, limit: usize) -> (u16, Arc<AtomicUsize>) {
 }
 
 #[test]
+fn of_the_servers_keys_the_pinned_ed25519_one_is_asked_for() {
+    let server = Server::start("hostkeys", 1000);
+    let (a, _) = server.device("a");
+    let mut record = server.record(A);
+    let public = std::fs::read_to_string(server.dir.join("host_ecdsa.pub")).expect("host key");
+    record["host_key"] = json!(public.trim());
+    let error = a.join(&record.to_string()).expect_err("an ecdsa pin");
+    assert!(error.contains("ssh-ed25519"), "{error}");
+    // sshd lists its rsa and ecdsa keys first.
+    assert_eq!(join(&a, &server.record(A))["joined"], true);
+}
+
+#[test]
 fn a_load_cut_off_midway_is_finished_by_the_next_join() {
     let server = Server::start("cut", 3 << 20);
     let (port, limit) = relay(server.port, 1 << 20);
@@ -442,6 +475,11 @@ fn a_local_path_joins_and_keeps_what_was_written_before() {
     a.call("presence", r#"{"status":"here","state":"working"}"#)
         .expect("presence");
 
+    // Syncs before joining commit what is there; none of that bars the join.
+    a.sync().expect("unjoined sync");
+    a.call("report", r#"{"text":"noted later"}"#).expect("report");
+    a.sync().expect("unjoined sync");
+
     let path = server.dir.join("repo.git");
     let status = join(&a, &json!({"url": path, "node": A}));
     assert_eq!(status["verdict"]["ok"], true, "{status}");
@@ -450,12 +488,14 @@ fn a_local_path_joins_and_keeps_what_was_written_before() {
     for file in [
         format!("tasks.{A}.events.jsonl"),
         format!("journal.{A}.jsonl"),
-        format!("presence/{A}.json"),
     ] {
         assert!(a_dir.join(&file).exists(), "{file}");
         server.git(&["cat-file", "-e", &format!("refs/nodes/{A}:{file}")]);
     }
     assert!(!a_dir.join("tasks.phone.events.jsonl").exists());
+    // presence/ is each device's local state.
+    assert!(a_dir.join("presence/phone.json").exists());
+    assert_eq!(server.git(&["ls-tree", "-r", "--name-only", &format!("refs/nodes/{A}"), "presence"]), "");
 
     let (b, _) = server.device("b");
     let url = format!("file://{}", path.display());

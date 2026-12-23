@@ -39,8 +39,15 @@ const CHECKING_OUT: &str = "join-checkout";
 // The first project card and the ignore file that opening an empty hub makes.
 const PLACEHOLDER_CARD: (&str, &str) = ("projects/home.md", "# Home\n");
 const PLACEHOLDER_IGNORE: (&str, &str) = (".gitignore", ".mxstate/\n");
+/// What stays on the device: state, and presence/ (what travels is
+/// presence.<node>.json).
+const EXCLUDE: &str = ".mxstate/\npresence/\n";
 const SEED_MESSAGE: &str = "chore: seed hub git catalog\n";
 const IDLE: Duration = Duration::from_secs(60);
+
+/// The commit of a hub the repository side refused. It is not offered again
+/// until the hub has another one or the process starts anew.
+static REFUSED: LazyLock<Mutex<HashMap<PathBuf, Oid>>> = LazyLock::new(Mutex::default);
 
 // Objects done and in all, of the load running into a hub directory.
 static PROGRESS: LazyLock<Mutex<HashMap<PathBuf, (usize, usize)>>> =
@@ -141,8 +148,11 @@ fn valid_node(node: &str) -> bool {
 //   sideEffects: none
 // identity:end
 fn identity(host_key: &str, key: &str) -> Result<ssh::Identity, String> {
+    // The only host key algorithm built in.
     let host_key = PublicKey::from_openssh(host_key.trim())
-        .map_err(|_| "hub: the host key is not an OpenSSH public key")?;
+        .ok()
+        .filter(|key| key.algorithm() == Algorithm::Ed25519)
+        .ok_or("hub: the host key is not an ssh-ed25519 public key")?;
     let device_key = PrivateKey::from_openssh(key)
         .ok()
         .filter(|key| !key.is_encrypted() && key.algorithm() == Algorithm::Ed25519)
@@ -318,7 +328,11 @@ fn send(
         (Err(e), _, None) => return Err(with_said(e, &said)),
     };
     record(hub_dir, link, head, refused.as_deref())?;
-    if refused.is_none() {
+    let mut answered = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+    if refused.is_some() {
+        answered.insert(hub_dir.to_path_buf(), head);
+    } else {
+        answered.remove(hub_dir);
         git_sync::open(hub_dir)?
             .reference(&node_tracking(link), head, true, "send")
             .map_err(failed("send"))?;
@@ -407,9 +421,14 @@ pub(crate) fn sync(hub_dir: &Path, files: &Mutex<()>) -> Result<(), String> {
             }
         }
     }
+    let refused = REFUSED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(hub_dir)
+        .copied();
     if there == Some(head) {
         record(hub_dir, &link, head, None)?;
-    } else {
+    } else if refused != Some(head) {
         send(hub_dir, &link, identity, head)?;
     }
     if lost.is_empty() {
@@ -482,10 +501,32 @@ pub(crate) fn join(
     Ok(())
 }
 
+// CONTRACT: A remote, or a commit anything but a sync of an unjoined hub made.
+fn has_own_history(hub_dir: &Path) -> Result<bool, String> {
+    let repo = Repository::open(hub_dir).map_err(failed("join"))?;
+    if !repo.remotes().map_err(failed("join"))?.is_empty() {
+        return Ok(true);
+    }
+    if repo.head().and_then(|head| head.peel_to_commit()).is_err() {
+        return Ok(false);
+    }
+    let mut walk = repo.revwalk().map_err(failed("join"))?;
+    walk.push_head().map_err(failed("join"))?;
+    for id in walk {
+        let commit = id
+            .and_then(|id| repo.find_commit(id))
+            .map_err(failed("join"))?;
+        if commit.message_bytes() != SEED_MESSAGE.as_bytes() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 // prepare:start
 //   purpose: A fresh repository holding the connection. A history of the hub's
-//            own is refused; the seed commit of an early sync and what a join
-//            that did not finish left are not one.
+//            own is refused; the seed commits of syncs made before joining and
+//            what a join that did not finish left are not one.
 //   input:  hub directory, link, private key ("" for a local repository)
 //   output: Ok
 //   sideEffects: replaces .git
@@ -494,17 +535,8 @@ fn prepare(hub_dir: &Path, link: &Link, key: &str) -> Result<(), String> {
     let git = hub_dir.join(".git");
     if git.exists() {
         let ours = state_dir(hub_dir).join("link.json").exists();
-        let own_history = !ours
-            && Repository::open(hub_dir).is_ok_and(|repo| {
-                repo.remotes().is_ok_and(|names| !names.is_empty())
-                    || repo
-                        .head()
-                        .and_then(|head| head.peel_to_commit())
-                        .is_ok_and(|commit| {
-                            commit.parent_count() > 0 || commit.message_bytes() != SEED_MESSAGE.as_bytes()
-                        })
-            });
-        if own_history {
+        // Without HEAD it is the leftover of an init that was cut off.
+        if !ours && git.join("HEAD").exists() && has_own_history(hub_dir)? {
             return Err("hub: join: this hub already has a history of its own".into());
         }
         std::fs::remove_dir_all(&git).map_err(at(&git))?;
@@ -515,7 +547,7 @@ fn prepare(hub_dir: &Path, link: &Link, key: &str) -> Result<(), String> {
     let info = git.join("info");
     std::fs::create_dir_all(&info).map_err(at(&info))?;
     let exclude = info.join("exclude");
-    std::fs::write(&exclude, ".mxstate/\n").map_err(at(&exclude))?;
+    std::fs::write(&exclude, EXCLUDE).map_err(at(&exclude))?;
     let state = state_dir(hub_dir);
     std::fs::create_dir_all(&state).map_err(at(&state))?;
     #[cfg(unix)]
@@ -571,8 +603,8 @@ fn remove_tree_files(repo: &Repository, hub_dir: &Path, main: Oid) -> Result<(),
     .map_err(failed("join"))
 }
 
-// CONTRACT: Files under `dir`, relative and with "/", without .git and .mxstate
-// at the top.
+// CONTRACT: Files under `dir`, relative and with "/", without .git, .mxstate and
+// presence at the top.
 fn files_of(dir: &Path) -> Result<Vec<String>, String> {
     let mut found = Vec::new();
     let mut left = vec![String::new()];
@@ -586,7 +618,7 @@ fn files_of(dir: &Path) -> Result<Vec<String>, String> {
         for entry in entries {
             let entry = entry.map_err(at(&path))?;
             let name = entry.file_name().to_string_lossy().into_owned();
-            if prefix.is_empty() && (name == ".git" || name == ".mxstate") {
+            if prefix.is_empty() && [".git", ".mxstate", "presence"].contains(&name.as_str()) {
                 continue;
             }
             let relative = format!("{prefix}{name}");
@@ -600,28 +632,26 @@ fn files_of(dir: &Path) -> Result<Vec<String>, String> {
     Ok(found)
 }
 
-// CONTRACT: The name a record made here gets under `node`: its own log, journal
-// and presence files are the ones the repository side accepts from it.
+// CONTRACT: The name a record made here gets under `node`: its own log and
+// journal files are the ones the repository side accepts from it.
 fn named_for(relative: &str, node: &str) -> String {
     if relative.starts_with("tasks.") && relative.ends_with(".events.jsonl") {
         format!("tasks.{node}.events.jsonl")
     } else if relative.starts_with("journal.") && relative.ends_with(".jsonl") {
         format!("journal.{node}.jsonl")
-    } else if relative.starts_with("presence/") && relative.ends_with(".json") {
-        format!("presence/{node}.json")
     } else {
         relative.to_string()
     }
 }
 
 // move_record:start
-//   purpose: Move one file: a log's lines are appended, another file replaces
-//            the target only when `replace` says so.
-//   input:  source, target, replace
+//   purpose: Move one file: a log's lines are appended, another file is moved
+//            only where there is none.
+//   input:  source, target
 //   output: Ok; the source is gone
 //   sideEffects: writes the target
 // move_record:end
-fn move_record(source: &Path, target: &Path, replace: bool) -> Result<(), String> {
+fn move_record(source: &Path, target: &Path) -> Result<(), String> {
     let content = std::fs::read(source).map_err(at(source))?;
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent).map_err(at(parent))?;
@@ -633,7 +663,7 @@ fn move_record(source: &Path, target: &Path, replace: bool) -> Result<(), String
             .open(target)
             .map_err(at(target))?;
         file.write_all(&content).map_err(at(target))?;
-    } else if replace || !target.exists() {
+    } else if !target.exists() {
         std::fs::write(target, &content).map_err(at(target))?;
     }
     std::fs::remove_file(source).map_err(at(source))
@@ -650,18 +680,17 @@ fn set_aside(hub_dir: &Path, held: &Path, node: &str) -> Result<(), String> {
         if placeholder {
             std::fs::remove_file(&source).map_err(at(&source))?;
         } else {
-            move_record(&source, &held.join(named_for(&relative, node)), true)?;
+            move_record(&source, &held.join(named_for(&relative, node)))?;
         }
     }
     Ok(())
 }
 
 // CONTRACT: Add what was set aside to the checked-out hub; a file main has stays
-// main's, except this device's presence.
+// main's.
 fn put_back(held: &Path, hub_dir: &Path) -> Result<(), String> {
     for relative in files_of(held)? {
-        let presence = relative.starts_with("presence/");
-        move_record(&held.join(&relative), &hub_dir.join(&relative), presence)?;
+        move_record(&held.join(&relative), &hub_dir.join(&relative))?;
     }
     Ok(())
 }
