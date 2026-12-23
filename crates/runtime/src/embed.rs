@@ -181,6 +181,13 @@ impl HubNode {
         Ok(Value::Array(rooms).to_string())
     }
 
+    // CONTRACT: Processor time the hub's packages have used on this node, on
+    // threads of their own: what the time limit counts, for tests.
+    #[doc(hidden)]
+    pub fn package_time(&self) -> std::time::Duration {
+        self.plugin.package_time()
+    }
+
     /// The room's view package (format: the client's widget contract).
     pub fn view(&self, room_id: &str) -> Result<String, String> {
         self.plugin
