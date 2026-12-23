@@ -40,7 +40,7 @@ pub use mrgd_repl::{catchup, node_invite, relay};
 #[cfg(feature = "http-client")]
 pub use mrgd_repl::wake;
 
-pub use mrgd_server::{embed, hub_host, hubd_bridge, router, routes};
+pub use mrgd_server::{embed, hub_host, hubd_bridge, lifecycle, router, routes};
 #[cfg(feature = "http-client")]
 pub use mrgd_server::apns_gateway;
 

@@ -36,6 +36,7 @@ pub mod apns_gateway;
 pub mod embed;
 pub mod hub_host;
 pub mod hubd_bridge;
+pub mod lifecycle;
 pub mod routes;
 #[cfg(feature = "cluster")]
 pub mod test_util;

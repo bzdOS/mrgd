@@ -94,7 +94,7 @@ pub extern "C" fn mrgd_embed_start(
     let stopped_fut = stopped.clone();
     let stopped_thread = stopped.clone();
     let thread = std::thread::spawn(move || {
-        rt.block_on(async move {
+        rt.spawn(async move {
             let listener = match tokio::net::TcpListener::from_std(std_listener) {
                 Ok(l) => l,
                 Err(_) => return,
@@ -105,19 +105,17 @@ pub extern "C" fn mrgd_embed_start(
                 }
             };
             let serve = axum::serve(listener, app).with_graceful_shutdown(shutdown);
-            tokio::spawn(async move {
-                if let Err(e) = serve.await {
-                    eprintln!("[embed] serve ended: {e}");
-                }
-            });
-            // Keep runtime alive until stop() requests shutdown; then allow a bounded
-            // drain so stop() is deterministic even with lingering connections.
-            while !stopped_thread.load(Ordering::SeqCst) {
-                tokio::time::sleep(Duration::from_millis(100)).await;
+            if let Err(e) = serve.await {
+                eprintln!("[embed] serve ended: {e}");
             }
-            tokio::time::sleep(Duration::from_secs(2)).await;
         });
-        // Force runtime teardown so stop() cannot hang on lingering tasks.
+        // This thread keeps the runtime and waits outside it: the host's stop()
+        // must not depend on a runtime whose workers may all be held. After the
+        // flag, a bounded drain and a bounded teardown.
+        while !stopped_thread.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        std::thread::sleep(Duration::from_secs(2));
         rt.shutdown_timeout(Duration::from_secs(2));
     });
     let id = next_handle();

@@ -64,7 +64,7 @@
 use mrgd::persist::{compact_all, replay_from_dir, replay_non_rooms_from_dir, replay_rooms_from_dir};
 #[cfg(feature = "cluster")]
 use mrgd::state::{ClusterConfig, ClusterState};
-use mrgd::{router, AppState};
+use mrgd::{lifecycle, router, AppState};
 #[cfg(feature = "cluster")]
 use mrgd::substrate::barrier_growset::{GrowSetClaimStore, ReconcileDriver};
 #[cfg(feature = "cluster")]
@@ -170,11 +170,15 @@ const REPLAY_CHUNK_FILES: usize = 32;
 //   purpose: Process entry: install memprobe or the SIGUSR2 guard, build AppState, optionally open
 //            the cluster layer and bridges, serve the router until a shutdown signal.
 //   input:  env (MATRIX_HS_*)
-//   output: Ok(()) after graceful shutdown, Err on startup failure
+//   output: Ok(()) after graceful shutdown, Err on startup failure; how the
+//           process stops is lifecycle's
 //   sideEffects: binds the listen socket, spawns background tasks, reads and writes the data dir
 // main:end
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    lifecycle::run(node())
+}
+
+async fn node() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // ONE program (matrix-hs) instead of 21: the former bin programs are
     // subcommands: `matrix-hs probe <name>`, `matrix-hs admin ...`,
     // git-remote mode (argv[0] = git-remote-mrgd).
@@ -310,7 +314,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         #[cfg(feature = "cluster")]
         {
             println!("matrix-hs relay mode (MATRIX_HS_RELAY=1): CS-API not started");
-            mrgd::relay::run_relay(shutdown_signal()).await?;
+            let cap = std::time::Duration::from_secs(shutdown_drain_secs());
+            lifecycle::exit_within(cap, || "relay cap reached — forcing exit".into());
+            mrgd::relay::run_relay(lifecycle::shutdown_signal()).await?;
             return Ok(());
         }
         #[cfg(not(feature = "cluster"))]
@@ -371,11 +377,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // MATRIX_HS_HUBD_HUB_DIR is set.
     spawn_hub_sync(state.clone());
 
-    // The drain-cap watcher below is a separate `Send` task (the serve future is
-    // not `Send`); give it its own Arc clone so the force-exit line can report
-    // the live in-process counts that kept the graceful drain open.
-    let shutdown_watch_state = state.clone();
     let replay_state_for_spawn = state.clone();
+    let node_state = state.clone();
 
     let app = router(state);
 
@@ -408,58 +411,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             });
         }
     }
-    let drain_cap = shutdown_drain_secs();
-
     // Serve starts accepting at startup and stays up until a shutdown signal
-    // arrives; the graceful drain is then capped so an open long-poll /sync
-    // cannot hang the exit past SHUTDOWN_DRAIN_SECS. The cap clock starts at
-    // the signal, not at startup, so a live mesh is not killed by uptime.
-    // `serve` itself is awaited directly (it is not `Send`); the drain-cap
-    // backstop runs in a separate `Send` watcher task.
-    let serve = axum::serve(listener, app).with_graceful_shutdown(shutdown_signal());
-    let drain_cap_watcher = drain_cap;
-    tokio::spawn(async move {
-        shutdown_signal().await;
-        tokio::time::sleep(std::time::Duration::from_secs(drain_cap_watcher)).await;
-        let n_rooms = shutdown_watch_state
-            .rooms
-            .lock()
-            .map(|g| g.len())
-            .unwrap_or(0);
-        let n_room_state = shutdown_watch_state
-            .room_state
-            .lock()
-            .map(|g| g.len())
-            .unwrap_or(0);
-        // Live zenoh side at the cap: how many room sinks (subscriptions)
-        // are still open and how many peers are still connected. These are
-        // the counts that actually hold the graceful drain open when the data
-        // maps above are already empty, so they must be named, not just the
-        // cluster build flag.
-        #[cfg(feature = "cluster")]
-        let (n_cluster_sinks, n_zenoh_peers) = {
-            let mut sinks = 0usize;
-            let mut peers = 0usize;
-            if let Some(cluster) = shutdown_watch_state.cluster.as_ref() {
-                sinks = cluster.list_room_ids().len();
-                peers = cluster.session().info().peers_zid().await.count();
-            }
-            (sinks, peers)
-        };
-        #[cfg(not(feature = "cluster"))]
-        let (n_cluster_sinks, n_zenoh_peers) = (0usize, 0usize);
-        mrgd_core::wall_eprintln!(
-            "[matrix-hs] shutdown: drain cap {drain_cap_watcher}s reached with requests still open — forcing exit (pid={pid}, rooms={n_rooms}, room_state={n_room_state}, cluster_sinks={n_cluster_sinks}, zenoh_peers={n_zenoh_peers}, cluster={cluster}); live zenoh pairs or HTTP connections did not close; see zenoh_link_obfs/zenoh_transport close-reason logs.",
-            pid = std::process::id(),
-            cluster = cfg!(feature = "cluster"),
-        );
-        std::process::exit(0);
-    });
-
-    match serve.await {
-        Ok(()) => {}
-        Err(e) => return Err(e.into()),
-    }
+    // arrives; the whole stop is then capped, so that neither an open long-poll
+    // /sync nor a stuck task or lock can hang the exit past
+    // SHUTDOWN_DRAIN_SECS. The cap clock starts at the signal, not at startup,
+    // so a live mesh is not killed by uptime.
+    let cap = std::time::Duration::from_secs(shutdown_drain_secs());
+    lifecycle::serve(listener, app, node_state, cap).await?;
     Ok(())
 }
 
@@ -608,90 +566,6 @@ fn guard_sigusr2(reason: String) {
         }
     }
 }
-
-// async_shutdown_signal:start
-//   purpose: resolve when the operator asks the process to stop, so it leaves
-//            through main() instead of being stopped at the signal.
-//   why: a process that has no handler for SIGTERM/SIGINT is killed by the
-//        kernel at the signal — nothing the process registered as an exit hook
-//        runs, so MALLOC_CONF=stats_print printed no dump at all and a stopped
-//        service could never show a final snapshot. This resolves on the first
-//        TERM or INT and hands control back to serve(), which then finishes the
-//        requests it already accepted.
-//   kills: (1) the first TERM or INT wins, so a second Ctrl-C is not a question
-//            an unattended stop has to answer; (2) nothing here escalates to
-//            SIGKILL — the allocator has to be able to finish its statistics
-//            before the process exits, and that is the whole point.
-//   exposes: nothing. The future resolves exactly once.
-//   todo: the USR2 allocator sampler is a separate handler and is untouched.
-//   windows: no POSIX signals exist there; the same contract is served by
-//            Ctrl-C alone (tokio::signal::ctrl_c) in a parallel function
-//            selected by cfg, so the non-unix build sees no unix imports.
-#[cfg(unix)]
-async fn shutdown_signal() {
-    use tokio::signal::unix::{signal, SignalKind};
-
-    let mut term = match signal(SignalKind::terminate()) {
-        Ok(s) => Some(s),
-        Err(e) => {
-            mrgd_core::wall_eprintln!("[matrix-hs] shutdown: SIGTERM handler unavailable: {e}");
-            None
-        }
-    };
-    let mut int = match signal(SignalKind::interrupt()) {
-        Ok(s) => Some(s),
-        Err(e) => {
-            mrgd_core::wall_eprintln!("[matrix-hs] shutdown: SIGINT handler unavailable: {e}");
-            None
-        }
-    };
-
-    let which = match (term.as_mut(), int.as_mut()) {
-        (Some(t), Some(i)) => tokio::select! {
-            _ = t.recv() => "SIGTERM",
-            _ = i.recv() => "SIGINT",
-        },
-        (Some(t), None) => {
-            t.recv().await;
-            "SIGTERM"
-        }
-        (None, Some(i)) => {
-            i.recv().await;
-            "SIGINT"
-        }
-        // Neither signal can be caught: behave as before rather than inventing
-        // a shutdown nobody asked for.
-        (None, None) => {
-            std::future::pending::<()>().await;
-            unreachable!()
-        }
-    };
-
-    mrgd_core::wall_println!(
-        "[matrix-hs] {which} received — draining accepted requests, then exiting through main()"
-    );
-}
-
-// Non-unix mirror of shutdown_signal: same contract (resolve exactly once on a
-// real stop, hand control back to serve()), driven by Ctrl-C instead of
-// SIGTERM/SIGINT. If the handler cannot be registered, hang forever exactly
-// like the unix (None, None) branch instead of inventing a shutdown.
-#[cfg(not(unix))]
-async fn shutdown_signal() {
-    match tokio::signal::ctrl_c().await {
-        Ok(()) => {
-            mrgd_core::wall_println!(
-                "[matrix-hs] Ctrl-C received — draining accepted requests, then exiting through main()"
-            );
-        }
-        Err(e) => {
-            mrgd_core::wall_eprintln!("[matrix-hs] shutdown: Ctrl-C handler unavailable: {e}");
-            std::future::pending::<()>().await;
-            unreachable!()
-        }
-    }
-}
-// async_shutdown_signal:end
 
 // async_loop_report_rss:start
 //   purpose: Log VmRSS/VmSwap/VmHWM from /proc/self/status every 10 minutes,
