@@ -116,6 +116,37 @@ mod tests {
         false
     }
 
+    // CONTRACT: Subscribe both nodes to `rooms` and return once each knows the
+    // other's subscriptions. A put made before that is lost, and unchanged
+    // content is never published again. The token is declared after them on the
+    // same link, so a peer that sees it has had them.
+    async fn wait_for_subscriptions(states: [&Arc<AppState>; 2], rooms: &[String]) {
+        let cluster = |i: usize| states[i].cluster.as_ref().expect("cluster");
+        let mut tokens = Vec::new();
+        for i in 0..2 {
+            for room in rooms {
+                cluster(i).sink_for(room).await.expect("subscribe");
+            }
+            let key = format!("test-ready/{}/{}", std::process::id(), states[i].server_name);
+            let session = cluster(i).session();
+            let token = session.liveliness().declare_token(&key).await;
+            tokens.push((key, token.expect("token")));
+        }
+        for (i, (key, _)) in tokens.iter().enumerate() {
+            let session = cluster(1 - i).session();
+            let mut seen = false;
+            for _ in 0..80 {
+                let replies = session.liveliness().get(key).await.expect("get");
+                if replies.recv_async().await.is_ok() {
+                    seen = true;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            assert!(seen, "a node's subscriptions must reach its peer");
+        }
+    }
+
     // test:hub_replic_journals_cards_converge:start
     //   purpose: The full loop — node-a ingests its own journal + task log +
     //            a card edit, they arrive on node-b's disk; bob-side card
@@ -1059,6 +1090,10 @@ mod tests {
             std::fs::create_dir_all(dir.join(".mxstate")).unwrap();
             std::fs::create_dir_all(dir.join("projects")).unwrap();
         }
+        // The blind writes below are published once each: both nodes must be
+        // listening by then, or an edit is lost and there is no conflict.
+        let rooms = [hub_room_id(), project_room_id("demo")];
+        wait_for_subscriptions([&state_a, &state_b], &rooms).await;
         for (state, dir, node) in [
             (state_a.clone(), dir_a.clone(), "poola"),
             (state_b.clone(), dir_b.clone(), "beta"),
