@@ -51,6 +51,23 @@ impl HubNode {
     //   sideEffects: may create dir, dir/projects and the first project card
     // HubNode::open:end
     pub fn open(dir: &Path, node: &str) -> Result<HubNode, String> {
+        Self::open_with_store_key(dir, node, None)
+    }
+
+    // HubNode::open_with_store_key:start
+    //   purpose: `open`, with the 32 bytes the device key of a repository
+    //            connection is sealed with. None keeps the key as given, and the
+    //            status says "key_storage": "plain". A wrong one opens the hub;
+    //            sync says the key cannot be read and keeps the connection.
+    //   input:  hub directory, node name, storage key from secure storage
+    //   output: the node
+    //   sideEffects: as `open`; seals a key kept in the open
+    // HubNode::open_with_store_key:end
+    pub fn open_with_store_key(
+        dir: &Path,
+        node: &str,
+        store_key: Option<[u8; 32]>,
+    ) -> Result<HubNode, String> {
         if node.is_empty()
             || !node
                 .chars()
@@ -79,7 +96,17 @@ impl HubNode {
             .globals()
             .get("hub_widget_set_version")
             .map_err(|e| format!("hub: plugin manifest: {e}"))?;
-        let sync = HubSync::new(dir);
+        #[cfg_attr(not(feature = "hub-git"), allow(unused_mut))]
+        let mut sync = HubSync::new(dir);
+        #[cfg(feature = "hub-git")]
+        {
+            sync.store_key = store_key;
+            if let Some(key) = &store_key {
+                crate::hub_sync::remote::seal_stored_key(dir, key);
+            }
+        }
+        #[cfg(not(feature = "hub-git"))]
+        let _ = store_key;
         Ok(HubNode {
             scripting,
             writing: sync.files(),

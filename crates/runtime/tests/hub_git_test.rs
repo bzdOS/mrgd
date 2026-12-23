@@ -740,3 +740,63 @@ fn join_says_why_its_first_sync_failed() {
     assert_eq!(status["state"], "synced", "{status}");
     assert_eq!(status["verdict"]["ok"], true, "{status}");
 }
+
+// CONTRACT: No file under `dir`, .git included, holds a private key in the open.
+fn no_open_key(dir: &Path) {
+    for entry in std::fs::read_dir(dir).expect("dir") {
+        let path = entry.expect("entry").path();
+        if path.is_dir() {
+            no_open_key(&path);
+        } else {
+            let bytes = std::fs::read(&path).expect("file");
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(!text.contains("OPENSSH PRIVATE KEY"), "{}", path.display());
+        }
+    }
+}
+
+#[test]
+fn the_device_key_is_sealed_under_the_applications_storage_key() {
+    let server = Server::start("keyseal", 1000);
+    let dir = server.dir.join("a");
+    let open =
+        |key: Option<[u8; 32]>| HubNode::open_with_store_key(&dir, "phone", key).expect("open");
+
+    // Joined without a storage key: kept as given, and the status says so.
+    let status = join(&open(None), &server.record(A));
+    assert_eq!(status["key_storage"], "plain", "{status}");
+
+    // The first start with a storage key seals it.
+    let status = parsed(Ok(open(Some([7; 32])).status()));
+    assert_eq!(status["key_storage"], "sealed", "{status}");
+    no_open_key(&dir);
+    let status = parsed(open(Some([7; 32])).sync());
+    assert_eq!(status["state"], "synced", "{status}");
+
+    // A wrong or a missing storage key is said, and costs nothing.
+    let sealed = std::fs::read(dir.join(".git/mrgd-remote/key")).expect("key");
+    for (key, said) in [(Some([8; 32]), "does not open"), (None, "no storage key")] {
+        let hub = open(key);
+        let error = hub.sync().expect_err("a key that cannot be read");
+        assert!(error.contains(said), "{error}");
+        without_key(&error, &server.device_key);
+        let status = parsed(Ok(hub.status()));
+        assert_eq!(status["joined"], true, "{status}");
+        assert_eq!(status["state"], "offline", "{status}");
+    }
+    assert_eq!(
+        std::fs::read(dir.join(".git/mrgd-remote/key")).expect("key"),
+        sealed
+    );
+    assert_eq!(parsed(open(Some([7; 32])).sync())["state"], "synced");
+}
+
+#[test]
+fn a_join_with_a_storage_key_never_writes_the_key_in_the_open() {
+    let server = Server::start("keyjoin", 1000);
+    let dir = server.dir.join("a");
+    let hub = HubNode::open_with_store_key(&dir, "phone", Some([7; 32])).expect("open");
+    let status = join(&hub, &server.record(A));
+    assert_eq!(status["key_storage"], "sealed", "{status}");
+    no_open_key(&dir);
+}

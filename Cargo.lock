@@ -3540,6 +3540,7 @@ dependencies = [
  "base64",
  "bus",
  "bytes",
+ "chacha20poly1305",
  "ed25519-dalek 2.2.0",
  "flate2",
  "git2",

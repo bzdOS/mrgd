@@ -9,16 +9,17 @@
 //         the status shows. Records are written under the node name of the
 //         connection, because the repository side accepts no other from this
 //         device. The device key lives in the repository's own directory, which
-//         is never replicated, readable by its owner only, and is named in no
-//          log and no error. Every write into the hub passes crate::hub_write:
+//         is never replicated, readable by its owner only, sealed when the
+//         application gives a storage key (hub_sync::seal), and is named in no
+//         log and no error. Every write into the hub passes crate::hub_write:
 //          on a read-only hub join and sync refuse before the network.
 // DEPENDENCIES: crate::git_sync, crate::hub_write,
-//          crate::hub_sync::{ssh, unpack}, git2, serde_json
-// PUBLIC_API (crate): names_repository, linked_node, join, sync, details
+//          crate::hub_sync::{seal, ssh, unpack}, git2, serde_json
+// PUBLIC_API (crate): names_repository, linked_node, join, sync, details,
+//          history_is_ours, seal_stored_key
 // END_AI_HEADER
 
 use std::collections::HashMap;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, RwLock};
 use std::time::Duration;
@@ -28,6 +29,7 @@ use russh::keys::{Algorithm, PrivateKey, PublicKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
+use super::seal::{self, StoreKey};
 use super::{ssh, unpack};
 use crate::{git_sync, hub_write};
 
@@ -240,40 +242,33 @@ fn identity(host_key: &str, key: &str) -> Result<ssh::Identity, String> {
 
 // keys:start
 //   purpose: The stored identity of a link.
-//   input:  hub directory, link
+//   input:  hub directory, link, storage key
 //   output: None for a local repository
-//   sideEffects: reads the key file
+//   sideEffects: reads the key file; seals one kept in the open
 // keys:end
-fn keys(hub_dir: &Path, link: &Link) -> Result<Option<ssh::Identity>, String> {
+fn keys(
+    hub_dir: &Path,
+    link: &Link,
+    store_key: Option<&StoreKey>,
+) -> Result<Option<ssh::Identity>, String> {
     if is_local(&link.url) {
         return Ok(None);
     }
-    let path = state_dir(hub_dir).join("key");
-    let key = std::fs::read_to_string(&path).map_err(at(&path))?;
+    if let Some(store_key) = store_key {
+        seal::adopt(&key_path(hub_dir), store_key)?;
+    }
+    let key = seal::read(&key_path(hub_dir), store_key)?;
     identity(&link.host_key, &key).map(Some)
 }
 
-// write_private:start
-//   purpose: A file only its owner reads. On Windows the application's data
-//            directory already belongs to one user.
-//   input:  path, content
-//   output: Ok
-//   sideEffects: replaces the file
-// write_private:end
-fn write_private(path: &Path, content: &[u8]) -> Result<(), String> {
-    hub_write::check(path).map_err(at(path))?;
-    let _ = hub_write::remove_file(path);
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    options
-        .open(path)
-        .and_then(|mut file| file.write_all(content))
-        .map_err(at(path))
+fn key_path(hub_dir: &Path) -> PathBuf {
+    state_dir(hub_dir).join("key")
+}
+
+/// Seal a key an earlier start kept in the open. A failure leaves it "plain" in
+/// the status; the next sync tries again and says why.
+pub(crate) fn seal_stored_key(hub_dir: &Path, store_key: &StoreKey) {
+    let _ = seal::adopt(&key_path(hub_dir), store_key);
 }
 
 // online:start
@@ -469,15 +464,20 @@ fn take(hub_dir: &Path, node: &str, theirs: Oid) -> Result<Vec<String>, String> 
 //   purpose: One exchange of a joined hub: commit, fetch main, merge it here,
 //            send the result to this device's ref when that ref holds another
 //            commit. A refusal of the repository side is recorded, not an error.
-//   input:  hub directory, the lock of its writers (not held by the caller)
+//   input:  hub directory, the lock of its writers (not held by the caller),
+//           storage key
 //   output: Ok, or why the repository was not reached or a local change was
 //           replaced by main's
 //   sideEffects: network; commits, the worktree, the verdict
 // sync:end
-pub(crate) fn sync(hub_dir: &Path, files: &Mutex<()>) -> Result<(), String> {
+pub(crate) fn sync(
+    hub_dir: &Path,
+    files: &Mutex<()>,
+    store_key: Option<&StoreKey>,
+) -> Result<(), String> {
     hub_write::check(hub_dir).map_err(|e| format!("hub sync: {e}"))?;
     let link = link(hub_dir).ok_or("hub sync: this hub has not joined")?;
-    let lost = noted(hub_dir, || exchange(hub_dir, files, &link))?;
+    let lost = noted(hub_dir, || exchange(hub_dir, files, &link, store_key))?;
     if lost.is_empty() {
         return Ok(());
     }
@@ -488,8 +488,13 @@ pub(crate) fn sync(hub_dir: &Path, files: &Mutex<()>) -> Result<(), String> {
 }
 
 // CONTRACT: The steps of one sync; returns the paths where main won.
-fn exchange(hub_dir: &Path, files: &Mutex<()>, link: &Link) -> Result<Vec<String>, Failed> {
-    let identity = keys(hub_dir, link)?;
+fn exchange(
+    hub_dir: &Path,
+    files: &Mutex<()>,
+    link: &Link,
+    store_key: Option<&StoreKey>,
+) -> Result<Vec<String>, Failed> {
+    let identity = keys(hub_dir, link, store_key)?;
     {
         let _writers = lock(files);
         commit(hub_dir, &link.node)?;
@@ -534,7 +539,7 @@ fn exchange(hub_dir: &Path, files: &Mutex<()>, link: &Link) -> Result<Vec<String
 //            name of the connection. A join that was cut off is done again from
 //            the start by calling it again.
 //   input:  hub directory, the lock of its writers, the name records are
-//           written under, connection record
+//           written under, storage key, connection record
 //           {"url","host_key","node","key"}; a local path or file:// needs
 //           neither key
 //   output: Ok once the files are checked out and the first sync is done; a
@@ -546,6 +551,7 @@ pub(crate) fn join(
     hub_dir: &Path,
     files: &Mutex<()>,
     writer: &RwLock<String>,
+    store_key: Option<&StoreKey>,
     record: &str,
 ) -> Result<(), String> {
     hub_write::check(hub_dir).map_err(|e| format!("hub: join: {e}"))?;
@@ -573,7 +579,7 @@ pub(crate) fn join(
     };
     {
         let _writers = lock(files);
-        prepare(hub_dir, &link, &connection.key)?;
+        prepare(hub_dir, &link, &connection.key, store_key)?;
     }
     // The local transport of libgit2 has no shallow fetch.
     let depth = i32::from(!local);
@@ -588,7 +594,7 @@ pub(crate) fn join(
     })?;
     // The hub is here either way. A refusal of the repository side is in the
     // verdict; anything else (a full disk, no answer) is said, not swallowed.
-    sync(hub_dir, files)
+    sync(hub_dir, files, store_key)
         .map_err(|e| format!("hub: joined and loaded, but the first sync failed: {e}"))
 }
 
@@ -626,11 +632,17 @@ fn has_own_history(hub_dir: &Path) -> Result<bool, String> {
 //   purpose: A fresh repository holding the connection. A history of the hub's
 //            own is refused; the seed commits of syncs made before joining and
 //            what a join that did not finish left are not one.
-//   input:  hub directory, link, private key ("" for a local repository)
+//   input:  hub directory, link, private key ("" for a local repository), storage
+//           key
 //   output: Ok
 //   sideEffects: replaces .git
 // prepare:end
-fn prepare(hub_dir: &Path, link: &Link, key: &str) -> Result<(), String> {
+fn prepare(
+    hub_dir: &Path,
+    link: &Link,
+    key: &str,
+    store_key: Option<&StoreKey>,
+) -> Result<(), String> {
     hub_write::check(hub_dir).map_err(at(hub_dir))?;
     let git = hub_dir.join(".git");
     if git.exists() {
@@ -657,10 +669,10 @@ fn prepare(hub_dir: &Path, link: &Link, key: &str) -> Result<(), String> {
             .map_err(at(&state))?;
     }
     if !key.is_empty() && !is_local(&link.url) {
-        write_private(&state.join("key"), key.as_bytes())?;
+        seal::write(&key_path(hub_dir), store_key, key)?;
     }
     let text = serde_json::to_string(link).map_err(|e| e.to_string())?;
-    write_private(&state.join("link.json"), text.as_bytes())
+    seal::write_private(&state.join("link.json"), text.as_bytes())
 }
 
 // check_out:start
@@ -793,8 +805,8 @@ fn put_back(held: &Path, hub_dir: &Path) -> Result<(), String> {
 // details:start
 //   purpose: What the status says about a hub kept in a repository: "joined",
 //            "done"/"total" (objects of a running load), "unsent" (this
-//            device's ref holds another commit than the hub does) and
-//            "verdict".
+//            device's ref holds another commit than the hub does), "verdict"
+//            and "key_storage" ("plain" or "sealed").
 //   input:  hub directory, whether a call is running, the answer to fill
 //   output: true when the hub is joined or being loaded from a repository
 //   sideEffects: none
@@ -819,6 +831,9 @@ pub(crate) fn details(hub_dir: &Path, syncing: bool, answer: &mut Map<String, Va
         return progress.is_some() || failed;
     };
     answer.insert("joined".into(), true.into());
+    if let Some(how) = seal::storage(&key_path(hub_dir)) {
+        answer.insert("key_storage".into(), how.into());
+    }
     if !syncing && unsent(hub_dir, &link).unwrap_or(false) {
         answer.insert("unsent".into(), true.into());
     }

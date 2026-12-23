@@ -22,7 +22,7 @@ carrier = ["mrgd-core/cluster", "dep:zenoh", "dep:snow", "dep:flate2", "dep:libc
 # The hub kept in a plain git repository, reached over ssh:// in process or as a
 # local path. Apart from `carrier`: an application links it with none of the
 # node-to-node exchange.
-hub-git = ["dep:russh", "dep:bytes", "dep:flate2", "tokio/rt-multi-thread", "tokio/net", "tokio/io-util"]
+hub-git = ["dep:chacha20poly1305", "dep:russh", "dep:bytes", "dep:flate2", "tokio/rt-multi-thread", "tokio/net", "tokio/io-util"]
 
 [dependencies]
 # Git in process (the node runs no external program); built without TLS and SSH:
@@ -43,6 +43,9 @@ hub-contract = { path = "../hub-contract" }
 # Only for the one log-line helper (wall mark); no server surface.
 mrgd-core = { path = "../mrgd-core" }
 zenoh = { version = "1", default-features = false, features = ["transport_tcp", "unstable"], optional = true }
+# The device key at rest under the application's storage key; the server links it
+# already.
+chacha20poly1305 = { version = "0.10", optional = true }
 # The ssh:// transport of `hub-git`.
 russh = { version = "0.67", default-features = false, features = ["ring", "flate2"], optional = true }
 bytes = { version = "1", optional = true }
