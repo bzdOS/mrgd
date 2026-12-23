@@ -9,7 +9,9 @@
 //          .git/mrgd-writing, and only what is newer than the mark of a writer
 //          that died is cleared. A read-only hub is left exactly as it is.
 // DEPENDENCIES: crate::hub_write, git2
-// PUBLIC_API (crate): own, writing, checkout_marked
+//          A checkout that failed with an error (a full disk) is put back at
+//          once, and until it is, nothing of the tree is committed.
+// PUBLIC_API (crate): own, writing, checkout_marked, settle
 // END_AI_HEADER
 
 use std::fs::{File, OpenOptions, TryLockError};
@@ -26,6 +28,8 @@ use crate::hub_write;
 const MARKER: &str = "mrgd-checkout";
 /// Not empty while a process is writing the repository.
 const WRITING: &str = "mrgd-writing";
+/// The marker of a checkout that answered with an error.
+const FAILED: &str = "mrgd-checkout-failed";
 
 // own:start
 //   purpose: Become the writer of the hub and clear what a killed one left.
@@ -180,11 +184,13 @@ fn remove_cut_packs(dir: &Path, since: Option<SystemTime>) -> std::io::Result<()
 }
 
 // checkout_marked:start
-//   purpose: Run a checkout so that a kill in the middle of it is seen later.
-//            Everything local is committed when this is called.
+//   purpose: Run a checkout so that a kill or an error in the middle of it
+//            does not leave half a tree to be committed. Everything local is
+//            committed when this is called.
 //   input:  repository, tree being checked out, the checkout and the ref update
 //   output: what `run` returned
-//   sideEffects: .git/mrgd-checkout for the time `run` takes
+//   sideEffects: .git/mrgd-checkout for the time `run` takes; after an error
+//            what `run` wrote is put back, now or by the next `settle`
 // checkout_marked:end
 pub(crate) fn checkout_marked<T>(
     repo: &Repository,
@@ -195,9 +201,108 @@ pub(crate) fn checkout_marked<T>(
     let at = |e: std::io::Error| format!("git checkout marker: {e}");
     hub_write::write(&marker, target.to_string()).map_err(at)?;
     let result = run();
-    // An error is not a kill: what was written since must not be undone.
-    hub_write::remove_file(&marker).map_err(at)?;
+    if result.is_ok() {
+        hub_write::remove_file(&marker).map_err(at)?;
+    } else {
+        // A rename needs no room on the disk.
+        hub_write::check(&marker).map_err(at)?;
+        std::fs::rename(&marker, repo.path().join(FAILED)).map_err(at)?;
+        // What cannot be put back now stops the next commit until it can.
+        let _ = settle(repo);
+    }
     result
+}
+
+// settle:start
+//   purpose: Put back what a failed checkout touched: a file it wrote, wholly
+//            or in part, or removed is as HEAD has it; a log keeps the whole
+//            lines appended here since. Anything else was written since.
+//   input:  repository opened for writing
+//   output: Ok when no failed checkout is left; Err while it cannot be undone,
+//           and the tree must not be committed then
+//   sideEffects: rewrites worktree files, removes the marker
+// settle:end
+pub(crate) fn settle(repo: &Repository) -> Result<(), String> {
+    let marker = repo.path().join(FAILED);
+    let text = match std::fs::read_to_string(&marker) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("hub: {}: {e}", marker.display())),
+    };
+    let fail = |e: String| format!("hub: a failed checkout is not undone: {e}");
+    let git = |e: git2::Error| fail(e.message().to_string());
+    let root = repo.workdir().ok_or_else(|| fail("no worktree".into()))?;
+    let target = Oid::from_str(text.trim()).and_then(|id| repo.find_tree(id));
+    if let Ok(target) = target {
+        let head = repo.head().and_then(|h| h.peel_to_tree()).map_err(git)?;
+        let diff = repo
+            .diff_tree_to_tree(Some(&head), Some(&target), None)
+            .map_err(git)?;
+        for delta in diff.deltas() {
+            let Some(path) = delta.new_file().path().or(delta.old_file().path()) else {
+                continue;
+            };
+            let content = |tree: &git2::Tree| {
+                let entry = tree.get_path(path).ok()?;
+                let blob = repo.find_blob(entry.id()).ok()?;
+                Some(blob.content().to_vec())
+            };
+            put_back(&root.join(path), content(&head), content(&target))
+                .map_err(|e| fail(format!("{}: {e}", path.display())))?;
+        }
+    }
+    hub_write::remove_file(&marker).map_err(|e| fail(e.to_string()))
+}
+
+// put_back:start
+//   purpose: One path of a failed checkout (see settle).
+//   input:  file, its content at HEAD and in the tree being checked out
+//   output: Ok
+//   sideEffects: rewrites or removes the file
+// put_back:end
+fn put_back(file: &Path, head: Option<Vec<u8>>, wanted: Option<Vec<u8>>) -> std::io::Result<()> {
+    let now = match std::fs::read(file) {
+        Ok(now) => Some(now),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    let from_checkout = match (&now, &wanted) {
+        (None, _) => true,
+        (Some(now), Some(wanted)) => wanted.starts_with(now),
+        (Some(_), None) => false,
+    };
+    let back = if from_checkout {
+        head
+    } else if file.extension().is_some_and(|e| e == "jsonl") {
+        let lines = |data: &Option<Vec<u8>>| -> Vec<Vec<u8>> {
+            let data = data.as_deref().unwrap_or_default();
+            let lines = data.split(|b| *b == b'\n').filter(|line| !line.is_empty());
+            lines.map(<[u8]>::to_vec).collect()
+        };
+        let theirs: std::collections::HashSet<Vec<u8>> =
+            lines(&head).into_iter().chain(lines(&wanted)).collect();
+        let mut back = head.unwrap_or_default();
+        for line in lines(&now) {
+            let whole = serde_json::from_slice::<serde::de::IgnoredAny>(&line).is_ok();
+            if whole && !theirs.contains(&line) {
+                if back.last().is_some_and(|b| *b != b'\n') {
+                    back.push(b'\n');
+                }
+                back.extend_from_slice(&line);
+                back.push(b'\n');
+            }
+        }
+        Some(back)
+    } else {
+        return Ok(());
+    };
+    if back == now {
+        return Ok(());
+    }
+    match back {
+        Some(back) => hub_write::replace(file, back),
+        None => hub_write::remove_file(file),
+    }
 }
 
 // CONTRACT: What the cut checkout touched is put back as HEAD has it; the next

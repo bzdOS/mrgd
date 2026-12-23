@@ -240,7 +240,8 @@ impl HubNode {
 
 fn ensure_project(dir: &Path, slug: &str) -> std::io::Result<()> {
     let card = dir.join("projects").join(format!("{slug}.md"));
-    if card.exists() {
+    // An empty card is what a full disk used to leave.
+    if card.metadata().is_ok_and(|m| m.len() > 0) {
         return Ok(());
     }
     let mut name = slug.to_string();

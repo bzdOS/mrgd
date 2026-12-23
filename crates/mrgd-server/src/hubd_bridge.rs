@@ -107,7 +107,6 @@ use rand::Rng;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -524,7 +523,6 @@ pub struct PruneCounts {
 //   sideEffects: one appended line in the room journal (the room itself is untouched)
 // append_leave_event:end
 fn append_leave_event(path: &Path, room_id: &str, user_id: &str) -> std::io::Result<()> {
-    use std::io::Write as _;
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -546,9 +544,7 @@ fn append_leave_event(path: &Path, room_id: &str, user_id: &str) -> std::io::Res
         "origin_server_ts": ts,
         "content": { "membership": "leave", "reason": "room curation: entity is not alive" },
     });
-    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
-    writeln!(f, "{ev}")?;
-    f.flush()
+    runtime::hub_write::append(path, format!("{ev}\n")).map(|_| ())
 }
 
 // prune_dead_rooms:start
@@ -810,7 +806,6 @@ pub struct JoinCounts {
 //   sideEffects: one appended line in the room journal (nothing is deleted or rewritten)
 // append_join_event:end
 fn append_join_event(path: &Path, room_id: &str, user_id: &str) -> std::io::Result<()> {
-    use std::io::Write as _;
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -832,9 +827,7 @@ fn append_join_event(path: &Path, room_id: &str, user_id: &str) -> std::io::Resu
         "origin_server_ts": ts,
         "content": { "membership": "join" },
     });
-    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
-    writeln!(f, "{ev}")?;
-    f.flush()
+    runtime::hub_write::append(path, format!("{ev}\n")).map(|_| ())
 }
 
 // join_rooms_of_user:start
@@ -1655,16 +1648,14 @@ pub async fn process_owner_reactions(
                 }
 
                 // Append the block.
-                if let Err(e) = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&spool_path)
-                    .and_then(|mut f| f.write_all(block_text.as_bytes()))
-                {
-                    mrgd_core::wall_eprintln!("[matrix-hs] hubd-bridge: cannot append react spool {}: {e}", spool_path.display());
-                    continue;
-                }
-                write_react_offset(cfg.state_dir.as_path(), &spool_file_name, size + block_text.len() as u64);
+                let end = match runtime::hub_write::append(&spool_path, &block_text) {
+                    Ok(end) => end,
+                    Err(e) => {
+                        mrgd_core::wall_eprintln!("[matrix-hs] hubd-bridge: cannot append react spool {}: {e}", spool_path.display());
+                        continue;
+                    }
+                };
+                write_react_offset(cfg.state_dir.as_path(), &spool_file_name, end);
 
                 // Record as done.
                 done.insert(react_id.clone());

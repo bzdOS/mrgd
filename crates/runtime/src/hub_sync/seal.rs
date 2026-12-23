@@ -34,22 +34,10 @@ fn at(path: &Path) -> impl Fn(std::io::Error) -> String + '_ {
 //            the application's data directory already belongs to one user.
 //   input:  path, content
 //   output: Ok
-//   sideEffects: replaces the file
+//   sideEffects: replaces the file, all or nothing
 // write_private:end
 pub(crate) fn write_private(path: &Path, content: &[u8]) -> Result<(), String> {
-    hub_write::check(path).map_err(at(path))?;
-    let _ = hub_write::remove_file(path);
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    options
-        .open(path)
-        .and_then(|mut file| file.write_all(content).and_then(|()| file.sync_all()))
-        .map_err(at(path))
+    hub_write::write_private(path, content).map_err(at(path))
 }
 
 fn seal(store_key: &StoreKey, plain: &[u8]) -> Result<Vec<u8>, String> {

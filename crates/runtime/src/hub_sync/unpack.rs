@@ -39,13 +39,41 @@ struct Large {
 //   sideEffects: writes the worktree, the index, the branch and HEAD
 // checkout_first:end
 pub(crate) fn checkout_first(repo: &Repository, branch: &str, tip: Oid) -> Result<(), String> {
-    checkout(repo, tip, LARGE)?;
+    if let Err(e) = checkout(repo, tip, LARGE) {
+        // A file cut short would stand in the way of every later try.
+        remove_cut(repo, tip);
+        return Err(e);
+    }
     let refname = format!("refs/heads/{branch}");
     let dir = repo.workdir().unwrap_or_else(|| repo.path());
     crate::hub_write::check(dir).map_err(failed)?;
     repo.reference(&refname, tip, true, "mrgd: join")
         .map_err(failed)?;
     repo.set_head(&refname).map_err(failed)
+}
+
+// CONTRACT: Remove what holds only a beginning of its file in `tip`.
+fn remove_cut(repo: &Repository, tip: Oid) {
+    let (Some(root), Ok(tree)) = (
+        repo.workdir(),
+        repo.find_commit(tip).and_then(|commit| commit.tree()),
+    ) else {
+        return;
+    };
+    let _ = tree.walk(TreeWalkMode::PreOrder, |dir, entry| {
+        if entry.kind() == Some(ObjectType::Blob) {
+            if let (Ok(name), Ok(blob)) = (entry.name(), repo.find_blob(entry.id())) {
+                let path = root.join(format!("{dir}{name}"));
+                let cut = std::fs::read(&path).is_ok_and(|there| {
+                    there.len() < blob.content().len() && blob.content().starts_with(&there)
+                });
+                if cut {
+                    let _ = crate::hub_write::remove_file(&path);
+                }
+            }
+        }
+        TreeWalkResult::Ok
+    });
 }
 
 // checkout:start

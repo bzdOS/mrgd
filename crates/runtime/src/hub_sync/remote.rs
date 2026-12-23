@@ -433,6 +433,10 @@ fn record(hub_dir: &Path, link: &Link, head: Oid, refused: Option<&str>) -> Resu
 }
 
 fn commit(hub_dir: &Path, node: &str) -> Result<bool, String> {
+    // A join whose checkout did not finish has nothing of its own to commit.
+    if hub_dir.join(".mxstate").join(CHECKING_OUT).exists() {
+        return Ok(false);
+    }
     git_sync::commit_all(
         hub_dir,
         node,

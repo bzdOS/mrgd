@@ -713,6 +713,89 @@ fn a_repository_that_cannot_take_the_commit_is_an_error_not_a_verdict() {
 }
 
 #[test]
+fn a_torn_line_is_not_sent_to_the_other_devices() {
+    let server = Server::start("torn", 1000);
+    let (a, a_dir) = server.device("a");
+    join(&a, &server.record(A));
+    let (b, b_dir) = server.device("b");
+    join(&b, &server.record(B));
+    // What a process killed in the middle of an append leaves.
+    let torn = "{\"n\":1}\n{\"n\":2}\n{\"n\":3";
+    std::fs::write(a_dir.join("zz.jsonl"), torn).expect("torn");
+    parsed(a.sync());
+    server.merge_devices();
+    parsed(b.sync());
+    let arrived = std::fs::read_to_string(b_dir.join("zz.jsonl")).expect("arrived");
+    assert_eq!(arrived, "{\"n\":1}\n{\"n\":2}\n");
+}
+
+// A full disk is played by the file size limit of a child process. The content
+// packs small, so the fetch passes and the checkout stops partway.
+#[cfg(unix)]
+#[test]
+fn a_checkout_the_disk_cuts_off_is_not_sent_as_the_devices_change() {
+    const CHILD: &str = "MRGD_TEST_FULL_CHECKOUT";
+    if let Ok(dir) = std::env::var(CHILD) {
+        let b = HubNode::open(Path::new(&dir), "phone").expect("open");
+        let why = b.sync().expect_err("a checkout past the limit");
+        assert!(why.contains("File too large"), "{why}");
+        return;
+    }
+    let server = Server::start("fulldisk", 1000);
+    let (a, a_dir) = server.device("a");
+    let by_path = |node: &str| json!({"url": server.dir.join("repo.git"), "node": node});
+    join(&a, &by_path(A));
+    std::fs::write(a_dir.join("card.md"), "old card\n").expect("card");
+    std::fs::write(a_dir.join("log.jsonl"), "{\"n\":1}\n").expect("log");
+    parsed(a.sync());
+    server.merge_devices();
+    let (b, b_dir) = server.device("b");
+    join(&b, &by_path(B));
+    drop(b);
+    let big = "x".repeat(400_000);
+    let grown = format!("{{\"n\":1}}\n{{\"n\":2,\"text\":\"{big}\"}}\n");
+    std::fs::write(a_dir.join("card.md"), &big).expect("card");
+    std::fs::write(a_dir.join("log.jsonl"), &grown).expect("log");
+    std::fs::write(a_dir.join("new.md"), &big).expect("new");
+    parsed(a.sync());
+    server.merge_devices();
+
+    let child = std::process::Command::new("sh")
+        .args(["-c", "trap '' XFSZ; ulimit -f 128; exec \"$0\" \"$@\""])
+        .arg(std::env::current_exe().expect("exe"))
+        .args([
+            "--exact",
+            "a_checkout_the_disk_cuts_off_is_not_sent_as_the_devices_change",
+            "--nocapture",
+        ])
+        .env(CHILD, &b_dir)
+        .output()
+        .expect("child");
+    let said = String::from_utf8_lossy(&child.stdout);
+    assert!(
+        child.status.success() && said.contains("1 passed"),
+        "{said}{}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+    let read = |name: &str| std::fs::read_to_string(b_dir.join(name)).unwrap_or_default();
+    assert_eq!(read("card.md"), "old card\n");
+    assert_eq!(read("log.jsonl"), "{\"n\":1}\n");
+    assert!(!b_dir.join("new.md").exists());
+
+    // With room again the same exchange finishes and nothing cut goes back.
+    let b = HubNode::open(&b_dir, "phone").expect("open again");
+    parsed(b.sync());
+    server.merge_devices();
+    parsed(a.sync());
+    for dir in [&a_dir, &b_dir] {
+        let read = |name: &str| std::fs::read_to_string(dir.join(name)).expect(name);
+        assert_eq!(read("card.md").len(), big.len());
+        assert_eq!(read("new.md").len(), big.len());
+        assert_eq!(read("log.jsonl"), grown);
+    }
+}
+
+#[test]
 fn join_says_why_its_first_sync_failed() {
     let server = Server::start("joinfail", 1000);
     let (a, dir) = server.device("a");

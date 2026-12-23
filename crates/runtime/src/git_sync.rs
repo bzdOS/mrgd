@@ -139,11 +139,18 @@ pub(crate) fn commit_all(
 ) -> Result<bool, String> {
     let repo = open_to_write(dir)?;
     let _writing = crate::hub_sync::recover::writing(&repo)?;
+    crate::hub_sync::recover::settle(&repo)?;
     let mut index = repo.index().map_err(git_error("index"))?;
+    // A file still being written, or left by a killed writer, is not a record.
+    let mut skip = |path: &Path, _: &[u8]| {
+        let name = path.to_string_lossy();
+        i32::from(name.ends_with(crate::hub_write::TMP_SUFFIX))
+    };
     index
-        .add_all(["*"], IndexAddOption::DEFAULT, None)
+        .add_all(["*"], IndexAddOption::DEFAULT, Some(&mut skip))
         .map_err(git_error("add"))?;
     index.update_all(["*"], None).map_err(git_error("add"))?;
+    leave_torn_lines(&mut index, dir)?;
     index.write().map_err(git_error("write index"))?;
     let tree_id = index.write_tree().map_err(git_error("write tree"))?;
     let parent = match repo.head() {
@@ -164,6 +171,59 @@ pub(crate) fn commit_all(
     repo.commit(Some("HEAD"), &who, &who, message, &tree, &parents)
         .map_err(git_error("commit"))?;
     Ok(true)
+}
+
+// leave_torn_lines:start
+//   purpose: A log whose last line was cut off (a writer killed or out of disk)
+//            is not sent with the stub. A stub that has lain for a while is
+//            removed from the file, a fresh one only from what is committed.
+//   input:  index with everything staged, worktree
+//   output: Ok
+//   sideEffects: rewrites index entries; truncates a stale stub
+// leave_torn_lines:end
+fn leave_torn_lines(index: &mut git2::Index, dir: &Path) -> Result<(), String> {
+    const STALE: std::time::Duration = std::time::Duration::from_secs(2);
+    let logs: Vec<git2::IndexEntry> = index
+        .iter()
+        .filter(|entry| entry.path.ends_with(b".jsonl"))
+        .collect();
+    for entry in logs {
+        let path = dir.join(String::from_utf8_lossy(&entry.path).as_ref());
+        if !ends_open(&path) {
+            continue;
+        }
+        let at = |e: std::io::Error| format!("git add: {}: {e}", path.display());
+        let content = std::fs::read(&path).map_err(at)?;
+        let whole = content.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+        let tail = &content[whole..];
+        if tail.is_empty() || serde_json::from_slice::<serde::de::IgnoredAny>(tail).is_ok() {
+            continue;
+        }
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .map_err(at)?;
+        let now = file.metadata().map_err(at)?;
+        let age = now.modified().ok().and_then(|when| when.elapsed().ok());
+        if now.len() == content.len() as u64 && age.is_some_and(|age| age > STALE) {
+            file.set_len(whole as u64).map_err(at)?;
+        }
+        index
+            .add_frombuffer(&entry, &content[..whole])
+            .map_err(git_error("add"))?;
+    }
+    Ok(())
+}
+
+// CONTRACT: Whether a file has content that does not end in a newline.
+fn ends_open(path: &Path) -> bool {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let mut last = [b'\n'];
+    let read = std::fs::File::open(path).and_then(|mut file| {
+        file.seek(SeekFrom::End(-1))?;
+        file.read_exact(&mut last)
+    });
+    read.is_ok() && last != [b'\n']
 }
 
 // remote_names:start
@@ -303,7 +363,7 @@ fn fetch_over_carrier(
         .map_err(git_error("tracking ref"))?;
     }
     let record = repo.path().join("FETCH_HEAD");
-    std::fs::write(&record, format!("{tip}\t\tbranch '{branch}' of {url}\n"))
+    crate::hub_write::write(&record, format!("{tip}\t\tbranch '{branch}' of {url}\n"))
         .map_err(|e| format!("write {}: {e}", record.display()))?;
     Ok(Some(tip))
 }
@@ -385,6 +445,7 @@ pub(crate) fn ahead_behind(dir: &Path, local: Oid, theirs: Oid) -> Result<(usize
 pub(crate) fn fast_forward(dir: &Path, target: Oid) -> Result<(), String> {
     let repo = open_to_write(dir)?;
     let _writing = crate::hub_sync::recover::writing(&repo)?;
+    crate::hub_sync::recover::settle(&repo)?;
     let commit = repo
         .find_commit(target)
         .map_err(git_error("fast-forward"))?;
@@ -419,6 +480,7 @@ pub(crate) fn merge(
 ) -> Result<Vec<String>, String> {
     let repo = open_to_write(dir)?;
     let _writing = crate::hub_sync::recover::writing(&repo)?;
+    crate::hub_sync::recover::settle(&repo)?;
     let ours = repo
         .head()
         .and_then(|head| head.peel_to_commit())
@@ -712,7 +774,7 @@ pub(crate) fn end_history(dir: &Path, tip: Oid, boundary: &[Oid]) -> Result<(), 
                 ends.push_str(&line);
             }
         }
-        std::fs::write(&path, ends).map_err(|e| format!("write {}: {e}", path.display()))?;
+        crate::hub_write::write(&path, ends).map_err(|e| format!("write {}: {e}", path.display()))?;
     }
     let repo = open(dir)?;
     repo.find_commit(tip)
@@ -779,7 +841,7 @@ pub(crate) fn init_mailbox(mailbox: &Path, hub: &Path) -> Result<(), String> {
         std::fs::canonicalize(&objects).map_err(|e| format!("{}: {e}", objects.display()))?;
     let info = mailbox.join("objects").join("info");
     std::fs::create_dir_all(&info).map_err(|e| format!("{}: {e}", info.display()))?;
-    std::fs::write(info.join("alternates"), format!("{}\n", objects.display()))
+    crate::hub_write::write(&info.join("alternates"), format!("{}\n", objects.display()))
         .map_err(|e| format!("{}: {e}", info.display()))
 }
 

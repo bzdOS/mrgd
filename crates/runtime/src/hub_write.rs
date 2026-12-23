@@ -6,6 +6,9 @@
 //          nowhere else. It belongs to a hub directory, not to the process: a
 //          writable hub beside a sealed one is written as usual. One exception,
 //          also here: append_owner_record.
+// INTENT: A write that fails (a full disk) changes nothing: an appended line is
+//          in the file whole or not at all, a replaced file keeps the old
+//          content until the new one is on disk.
 // DEPENDENCIES: std only.
 // PUBLIC_API: ENV_READONLY, requested, seal, check, is_sealed, write, append,
 //          replace, append_owner_record, create_dir_all, remove_file, remove_dir_all
@@ -14,9 +17,14 @@
 //! Writes outside a sealed directory pass through unchanged, so callers do not
 //! need to know whether a path is the node's own state or the hub.
 
-use std::io::{self, Write as _};
+use std::borrow::Cow;
+use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
+
+/// Ends the name of a file that is still being written; never committed.
+pub(crate) const TMP_SUFFIX: &str = ".mrgdhub.tmp";
 
 pub const ENV_READONLY: &str = "MATRIX_HS_HUBD_READONLY";
 
@@ -127,11 +135,56 @@ pub fn append_owner_record(
         check(&journal)?;
     }
     std::fs::create_dir_all(hub_dir)?;
-    std::fs::OpenOptions::new()
+    append_line(&journal, line.as_bytes()).map(|_| ())
+}
+
+// append_line:start
+//   purpose: Add `bytes` at the end of a log as lines of their own, or not at
+//            all. A tail without a newline (left by a killed process) is closed
+//            first; a write that fails is cut back off, unless another writer
+//            has added to the file meanwhile.
+//   input:  path, content
+//   output: the new length, or the io error
+//   sideEffects: creates the file, appends to it
+// append_line:end
+fn append_line(path: &Path, bytes: &[u8]) -> io::Result<u64> {
+    let mut file = std::fs::OpenOptions::new()
         .create(true)
+        .read(true)
         .append(true)
-        .open(journal)?
-        .write_all(line.as_bytes())
+        .open(path)?;
+    let before = file.metadata()?.len();
+    let mut last = [b'\n'];
+    if before > 0 {
+        file.seek(SeekFrom::End(-1))?;
+        file.read_exact(&mut last)?;
+    }
+    let line = if last == [b'\n'] {
+        Cow::Borrowed(bytes)
+    } else {
+        Cow::Owned([b"\n", bytes].concat())
+    };
+    let mut done = 0;
+    while done < line.len() {
+        let failed = match file.write(&line[done..]) {
+            Ok(0) => io::Error::from(io::ErrorKind::WriteZero),
+            Ok(n) => {
+                done += n;
+                continue;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => e,
+        };
+        if file.metadata()?.len() == before + done as u64 {
+            // A handle of its own: one opened to append cannot truncate on Windows.
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(path)?
+                .set_len(before)?;
+        }
+        return Err(failed);
+    }
+    Ok(file.metadata()?.len())
 }
 
 // CONTRACT: std::fs::create_dir_all behind the gate.
@@ -140,37 +193,73 @@ pub fn create_dir_all(dir: &Path) -> io::Result<()> {
     std::fs::create_dir_all(dir)
 }
 
-// CONTRACT: std::fs::write behind the gate.
+// write:start
+//   purpose: std::fs::write behind the gate, all or nothing: a temporary
+//            sibling, fsync, rename. A symlink keeps pointing at the file it
+//            named, and the file keeps its permissions.
+//   input:  path, content
+//   output: Ok, or the io error with the old file untouched
+//   sideEffects: writes the file
+// write:end
 pub fn write(path: &Path, bytes: impl AsRef<[u8]>) -> io::Result<()> {
     check(path)?;
-    std::fs::write(path, bytes)
+    put(path, bytes.as_ref(), None)
 }
 
-// CONTRACT: Append with one write, creating the file; returns the new length.
+// CONTRACT: `write` for a secret: the file is its owner's alone from the start.
+#[cfg(feature = "hub-git")]
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    check(path)?;
+    put(path, bytes, Some(0o600))
+}
+
+// CONTRACT: The body of `write`; `mode` (unix) replaces the old file's.
+fn put(path: &Path, bytes: &[u8], mode: Option<u32>) -> io::Result<()> {
+    static SERIAL: AtomicU64 = AtomicU64::new(0);
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let old = std::fs::metadata(&target).ok();
+    if old.as_ref().is_some_and(|m| m.permissions().readonly()) {
+        return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+    }
+    let tmp = target.with_file_name(format!(
+        ".{}-{}{TMP_SUFFIX}",
+        std::process::id(),
+        SERIAL.fetch_add(1, Ordering::Relaxed)
+    ));
+    let written = (|| {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        if let Some(mode) = mode {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(mode);
+        }
+        let mut file = options.open(&tmp)?;
+        if let (Some(old), None) = (&old, mode) {
+            file.set_permissions(old.permissions())?;
+        }
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, &target)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
+}
+
+// CONTRACT: `append_line` behind the gate.
 pub fn append(path: &Path, bytes: impl AsRef<[u8]>) -> io::Result<u64> {
     check(path)?;
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?;
-    file.write_all(bytes.as_ref())?;
-    file.flush()?;
-    Ok(file.metadata()?.len())
+    append_line(path, bytes.as_ref())
 }
 
-// replace:start
-//   purpose: Atomically replace a file: parents, a temporary sibling, rename.
-//   input:  path, content
-//   output: Ok, or the io error
-//   sideEffects: writes the file
-// replace:end
+// CONTRACT: `write`, creating the parents.
 pub fn replace(path: &Path, bytes: impl AsRef<[u8]>) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("mrgdhub.tmp");
-    write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path)
+    write(path, bytes)
 }
 
 // CONTRACT: std::fs::remove_file behind the gate.
@@ -251,6 +340,71 @@ mod hub_write_tests {
         assert!(append_owner_record(&root, "../n", true, "x\n").is_err());
         assert_eq!(std::fs::read_to_string(&journal).unwrap(), "yes\n");
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_append_after_a_torn_line_is_a_line_of_its_own() {
+        let root = std::env::temp_dir().join(format!("mrgd-hubtorn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let journal = root.join("journal.n.jsonl");
+        std::fs::write(&journal, "{\"a\":1}\n{\"n\":3").unwrap();
+        append(&journal, "{\"b\":2}\n").unwrap();
+        std::fs::write(root.join("journal.o.jsonl"), "{\"n\":3").unwrap();
+        append_owner_record(&root, "o", true, "{\"b\":2}\n").unwrap();
+        let read = |name: &str| std::fs::read_to_string(root.join(name)).unwrap();
+        assert_eq!(read("journal.n.jsonl"), "{\"a\":1}\n{\"n\":3\n{\"b\":2}\n");
+        assert_eq!(read("journal.o.jsonl"), "{\"n\":3\n{\"b\":2}\n");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // A full disk is played by the file size limit of a child process: the
+    // write stops partway with an error, as on ENOSPC.
+    #[cfg(unix)]
+    #[test]
+    fn a_write_the_disk_cuts_off_leaves_the_file_as_it_was() {
+        const CHILD: &str = "MRGD_TEST_FULL_DISK";
+        let big = "x".repeat(200_000);
+        if let Ok(root) = std::env::var(CHILD) {
+            let root = PathBuf::from(root);
+            let journal = root.join("journal.n.jsonl");
+            let card = root.join("card.md");
+            assert!(append(&journal, &big).is_err());
+            assert!(append_owner_record(&root, "n", true, &big).is_err());
+            assert!(write(&card, &big).is_err());
+            assert!(replace(&card, &big).is_err());
+            #[cfg(feature = "hub-git")]
+            assert!(write_private(&card, big.as_bytes()).is_err());
+            assert_eq!(std::fs::read_to_string(&card).unwrap(), "old card\n");
+            assert_eq!(std::fs::read_to_string(&journal).unwrap(), "{\"a\":1}\n");
+            assert_eq!(std::fs::read_dir(&root).unwrap().count(), 2);
+            append(&journal, "{\"b\":2}\n").unwrap();
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("mrgd-hubfull-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("journal.n.jsonl"), "{\"a\":1}\n").unwrap();
+        std::fs::write(root.join("card.md"), "old card\n").unwrap();
+        let name = "hub_write::hub_write_tests::a_write_the_disk_cuts_off_leaves_the_file_as_it_was";
+        let child = std::process::Command::new("sh")
+            .args(["-c", "trap '' XFSZ; ulimit -f 8; exec \"$0\" \"$@\""])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env(CHILD, &root)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success() && said.contains("1 passed"),
+            "{said}{}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("journal.n.jsonl")).unwrap(),
+            "{\"a\":1}\n{\"b\":2}\n"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }
