@@ -361,6 +361,66 @@ local function filled(list, part)
     return part
 end
 
+-- offered:start
+--   purpose: The actions of the view. "on" says where the client draws one
+--            ("task": in a card's dialog, it adds id; "project": a button, it
+--            adds project); one without "on" is not drawn. Only an action with
+--            writes = true may write.
+--   input:   none
+--   output:  array of { id, on?, label?, fields?, writes }
+--   sideEffects: none
+-- offered:end
+local function words(en, ru)
+    return { en = en, ru = ru }
+end
+
+local function choice(value, en, ru)
+    return { value = value, label = words(en, ru) }
+end
+
+local function offered()
+    return {
+        {
+            id = "task_add",
+            on = "project",
+            label = words("New task", "Новая задача"),
+            fields = {
+                { name = "title", label = words("Title", "Название"), kind = "text", required = true },
+                {
+                    name = "priority",
+                    label = words("Priority", "Важность"),
+                    kind = "choice",
+                    options = { choice("normal", "Normal", "Обычная"), choice("high", "High", "Высокая") },
+                },
+            },
+            writes = true,
+        },
+        {
+            id = "task_set",
+            on = "task",
+            label = words("Status", "Статус"),
+            fields = {
+                {
+                    name = "status",
+                    label = words("Status", "Статус"),
+                    kind = "choice",
+                    required = true,
+                    options = {
+                        choice("open", "Open", "Открыта"),
+                        choice("in_progress", "In progress", "В работе"),
+                        choice("blocked", "Blocked", "Ждёт"),
+                        choice("done", "Done", "Сделана"),
+                        choice("closed", "Closed", "Закрыта"),
+                    },
+                },
+            },
+            writes = true,
+        },
+        { id = "report", writes = true },
+        { id = "presence", writes = true },
+    }
+end
+
 -- hub_widget_view:start
 --   purpose: The "HubWhole" rfw description of one project room: each part of
 --            VIEW_PARTS carries the widget name its vocabulary role assigns
@@ -384,6 +444,7 @@ function hub_widget_view(room_id)
                 by_role = { whole = FALLBACK_WIDGET },
             },
             widgets = { { type = FALLBACK_WIDGET, role = "whole" } },
+            actions = offered(),
         }
     end
     local room = room_id or ""
@@ -438,6 +499,7 @@ function hub_widget_view(room_id)
     return {
         data = { view = "HubWhole", by_role = next(by_role) and by_role or nil },
         widgets = widgets,
+        actions = offered(),
     }
 end
 

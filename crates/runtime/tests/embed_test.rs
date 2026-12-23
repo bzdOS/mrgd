@@ -85,7 +85,8 @@ fn an_empty_directory_becomes_a_working_hub() {
     assert!(hub.call("no_such_tool", "{}").is_err());
     assert_eq!(
         parsed(Ok(hub.status())),
-        json!({"state":"offline","at":null,"joined":false})
+        json!({"state":"offline","at":null,"joined":false,
+            "plugin":{"version":"1","from":"app"}})
     );
 
     let view = hub.view(room).unwrap();

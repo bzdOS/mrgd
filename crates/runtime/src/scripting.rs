@@ -187,7 +187,7 @@ pub fn take_hub_writes_for(_hub_dir: &std::path::Path) -> Vec<HubWrite> {
 #[derive(Clone)]
 enum Vocab {
     File(PathBuf),
-    Text(&'static str),
+    Text(Arc<str>),
 }
 
 #[cfg(feature = "scripting")]
@@ -503,19 +503,21 @@ impl Scripting {
     }
 
     // load_embedded:start
-    //   purpose: Load the hub plugin compiled into the crate over one hub
-    //            directory: nothing is read from the process env or a package dir.
-    //   input:  manifest.toml text, module source, widget vocabulary, hub dir
-    //   output: the loaded state, so the caller can add its own primitives
+    //   purpose: Load a hub plugin given as text over one hub directory: nothing
+    //            is read from the process env or a package dir.
+    //   input:  manifest.toml text, module source, widget vocabulary, hub dir,
+    //           the caller's primitives, set before the module runs
+    //   output: Ok once the module has run
     //   sideEffects: binds hub_dir and the vocabulary; swaps self.lua/self.clock
     // load_embedded:end
     pub(crate) fn load_embedded(
         &self,
         manifest: &str,
         module: &str,
-        vocab: &'static str,
+        vocab: Arc<str>,
         dir: &Path,
-    ) -> mlua::Result<Arc<Lua>> {
+        natives: impl FnOnce(&Lua) -> mlua::Result<()>,
+    ) -> mlua::Result<()> {
         let external = |e: String| mlua::Error::RuntimeError(e);
         let manifest = parse_manifest(manifest).map_err(|e| external(e.to_string()))?;
         self.set_hub_dir(dir);
@@ -531,12 +533,12 @@ impl Scripting {
         )?;
         lua.globals()
             .set("hub_widget_set_version", manifest.min_widget_set.version.clone())?;
+        natives(&lua)?;
         clock.arm();
         lua.load(module).set_name("hub.lua").exec()?;
-        let lua = Arc::new(lua);
-        *self.lua.write().map_err(|_| external("poisoned".into()))? = Some(Arc::clone(&lua));
+        *self.lua.write().map_err(|_| external("poisoned".into()))? = Some(Arc::new(lua));
         *self.clock.write().map_err(|_| external("poisoned".into()))? = Some(clock);
-        Ok(lua)
+        Ok(())
     }
 
     // CONTRACT: Call a global plugin function (name, table) -> table as JSON.
@@ -815,7 +817,7 @@ fn register_hub_surface(
             .and_then(|guard| guard.clone())
             .map(|vocab| match vocab {
                 Vocab::File(path) => read_widgets_vocab(&path),
-                Vocab::Text(text) => parse_widgets_vocab(text),
+                Vocab::Text(text) => parse_widgets_vocab(&text),
             })
             .unwrap_or_default();
         // Role groups keep first-seen order; names keep parse order.

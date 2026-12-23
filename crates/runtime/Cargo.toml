@@ -8,7 +8,7 @@ edition = "2021"
 # builds and exercises the real Lua/sandbox engine; the inert std-only stub is
 # still available with `--no-default-features`.
 default = ["scripting"]
-scripting = ["dep:mlua"]
+scripting = ["dep:mlua", "dep:libc"]
 # MCP plugin process host (ADR 2.2). When off, MCP code does not compile and
 # manifests with mcp_endpoint are rejected at validation.
 mcp = ["dep:jsonrpsee", "dep:thiserror"]

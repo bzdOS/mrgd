@@ -1,22 +1,25 @@
 // START_AI_HEADER
 // MODULE: crates/runtime/src/embed.rs
 // PURPOSE: The hub inside a client application: one handle on a hub directory in
-//          the application's own data, the hub plugin compiled into the crate,
-//          its view and actions, and the replication call beside them. No
+//          the application's own data, the hub plugin (compiled into the crate,
+//          or a newer one the hub carries), its view and actions, and the
+//          replication call beside them. No
 //          server, no login and no external program.
 // INTENT: What the view shows and what an action does live in the plugin
 //          (hub.lua); this module only gives it the primitives that write the
 //          hub's files in their usual format, so replication carries them as is.
-// DEPENDENCIES: crate::scripting, crate::hub, crate::hub_sync, hub_view, mlua
+// DEPENDENCIES: crate::hub_plugin, crate::hub, crate::hub_sync, hub_view, mlua
 // PUBLIC_API: HubNode
 // END_AI_HEADER
 
+use crate::hub_plugin::{Natives, Plugin};
 use crate::hub_sync::{HubSync, HubSyncStatus};
 use crate::hub_view;
-use crate::scripting::{json_to_lua, lua_to_json, read_project_rooms, Scripting};
+use crate::scripting::{json_to_lua, lua_to_json, read_project_rooms};
 use mlua::{Lua, Value as LuaValue};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -30,12 +33,11 @@ const FIRST_PROJECT: &str = "home";
 // CONTRACT: One open hub. `call` is serialised: two actions never allocate the
 // same task id or interleave a line.
 pub struct HubNode {
-    scripting: Scripting,
+    plugin: Arc<Plugin>,
     sync: HubSync,
     dir: PathBuf,
     /// The name records are written under; joining a repository changes it.
     node: Arc<RwLock<String>>,
-    widget_set_version: String,
     writing: Arc<Mutex<()>>,
     /// Held while this process is the hub's writer, see hub_sync::recover.
     #[cfg(feature = "hub-git")]
@@ -45,7 +47,8 @@ pub struct HubNode {
 impl HubNode {
     // HubNode::open:start
     //   purpose: Open the hub in `dir`, creating it (with one project) when there
-    //            is none, and load the built-in plugin over it.
+    //            is none, with the built-in plugin; the hub's newer one is loaded on a
+    //            thread of its own and serves once it has drawn its view.
     //   input:  directory in the application's data, this node's name
     //   output: HubNode, or why it could not be opened
     //   sideEffects: may create dir, dir/projects and the first project card
@@ -84,18 +87,15 @@ impl HubNode {
         if read_project_rooms(dir).is_empty() {
             ensure_project(dir, FIRST_PROJECT).map_err(fail)?;
         }
-        let scripting = Scripting::default();
-        let lua = scripting
-            .load_embedded(PLUGIN_MANIFEST, PLUGIN_MODULE, PLUGIN_WIDGETS, dir)
-            .map_err(|e| format!("hub: plugin: {e}"))?;
         #[cfg(feature = "hub-git")]
         let node = crate::hub_sync::remote::linked_node(dir).unwrap_or_else(|| node.to_string());
         let node = Arc::new(RwLock::new(node.to_string()));
-        register_writes(&lua, dir, &node).map_err(|e| format!("hub: plugin: {e}"))?;
-        let widget_set_version = lua
-            .globals()
-            .get("hub_widget_set_version")
-            .map_err(|e| format!("hub: plugin manifest: {e}"))?;
+        let natives: Natives = {
+            let (dir, node) = (dir.to_path_buf(), node.clone());
+            Arc::new(move |lua, gate| register_writes(lua, &dir, &node, &gate))
+        };
+        let plugin = Plugin::new(PLUGIN_MANIFEST, PLUGIN_MODULE, PLUGIN_WIDGETS, dir, natives)
+            .map_err(|e| format!("hub: plugin: {e}"))?;
         #[cfg_attr(not(feature = "hub-git"), allow(unused_mut))]
         let mut sync = HubSync::new(dir);
         #[cfg(feature = "hub-git")]
@@ -107,16 +107,22 @@ impl HubNode {
         }
         #[cfg(not(feature = "hub-git"))]
         let _ = store_key;
-        Ok(HubNode {
-            scripting,
+        let hub = HubNode {
+            plugin: Arc::new(plugin),
             writing: sync.files(),
             sync,
             dir: dir.to_path_buf(),
             node,
-            widget_set_version,
             #[cfg(feature = "hub-git")]
             _owner: owner,
-        })
+        };
+        // Drawing a package's view folds the whole hub: not before `open` answers.
+        // Without the thread the built-in serves until the next `sync`.
+        let (plugin, files) = (hub.plugin.clone(), hub.writing.clone());
+        let _ = std::thread::Builder::new()
+            .name("hub-plugin-load".into())
+            .spawn(move || plugin.reload(&files));
+        Ok(hub)
     }
 
     // HubNode::rooms:start
@@ -159,15 +165,14 @@ impl HubNode {
 
     /// The room's view package (format: the client's widget contract).
     pub fn view(&self, room_id: &str) -> Result<String, String> {
-        let (bytes, _) = self
-            .scripting
-            .hub_view_package(room_id, &self.widget_set_version, "HubFallback")
-            .ok_or("hub: the plugin has no view")??;
-        String::from_utf8(bytes).map_err(|e| format!("hub: view: {e}"))
+        self.plugin
+            .view(room_id)
+            .map_err(|e| format!("hub: view: {e}"))
     }
 
     /// A hub action of the plugin: task_add, task_set, task_list, report,
-    /// whatsnew, presence. Arguments and answer are JSON.
+    /// whatsnew, presence, and what the running plugin adds. Arguments and
+    /// answer are JSON.
     pub fn call(&self, tool: &str, args_json: &str) -> Result<String, String> {
         let args: Value = serde_json::from_str(args_json)
             .map_err(|e| format!("hub: {tool}: bad arguments: {e}"))?;
@@ -175,14 +180,15 @@ impl HubNode {
             return Err(format!("hub: {tool}: arguments must be an object"));
         }
         let _one = self.writing.lock().map_err(|_| "hub: poisoned")?;
-        self.scripting
-            .call_json("hub_call", tool, &args)
-            .map(|v| v.to_string())
+        self.plugin.call(tool, args).map(|v| v.to_string())
     }
 
-    /// Bring the hub in line with the configured peers; answers like `status`.
+    /// Bring the hub in line with the configured peers, then take the plugin it
+    /// now carries; answers like `status`.
     pub fn sync(&self) -> Result<String, String> {
-        self.sync.sync().map(|s| self.status_json(&s))
+        let synced = self.sync.sync();
+        self.plugin.reload(&self.writing);
+        synced.map(|s| self.status_json(&s))
     }
 
     // HubNode::join:start
@@ -195,17 +201,21 @@ impl HubNode {
     //   sideEffects: network and the hub directory
     // HubNode::join:end
     pub fn join(&self, record: &str) -> Result<String, String> {
+        let status = self.attach(record)?;
+        self.plugin.reload(&self.writing);
+        Ok(self.status_json(&status))
+    }
+
+    fn attach(&self, record: &str) -> Result<HubSyncStatus, String> {
         #[cfg(feature = "hub-git")]
         if crate::hub_sync::remote::names_repository(record) {
-            let status = self.sync.join_repository(&self.node, record)?;
-            return Ok(self.status_json(&status));
+            return self.sync.join_repository(&self.node, record);
         }
         #[cfg(feature = "carrier")]
         {
             let _one = self.writing.lock().map_err(|_| "hub: poisoned")?;
             let node = self.node.read().map_err(|_| "hub: poisoned")?.clone();
-            let status = self.sync.join(&node, record)?;
-            Ok(self.status_json(&status))
+            self.sync.join(&node, record)
         }
         #[cfg(not(feature = "carrier"))]
         {
@@ -221,7 +231,9 @@ impl HubNode {
     /// became of this device's commits). "kind" is there when "ok" is false:
     /// "revoked" (the key is not accepted), "refused" (the repository refused,
     /// "reason" as it said) or "offline" (not reached, no room, network). It
-    /// stays across restarts until an exchange succeeds.
+    /// stays across restarts until an exchange succeeds. "plugin" is
+    /// `{"version","from":"app"|"hub","reason"}`: what runs, and why it is not
+    /// the hub's package when the hub has one.
     pub fn status(&self) -> String {
         self.status_json(&self.sync.status())
     }
@@ -234,6 +246,7 @@ impl HubNode {
         let mut answer = self.sync.details();
         answer.insert("state".into(), json!(status.state()));
         answer.insert("at".into(), json!(at));
+        answer.insert("plugin".into(), self.plugin.info().json());
         Value::Object(answer).to_string()
     }
 }
@@ -333,11 +346,25 @@ fn next_id(dir: &Path, node: &str) -> String {
 //            surface stays read-only): hub_node, hub_now, hub_new_id,
 //            hub_ensure_project, hub_write_task, hub_write_journal,
 //            hub_write_presence and hub_task_card.
-//   input:  the plugin's Lua state, hub directory, node name
+//   input:  the plugin's Lua state, hub directory, node name, the write gate
 //   output: Ok when the globals are set
 //   sideEffects: the functions write files under dir when the plugin calls them
+//                and the gate is open
 // register_writes:end
-fn register_writes(lua: &Lua, dir: &Path, node: &Arc<RwLock<String>>) -> mlua::Result<()> {
+fn register_writes(
+    lua: &Lua,
+    dir: &Path,
+    node: &Arc<RwLock<String>>,
+    gate: &Arc<AtomicBool>,
+) -> mlua::Result<()> {
+    fn open(gate: &AtomicBool) -> mlua::Result<()> {
+        if gate.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        Err(mlua::Error::RuntimeError(
+            "hub: this action is not declared as writing".into(),
+        ))
+    }
     fn name(node: &RwLock<String>) -> String {
         node.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
@@ -360,7 +387,9 @@ fn register_writes(lua: &Lua, dir: &Path, node: &Arc<RwLock<String>>) -> mlua::R
     )?;
 
     let d = dir.to_path_buf();
+    let g = gate.clone();
     let project = lua.create_function(move |_, name: String| {
+        open(&g)?;
         let slug = crate::hub::role_slug(&name);
         ensure_project(&d, &slug).map_err(io)?;
         Ok(slug)
@@ -368,7 +397,9 @@ fn register_writes(lua: &Lua, dir: &Path, node: &Arc<RwLock<String>>) -> mlua::R
     globals.set("hub_ensure_project", project)?;
 
     let (d, n) = (dir.to_path_buf(), node.clone());
+    let g = gate.clone();
     let task = lua.create_function(move |_, ev: LuaValue| {
+        open(&g)?;
         let n = name(&n);
         let mut row = row_of(&ev)?;
         row.insert("node".into(), json!(n));
@@ -388,7 +419,9 @@ fn register_writes(lua: &Lua, dir: &Path, node: &Arc<RwLock<String>>) -> mlua::R
     globals.set("hub_write_task", task)?;
 
     let (d, n) = (dir.to_path_buf(), node.clone());
+    let g = gate.clone();
     let journal = lua.create_function(move |_, entry: LuaValue| {
+        open(&g)?;
         let mut row = row_of(&entry)?;
         row.insert("ts".into(), json!(stamp()));
         let path = d.join(format!("journal.{}.jsonl", name(&n)));
@@ -397,7 +430,9 @@ fn register_writes(lua: &Lua, dir: &Path, node: &Arc<RwLock<String>>) -> mlua::R
     globals.set("hub_write_journal", journal)?;
 
     let (d, n) = (dir.to_path_buf(), node.clone());
+    let g = gate.clone();
     let presence = lua.create_function(move |_, row: LuaValue| {
+        open(&g)?;
         let n = name(&n);
         let mut row = row_of(&row)?;
         let agent = row.get("agent").and_then(Value::as_str).unwrap_or(&n);
