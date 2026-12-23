@@ -10,7 +10,7 @@
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -72,11 +72,7 @@ fn http(port: u16, method: &str, path: &str, token: &str, body: &str) -> Option<
 // CONTRACT: A node over `root`, answering on a free loopback port.
 fn start(root: &Path, envs: &[(&str, &str)]) -> (Node, u16) {
     let hub = root.join("srv/hub");
-    let port = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let port = mrgd::test_port::free_loopback_port();
     let child = Command::new(env!("CARGO_BIN_EXE_matrix-hs"))
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())

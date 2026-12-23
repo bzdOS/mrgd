@@ -14,6 +14,7 @@ pub mod requery_backoff;
 pub mod substrate;
 pub mod startup_gate;
 pub mod sweep_alloc;
+pub mod test_port;
 #[cfg(feature = "cluster")]
 pub mod test_util;
 pub mod zenoh_session;

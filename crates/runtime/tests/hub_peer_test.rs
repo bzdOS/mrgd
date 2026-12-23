@@ -113,11 +113,7 @@ fn tap(to: u16) -> (u16, Arc<Mutex<Vec<u8>>>) {
 }
 
 fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    mrgd::test_port::free_loopback_port()
 }
 
 fn holds(wire: &[u8], text: &[u8]) -> bool {
@@ -236,11 +232,7 @@ fn exchange_over(kind: &str) {
         ],
     );
 
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let port = mrgd::test_port::free_loopback_port();
     let addr = format!("127.0.0.1:{port}");
     let invite = hub_invite::issue(&state, "node1", kind, &addr, "fleet", 600).unwrap();
     let _server = peer::serve(&state, "node1", &hub, &mailbox, kind, &addr).unwrap();

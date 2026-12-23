@@ -58,10 +58,7 @@ fn keygen(dir: &Path, name: &str) -> (String, String) {
 }
 
 fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .and_then(|l| l.local_addr())
-        .expect("a free port")
-        .port()
+    mrgd::test_port::free_loopback_port()
 }
 
 struct Server {

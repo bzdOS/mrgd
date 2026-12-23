@@ -13,7 +13,7 @@
 use mrgd::{lifecycle, router, AppState};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -188,11 +188,7 @@ fn stops_in_time(fault: &str) {
     };
     assert_eq!(status.code(), Some(0), "{fault}: {status}");
 
-    let port = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let port = mrgd::test_port::free_loopback_port();
     let _again = Node(
         Command::new(env!("CARGO_BIN_EXE_matrix-hs"))
             .env_clear()

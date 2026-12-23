@@ -15,7 +15,7 @@ mod common;
 // END_AI_HEADER
 
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -28,7 +28,7 @@ use crate::common::retry::retry;
 //   sideEffects: briefly binds and releases the port
 // free_port:end
 fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    mrgd::test_port::free_loopback_port()
 }
 
 // get:start

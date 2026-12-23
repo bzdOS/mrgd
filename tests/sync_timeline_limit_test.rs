@@ -12,7 +12,7 @@ mod common;
 // END_AI_HEADER
 
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, MutexGuard};
@@ -30,7 +30,7 @@ fn lock_server() -> MutexGuard<'static, ()> {
 }
 
 fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    mrgd::test_port::free_loopback_port()
 }
 
 fn get(port: u16, path: &str, token: Option<&str>) -> Option<String> {

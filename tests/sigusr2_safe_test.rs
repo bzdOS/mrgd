@@ -12,7 +12,7 @@ mod common;
 // END_AI_HEADER
 
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -34,7 +34,7 @@ fn versions_status(port: u16) -> Option<String> {
 // sigusr2_without_memprobe_keeps_process_alive:end
 #[test]
 fn sigusr2_without_memprobe_keeps_process_alive() {
-    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let port = mrgd::test_port::free_loopback_port();
     let dir = std::env::temp_dir().join(format!("mrgd-usr2-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let mut c = Command::new(common::matrix_hs_bin());

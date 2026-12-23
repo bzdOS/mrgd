@@ -44,6 +44,8 @@ pub use mrgd_server::{embed, hub_host, hubd_bridge, lifecycle, router, routes};
 #[cfg(feature = "http-client")]
 pub use mrgd_server::apns_gateway;
 
+pub use mrgd_core::test_port;
+
 // test_util:start
 //   purpose: Shared test-only helpers. ZENOH_TEST_LOCK serializes every test that opens a
 //            real zenoh::Session: since the 2026-08 crate merge, all `#[cfg(test)]` modules
