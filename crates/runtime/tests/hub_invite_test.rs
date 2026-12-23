@@ -6,6 +6,8 @@
 // DEPENDENCIES: runtime::hub_invite
 // END_AI_HEADER
 
+#![cfg(feature = "carrier")]
+
 use runtime::hub_invite::{self as invite, Refusal};
 use std::path::{Path, PathBuf};
 

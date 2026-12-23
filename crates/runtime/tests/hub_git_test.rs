@@ -1,0 +1,466 @@
+// START_AI_HEADER
+// MODULE: crates/runtime/tests/hub_git_test.rs
+// PURPOSE: The hub of an application kept in a plain git repository: devices
+//          join it over ssh:// or a local path, exchange through their own refs
+//          and converge. The server is the system sshd on the loopback with
+//          throwaway keys and a forced command; `git` plays the repository side
+//          (seeding it and merging the devices' refs into main).
+// DEPENDENCIES: runtime::embed, serde_json; sshd, ssh-keygen, git
+// END_AI_HEADER
+#![cfg(all(unix, feature = "scripting", feature = "hub-git"))]
+
+use runtime::embed::HubNode;
+use serde_json::{json, Value};
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+const A: &str = "bc-aaaaaaaa";
+const B: &str = "bc-bbbbbbbb";
+
+fn run(program: &str, dir: &Path, args: &[&str]) -> String {
+    let out = Command::new(program)
+        .current_dir(dir)
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "server")
+        .env("GIT_AUTHOR_EMAIL", "server@example.invalid")
+        .env("GIT_COMMITTER_NAME", "server")
+        .env("GIT_COMMITTER_EMAIL", "server@example.invalid")
+        .output()
+        .unwrap_or_else(|e| panic!("{program}: {e}"));
+    assert!(
+        out.status.success(),
+        "{program} {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn keygen(dir: &Path, name: &str) -> (String, String) {
+    run("ssh-keygen", dir, &["-q", "-t", "ed25519", "-N", "", "-C", "", "-f", name]);
+    let read = |p: PathBuf| std::fs::read_to_string(p).expect("key file");
+    (
+        read(dir.join(name)),
+        read(dir.join(format!("{name}.pub"))).trim().to_string(),
+    )
+}
+
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .and_then(|l| l.local_addr())
+        .expect("a free port")
+        .port()
+}
+
+struct Server {
+    dir: PathBuf,
+    port: u16,
+    sshd: Child,
+    host_key: String,
+    device_key: String,
+    device_public: String,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.sshd.kill();
+        let _ = self.sshd.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl Server {
+    // CONTRACT: A repository seeded with one project and `filler` bytes that do
+    // not compress, served by a fresh sshd that lets the device key run git on
+    // that repository and nothing else.
+    fn start(name: &str, filler: usize) -> Server {
+        let dir = std::env::temp_dir().join(format!("mhs_hubgit_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("work/projects")).expect("dirs");
+
+        run("git", &dir, &["init", "-q", "--bare", "-b", "main", "repo.git"]);
+        let work = dir.join("work");
+        run("git", &work, &["init", "-q", "-b", "main"]);
+        std::fs::write(work.join("projects/alpha.md"), "# Alpha\n").expect("card");
+        std::fs::write(work.join(".gitignore"), ".mxstate/\n").expect("ignore");
+        run("git", &work, &["add", "-A"]);
+        run("git", &work, &["commit", "-qm", "first"]);
+        let mut noise = Vec::with_capacity(filler);
+        let mut x = 0x2545_f491_4f6c_dd1d_u64;
+        while noise.len() < filler {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            noise.extend_from_slice(&x.to_le_bytes());
+        }
+        std::fs::write(work.join("noise.bin"), noise).expect("filler");
+        run("git", &work, &["add", "-A"]);
+        run("git", &work, &["commit", "-qm", "second"]);
+        run("git", &work, &["remote", "add", "origin", "../repo.git"]);
+        run("git", &work, &["push", "-q", "origin", "main"]);
+
+        let hook = dir.join("repo.git/hooks/pre-receive");
+        script(
+            &hook,
+            &format!(
+                "#!/bin/sh\nwhile read old new ref; do\n  case \"$SSH_CONNECTION:$ref\" in\n    :*) ;;\n    *:refs/nodes/bc-*) ;;\n    *) echo \"device: only its own ref\" >&2; exit 1 ;;\n  esac\ndone\nif [ -e '{0}/refuse' ]; then echo \"device: $(cat '{0}/refuse')\" >&2; exit 1; fi\n",
+                dir.display()
+            ),
+        );
+        let forced = dir.join("forced.sh");
+        script(
+            &forced,
+            &format!(
+                "#!/bin/sh\ncase \"$SSH_ORIGINAL_COMMAND\" in\n  \"git-upload-pack '{0}'\") exec git-upload-pack '{0}' ;;\n  \"git-receive-pack '{0}'\") exec git-receive-pack '{0}' ;;\n  *) echo 'not allowed' >&2; exit 1 ;;\nesac\n",
+                dir.join("repo.git").display()
+            ),
+        );
+
+        let (_, host_key) = keygen(&dir, "host");
+        let (device_key, device_public) = keygen(&dir, "device");
+        let port = free_port();
+        std::fs::write(
+            dir.join("sshd_config"),
+            format!(
+                "Port {port}\nListenAddress 127.0.0.1\nHostKey {0}/host\nAuthorizedKeysFile {0}/authorized\nPidFile none\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nUsePAM no\nStrictModes no\n",
+                dir.display()
+            ),
+        )
+        .expect("sshd_config");
+        let log = std::fs::File::create(dir.join("sshd.log")).expect("log");
+        let sshd = Command::new("/usr/sbin/sshd")
+            .args(["-D", "-e", "-f"])
+            .arg(dir.join("sshd_config"))
+            .stderr(Stdio::from(log))
+            .spawn()
+            .expect("/usr/sbin/sshd");
+        let server = Server {
+            dir,
+            port,
+            sshd,
+            host_key,
+            device_key,
+            device_public,
+        };
+        server.allow(true);
+        for _ in 0..200 {
+            if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                return server;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        panic!(
+            "sshd did not start: {}",
+            std::fs::read_to_string(server.dir.join("sshd.log")).unwrap_or_default()
+        );
+    }
+
+    fn allow(&self, yes: bool) {
+        let line = format!(
+            "command=\"{}\",restrict {}\n",
+            self.dir.join("forced.sh").display(),
+            self.device_public
+        );
+        std::fs::write(
+            self.dir.join("authorized"),
+            if yes { line } else { String::new() },
+        )
+        .expect("authorized keys");
+    }
+
+    fn url(&self, port: u16) -> String {
+        let user = run("id", &self.dir, &["-un"]);
+        format!(
+            "ssh://{user}@127.0.0.1:{port}{}",
+            self.dir.join("repo.git").display()
+        )
+    }
+
+    fn record(&self, node: &str) -> Value {
+        json!({"url": self.url(self.port), "host_key": self.host_key,
+               "node": node, "key": self.device_key})
+    }
+
+    fn git(&self, args: &[&str]) -> String {
+        run("git", &self.dir.join("repo.git"), args)
+    }
+
+    // CONTRACT: What the exchange of fleet nodes does: every device ref merged
+    // into main.
+    fn merge_devices(&self) {
+        let work = self.dir.join("work");
+        run("git", &work, &["fetch", "-q", "origin", "main", "+refs/nodes/*:refs/remotes/nodes/*"]);
+        run("git", &work, &["merge", "-q", "--ff-only", "origin/main"]);
+        let refs = run("git", &work, &["for-each-ref", "--format=%(refname)", "refs/remotes/nodes"]);
+        for name in refs.lines() {
+            run("git", &work, &["merge", "-q", "--no-edit", name]);
+        }
+        run("git", &work, &["push", "-q", "origin", "main"]);
+    }
+
+    // CONTRACT: A commit on main made elsewhere.
+    fn commit(&self, file: &str, text: &str) {
+        let work = self.dir.join("work");
+        std::fs::write(work.join(file), text).expect("file");
+        run("git", &work, &["add", "-A"]);
+        run("git", &work, &["commit", "-qm", file]);
+        run("git", &work, &["push", "-q", "origin", "main"]);
+    }
+
+    fn device(&self, name: &str) -> (HubNode, PathBuf) {
+        let dir = self.dir.join(name);
+        (HubNode::open(&dir, "phone").expect("open"), dir)
+    }
+}
+
+fn script(path: &Path, text: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(path, text).expect("script");
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("mode");
+}
+
+fn parsed(s: Result<String, String>) -> Value {
+    serde_json::from_str(&s.expect("hub call")).expect("json")
+}
+
+fn join(hub: &HubNode, record: &Value) -> Value {
+    parsed(hub.join(&record.to_string()))
+}
+
+fn add(hub: &HubNode, title: &str) -> String {
+    let args = json!({"title": title, "project": "alpha"}).to_string();
+    parsed(hub.call("task_add", &args))["id"]
+        .as_str()
+        .expect("id")
+        .to_string()
+}
+
+fn titles(hub: &HubNode) -> Vec<String> {
+    let mut all: Vec<String> = parsed(hub.call("task_list", "{}"))["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .map(|c| c["title"].as_str().expect("title").to_string())
+        .collect();
+    all.sort();
+    all
+}
+
+// CONTRACT: The key's body appears nowhere in `text`.
+fn without_key(text: &str, key: &str) {
+    for line in key.lines().filter(|l| !l.starts_with('-')) {
+        assert!(!text.contains(line), "the device key is in: {text}");
+    }
+}
+
+#[test]
+fn two_devices_converge_and_write_only_their_own_refs() {
+    let server = Server::start("two", 1000);
+    let (a, a_dir) = server.device("a");
+    let (b, _) = server.device("b");
+    let main = server.git(&["rev-parse", "main"]);
+
+    let status = join(&a, &server.record(A));
+    assert_eq!(status["joined"], true, "{status}");
+    assert_eq!(status["state"], "synced", "{status}");
+    assert_eq!(status["verdict"]["ok"], true, "{status}");
+    assert!(status.get("unsent").is_none(), "{status}");
+    without_key(&status.to_string(), &server.device_key);
+    join(&b, &server.record(B));
+
+    assert!(a_dir.join(".git/shallow").exists(), "the first load took all history");
+    assert!(!a_dir.join("projects/home.md").exists());
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(a_dir.join(".git/mrgd-remote/key"))
+            .expect("key")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    assert!(a.join(&server.record(A).to_string()).is_err(), "joined twice");
+
+    add(&a, "from a");
+    assert_eq!(parsed(Ok(a.status()))["unsent"], true);
+    let status = parsed(a.sync());
+    assert_eq!(status["verdict"]["ok"], true, "{status}");
+    assert!(status.get("unsent").is_none(), "{status}");
+    assert_eq!(server.git(&["rev-parse", "main"]), main, "a device wrote main");
+    add(&b, "from b");
+    b.sync().expect("sync b");
+
+    server.merge_devices();
+    a.sync().expect("sync a");
+    b.sync().expect("sync b");
+    assert_eq!(titles(&a), ["from a", "from b"]);
+    assert_eq!(titles(&b), ["from a", "from b"]);
+
+    // The hub opened again knows its node name and its repository.
+    drop(a);
+    let again = HubNode::open(&a_dir, "phone").expect("open again");
+    add(&again, "later");
+    let status = parsed(again.sync());
+    assert!(status.get("unsent").is_none(), "{status}");
+    assert!(server.git(&["for-each-ref", "refs/nodes"]).contains(A));
+}
+
+#[test]
+fn edits_begun_before_the_shallow_boundary_merge() {
+    let server = Server::start("shallow", 1000);
+    server.commit("projects/beta.md", "# Beta\n");
+    let (a, a_dir) = server.device("a");
+    join(&a, &server.record(A));
+    add(&a, "made on the phone");
+    for n in 0..4 {
+        server.commit("projects/gamma.md", &format!("# Gamma {n}\n"));
+    }
+    let status = parsed(a.sync());
+    assert_eq!(status["verdict"]["ok"], true, "{status}");
+    assert_eq!(titles(&a), ["made on the phone"]);
+    assert_eq!(
+        std::fs::read_to_string(a_dir.join("projects/gamma.md")).unwrap(),
+        "# Gamma 3\n"
+    );
+    server.merge_devices();
+    server.git(&["fsck", "--full"]);
+    a.sync().expect("sync after the merge");
+    assert_eq!(titles(&a), ["made on the phone"]);
+}
+
+#[test]
+fn wrong_host_key_revoked_key_and_a_refused_push() {
+    let server = Server::start("refused", 1000);
+    let (_, other) = keygen(&server.dir, "other");
+    let (a, _) = server.device("a");
+
+    let mut wrong = server.record(A);
+    wrong["host_key"] = json!(other);
+    let error = a.join(&wrong.to_string()).expect_err("a wrong host key");
+    assert!(error.contains("host key"), "{error}");
+    without_key(&error, &server.device_key);
+    let mut broken = server.record(A).to_string();
+    broken.pop();
+    let error = a.join(&broken).expect_err("broken JSON");
+    without_key(&error, &server.device_key);
+
+    server.allow(false);
+    let error = a.join(&server.record(A).to_string()).expect_err("a revoked key");
+    without_key(&error, &server.device_key);
+    server.allow(true);
+    join(&a, &server.record(A));
+
+    server.allow(false);
+    add(&a, "kept");
+    let error = a.sync().expect_err("a revoked key");
+    without_key(&error, &server.device_key);
+    let status = parsed(Ok(a.status()));
+    assert_eq!(status["state"], "offline", "{status}");
+    assert_eq!(status["unsent"], true, "{status}");
+    server.allow(true);
+
+    std::fs::write(server.dir.join("refuse"), "not your file").expect("refuse");
+    let status = parsed(a.sync());
+    assert_eq!(status["verdict"]["ok"], false, "{status}");
+    assert_eq!(status["verdict"]["reason"], "not your file", "{status}");
+    assert_eq!(status["unsent"], true, "{status}");
+    std::fs::remove_file(server.dir.join("refuse")).expect("accept again");
+    let status = parsed(a.sync());
+    assert_eq!(status["verdict"]["ok"], true, "{status}");
+    assert!(status.get("unsent").is_none(), "{status}");
+}
+
+// CONTRACT: A loopback relay to `to` that drops every connection once the server
+// has sent `limit` bytes over it. Returns its port and the limit to change.
+fn relay(to: u16, limit: usize) -> (u16, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("relay");
+    let port = listener.local_addr().expect("address").port();
+    let limit = Arc::new(AtomicUsize::new(limit));
+    let shared = limit.clone();
+    std::thread::spawn(move || {
+        for client in listener.incoming() {
+            let Ok(mut client) = client else { return };
+            let server = TcpStream::connect(("127.0.0.1", to)).expect("sshd");
+            let (mut up_from, mut up_to) = (
+                client.try_clone().expect("clone"),
+                server.try_clone().expect("clone"),
+            );
+            std::thread::spawn(move || {
+                let _ = std::io::copy(&mut up_from, &mut up_to);
+            });
+            let limit = shared.load(Ordering::SeqCst);
+            std::thread::spawn(move || {
+                let mut server = server;
+                let mut buffer = [0; 16 * 1024];
+                let mut sent = 0;
+                while sent < limit {
+                    let room = buffer.len().min(limit - sent);
+                    match server.read(&mut buffer[..room]) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) if client.write_all(&buffer[..n]).is_err() => break,
+                        Ok(n) => sent += n,
+                    }
+                }
+                let _ = client.shutdown(Shutdown::Both);
+                let _ = server.shutdown(Shutdown::Both);
+            });
+        }
+    });
+    (port, limit)
+}
+
+#[test]
+fn a_load_cut_off_midway_is_finished_by_the_next_join() {
+    let server = Server::start("cut", 3 << 20);
+    let (port, limit) = relay(server.port, 1 << 20);
+    let (a, a_dir) = server.device("a");
+    let mut record = server.record(A);
+    record["url"] = json!(server.url(port));
+
+    let error = a.join(&record.to_string()).expect_err("a cut connection");
+    without_key(&error, &server.device_key);
+    assert_eq!(parsed(Ok(a.status()))["joined"], false);
+
+    limit.store(usize::MAX, Ordering::SeqCst);
+    let status = join(&a, &record);
+    assert_eq!(status["joined"], true, "{status}");
+    assert_eq!(
+        std::fs::metadata(a_dir.join("noise.bin")).expect("filler").len(),
+        3 << 20
+    );
+    run("git", &a_dir, &["fsck", "--full"]);
+}
+
+#[test]
+fn a_local_path_joins_and_keeps_what_was_written_before() {
+    let server = Server::start("local", 1000);
+    let (a, a_dir) = server.device("a");
+    parsed(a.call("task_add", r#"{"title":"before joining"}"#));
+    a.call("report", r#"{"text":"noted before"}"#).expect("report");
+    a.call("presence", r#"{"status":"here","state":"working"}"#)
+        .expect("presence");
+
+    let path = server.dir.join("repo.git");
+    let status = join(&a, &json!({"url": path, "node": A}));
+    assert_eq!(status["verdict"]["ok"], true, "{status}");
+    assert!(status.get("unsent").is_none(), "{status}");
+    assert_eq!(titles(&a), ["before joining"]);
+    for file in [
+        format!("tasks.{A}.events.jsonl"),
+        format!("journal.{A}.jsonl"),
+        format!("presence/{A}.json"),
+    ] {
+        assert!(a_dir.join(&file).exists(), "{file}");
+        server.git(&["cat-file", "-e", &format!("refs/nodes/{A}:{file}")]);
+    }
+    assert!(!a_dir.join("tasks.phone.events.jsonl").exists());
+
+    let (b, _) = server.device("b");
+    let url = format!("file://{}", path.display());
+    join(&b, &json!({"url": url, "node": B}));
+    server.merge_devices();
+    b.sync().expect("sync b");
+    assert_eq!(titles(&b), ["before joining"]);
+}

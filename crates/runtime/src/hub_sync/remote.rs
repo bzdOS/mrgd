@@ -1,0 +1,713 @@
+// START_AI_HEADER
+// MODULE: crates/runtime/src/hub_sync/remote.rs
+// PURPOSE: The hub of a device kept in a plain git repository: join by one
+//          connection record (a shallow first load), then fetch main, merge
+//          here and send the result to this device's own ref.
+// INTENT: The device never writes main. It sends refs/nodes/<node> only, and
+//         the repository side merges that into main; before taking it, that
+//         side may refuse with a line "device: <reason>", which is the verdict
+//         the status shows. Records are written under the node name of the
+//         connection, because the repository side accepts no other from this
+//         device. The device key lives in the repository's own directory, which
+//         is never replicated, readable by its owner only, and is named in no
+//         log and no error.
+// DEPENDENCIES: crate::git_sync, crate::hub_sync::{ssh, unpack}, git2,
+//          serde_json
+// PUBLIC_API (crate): names_repository, linked_node, join, sync, details
+// END_AI_HEADER
+
+use std::collections::HashMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, RwLock};
+use std::time::Duration;
+
+use git2::{ObjectType, Oid, Repository, TreeWalkMode, TreeWalkResult};
+use russh::keys::{Algorithm, PrivateKey, PublicKey};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use super::{ssh, unpack};
+use crate::git_sync;
+
+/// Name of the git remote of a joined hub.
+pub(crate) const REMOTE: &str = "fleet";
+const BRANCH: &str = "main";
+const STATE_DIR: &str = "mrgd-remote";
+const HELD_DIR: &str = "pre-join";
+const CHECKING_OUT: &str = "join-checkout";
+// The first project card and the ignore file that opening an empty hub makes.
+const PLACEHOLDER_CARD: (&str, &str) = ("projects/home.md", "# Home\n");
+const PLACEHOLDER_IGNORE: (&str, &str) = (".gitignore", ".mxstate/\n");
+const SEED_MESSAGE: &str = "chore: seed hub git catalog\n";
+const IDLE: Duration = Duration::from_secs(60);
+
+// Objects done and in all, of the load running into a hub directory.
+static PROGRESS: LazyLock<Mutex<HashMap<PathBuf, (usize, usize)>>> =
+    LazyLock::new(Default::default);
+
+// CONTRACT: The connection record given to `join`.
+#[derive(Deserialize)]
+struct Connection {
+    url: String,
+    #[serde(default)]
+    host_key: String,
+    node: String,
+    #[serde(default)]
+    key: String,
+}
+
+// CONTRACT: What is kept of it; the key has a file of its own.
+#[derive(Clone, Serialize, Deserialize)]
+struct Link {
+    url: String,
+    #[serde(default)]
+    host_key: String,
+    node: String,
+}
+
+// CONTRACT: The repository side's answer about a commit this device sent.
+#[derive(Serialize, Deserialize)]
+struct Verdict {
+    node: String,
+    head: String,
+    ok: bool,
+    #[serde(default)]
+    reason: String,
+}
+
+fn failed(what: &str) -> impl Fn(git2::Error) -> String + '_ {
+    move |e| format!("hub {what}: {}", e.message())
+}
+
+fn at(path: &Path) -> impl Fn(std::io::Error) -> String + '_ {
+    move |e| format!("hub: {}: {e}", path.display())
+}
+
+fn lock(files: &Mutex<()>) -> MutexGuard<'_, ()> {
+    files.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+// names_repository:start
+//   purpose: Tell a connection record from an invite of a node.
+//   input:  JSON text
+//   output: true when it is an object with "url"
+//   sideEffects: none
+// names_repository:end
+pub(crate) fn names_repository(json: &str) -> bool {
+    serde_json::from_str::<Value>(json).is_ok_and(|value| value.get("url").is_some())
+}
+
+fn state_dir(hub_dir: &Path) -> PathBuf {
+    hub_dir.join(".git").join(STATE_DIR)
+}
+
+// link:start
+//   purpose: The connection of a joined hub. The remote is added last, so a
+//            join that did not finish leaves none.
+//   input:  hub directory
+//   output: Some when joined
+//   sideEffects: none
+// link:end
+fn link(hub_dir: &Path) -> Option<Link> {
+    let text = std::fs::read_to_string(state_dir(hub_dir).join("link.json")).ok()?;
+    let repo = git_sync::open(hub_dir).ok()?;
+    repo.find_remote(REMOTE).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// The node name a joined hub writes under.
+pub(crate) fn linked_node(hub_dir: &Path) -> Option<String> {
+    link(hub_dir).map(|link| link.node)
+}
+
+fn is_local(url: &str) -> bool {
+    url.starts_with("file://") || Path::new(url).is_absolute()
+}
+
+fn valid_node(node: &str) -> bool {
+    node.strip_prefix("bc-").is_some_and(|rest| {
+        rest.len() == 8
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    })
+}
+
+// identity:start
+//   purpose: The keys of an ssh connection, checked before anything is stored.
+//   input:  server key line, private key in OpenSSH form
+//   output: identity, or what is wrong without repeating either value
+//   sideEffects: none
+// identity:end
+fn identity(host_key: &str, key: &str) -> Result<ssh::Identity, String> {
+    let host_key = PublicKey::from_openssh(host_key.trim())
+        .map_err(|_| "hub: the host key is not an OpenSSH public key")?;
+    let device_key = PrivateKey::from_openssh(key)
+        .ok()
+        .filter(|key| !key.is_encrypted() && key.algorithm() == Algorithm::Ed25519)
+        .ok_or("hub: the device key is not an ed25519 key without a passphrase")?;
+    Ok(ssh::Identity {
+        host_key,
+        device_key: Arc::new(device_key),
+        idle: IDLE,
+    })
+}
+
+// keys:start
+//   purpose: The stored identity of a link.
+//   input:  hub directory, link
+//   output: None for a local repository
+//   sideEffects: reads the key file
+// keys:end
+fn keys(hub_dir: &Path, link: &Link) -> Result<Option<ssh::Identity>, String> {
+    if is_local(&link.url) {
+        return Ok(None);
+    }
+    let path = state_dir(hub_dir).join("key");
+    let key = std::fs::read_to_string(&path).map_err(at(&path))?;
+    identity(&link.host_key, &key).map(Some)
+}
+
+// write_private:start
+//   purpose: A file only its owner reads. On Windows the application's data
+//            directory already belongs to one user.
+//   input:  path, content
+//   output: Ok
+//   sideEffects: replaces the file
+// write_private:end
+fn write_private(path: &Path, content: &[u8]) -> Result<(), String> {
+    let _ = std::fs::remove_file(path);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options
+        .open(path)
+        .and_then(|mut file| file.write_all(content))
+        .map_err(at(path))
+}
+
+// online:start
+//   purpose: Run git calls that reach the repository, on a thread of their own:
+//            the transport cannot run inside a caller's async runtime.
+//   input:  identity, the calls
+//   output: what they returned and what the server wrote on stderr
+//   sideEffects: a thread for the length of the call
+// online:end
+fn online<T: Send>(
+    identity: Option<ssh::Identity>,
+    work: impl FnOnce() -> Result<T, String> + Send,
+) -> (Result<T, String>, String) {
+    std::thread::scope(|scope| {
+        scope
+            .spawn(move || ssh::with(identity, work))
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
+}
+
+// fetch_main:start
+//   purpose: Bring the repository's main here and see what it holds under this
+//            device's ref.
+//   input:  hub directory, link, identity, depth (0 = all that is missing)
+//   output: (main, this device's ref); None for one the repository lacks
+//   sideEffects: network; objects, the tracking ref, FETCH_HEAD, progress
+// fetch_main:end
+fn fetch_main(
+    hub_dir: &Path,
+    link: &Link,
+    identity: Option<ssh::Identity>,
+    depth: i32,
+) -> Result<(Option<Oid>, Option<Oid>), String> {
+    let (result, said) = online(identity, || {
+        let repo = git_sync::open(hub_dir)?;
+        let mut remote = repo.remote_anonymous(&link.url).map_err(failed("fetch"))?;
+        let mut callbacks = git2::RemoteCallbacks::new();
+        callbacks.transfer_progress(|progress| {
+            PROGRESS.lock().unwrap_or_else(|e| e.into_inner()).insert(
+                hub_dir.to_path_buf(),
+                (progress.indexed_objects(), progress.total_objects()),
+            );
+            true
+        });
+        let mut options = git2::FetchOptions::new();
+        options.remote_callbacks(callbacks);
+        options.download_tags(git2::AutotagOption::None);
+        if depth > 0 {
+            options.depth(depth);
+        }
+        let refspec = format!("+refs/heads/{BRANCH}:refs/remotes/{REMOTE}/{BRANCH}");
+        remote
+            .fetch(&[refspec.as_str()], Some(&mut options), None)
+            .map_err(failed("fetch"))?;
+        let heads = remote.list().map_err(failed("fetch"))?;
+        let find = |name: String| heads.iter().find(|h| h.name() == name).map(|h| h.oid());
+        Ok((
+            find(format!("refs/heads/{BRANCH}")),
+            find(format!("refs/nodes/{}", link.node)),
+        ))
+    });
+    PROGRESS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(hub_dir);
+    result.map_err(|e| with_said(e, &said))
+}
+
+fn with_said(error: String, said: &str) -> String {
+    match said.trim() {
+        "" => error,
+        said if error.contains(said) => error,
+        said => format!("{error}: {said}"),
+    }
+}
+
+/// The reason in the first "device: <reason>" line of what the server wrote.
+fn device_reason(text: &str) -> Option<String> {
+    text.lines()
+        .find_map(|line| line.split_once("device: "))
+        .map(|(_, reason)| reason.trim().to_string())
+}
+
+// send:start
+//   purpose: Put the local main under this device's ref and record the answer.
+//   input:  hub directory, link, identity, the commit main is at
+//   output: Ok for an accepted and for a refused commit; Err when no answer
+//           came
+//   sideEffects: network; the verdict file, and the tracking ref of an
+//           accepted commit
+// send:end
+fn send(
+    hub_dir: &Path,
+    link: &Link,
+    identity: Option<ssh::Identity>,
+    head: Oid,
+) -> Result<(), String> {
+    let mut server = Vec::new();
+    let mut status = None::<String>;
+    let (result, said) = online(identity, || {
+        let repo = git_sync::open(hub_dir)?;
+        let mut remote = repo.remote_anonymous(&link.url).map_err(failed("send"))?;
+        let mut callbacks = git2::RemoteCallbacks::new();
+        callbacks.sideband_progress(|text| {
+            server.extend_from_slice(text);
+            true
+        });
+        callbacks.push_update_reference(|_, refused| {
+            status = refused.map(str::to_string);
+            Ok(())
+        });
+        let mut options = git2::PushOptions::new();
+        options.remote_callbacks(callbacks);
+        let refspec = format!("+refs/heads/{BRANCH}:refs/nodes/{}", link.node);
+        remote
+            .push(&[refspec.as_str()], Some(&mut options))
+            .map_err(failed("send"))
+    });
+    let server = format!("{}\n{said}", String::from_utf8_lossy(&server));
+    let reason = device_reason(&server);
+    // A refusal is an answer whether the library reports it or fails on it.
+    let refused = match (result, status, reason) {
+        (_, _, Some(reason)) => Some(reason),
+        (Ok(()), Some(status), None) => Some(status),
+        (Ok(()), None, None) => None,
+        (Err(e), _, None) => return Err(with_said(e, &said)),
+    };
+    record(hub_dir, link, head, refused.as_deref())?;
+    if refused.is_none() {
+        git_sync::open(hub_dir)?
+            .reference(&node_tracking(link), head, true, "send")
+            .map_err(failed("send"))?;
+    }
+    Ok(())
+}
+
+fn node_tracking(link: &Link) -> String {
+    format!("refs/remotes/{REMOTE}/{}", link.node)
+}
+
+fn record(hub_dir: &Path, link: &Link, head: Oid, refused: Option<&str>) -> Result<(), String> {
+    let verdict = Verdict {
+        node: link.node.clone(),
+        head: head.to_string(),
+        ok: refused.is_none(),
+        reason: refused.unwrap_or_default().to_string(),
+    };
+    let path = state_dir(hub_dir).join("verdict.json");
+    let text = serde_json::to_string(&verdict).map_err(|e| e.to_string())?;
+    std::fs::write(&path, text).map_err(at(&path))
+}
+
+fn commit(hub_dir: &Path, node: &str) -> Result<bool, String> {
+    git_sync::commit_all(
+        hub_dir,
+        node,
+        &format!("{node}@local"),
+        &format!("hub: records of {node}\n"),
+    )
+}
+
+// take:start
+//   purpose: Bring main into the local branch: nothing, a fast-forward or a
+//            merge. Everything local is committed.
+//   input:  hub directory, node, main
+//   output: paths where main's version replaced a local change
+//   sideEffects: moves the branch and the worktree
+// take:end
+fn take(hub_dir: &Path, node: &str, theirs: Oid) -> Result<Vec<String>, String> {
+    let local = git_sync::head_oid(hub_dir)?;
+    if local == theirs {
+        return Ok(Vec::new());
+    }
+    match git_sync::ahead_behind(hub_dir, local, theirs)? {
+        (_, 0) => Ok(Vec::new()),
+        (0, _) => git_sync::fast_forward(hub_dir, theirs).map(|()| Vec::new()),
+        _ => git_sync::merge(hub_dir, theirs, node, &format!("{node}@local")),
+    }
+}
+
+// sync:start
+//   purpose: One exchange of a joined hub: commit, fetch main, merge it here,
+//            send the result to this device's ref when that ref holds another
+//            commit. A refusal of the repository side is recorded, not an error.
+//   input:  hub directory, the lock of its writers (not held by the caller)
+//   output: Ok, or why the repository was not reached or a local change was
+//           replaced by main's
+//   sideEffects: network; commits, the worktree, the verdict
+// sync:end
+pub(crate) fn sync(hub_dir: &Path, files: &Mutex<()>) -> Result<(), String> {
+    let link = link(hub_dir).ok_or("hub sync: this hub has not joined")?;
+    let identity = keys(hub_dir, &link)?;
+    {
+        let _writers = lock(files);
+        commit(hub_dir, &link.node)?;
+    }
+    let (main, there) = fetch_main(hub_dir, &link, identity.clone(), 0)?;
+    let main = main.ok_or("hub sync: the repository has no main")?;
+    let (lost, head) = {
+        let _writers = lock(files);
+        commit(hub_dir, &link.node)?;
+        let lost = take(hub_dir, &link.node, main)?;
+        (lost, git_sync::head_oid(hub_dir)?)
+    };
+    let repo = git_sync::open(hub_dir)?;
+    let tracking = node_tracking(&link);
+    match there {
+        Some(oid) if repo.find_commit(oid).is_ok() => {
+            repo.reference(&tracking, oid, true, "fetch")
+                .map_err(failed("sync"))?;
+        }
+        _ => {
+            if let Ok(mut stale) = repo.find_reference(&tracking) {
+                stale.delete().map_err(failed("sync"))?;
+            }
+        }
+    }
+    if there == Some(head) {
+        record(hub_dir, &link, head, None)?;
+    } else {
+        send(hub_dir, &link, identity, head)?;
+    }
+    if lost.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "both sides changed {}: the repository's version is kept, the local one is in the history",
+        lost.join(", ")
+    ))
+}
+
+// join:start
+//   purpose: Attach a hub to a repository and load it. The first load is one
+//            commit deep. Records made here before are kept, under the node
+//            name of the connection. A join that was cut off is done again from
+//            the start by calling it again.
+//   input:  hub directory, the lock of its writers, the name records are
+//           written under, connection record
+//           {"url","host_key","node","key"}; a local path or file:// needs
+//           neither key
+//   output: Ok once the files are checked out
+//   sideEffects: network; replaces the repository of the hub, writes the key,
+//           the worktree and the node name
+// join:end
+pub(crate) fn join(
+    hub_dir: &Path,
+    files: &Mutex<()>,
+    writer: &RwLock<String>,
+    record: &str,
+) -> Result<(), String> {
+    // The parser's own message may quote the record, which holds the key.
+    let connection: Connection = serde_json::from_str(record)
+        .map_err(|_| "hub: join: not a connection record".to_string())?;
+    if !valid_node(&connection.node) {
+        return Err("hub: join: the node name is not bc- and eight of a-z0-9".into());
+    }
+    let local = is_local(&connection.url);
+    if !local && !connection.url.starts_with("ssh://") {
+        return Err("hub: join: the address is neither ssh:// nor a local path".into());
+    }
+    let identity = match local {
+        true => None,
+        false => Some(identity(&connection.host_key, &connection.key)?),
+    };
+    if link(hub_dir).is_some() {
+        return Err("hub: join: this hub has already joined".into());
+    }
+    let link = Link {
+        url: connection.url,
+        host_key: connection.host_key,
+        node: connection.node,
+    };
+    {
+        let _writers = lock(files);
+        prepare(hub_dir, &link, &connection.key)?;
+    }
+    // The local transport of libgit2 has no shallow fetch.
+    let depth = i32::from(!local);
+    let (main, _) = fetch_main(hub_dir, &link, identity, depth)?;
+    let main = main.ok_or("hub: join: the repository has no main")?;
+    {
+        let _writers = lock(files);
+        check_out(hub_dir, &link.node, main)?;
+        *writer.write().unwrap_or_else(|e| e.into_inner()) = link.node.clone();
+        git_sync::add_remote(hub_dir, REMOTE, &link.url)?;
+    }
+    // The hub is here; a repository that does not take the ref yet shows as
+    // unsent and is tried again by the next sync.
+    let _ = sync(hub_dir, files);
+    Ok(())
+}
+
+// prepare:start
+//   purpose: A fresh repository holding the connection. A history of the hub's
+//            own is refused; the seed commit of an early sync and what a join
+//            that did not finish left are not one.
+//   input:  hub directory, link, private key ("" for a local repository)
+//   output: Ok
+//   sideEffects: replaces .git
+// prepare:end
+fn prepare(hub_dir: &Path, link: &Link, key: &str) -> Result<(), String> {
+    let git = hub_dir.join(".git");
+    if git.exists() {
+        let ours = state_dir(hub_dir).join("link.json").exists();
+        let own_history = !ours
+            && Repository::open(hub_dir).is_ok_and(|repo| {
+                repo.remotes().is_ok_and(|names| !names.is_empty())
+                    || repo
+                        .head()
+                        .and_then(|head| head.peel_to_commit())
+                        .is_ok_and(|commit| {
+                            commit.parent_count() > 0 || commit.message_bytes() != SEED_MESSAGE.as_bytes()
+                        })
+            });
+        if own_history {
+            return Err("hub: join: this hub already has a history of its own".into());
+        }
+        std::fs::remove_dir_all(&git).map_err(at(&git))?;
+    }
+    let mut options = git2::RepositoryInitOptions::new();
+    options.initial_head(BRANCH);
+    Repository::init_opts(hub_dir, &options).map_err(failed("join"))?;
+    let info = git.join("info");
+    std::fs::create_dir_all(&info).map_err(at(&info))?;
+    let exclude = info.join("exclude");
+    std::fs::write(&exclude, ".mxstate/\n").map_err(at(&exclude))?;
+    let state = state_dir(hub_dir);
+    std::fs::create_dir_all(&state).map_err(at(&state))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700))
+            .map_err(at(&state))?;
+    }
+    if !key.is_empty() && !is_local(&link.url) {
+        write_private(&state.join("key"), key.as_bytes())?;
+    }
+    let text = serde_json::to_string(link).map_err(|e| e.to_string())?;
+    write_private(&state.join("link.json"), text.as_bytes())
+}
+
+// check_out:start
+//   purpose: Put main's files into the hub directory around what was written
+//            here: that is set aside, main checked out, then it is added back.
+//   input:  hub directory, node, main
+//   output: Ok
+//   sideEffects: the worktree, the branch, .mxstate
+// check_out:end
+fn check_out(hub_dir: &Path, node: &str, main: Oid) -> Result<(), String> {
+    let repo = git_sync::open(hub_dir)?;
+    let state = hub_dir.join(".mxstate");
+    std::fs::create_dir_all(&state).map_err(at(&state))?;
+    let marker = state.join(CHECKING_OUT);
+    if marker.exists() {
+        // A checkout was cut off: its files are main's, not records made here.
+        remove_tree_files(&repo, hub_dir, main)?;
+    }
+    let held = state.join(HELD_DIR);
+    set_aside(hub_dir, &held, node)?;
+    std::fs::write(&marker, b"").map_err(at(&marker))?;
+    unpack::checkout_first(&repo, BRANCH, main)?;
+    std::fs::remove_file(&marker).map_err(at(&marker))?;
+    put_back(&held, hub_dir)
+}
+
+fn remove_tree_files(repo: &Repository, hub_dir: &Path, main: Oid) -> Result<(), String> {
+    let tree = repo
+        .find_commit(main)
+        .and_then(|commit| commit.tree())
+        .map_err(failed("join"))?;
+    tree.walk(TreeWalkMode::PreOrder, |dir, entry| {
+        if entry.kind() != Some(ObjectType::Tree) {
+            if let Ok(name) = entry.name() {
+                let _ = std::fs::remove_file(hub_dir.join(format!("{dir}{name}")));
+            }
+        }
+        TreeWalkResult::Ok
+    })
+    .map_err(failed("join"))
+}
+
+// CONTRACT: Files under `dir`, relative and with "/", without .git and .mxstate
+// at the top.
+fn files_of(dir: &Path) -> Result<Vec<String>, String> {
+    let mut found = Vec::new();
+    let mut left = vec![String::new()];
+    while let Some(prefix) = left.pop() {
+        let path = dir.join(&prefix);
+        let entries = match std::fs::read_dir(&path) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(at(&path)(e)),
+        };
+        for entry in entries {
+            let entry = entry.map_err(at(&path))?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if prefix.is_empty() && (name == ".git" || name == ".mxstate") {
+                continue;
+            }
+            let relative = format!("{prefix}{name}");
+            match entry.file_type().map_err(at(&path))?.is_dir() {
+                true => left.push(format!("{relative}/")),
+                false => found.push(relative),
+            }
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+// CONTRACT: The name a record made here gets under `node`: its own log, journal
+// and presence files are the ones the repository side accepts from it.
+fn named_for(relative: &str, node: &str) -> String {
+    if relative.starts_with("tasks.") && relative.ends_with(".events.jsonl") {
+        format!("tasks.{node}.events.jsonl")
+    } else if relative.starts_with("journal.") && relative.ends_with(".jsonl") {
+        format!("journal.{node}.jsonl")
+    } else if relative.starts_with("presence/") && relative.ends_with(".json") {
+        format!("presence/{node}.json")
+    } else {
+        relative.to_string()
+    }
+}
+
+// move_record:start
+//   purpose: Move one file: a log's lines are appended, another file replaces
+//            the target only when `replace` says so.
+//   input:  source, target, replace
+//   output: Ok; the source is gone
+//   sideEffects: writes the target
+// move_record:end
+fn move_record(source: &Path, target: &Path, replace: bool) -> Result<(), String> {
+    let content = std::fs::read(source).map_err(at(source))?;
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent).map_err(at(parent))?;
+    }
+    if target.extension().is_some_and(|e| e == "jsonl") {
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(target)
+            .map_err(at(target))?;
+        file.write_all(&content).map_err(at(target))?;
+    } else if replace || !target.exists() {
+        std::fs::write(target, &content).map_err(at(target))?;
+    }
+    std::fs::remove_file(source).map_err(at(source))
+}
+
+fn set_aside(hub_dir: &Path, held: &Path, node: &str) -> Result<(), String> {
+    for relative in files_of(hub_dir)? {
+        let source = hub_dir.join(&relative);
+        let placeholder = [PLACEHOLDER_CARD, PLACEHOLDER_IGNORE]
+            .iter()
+            .any(|(name, text)| {
+                relative == *name && std::fs::read_to_string(&source).is_ok_and(|t| t == *text)
+            });
+        if placeholder {
+            std::fs::remove_file(&source).map_err(at(&source))?;
+        } else {
+            move_record(&source, &held.join(named_for(&relative, node)), true)?;
+        }
+    }
+    Ok(())
+}
+
+// CONTRACT: Add what was set aside to the checked-out hub; a file main has stays
+// main's, except this device's presence.
+fn put_back(held: &Path, hub_dir: &Path) -> Result<(), String> {
+    for relative in files_of(held)? {
+        let presence = relative.starts_with("presence/");
+        move_record(&held.join(&relative), &hub_dir.join(&relative), presence)?;
+    }
+    Ok(())
+}
+
+// details:start
+//   purpose: What the status says about a hub kept in a repository: "joined",
+//            "done"/"total" (objects of a running load), "unsent" (this
+//            device's ref holds another commit than the hub does) and
+//            "verdict".
+//   input:  hub directory, whether a call is running, the answer to fill
+//   output: true when the hub is joined or being loaded from a repository
+//   sideEffects: none
+// details:end
+pub(crate) fn details(hub_dir: &Path, syncing: bool, answer: &mut Map<String, Value>) -> bool {
+    let progress = PROGRESS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(hub_dir)
+        .copied();
+    if let Some((done, total)) = progress {
+        answer.insert("done".into(), done.into());
+        answer.insert("total".into(), total.into());
+    }
+    let Some(link) = link(hub_dir) else {
+        answer.insert("joined".into(), false.into());
+        return progress.is_some();
+    };
+    answer.insert("joined".into(), true.into());
+    if !syncing && unsent(hub_dir, &link).unwrap_or(false) {
+        answer.insert("unsent".into(), true.into());
+    }
+    let verdict = std::fs::read_to_string(state_dir(hub_dir).join("verdict.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+    if let Some(verdict) = verdict {
+        answer.insert("verdict".into(), verdict);
+    }
+    true
+}
+
+fn unsent(hub_dir: &Path, link: &Link) -> Result<bool, String> {
+    let repo = git_sync::open(hub_dir)?;
+    let dirty = !repo
+        .statuses(Some(git2::StatusOptions::new().include_untracked(true)))
+        .map_err(failed("status"))?
+        .is_empty();
+    let head = git_sync::head_oid(hub_dir)?;
+    Ok(dirty || repo.refname_to_id(&node_tracking(link)).ok() != Some(head))
+}

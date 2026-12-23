@@ -180,6 +180,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // git-remote mode (argv[0] = git-remote-mrgd).
     let args: Vec<String> = std::env::args().collect();
     // `matrix-hs hub-invite issue|devices|revoke ...`: who may take this node's hub.
+    #[cfg(feature = "cluster")]
     if args.len() >= 2 && args[1] == "hub-invite" {
         match runtime::hub_invite::command(&args[2..]) {
             Ok(out) => println!("{out}"),

@@ -6,8 +6,8 @@
 //          carries commits over the mrgd:// transport, and the raw object packs
 //          of the node-to-node transfer (mrgd-node://). No external program is run, so
 //          the same code works inside a sandboxed or mobile application.
-// DEPENDENCIES: git2 (vendored libgit2, no TLS and no SSH: the network is the
-//          node's business), std.
+// DEPENDENCIES: git2 (vendored libgit2 built without TLS and SSH: the network
+//          is the node's business, and ssh:// comes from hub_sync::ssh), std.
 // PUBLIC_API: PeerCarrier, register_peer_carrier, list_refs, ref_target,
 //          make_bundle, ingest_bundle; crate-internal repository primitives.
 // END_AI_HEADER

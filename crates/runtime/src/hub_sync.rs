@@ -20,7 +20,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use crate::git_sync::{
@@ -33,9 +33,13 @@ mod channel;
 #[cfg(feature = "carrier")]
 mod direct;
 #[cfg(feature = "carrier")]
-mod unpack;
-#[cfg(feature = "carrier")]
 pub mod peer;
+#[cfg(feature = "hub-git")]
+pub(crate) mod remote;
+#[cfg(feature = "hub-git")]
+mod ssh;
+#[cfg(any(feature = "carrier", feature = "hub-git"))]
+mod unpack;
 use crate::hub_git::{ensure_bare_git, ensure_hub_git};
 
 // HubSyncStatus:start
@@ -107,6 +111,8 @@ pub struct HubSync {
     last_failed: AtomicBool,
     last_ok: Mutex<Option<SystemTime>>,
     last_transport: Mutex<Option<String>>,
+    /// Held by whoever writes the hub's files.
+    files: Arc<Mutex<()>>,
 }
 
 // HubSync::new:start
@@ -137,7 +143,14 @@ impl HubSync {
             last_failed: AtomicBool::new(false),
             last_ok: Mutex::new(None),
             last_transport: Mutex::new(None),
+            files: Arc::default(),
         }
+    }
+
+    /// The lock a writer of the hub's files holds; a sync with a repository
+    /// takes it while it commits and merges.
+    pub(crate) fn files(&self) -> Arc<Mutex<()>> {
+        self.files.clone()
     }
 
     // HubSync::bare_dir:start
@@ -247,6 +260,16 @@ impl HubSync {
             return Ok(HubSyncStatus::Syncing);
         }
         let _in_flight = InFlight(&self.syncing);
+        #[cfg(feature = "hub-git")]
+        if remote::linked_node(&self.hub_dir).is_some() {
+            let done = remote::sync(&self.hub_dir, &self.files);
+            self.last_failed.store(done.is_err(), Ordering::Release);
+            done?;
+            if let Ok(mut slot) = self.last_ok.lock() {
+                *slot = Some(SystemTime::now());
+            }
+            return Ok(self.status_when_idle());
+        }
         let carrier = if self.bare_dir.is_some() {
             "bare"
         } else {
@@ -304,6 +327,32 @@ impl HubSync {
         Ok(self.status_when_idle())
     }
 
+    // HubSync::join_repository:start
+    //   purpose: Attach the catalog to a plain git repository and load it; the
+    //            status is "syncing" meanwhile.
+    //   input:  the name records are written under, connection record
+    //   output: the status after the load, or why it failed
+    //   sideEffects: as remote::join
+    // HubSync::join_repository:end
+    #[cfg(feature = "hub-git")]
+    pub(crate) fn join_repository(
+        &self,
+        writer: &std::sync::RwLock<String>,
+        record: &str,
+    ) -> Result<HubSyncStatus, String> {
+        if self.syncing.swap(true, Ordering::AcqRel) {
+            return Err("hub: a sync is already running".into());
+        }
+        let _in_flight = InFlight(&self.syncing);
+        let joined = remote::join(&self.hub_dir, &self.files, writer, record);
+        self.last_failed.store(joined.is_err(), Ordering::Release);
+        joined?;
+        if let Ok(mut slot) = self.last_ok.lock() {
+            *slot = Some(SystemTime::now());
+        }
+        Ok(self.status_when_idle())
+    }
+
     // HubSync::details:start
     //   purpose: What the status says about the fleet: "joined", whether the hub
     //            was taken from a node, and for such a hub the bytes of a running
@@ -316,6 +365,13 @@ impl HubSync {
     pub fn details(&self) -> serde_json::Map<String, serde_json::Value> {
         #[allow(unused_mut)]
         let mut details = serde_json::Map::new();
+        #[cfg(feature = "hub-git")]
+        {
+            let syncing = self.syncing.load(Ordering::Acquire);
+            if remote::details(&self.hub_dir, syncing, &mut details) {
+                return details;
+            }
+        }
         #[cfg(feature = "carrier")]
         {
             // The remote is added last, so a load that failed leaves none.

@@ -18,7 +18,7 @@ use mlua::{Lua, Value as LuaValue};
 use serde_json::{json, Value};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const PLUGIN_MANIFEST: &str = include_str!("../../../plugins/hub/manifest.toml");
@@ -34,10 +34,10 @@ pub struct HubNode {
     scripting: Scripting,
     sync: HubSync,
     dir: PathBuf,
-    #[cfg_attr(not(feature = "carrier"), allow(dead_code))]
-    node: String,
+    /// The name records are written under; joining a repository changes it.
+    node: Arc<RwLock<String>>,
     widget_set_version: String,
-    writing: Mutex<()>,
+    writing: Arc<Mutex<()>>,
 }
 
 impl HubNode {
@@ -65,18 +65,22 @@ impl HubNode {
         let lua = scripting
             .load_embedded(PLUGIN_MANIFEST, PLUGIN_MODULE, PLUGIN_WIDGETS, dir)
             .map_err(|e| format!("hub: plugin: {e}"))?;
-        register_writes(&lua, dir, node).map_err(|e| format!("hub: plugin: {e}"))?;
+        #[cfg(feature = "hub-git")]
+        let node = crate::hub_sync::remote::linked_node(dir).unwrap_or_else(|| node.to_string());
+        let node = Arc::new(RwLock::new(node.to_string()));
+        register_writes(&lua, dir, &node).map_err(|e| format!("hub: plugin: {e}"))?;
         let widget_set_version = lua
             .globals()
             .get("hub_widget_set_version")
             .map_err(|e| format!("hub: plugin manifest: {e}"))?;
+        let sync = HubSync::new(dir);
         Ok(HubNode {
             scripting,
-            sync: HubSync::new(dir),
+            writing: sync.files(),
+            sync,
             dir: dir.to_path_buf(),
-            node: node.to_string(),
+            node,
             widget_set_version,
-            writing: Mutex::new(()),
         })
     }
 
@@ -146,20 +150,32 @@ impl HubNode {
         self.sync.sync().map(|s| self.status_json(&s))
     }
 
-    /// Take the hub of a fleet node from its invite: a shallow first load into
-    /// a hub that holds nothing of its own yet; later `sync` calls bring only
-    /// what is new. `status` shows the bytes done and total while it runs.
-    pub fn join(&self, invite_json: &str) -> Result<String, String> {
+    // HubNode::join:start
+    //   purpose: Attach the hub and load it: from a git repository when the
+    //            record has "url" ({"url","host_key","node","key"}), from a node
+    //            when it is that node's invite. Later `sync` calls bring only
+    //            what is new; `status` shows done and total while it runs.
+    //   input:  connection record or invite, JSON
+    //   output: status JSON, or why it failed
+    //   sideEffects: network and the hub directory
+    // HubNode::join:end
+    pub fn join(&self, record: &str) -> Result<String, String> {
+        #[cfg(feature = "hub-git")]
+        if crate::hub_sync::remote::names_repository(record) {
+            let status = self.sync.join_repository(&self.node, record)?;
+            return Ok(self.status_json(&status));
+        }
         #[cfg(feature = "carrier")]
         {
             let _one = self.writing.lock().map_err(|_| "hub: poisoned")?;
-            let status = self.sync.join(&self.node, invite_json)?;
+            let node = self.node.read().map_err(|_| "hub: poisoned")?.clone();
+            let status = self.sync.join(&node, record)?;
             Ok(self.status_json(&status))
         }
         #[cfg(not(feature = "carrier"))]
         {
-            let _ = invite_json;
-            Err("hub: join: this build has no carrier".into())
+            let _ = record;
+            Err("hub: join: not a connection record".into())
         }
     }
 
@@ -254,7 +270,10 @@ fn next_id(dir: &Path, node: &str) -> String {
 //   output: Ok when the globals are set
 //   sideEffects: the functions write files under dir when the plugin calls them
 // register_writes:end
-fn register_writes(lua: &Lua, dir: &Path, node: &str) -> mlua::Result<()> {
+fn register_writes(lua: &Lua, dir: &Path, node: &Arc<RwLock<String>>) -> mlua::Result<()> {
+    fn name(node: &RwLock<String>) -> String {
+        node.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
     fn row_of(v: &LuaValue) -> mlua::Result<serde_json::Map<String, Value>> {
         match lua_to_json(v.clone())? {
             Value::Object(o) => Ok(o),
@@ -264,13 +283,13 @@ fn register_writes(lua: &Lua, dir: &Path, node: &str) -> mlua::Result<()> {
     let io = |e: std::io::Error| mlua::Error::RuntimeError(format!("hub: write: {e}"));
     let globals = lua.globals();
 
-    let n = node.to_string();
-    globals.set("hub_node", lua.create_function(move |_, ()| Ok(n.clone()))?)?;
+    let n = node.clone();
+    globals.set("hub_node", lua.create_function(move |_, ()| Ok(name(&n)))?)?;
     globals.set("hub_now", lua.create_function(|_, ()| Ok(stamp()))?)?;
-    let (d, n) = (dir.to_path_buf(), node.to_string());
+    let (d, n) = (dir.to_path_buf(), node.clone());
     globals.set(
         "hub_new_id",
-        lua.create_function(move |_, ()| Ok(next_id(&d, &n)))?,
+        lua.create_function(move |_, ()| Ok(next_id(&d, &name(&n))))?,
     )?;
 
     let d = dir.to_path_buf();
@@ -281,8 +300,9 @@ fn register_writes(lua: &Lua, dir: &Path, node: &str) -> mlua::Result<()> {
     })?;
     globals.set("hub_ensure_project", project)?;
 
-    let (d, n) = (dir.to_path_buf(), node.to_string());
+    let (d, n) = (dir.to_path_buf(), node.clone());
     let task = lua.create_function(move |_, ev: LuaValue| {
+        let n = name(&n);
         let mut row = row_of(&ev)?;
         row.insert("node".into(), json!(n));
         row.insert("ts".into(), json!(stamp()));
@@ -291,19 +311,26 @@ fn register_writes(lua: &Lua, dir: &Path, node: &str) -> mlua::Result<()> {
     })?;
     globals.set("hub_write_task", task)?;
 
-    let (d, n) = (dir.to_path_buf(), node.to_string());
+    let (d, n) = (dir.to_path_buf(), node.clone());
     let journal = lua.create_function(move |_, entry: LuaValue| {
         let mut row = row_of(&entry)?;
         row.insert("ts".into(), json!(stamp()));
-        let path = d.join(format!("journal.{n}.jsonl"));
+        let path = d.join(format!("journal.{}.jsonl", name(&n)));
         append_line(&path, &Value::Object(row)).map_err(io)
     })?;
     globals.set("hub_write_journal", journal)?;
 
-    let (d, n) = (dir.to_path_buf(), node.to_string());
+    let (d, n) = (dir.to_path_buf(), node.clone());
     let presence = lua.create_function(move |_, row: LuaValue| {
+        let n = name(&n);
         let mut row = row_of(&row)?;
         let agent = row.get("agent").and_then(Value::as_str).unwrap_or(&n);
+        // A repository takes only this device's own presence file from it.
+        #[cfg(feature = "hub-git")]
+        let agent = match crate::hub_sync::remote::linked_node(&d) {
+            Some(_) => n.as_str(),
+            None => agent,
+        };
         let file = format!("{}.json", crate::hub::role_slug(agent));
         let (y, mo, day, h, mi, s) = utc_now();
         row.insert("node".into(), json!(n));

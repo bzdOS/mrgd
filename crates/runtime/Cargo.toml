@@ -19,9 +19,14 @@ cluster = []
 # Node-to-node hub transfer over the node's own zenoh carriers. Apart from
 # `cluster`, so an application can link it without the server.
 carrier = ["mrgd-core/cluster", "dep:zenoh", "dep:snow", "dep:flate2", "dep:libc", "tokio/rt-multi-thread"]
+# The hub kept in a plain git repository, reached over ssh:// in process or as a
+# local path. Apart from `carrier`: an application links it with none of the
+# node-to-node exchange.
+hub-git = ["dep:russh", "dep:bytes", "dep:flate2", "tokio/rt-multi-thread", "tokio/net", "tokio/io-util"]
 
 [dependencies]
-# Git in process (the node runs no external program); no TLS/SSH: the node carries the network.
+# Git in process (the node runs no external program); built without TLS and SSH:
+# the node carries the network, or `hub-git` supplies ssh://.
 git2 = { version = "0.21", default-features = false, features = ["vendored-libgit2"] }
 # `send` makes mlua types Send+Sync (the host is shared behind an Arc).
 # `vendored` builds Lua 5.4 from source, so no system liblua dev package is needed.
@@ -38,6 +43,9 @@ hub-contract = { path = "../hub-contract" }
 # Only for the one log-line helper (wall mark); no server surface.
 mrgd-core = { path = "../mrgd-core" }
 zenoh = { version = "1", default-features = false, features = ["transport_tcp", "unstable"], optional = true }
+# The ssh:// transport of `hub-git`.
+russh = { version = "0.67", default-features = false, features = ["ring", "flate2"], optional = true }
+bytes = { version = "1", optional = true }
 sha1 = "0.10"
 sha2 = "0.10"
 base64 = "0.22"
@@ -53,6 +61,8 @@ flate2 = { version = "1", optional = true }
 libc = { version = "0.2", optional = true }
 
 [dev-dependencies]
+# The crate's own tests cover the hub kept in a repository.
+runtime = { path = ".", features = ["hub-git"] }
 # The seam tests live with the runtime (the owner of the hub rules); the server
 # crate is only their harness, so the moved tests can still drive AppState.
 mrgd = { path = "../..", features = ["cluster"] }
