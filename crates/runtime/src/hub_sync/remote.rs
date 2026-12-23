@@ -139,6 +139,10 @@ fn not_reached(message: String, said: &str, key_refused: bool) -> Failed {
 // noted:end
 fn noted<T>(hub_dir: &Path, exchange: impl FnOnce() -> Result<T, Failed>) -> Result<T, String> {
     let path = state_dir(hub_dir).join(EXCHANGE);
+    // A lost link says nothing about the key: a revocation heard before stands.
+    let revoked = std::fs::read_to_string(&path)
+        .ok()
+        .filter(|record| field_of(record, "kind") == Some(REVOKED.into()));
     hub_write::write(&path, "{}").map_err(at(&path))?;
     match exchange() {
         Ok(done) => {
@@ -146,12 +150,19 @@ fn noted<T>(hub_dir: &Path, exchange: impl FnOnce() -> Result<T, Failed>) -> Res
             Ok(done)
         }
         Err(failure) => {
-            let text = json!({"kind": failure.kind, "reason": failure.reason}).to_string();
+            let text = revoked
+                .filter(|_| failure.kind == OFFLINE)
+                .unwrap_or_else(|| json!({"kind": failure.kind, "reason": failure.reason}).to_string());
             // Where this cannot be written the empty record says "offline".
             let _ = hub_write::write(&path, text);
             Err(failure.message)
         }
     }
+}
+
+fn field_of(record: &str, key: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(record).ok()?;
+    Some(value.get(key)?.as_str()?.to_string())
 }
 
 /// Whether the last exchange with the repository did not finish.

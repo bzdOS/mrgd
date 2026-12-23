@@ -18,6 +18,7 @@ use std::sync::{Arc, Once};
 use std::time::Duration;
 
 use git2::transport::{Service, SmartSubtransport, SmartSubtransportStream, Transport};
+use russh::client::AuthResult;
 use russh::client::{self, Handle, Msg};
 use russh::keys::{Algorithm, PrivateKey, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
 use russh::{ChannelMsg, ChannelReadHalf, ChannelWriteHalf};
@@ -278,9 +279,16 @@ async fn connect(
         .authenticate_publickey(address.user.clone(), key)
         .await
         .map_err(|e| format!("ssh authentication: {e}"))?;
-    if !auth.success() {
-        KEY_REFUSED.set(true);
-        return Err("ssh: the server does not accept this device's key".into());
+    // A refusal of the server names the methods it would still take. russh
+    // reports a connection that closed before any answer as a failure with none,
+    // and that says nothing about the key.
+    match auth {
+        AuthResult::Success => {}
+        AuthResult::Failure { remaining_methods, .. } if !remaining_methods.is_empty() => {
+            KEY_REFUSED.set(true);
+            return Err("ssh: the server does not accept this device's key".into());
+        }
+        AuthResult::Failure { .. } => return Err("ssh: the connection was lost during sign-in".into()),
     }
     let channel = session.channel_open_session().await.map_err(|e| format!("ssh channel: {e}"))?;
     channel

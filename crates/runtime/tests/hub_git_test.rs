@@ -478,6 +478,47 @@ fn relay(to: u16, limit: usize) -> (u16, Arc<AtomicUsize>) {
     (port, limit)
 }
 
+// A connection dropped at any step of the sign-in is a lost link, not a key the
+// server refused; only the server's own refusal says revoked, and a lost link
+// does not take that back.
+#[test]
+fn a_link_lost_during_sign_in_is_not_a_revoked_key() {
+    let server = Server::start("lost", 1000);
+    let (port, limit) = relay(server.port, usize::MAX);
+    let (a, _) = server.device("a");
+    let mut record = server.record(A);
+    record["url"] = json!(server.url(port));
+    join(&a, &record);
+    add(&a, "waits");
+
+    let mut lost = 0;
+    for cut in (0..3200).step_by(20) {
+        limit.store(cut, Ordering::SeqCst);
+        let synced = a.sync();
+        let status = parsed(Ok(a.status()));
+        assert_ne!(status["verdict"]["kind"], "revoked", "cut at {cut}: {status}");
+        if synced.is_err() {
+            assert_eq!(status["verdict"]["kind"], "offline", "cut at {cut}: {status}");
+            lost += 1;
+        }
+    }
+    assert!(lost > 50, "only {lost} cuts broke the exchange");
+
+    limit.store(usize::MAX, Ordering::SeqCst);
+    server.allow(false);
+    add(&a, "kept");
+    a.sync().expect_err("a revoked key");
+    assert_eq!(parsed(Ok(a.status()))["verdict"]["kind"], "revoked");
+    limit.store(100, Ordering::SeqCst);
+    a.sync().expect_err("a cut connection");
+    assert_eq!(parsed(Ok(a.status()))["verdict"]["kind"], "revoked");
+
+    server.allow(true);
+    limit.store(usize::MAX, Ordering::SeqCst);
+    let status = parsed(a.sync());
+    assert_eq!(status["verdict"]["ok"], true, "{status}");
+}
+
 #[test]
 fn of_the_servers_keys_the_pinned_ed25519_one_is_asked_for() {
     let server = Server::start("hostkeys", 1000);
