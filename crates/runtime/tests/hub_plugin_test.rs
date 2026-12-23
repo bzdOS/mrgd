@@ -131,7 +131,7 @@ fn second() -> String {
     format!("{MODULE}\n{SECOND}")
 }
 
-fn parsed(answer: Result<String, String>) -> Value {
+fn parsed<E: std::fmt::Debug>(answer: Result<String, E>) -> Value {
     serde_json::from_str(&answer.expect("hub")).expect("json")
 }
 
@@ -140,7 +140,7 @@ fn sync(hub: &HubNode) -> Value {
 }
 
 fn running(hub: &HubNode) -> Value {
-    parsed(Ok(hub.status()))["plugin"].clone()
+    parsed::<()>(Ok(hub.status()))["plugin"].clone()
 }
 
 fn view(hub: &HubNode) -> Value {

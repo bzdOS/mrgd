@@ -12,6 +12,10 @@
 // PUBLIC_API: HubNode
 // END_AI_HEADER
 
+#[cfg(not(feature = "carrier"))]
+use crate::hub_error::kind;
+pub use crate::hub_error::HubError;
+use crate::hub_error::HubError as Error;
 use crate::hub_plugin::{Natives, Plugin};
 use crate::hub_sync::{HubSync, HubSyncStatus};
 use crate::hub_view;
@@ -56,7 +60,7 @@ impl HubNode {
     //   output: HubNode, or why it could not be opened
     //   sideEffects: may create dir, dir/projects and the first project card
     // HubNode::open:end
-    pub fn open(dir: &Path, node: &str) -> Result<HubNode, String> {
+    pub fn open(dir: &Path, node: &str) -> Result<HubNode, HubError> {
         Self::open_with_store_key(dir, node, None)
     }
 
@@ -73,15 +77,15 @@ impl HubNode {
         dir: &Path,
         node: &str,
         store_key: Option<[u8; 32]>,
-    ) -> Result<HubNode, String> {
+    ) -> Result<HubNode, HubError> {
         if node.is_empty()
             || !node
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
         {
-            return Err(format!("hub: bad node name {node:?}"));
+            return Err(format!("hub: bad node name {node:?}").into());
         }
-        let fail = |e: std::io::Error| format!("hub: {}: {e}", dir.display());
+        let fail = |e: std::io::Error| Error::io(dir, e);
         crate::hub_write::create_dir_all(&dir.join("projects")).map_err(fail)?;
         // Before anything reads or writes the repository.
         #[cfg(feature = "hub-git")]
@@ -199,7 +203,7 @@ impl HubNode {
 
     /// Bring the hub in line with the configured peers, then take the plugin it
     /// now carries; answers like `status`.
-    pub fn sync(&self) -> Result<String, String> {
+    pub fn sync(&self) -> Result<String, HubError> {
         #[cfg(feature = "hub-git")]
         let synced = match crate::hub_sync::join::pending(&self.dir) {
             true => self.sync.finish_join(&self.node),
@@ -221,13 +225,13 @@ impl HubNode {
     //   output: status JSON, or why it failed
     //   sideEffects: network and the hub directory
     // HubNode::join:end
-    pub fn join(&self, record: &str) -> Result<String, String> {
+    pub fn join(&self, record: &str) -> Result<String, HubError> {
         let status = self.attach(record)?;
         self.plugin.reload(&self.writing);
         Ok(self.status_json(&status))
     }
 
-    fn attach(&self, record: &str) -> Result<HubSyncStatus, String> {
+    fn attach(&self, record: &str) -> Result<HubSyncStatus, HubError> {
         #[cfg(feature = "hub-git")]
         if crate::hub_sync::remote::names_repository(record) {
             let joined = self.sync.join_repository(&self.node, record);
@@ -244,7 +248,10 @@ impl HubNode {
         #[cfg(not(feature = "carrier"))]
         {
             let _ = record;
-            Err("hub: join: not a connection record".into())
+            Err(Error::new(
+                kind::RECORD,
+                "hub: join: not a connection record",
+            ))
         }
     }
 
@@ -261,9 +268,9 @@ impl HubNode {
     /// or whose repository never answered, is "offline" and waits for `join`
     /// or `sync`. "unsent" and "verdict" (`{"node","head","ok","reason","kind"}`, what
     /// became of this device's commits). "kind" is there when "ok" is false:
-    /// "revoked" (the key is not accepted), "refused" (the repository refused,
-    /// "reason" as it said) or "offline" (not reached, no room, network). It
-    /// stays across restarts until an exchange succeeds. "plugin" is
+    /// one of `hub_error::kind`, the word the failed `join` or `sync` carried
+    /// ("refused" with "reason" as the repository said it). It stays across
+    /// restarts until an exchange succeeds. "plugin" is
     /// `{"version","from":"app"|"hub","reason"}`: what runs, and why it is not
     /// the hub's package when the hub has one.
     pub fn status(&self) -> String {

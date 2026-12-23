@@ -42,9 +42,12 @@ pub(crate) mod remote;
 #[cfg(feature = "hub-git")]
 pub(crate) mod seal;
 #[cfg(feature = "hub-git")]
+mod space;
+#[cfg(feature = "hub-git")]
 mod ssh;
 #[cfg(any(feature = "carrier", feature = "hub-git"))]
 mod unpack;
+use crate::hub_error::{kind, HubError};
 use crate::hub_git::{ensure_bare_git, ensure_hub_git};
 
 // HubSyncStatus:start
@@ -275,7 +278,7 @@ impl HubSync {
     //   sideEffects: may create/commit the catalog repo and move refs in the
     //                catalog and its peers; writes no runtime store
     // HubSync::sync:end
-    pub fn sync(&self) -> Result<HubSyncStatus, String> {
+    pub fn sync(&self) -> Result<HubSyncStatus, HubError> {
         if self.syncing.swap(true, Ordering::AcqRel) {
             return Ok(HubSyncStatus::Syncing);
         }
@@ -293,7 +296,10 @@ impl HubSync {
         // A commit made here now would stand in the way of the first checkout.
         #[cfg(feature = "hub-git")]
         if join::pending(&self.hub_dir) {
-            return Err("hub sync: the join has not finished".into());
+            return Err(HubError::new(
+                kind::BUSY,
+                "hub sync: the join has not finished",
+            ));
         }
         let carrier = if self.bare_dir.is_some() {
             "bare"
@@ -325,7 +331,7 @@ impl HubSync {
                 if let Ok(mut slot) = self.last_transport.lock() {
                     *slot = Some(format!("{carrier}/err"));
                 }
-                Err(reason)
+                Err(reason.into())
             }
         }
     }
@@ -338,9 +344,9 @@ impl HubSync {
     //   sideEffects: as peer::join
     // HubSync::join:end
     #[cfg(feature = "carrier")]
-    pub fn join(&self, node_id: &str, invite_json: &str) -> Result<HubSyncStatus, String> {
+    pub fn join(&self, node_id: &str, invite_json: &str) -> Result<HubSyncStatus, HubError> {
         if self.syncing.swap(true, Ordering::AcqRel) {
-            return Err("hub: a sync is already running".into());
+            return Err(HubError::new(kind::BUSY, "hub: a sync is already running"));
         }
         let _in_flight = InFlight(&self.syncing);
         let joined = peer::join(&self.hub_dir, node_id, invite_json);
@@ -364,9 +370,9 @@ impl HubSync {
         &self,
         writer: &std::sync::RwLock<String>,
         record: &str,
-    ) -> Result<HubSyncStatus, String> {
+    ) -> Result<HubSyncStatus, HubError> {
         if self.syncing.swap(true, Ordering::AcqRel) {
-            return Err("hub: a sync is already running".into());
+            return Err(HubError::new(kind::BUSY, "hub: a sync is already running"));
         }
         let _in_flight = InFlight(&self.syncing);
         self.joined(join::join(&self.hub(), writer, record))
@@ -381,7 +387,7 @@ impl HubSync {
     pub(crate) fn finish_join(
         &self,
         writer: &std::sync::RwLock<String>,
-    ) -> Result<HubSyncStatus, String> {
+    ) -> Result<HubSyncStatus, HubError> {
         if self.syncing.swap(true, Ordering::AcqRel) {
             return Ok(HubSyncStatus::Syncing);
         }
@@ -398,7 +404,7 @@ impl HubSync {
         }
     }
     #[cfg(feature = "hub-git")]
-    fn joined(&self, done: Result<(), String>) -> Result<HubSyncStatus, String> {
+    fn joined(&self, done: Result<(), HubError>) -> Result<HubSyncStatus, HubError> {
         self.last_failed.store(done.is_err(), Ordering::Release);
         done?;
         if let Ok(mut slot) = self.last_ok.lock() {
@@ -461,8 +467,14 @@ impl HubSync {
     //           one peer failed (after every peer was attempted)
     //   sideEffects: as sync
     // HubSync::sync_peers:end
-    fn sync_peers(&self) -> Result<(bool, usize), String> {
-        ensure_hub_git(&self.hub_dir)?;
+    fn sync_peers(&self) -> Result<(bool, usize), HubError> {
+        ensure_hub_git(&self.hub_dir).map_err(|message| {
+            // git says it in words; the seal is known here.
+            match crate::hub_write::is_sealed(&self.hub_dir) {
+                true => HubError::new(kind::READ_ONLY, message),
+                false => message.into(),
+            }
+        })?;
         let branch = head_branch(&self.hub_dir)?;
         if let Some(bare) = &self.bare_dir {
             // The dedicated bare peer is bootstrapped here and registered once;
@@ -483,26 +495,45 @@ impl HubSync {
             return Ok((false, 0));
         }
         let mut reconciled = false;
-        let mut failures: Vec<String> = Vec::new();
+        let mut failures: Vec<HubError> = Vec::new();
         for peer in &peers {
-            match fetch(peer, &branch, &self.hub_dir) {
+            match self.fetch_from(peer, &branch) {
                 Ok(Some(theirs)) => match self.reconcile(peer, &branch, theirs) {
                     Ok(()) => reconciled = true,
                     Err(reason) => failures.push(reason),
                 },
                 // A peer that does not carry the catalog branch yet (fresh
                 // peer): publish ours instead of treating it as a failure.
-                Ok(None) => match push(peer, &branch, &self.hub_dir) {
+                Ok(None) => match self.push_to(peer, &branch) {
                     Ok(()) => reconciled = true,
-                    Err(reason) => failures.push(format!("peer {peer}: {reason}")),
+                    Err(e) => failures.push(e.said_after(&format!("peer {peer}: "))),
                 },
-                Err(reason) => failures.push(format!("peer {peer}: {reason}")),
+                Err(e) => failures.push(e.said_after(&format!("peer {peer}: "))),
             }
         }
-        if !failures.is_empty() {
-            return Err(failures.join("; "));
+        // The first failure names the kind; every one is said.
+        let said: Vec<&str> = failures.iter().map(|e| e.message.as_str()).collect();
+        if let Some(first) = failures.first() {
+            return Err(HubError::new(first.kind, said.join("; ")));
         }
         Ok((reconciled, peer_count))
+    }
+
+    // CONTRACT: git_sync::fetch and push; a node peer's failure keeps its kind.
+    fn fetch_from(&self, peer: &str, branch: &str) -> Result<Option<Oid>, HubError> {
+        #[cfg(feature = "carrier")]
+        if peer == peer::REMOTE {
+            return peer::fetch(&self.hub_dir, peer, branch);
+        }
+        Ok(fetch(peer, branch, &self.hub_dir)?)
+    }
+
+    fn push_to(&self, peer: &str, branch: &str) -> Result<(), HubError> {
+        #[cfg(feature = "carrier")]
+        if peer == peer::REMOTE {
+            return peer::push(&self.hub_dir, peer, branch);
+        }
+        Ok(push(peer, branch, &self.hub_dir)?)
     }
 
     // HubSync::reconcile:start
@@ -514,25 +545,28 @@ impl HubSync {
     //   output: Ok(()) or Err(reason)
     //   sideEffects: may push to the peer or fast-forward the catalog
     // HubSync::reconcile:end
-    fn reconcile(&self, peer: &str, branch: &str, theirs: Oid) -> Result<(), String> {
+    fn reconcile(&self, peer: &str, branch: &str, theirs: Oid) -> Result<(), HubError> {
         let local = head_oid(&self.hub_dir)?;
         if local == theirs {
             return Ok(());
         }
         match ahead_behind(&self.hub_dir, local, theirs)? {
             (0, 0) => Ok(()),
-            (_, 0) => push(peer, branch, &self.hub_dir),
-            (0, _) => fast_forward(&self.hub_dir, theirs),
+            (_, 0) => self.push_to(peer, branch),
+            (0, _) => Ok(fast_forward(&self.hub_dir, theirs)?),
             _ => {
                 let lost = merge(&self.hub_dir, theirs, "mrgd-node", "mrgd-node@local")?;
-                push(peer, branch, &self.hub_dir)
-                    .map_err(|reason| format!("peer {peer}: {reason}"))?;
+                self.push_to(peer, branch)
+                    .map_err(|e| e.said_after(&format!("peer {peer}: ")))?;
                 if lost.is_empty() {
                     return Ok(());
                 }
-                Err(format!(
-                    "both sides changed {}: peer {peer}'s version is kept, the local one is in commit {local}",
-                    lost.join(", ")
+                Err(HubError::new(
+                    kind::CONFLICT,
+                    format!(
+                        "both sides changed {}: peer {peer}'s version is kept, the local one is in commit {local}",
+                        lost.join(", ")
+                    ),
                 ))
             }
         }

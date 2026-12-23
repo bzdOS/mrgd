@@ -14,7 +14,7 @@ const CHILD_DIR: &str = "HUBGIT_JOIN_DIR";
 const CHILD_RECORD: &str = "HUBGIT_JOIN_RECORD";
 
 fn status(hub: &HubNode) -> Value {
-    parsed(Ok(hub.status()))
+    parsed::<()>(Ok(hub.status()))
 }
 
 fn wait_for(hub: &HubNode, what: &str, done: impl Fn(&Value) -> bool) -> Value {
@@ -85,6 +85,10 @@ fn a_load_cut_off_mid_transfer_goes_on_by_itself() {
     assert_eq!(waiting["attempt"], 1, "{waiting}");
     assert!(waiting["retry_at"].is_u64(), "{waiting}");
     assert_eq!(waiting["verdict"]["kind"], "offline", "{waiting}");
+    let early = runtime::hub_sync::HubSync::new(&a_dir)
+        .sync()
+        .expect_err("a sync before the join is over");
+    assert_eq!(early.kind, "busy", "{early}");
 
     // Still cut: the next attempt is made by the node, after a longer pause.
     let second = wait_for(&a, "a second attempt", |s| {
@@ -257,7 +261,8 @@ fn a_wrong_address_is_a_reason_not_a_loop() {
         (no_repository, "refused"),
         (through(&server, free_port()), "offline"),
     ] {
-        a.join(&record.to_string()).expect_err("a wrong address");
+        let error = a.join(&record.to_string()).expect_err("a wrong address");
+        assert_eq!(error.kind, kind, "{error}");
         let now = status(&a);
         assert_eq!(now["state"], "offline", "{now}");
         assert_eq!(now["verdict"]["kind"], kind, "{now}");

@@ -23,6 +23,8 @@ use russh::client::{self, Handle, Msg};
 use russh::keys::{Algorithm, PrivateKey, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
 use russh::{ChannelMsg, ChannelReadHalf, ChannelWriteHalf};
 
+use crate::hub_error::kind;
+
 // Most of what the server writes about a failure that is kept.
 const SAID_MAX: usize = 2048;
 
@@ -42,19 +44,19 @@ pub(crate) struct Identity {
 pub(crate) struct Heard {
     /// What it wrote on stderr.
     pub said: String,
-    /// It did not accept the device's key.
-    pub key_refused: bool,
+    /// The kind of what failed here, where this side knows it: "address",
+    /// "silent", "revoked" or "server-key".
+    pub fault: Option<&'static str>,
     /// It answered in the git protocol: the address leads to a repository.
     pub answered: bool,
-    /// It has another host key, or ended the command with an error before any
-    /// answer.
+    /// It ended the command with an error before any answer.
     pub denied: bool,
 }
 
 thread_local! {
     static CURRENT: RefCell<Option<Identity>> = const { RefCell::new(None) };
     static SAID: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
-    static KEY_REFUSED: Cell<bool> = const { Cell::new(false) };
+    static FAULT: Cell<Option<&'static str>> = const { Cell::new(None) };
     static ANSWERED: Cell<bool> = const { Cell::new(false) };
     static DENIED: Cell<bool> = const { Cell::new(false) };
 }
@@ -69,7 +71,7 @@ pub(crate) fn with<T>(identity: Option<Identity>, work: impl FnOnce() -> T) -> (
     register();
     CURRENT.set(identity);
     SAID.take();
-    KEY_REFUSED.set(false);
+    FAULT.set(None);
     ANSWERED.set(false);
     DENIED.set(false);
     let value = work();
@@ -77,7 +79,7 @@ pub(crate) fn with<T>(identity: Option<Identity>, work: impl FnOnce() -> T) -> (
     let said = String::from_utf8_lossy(&SAID.take()).into_owned();
     let heard = Heard {
         said,
-        key_refused: KEY_REFUSED.get(),
+        fault: FAULT.get(),
         answered: ANSWERED.get(),
         denied: DENIED.get(),
     };
@@ -139,6 +141,11 @@ fn parse(url: &str) -> Result<Address, String> {
         return Err("the address is not usable".into());
     }
     Ok(Address { user: user.into(), host: host.into(), port, path })
+}
+
+/// Why an ssh:// address cannot be used, without going to the network.
+pub(crate) fn check(url: &str) -> Result<(), String> {
+    parse(url).map(|_| ())
 }
 
 struct HostCheck {
@@ -266,7 +273,7 @@ impl Stream {
 //   sideEffects: network
 // open:end
     fn open(url: &str, command: &str, identity: Identity) -> Result<Stream, String> {
-        let address = parse(url)?;
+        let address = parse(url).inspect_err(|_| FAULT.set(Some(kind::ADDRESS)))?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
@@ -276,11 +283,17 @@ impl Stream {
         let (session, reader, writer) = runtime.block_on(async {
             unless_stopped(&stop, idle, connect(&address, command, identity))
                 .await
-                .ok_or_else(|| "ssh: the server did not answer in time".to_string())?
+                .ok_or_else(|| silent("ssh: the server did not answer in time"))?
         })?;
         let inbound = Inbound::default();
         Ok(Stream { runtime, _session: session, reader, writer, inbound, idle, stop })
     }
+}
+
+// CONTRACT: Say that the server stopped answering.
+fn silent(message: &str) -> String {
+    FAULT.set(Some(kind::SILENT));
+    message.to_string()
 }
 
 // CONTRACT: What `work` returns, or None after `idle` or once `stop` is set.
@@ -321,11 +334,17 @@ async fn connect(
     let config = Arc::new(config);
     let refused = Arc::new(AtomicBool::new(false));
     let check = HostCheck { expected: identity.host_key, refused: refused.clone() };
-    let mut session = client::connect(config, (address.host.as_str(), address.port), check)
+    // Asked apart from the connection: an unknown name and a dead link differ.
+    let target = (address.host.as_str(), address.port);
+    if let Err(e) = tokio::net::lookup_host(target).await {
+        FAULT.set(Some(kind::ADDRESS));
+        return Err(format!("ssh: the host name does not resolve: {e}"));
+    }
+    let mut session = client::connect(config, target, check)
         .await
         .map_err(|e| {
             if refused.load(Ordering::SeqCst) {
-                DENIED.set(true);
+                FAULT.set(Some(kind::SERVER_KEY));
                 "ssh: the host key is not the one of this connection".to_string()
             } else {
                 format!("ssh connect: {e}")
@@ -342,7 +361,7 @@ async fn connect(
     match auth {
         AuthResult::Success => {}
         AuthResult::Failure { remaining_methods, .. } if !remaining_methods.is_empty() => {
-            KEY_REFUSED.set(true);
+            FAULT.set(Some(kind::REVOKED));
             return Err("ssh: the server does not accept this device's key".into());
         }
         AuthResult::Failure { .. } => return Err("ssh: the connection was lost during sign-in".into()),
@@ -380,7 +399,7 @@ impl Read for Stream {
             let message = self
                 .runtime
                 .block_on(unless_stopped(stop, idle, reader.wait()))
-                .ok_or_else(|| lost("the server went silent".into()))?;
+                .ok_or_else(|| lost(silent("the server went silent")))?;
             self.inbound.take(message);
         }
     }
@@ -403,7 +422,7 @@ impl Write for Stream {
                 tokio::select! {
                     sent = &mut send => return sent.map_err(|e| lost(e.to_string())),
                     message = reader.wait(), if !inbound.closed => inbound.take(message),
-                    _ = tokio::time::sleep(idle) => return Err(lost("the server stopped taking data".into())),
+                    _ = tokio::time::sleep(idle) => return Err(lost(silent("the server stopped taking data"))),
                 }
             }
         })?;

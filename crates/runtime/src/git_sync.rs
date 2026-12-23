@@ -309,7 +309,7 @@ pub(crate) fn fetch(remote: &str, branch: &str, cwd: &Path) -> Result<Option<Oid
     let url = remote_url(&repo, remote);
     if url.starts_with(NODE_SCHEME) {
         #[cfg(feature = "carrier")]
-        return crate::hub_sync::peer::fetch(cwd, remote, branch);
+        return Ok(crate::hub_sync::peer::fetch(cwd, remote, branch)?);
         #[cfg(not(feature = "carrier"))]
         return Err(format!("this build carries no transport for {url}"));
     }
@@ -381,7 +381,7 @@ pub(crate) fn push(remote: &str, branch: &str, cwd: &Path) -> Result<(), String>
     let url = remote_url(&repo, remote);
     if url.starts_with(NODE_SCHEME) {
         #[cfg(feature = "carrier")]
-        return crate::hub_sync::peer::push(cwd, remote, branch);
+        return Ok(crate::hub_sync::peer::push(cwd, remote, branch)?);
         #[cfg(not(feature = "carrier"))]
         return Err(format!("this build carries no transport for {url}"));
     }

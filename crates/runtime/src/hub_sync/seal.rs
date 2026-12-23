@@ -17,6 +17,7 @@ use std::path::Path;
 use chacha20poly1305::aead::{Aead, AeadCore, KeyInit, OsRng};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 
+use crate::hub_error::{kind, HubError};
 use crate::hub_write;
 
 pub(crate) type StoreKey = [u8; 32];
@@ -25,8 +26,8 @@ pub(crate) type StoreKey = [u8; 32];
 const MAGIC: &[u8] = b"mrgd-sealed-key-1\n";
 const NONCE: usize = 12;
 
-fn at(path: &Path) -> impl Fn(std::io::Error) -> String + '_ {
-    move |e| format!("hub: {}: {e}", path.display())
+fn at(path: &Path) -> impl Fn(std::io::Error) -> HubError + '_ {
+    move |e| HubError::io(path, e)
 }
 
 // write_private:start
@@ -36,7 +37,7 @@ fn at(path: &Path) -> impl Fn(std::io::Error) -> String + '_ {
 //   output: Ok
 //   sideEffects: replaces the file, all or nothing
 // write_private:end
-pub(crate) fn write_private(path: &Path, content: &[u8]) -> Result<(), String> {
+pub(crate) fn write_private(path: &Path, content: &[u8]) -> Result<(), HubError> {
     hub_write::write_private(path, content).map_err(at(path))
 }
 
@@ -55,7 +56,7 @@ fn seal(store_key: &StoreKey, plain: &[u8]) -> Result<Vec<u8>, String> {
 //   output: Ok
 //   sideEffects: replaces the file
 // write:end
-pub(crate) fn write(path: &Path, store_key: Option<&StoreKey>, key: &str) -> Result<(), String> {
+pub(crate) fn write(path: &Path, store_key: Option<&StoreKey>, key: &str) -> Result<(), HubError> {
     match store_key {
         Some(store_key) => write_private(path, &seal(store_key, key.as_bytes())?),
         None => write_private(path, key.as_bytes()),
@@ -71,7 +72,7 @@ pub(crate) fn write(path: &Path, store_key: Option<&StoreKey>, key: &str) -> Res
 //   output: Ok; nothing to do for a missing or a sealed file
 //   sideEffects: replaces the file
 // adopt:end
-pub(crate) fn adopt(path: &Path, store_key: &StoreKey) -> Result<(), String> {
+pub(crate) fn adopt(path: &Path, store_key: &StoreKey) -> Result<(), HubError> {
     let plain = match std::fs::read(path) {
         Ok(stored) if stored.starts_with(MAGIC) => return Ok(()),
         Ok(plain) => plain,
@@ -97,21 +98,27 @@ pub(crate) fn adopt(path: &Path, store_key: &StoreKey) -> Result<(), String> {
 //   output: the key, or why it cannot be had, without repeating any of it
 //   sideEffects: none
 // read:end
-pub(crate) fn read(path: &Path, store_key: Option<&StoreKey>) -> Result<String, String> {
+pub(crate) fn read(path: &Path, store_key: Option<&StoreKey>) -> Result<String, HubError> {
     let stored = std::fs::read(path).map_err(at(path))?;
     let plain = match stored.strip_prefix(MAGIC) {
         None => stored,
         Some(rest) => {
-            let store_key = store_key.ok_or(
-                "hub: the device key is sealed and no storage key was given; the connection is kept",
-            )?;
+            let store_key = store_key.ok_or_else(|| {
+                HubError::new(
+                    kind::KEY_LOCKED,
+                    "hub: the device key is sealed and no storage key was given; the connection is kept",
+                )
+            })?;
             let (nonce, sealed) = rest
                 .split_at_checked(NONCE)
                 .ok_or("hub: the sealed device key is cut short")?;
             ChaCha20Poly1305::new(Key::from_slice(store_key))
                 .decrypt(Nonce::from_slice(nonce), sealed)
                 .map_err(|_| {
-                    "hub: the storage key does not open the device key; the connection is kept"
+                    HubError::new(
+                        kind::KEY_LOCKED,
+                        "hub: the storage key does not open the device key; the connection is kept",
+                    )
                 })?
         }
     };

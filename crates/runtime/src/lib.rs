@@ -51,6 +51,7 @@ pub(crate) mod git_sync;
 pub mod hub_git;
 #[cfg(feature = "carrier")]
 pub mod hub_invite;
+pub mod hub_error;
 pub mod hub_sync;
 pub mod hub_write;
 #[cfg(test)]

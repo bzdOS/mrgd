@@ -14,13 +14,15 @@
 //         log and no error. Every write into the hub passes crate::hub_write:
 //          on a read-only hub join and sync refuse before the network.
 // DEPENDENCIES: crate::git_sync, crate::hub_write,
-//          crate::hub_sync::{join, seal, ssh}, git2, serde_json
+//          crate::hub_sync::{join, seal, space, ssh}, crate::hub_error, git2,
+//          serde_json
 // PUBLIC_API (crate): names_repository, linked_node, sync, details,
 //          seal_stored_key
 // END_AI_HEADER
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -30,7 +32,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use super::seal::{self, StoreKey};
-use super::{join, ssh};
+use super::{join, space, ssh};
+use crate::hub_error::{kind, HubError};
 use crate::{git_sync, hub_write};
 
 /// Name of the git remote of a joined hub.
@@ -40,10 +43,6 @@ const STATE_DIR: &str = "mrgd-remote";
 pub(super) const CHECKING_OUT: &str = "join-checkout";
 /// Beside link.json while an exchange has not finished: empty, or why it failed.
 const EXCHANGE: &str = "exchange.json";
-// What the status says about such an exchange, as "verdict.kind".
-pub(super) const REVOKED: &str = "revoked";
-pub(super) const REFUSED_KIND: &str = "refused";
-pub(super) const OFFLINE: &str = "offline";
 /// What stays on the device: state, and presence/ (what travels is
 /// presence.<node>.json).
 pub(super) const EXCLUDE: &str = ".mxstate/\npresence/\n";
@@ -97,41 +96,27 @@ struct Verdict {
     kind: Option<String>,
 }
 
-// CONTRACT: Why an exchange failed: the kind a client acts on, the reason it
-// shows, and the error the call returns.
-pub(super) struct Failed {
-    pub kind: &'static str,
-    pub reason: String,
-    pub message: String,
-}
-
-impl From<String> for Failed {
-    fn from(message: String) -> Failed {
-        Failed {
-            kind: OFFLINE,
-            reason: message.clone(),
-            message,
-        }
-    }
-}
-
 // CONTRACT: The kind of a failure to talk to the repository side.
-fn not_reached(message: String, heard: &ssh::Heard) -> Failed {
-    let said = &heard.said;
-    if heard.key_refused {
-        return Failed {
-            kind: REVOKED,
-            ..Failed::from(message)
-        };
+fn not_reached(message: String, heard: &ssh::Heard) -> HubError {
+    if let Some(fault) = heard.fault {
+        return HubError::new(fault, message);
     }
-    match device_reason(&format!("{said}\n{message}")) {
-        Some(reason) => Failed {
-            kind: REFUSED_KIND,
-            reason,
-            message,
+    match device_reason(&format!("{}\n{message}", heard.said)) {
+        Some(reason) => HubError {
+            said: Some(reason),
+            ..HubError::new(kind::REFUSED, message)
         },
-        None => Failed::from(message),
+        None => HubError::new(kind::OFFLINE, message),
     }
+}
+
+// CONTRACT: A repository that was joined has a right address: a name that does
+// not resolve now is a device without a network.
+fn proven(mut error: HubError) -> HubError {
+    if error.kind == kind::ADDRESS {
+        error.kind = kind::OFFLINE;
+    }
+    error
 }
 
 // noted:start
@@ -141,12 +126,16 @@ fn not_reached(message: String, heard: &ssh::Heard) -> Failed {
 //   output: what the exchange returned
 //   sideEffects: exchange.json beside link.json, removed on success
 // noted:end
-pub(super) fn noted<T>(hub_dir: &Path, exchange: impl FnOnce() -> Result<T, Failed>) -> Result<T, String> {
+pub(super) fn noted<T>(
+    hub_dir: &Path,
+    exchange: impl FnOnce() -> Result<T, HubError>,
+) -> Result<T, HubError> {
     let path = state_dir(hub_dir).join(EXCHANGE);
-    // A lost link says nothing about the key: a revocation heard before stands.
+    // A failure that never heard the server says nothing about the key: a
+    // revocation heard before stands.
     let revoked = std::fs::read_to_string(&path)
         .ok()
-        .filter(|record| field_of(record, "kind") == Some(REVOKED.into()));
+        .filter(|record| field_of(record, "kind") == Some(kind::REVOKED.into()));
     hub_write::write(&path, "{}").map_err(at(&path))?;
     match exchange() {
         Ok(done) => {
@@ -154,12 +143,14 @@ pub(super) fn noted<T>(hub_dir: &Path, exchange: impl FnOnce() -> Result<T, Fail
             Ok(done)
         }
         Err(failure) => {
+            let answered = [kind::REVOKED, kind::REFUSED, kind::SERVER_KEY];
+            let reason = failure.said.as_deref().unwrap_or(&failure.message);
             let text = revoked
-                .filter(|_| failure.kind == OFFLINE)
-                .unwrap_or_else(|| json!({"kind": failure.kind, "reason": failure.reason}).to_string());
+                .filter(|_| !answered.contains(&failure.kind))
+                .unwrap_or_else(|| json!({"kind": failure.kind, "reason": reason}).to_string());
             // Where this cannot be written the empty record says "offline".
             let _ = hub_write::write(&path, text);
-            Err(failure.message)
+            Err(failure)
         }
     }
 }
@@ -170,7 +161,7 @@ fn field_of(record: &str, key: &str) -> Option<String> {
 }
 
 // CONTRACT: Drop the record of an unfinished call.
-pub(super) fn forget_failure(hub_dir: &Path) -> Result<(), String> {
+pub(super) fn forget_failure(hub_dir: &Path) -> Result<(), HubError> {
     let path = state_dir(hub_dir).join(EXCHANGE);
     match unfinished(hub_dir) {
         true => hub_write::remove_file(&path).map_err(at(&path)),
@@ -187,8 +178,8 @@ pub(super) fn failed(what: &str) -> impl Fn(git2::Error) -> String + '_ {
     move |e| format!("hub {what}: {}", e.message())
 }
 
-pub(super) fn at(path: &Path) -> impl Fn(std::io::Error) -> String + '_ {
-    move |e| format!("hub: {}: {e}", path.display())
+pub(super) fn at(path: &Path) -> impl Fn(std::io::Error) -> HubError + '_ {
+    move |e| HubError::io(path, e)
 }
 
 pub(super) fn lock(files: &Mutex<()>) -> MutexGuard<'_, ()> {
@@ -238,16 +229,19 @@ pub(super) fn is_local(url: &str) -> bool {
 //   output: identity, or what is wrong without repeating either value
 //   sideEffects: none
 // identity:end
-pub(super) fn identity(host_key: &str, key: &str) -> Result<ssh::Identity, String> {
+pub(super) fn identity(host_key: &str, key: &str) -> Result<ssh::Identity, HubError> {
+    let unreadable = |what: &str| HubError::new(kind::RECORD, what);
     // The only host key algorithm built in.
     let host_key = PublicKey::from_openssh(host_key.trim())
         .ok()
         .filter(|key| key.algorithm() == Algorithm::Ed25519)
-        .ok_or("hub: the host key is not an ssh-ed25519 public key")?;
+        .ok_or_else(|| unreadable("hub: the host key is not an ssh-ed25519 public key"))?;
     let device_key = PrivateKey::from_openssh(key)
         .ok()
         .filter(|key| !key.is_encrypted() && key.algorithm() == Algorithm::Ed25519)
-        .ok_or("hub: the device key is not an ed25519 key without a passphrase")?;
+        .ok_or_else(|| {
+            unreadable("hub: the device key is not an ed25519 key without a passphrase")
+        })?;
     Ok(ssh::Identity {
         host_key,
         device_key: Arc::new(device_key),
@@ -266,7 +260,7 @@ pub(super) fn keys(
     hub_dir: &Path,
     link: &Link,
     store_key: Option<&StoreKey>,
-) -> Result<Option<ssh::Identity>, String> {
+) -> Result<Option<ssh::Identity>, HubError> {
     if is_local(&link.url) {
         return Ok(None);
     }
@@ -321,12 +315,22 @@ pub(super) fn fetch_main(
     identity: Option<ssh::Identity>,
     depth: i32,
     taken: &(dyn Fn(u64) -> bool + Sync),
-) -> (Result<(Option<Oid>, Option<Oid>), Failed>, ssh::Heard) {
+) -> (Result<(Option<Oid>, Option<Oid>), HubError>, ssh::Heard) {
+    // A download that would fill the disk is given up while there is room.
+    let full = AtomicBool::new(false);
+    let checked = AtomicU64::new(0);
     let (result, heard) = online(identity, || {
         let repo = git_sync::open_to_write(hub_dir)?;
         let mut remote = repo.remote_anonymous(&link.url).map_err(failed("fetch"))?;
         let mut callbacks = git2::RemoteCallbacks::new();
-        callbacks.transfer_progress(|progress| taken(progress.received_bytes() as u64));
+        callbacks.transfer_progress(|progress| {
+            let received = progress.received_bytes() as u64;
+            if received >= checked.load(Ordering::Relaxed) {
+                checked.store(received + (1 << 20), Ordering::Relaxed);
+                full.store(space::require(hub_dir, 0).is_err(), Ordering::Relaxed);
+            }
+            !full.load(Ordering::Relaxed) && taken(received)
+        });
         let mut options = git2::FetchOptions::new();
         options.remote_callbacks(callbacks);
         options.download_tags(git2::AutotagOption::None);
@@ -344,7 +348,13 @@ pub(super) fn fetch_main(
             find(format!("refs/nodes/{}", link.node)),
         ))
     });
-    let result = result.map_err(|e| not_reached(with_said(e, &heard.said), &heard));
+    let result = result.map_err(|e| {
+        let message = with_said(e, &heard.said);
+        match full.load(Ordering::Relaxed) {
+            true => HubError::new(kind::NO_SPACE, message),
+            false => not_reached(message, &heard),
+        }
+    });
     (result, heard)
 }
 
@@ -376,7 +386,7 @@ fn send(
     link: &Link,
     identity: Option<ssh::Identity>,
     head: Oid,
-) -> Result<(), Failed> {
+) -> Result<(), HubError> {
     let mut server = Vec::new();
     let mut status = None::<String>;
     let (result, heard) = online(identity, || {
@@ -408,7 +418,7 @@ fn send(
         // not take the commit (a full disk, a broken ref), and it is sent again.
         (Ok(()), Some(status), None) => {
             let e = format!("hub sync: send: the repository did not take the commit: {status}");
-            return Err(with_said(e, said).into());
+            return Err(HubError::new(kind::OFFLINE, with_said(e, said)));
         }
         (Ok(()), None, None) => None,
         (Err(e), _, None) => {
@@ -416,7 +426,7 @@ fn send(
                 said: server.clone(),
                 ..heard.clone()
             };
-            return Err(not_reached(with_said(e, said), &heard));
+            return Err(proven(not_reached(with_said(e, said), &heard)));
         }
     };
     record(hub_dir, link, head, refused.as_deref())?;
@@ -436,13 +446,13 @@ fn node_tracking(link: &Link) -> String {
     format!("refs/remotes/{REMOTE}/{}", link.node)
 }
 
-fn record(hub_dir: &Path, link: &Link, head: Oid, refused: Option<&str>) -> Result<(), String> {
+fn record(hub_dir: &Path, link: &Link, head: Oid, refused: Option<&str>) -> Result<(), HubError> {
     let verdict = Verdict {
         node: link.node.clone(),
         head: head.to_string(),
         ok: refused.is_none(),
         reason: refused.unwrap_or_default().to_string(),
-        kind: refused.map(|_| REFUSED_KIND.to_string()),
+        kind: refused.map(|_| kind::REFUSED.to_string()),
     };
     let path = state_dir(hub_dir).join("verdict.json");
     let text = serde_json::to_string(&verdict).map_err(|e| e.to_string())?;
@@ -495,16 +505,20 @@ pub(crate) fn sync(
     hub_dir: &Path,
     files: &Mutex<()>,
     store_key: Option<&StoreKey>,
-) -> Result<(), String> {
-    hub_write::check(hub_dir).map_err(|e| format!("hub sync: {e}"))?;
+) -> Result<(), HubError> {
+    hub_write::check(hub_dir)
+        .map_err(|e| HubError::new(kind::READ_ONLY, format!("hub sync: {e}")))?;
     let link = link(hub_dir).ok_or("hub sync: this hub has not joined")?;
     let lost = noted(hub_dir, || exchange(hub_dir, files, &link, store_key))?;
     if lost.is_empty() {
         return Ok(());
     }
-    Err(format!(
-        "both sides changed {}: the repository's version is kept, the local one is in the history",
-        lost.join(", ")
+    Err(HubError::new(
+        kind::CONFLICT,
+        format!(
+            "both sides changed {}: the repository's version is kept, the local one is in the history",
+            lost.join(", ")
+        ),
     ))
 }
 
@@ -514,8 +528,9 @@ fn exchange(
     files: &Mutex<()>,
     link: &Link,
     store_key: Option<&StoreKey>,
-) -> Result<Vec<String>, Failed> {
+) -> Result<Vec<String>, HubError> {
     let identity = keys(hub_dir, link, store_key)?;
+    space::require(hub_dir, 0)?;
     {
         let _writers = lock(files);
         commit(hub_dir, &link.node)?;
@@ -529,8 +544,9 @@ fn exchange(
         true
     });
     shown_done(hub_dir);
-    let (main, there) = fetched?;
-    let main = main.ok_or("hub sync: the repository has no main".to_string())?;
+    let (main, there) = fetched.map_err(proven)?;
+    let main =
+        main.ok_or_else(|| HubError::new(kind::REFUSED, "hub sync: the repository has no main"))?;
     let (lost, head) = {
         let _writers = lock(files);
         commit(hub_dir, &link.node)?;
@@ -629,7 +645,7 @@ fn last_failure(hub_dir: &Path) -> Option<Value> {
         "node": field(&read("link.json").unwrap_or_default(), "node", ""),
         "head": git_sync::head_oid(hub_dir).map(|head| head.to_string()).unwrap_or_default(),
         "ok": false,
-        "kind": field(&failure, "kind", OFFLINE),
+        "kind": field(&failure, "kind", kind::OFFLINE),
         "reason": field(&failure, "reason", "the last exchange did not finish"),
     }))
 }

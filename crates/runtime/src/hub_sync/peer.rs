@@ -40,6 +40,7 @@ use sha2::{Digest, Sha256};
 use super::channel::{self, Channel, Hello};
 use super::direct;
 use crate::git_sync::{self, NODE_SCHEME};
+use crate::hub_error::{kind, HubError};
 use crate::hub_invite::{self, Invite, Refusal};
 
 /// Name of the git remote a joined hub syncs with.
@@ -975,7 +976,7 @@ impl<'a> Incoming<'a> {
     //   output: the reply head once the answer is complete
     //   sideEffects: passes the pack on; updates progress and the stored verdict
     // take:end
-    fn take(&mut self, bytes: &[u8]) -> Result<Option<Reply>, String> {
+    fn take(&mut self, bytes: &[u8]) -> Result<Option<Reply>, HubError> {
         let opened = self.channel.open(bytes)?;
         let (part, chunk): (Reply, &[u8]) = unframe(&opened)?;
         match part.kind.as_str() {
@@ -996,13 +997,16 @@ impl<'a> Incoming<'a> {
             "end" => {
                 let head = self.head.take().ok_or("hub peer: reply without a head")?;
                 if self.taken != head.total {
-                    return Err("hub peer: the transfer was cut short".to_string());
+                    return Err(HubError::new(
+                        kind::OFFLINE,
+                        "hub peer: the transfer was cut short",
+                    ));
                 }
                 keep_verdict(self.hub_dir, head.verdict.as_ref())?;
                 return Ok(Some(head));
             }
             "refused" => return Err(said(&part.reason)),
-            _ => return Err("hub peer: replies out of order".to_string()),
+            _ => return Err("hub peer: replies out of order".into()),
         }
         Ok(None)
     }
@@ -1066,9 +1070,10 @@ fn direct_exchange(
     hub_dir: &Path,
     sent: &mut u64,
     received: &mut u64,
-) -> Result<Reply, String> {
-    let silent = || format!("hub peer: node {} does not answer", node.invite.node_id);
-    let mut stream = direct::connect(addr, QUERY_TIMEOUT)?;
+) -> Result<Reply, HubError> {
+    let silent = || no_answer(&node.invite.node_id);
+    let mut stream =
+        direct::connect(addr, QUERY_TIMEOUT).map_err(|why| HubError::new(kind::OFFLINE, why))?;
     let (hello, message) = hello_message()?;
     *sent += message.len() as u64;
     direct::send(&mut stream, &message).map_err(|_| silent())?;
@@ -1089,8 +1094,19 @@ fn direct_exchange(
             return Ok(head);
         }
     }
-    written.map_err(|e| format!("hub peer: send: {e}"))?;
-    Err("hub peer: the transfer was cut short".to_string())
+    written.map_err(|e| HubError::new(kind::OFFLINE, format!("hub peer: send: {e}")))?;
+    Err(HubError::new(
+        kind::OFFLINE,
+        "hub peer: the transfer was cut short",
+    ))
+}
+
+// CONTRACT: The node was reached for and said nothing.
+fn no_answer(node_id: &str) -> HubError {
+    HubError::new(
+        kind::SILENT,
+        format!("hub peer: node {node_id} does not answer"),
+    )
 }
 
 // greeting:start
@@ -1105,7 +1121,7 @@ async fn greeting(
     node_pub: &str,
     sent: &mut u64,
     received: &mut u64,
-) -> Result<Option<(Channel, String)>, String> {
+) -> Result<Option<(Channel, String)>, HubError> {
     let (hello, message) = hello_message()?;
     // The queryable's declaration reaches a fresh link a moment after the link
     // itself: ask again while nobody answers at all.
@@ -1116,25 +1132,29 @@ async fn greeting(
             .payload(message.clone())
             .timeout(QUERY_TIMEOUT)
             .await
-            .map_err(|e| format!("hub peer: query: {e}"))?;
+            .map_err(|e| HubError::new(kind::OFFLINE, format!("hub peer: query: {e}")))?;
         if let Ok(reply) = replies.recv_async().await {
             let sample = reply.result().map_err(greeting_refused)?;
             let bytes = sample.payload().to_bytes();
             *received += bytes.len() as u64;
-            return greeted(hello, &bytes, node_pub).map(Some);
+            return Ok(Some(greeted(hello, &bytes, node_pub)?));
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
     Ok(None)
 }
 
-fn said(why: &str) -> String {
-    let text = Refusal::from_code(why);
-    let text = text.as_ref().map(Refusal::explain);
-    format!("hub peer: refused: {}", text.unwrap_or(why))
+fn said(why: &str) -> HubError {
+    let refusal = Refusal::from_code(why);
+    let kind = match &refusal {
+        Some(Refusal::Revoked) => kind::REVOKED,
+        _ => kind::REFUSED,
+    };
+    let text = refusal.as_ref().map(Refusal::explain);
+    HubError::new(kind, format!("hub peer: refused: {}", text.unwrap_or(why)))
 }
 
-fn refusal(error: &zenoh::query::ReplyError) -> String {
+fn refusal(error: &zenoh::query::ReplyError) -> HubError {
     said(&String::from_utf8_lossy(&error.payload().to_bytes()))
 }
 
@@ -1160,7 +1180,7 @@ fn understood(version: u32) -> Result<(), String> {
 //   output: Ok, or which of the two is older
 //   sideEffects: none
 // node_version:end
-fn node_version(version: u32) -> Result<(), String> {
+fn node_version(version: u32) -> Result<(), HubError> {
     match version.cmp(&VERSION) {
         std::cmp::Ordering::Equal => Ok(()),
         std::cmp::Ordering::Less => Err(said(Refusal::HubOlder.code())),
@@ -1169,14 +1189,14 @@ fn node_version(version: u32) -> Result<(), String> {
 }
 
 // A node from before the channel cannot read a handshake and says only that.
-fn greeting_said(why: &str) -> String {
+fn greeting_said(why: &str) -> HubError {
     match why {
         UNREADABLE => said(Refusal::HubOlder.code()),
         why => said(why),
     }
 }
 
-fn greeting_refused(error: &zenoh::query::ReplyError) -> String {
+fn greeting_refused(error: &zenoh::query::ReplyError) -> HubError {
     greeting_said(&String::from_utf8_lossy(&error.payload().to_bytes()))
 }
 
@@ -1199,7 +1219,7 @@ fn exchange(
     data: &[u8],
     hub_dir: &Path,
     out: &mut dyn Write,
-) -> Result<Reply, String> {
+) -> Result<Reply, HubError> {
     let mut request = Request {
         op: op.to_string(),
         to: node.invite.node_id.clone(),
@@ -1221,7 +1241,7 @@ fn exchange(
     let (parts, queued) = std::sync::mpsc::sync_channel::<Vec<u8>>(QUEUED);
     let (request, sent_so_far, received_so_far) = (&mut request, &mut sent, &mut received);
     let answer = std::thread::scope(|scope| {
-        let link = scope.spawn(move || -> Result<Reply, String> {
+        let link = scope.spawn(move || -> Result<Reply, HubError> {
             let carriers = &node.invite.carriers;
             if let Some(to) = carriers.iter().find(|c| c.kind == direct::KIND) {
                 return direct_exchange(
@@ -1245,10 +1265,7 @@ fn exchange(
                     received_so_far,
                 );
                 let Some((mut channel, name)) = greeted.await? else {
-                    return Err(format!(
-                        "hub peer: node {} does not answer",
-                        node.invite.node_id
-                    ));
+                    return Err(no_answer(&node.invite.node_id));
                 };
                 let message = sealed_request(node, request, &mut channel, name, data)?;
                 *sent_so_far += message.len() as u64;
@@ -1261,7 +1278,7 @@ fn exchange(
                     .consolidation(zenoh::query::ConsolidationMode::None)
                     .timeout(QUERY_TIMEOUT)
                     .await
-                    .map_err(|e| format!("hub peer: query: {e}"))?;
+                    .map_err(|e| HubError::new(kind::OFFLINE, format!("hub peer: query: {e}")))?;
                 let mut incoming = Incoming::new(channel, &parts, hub_dir);
                 while let Ok(reply) = replies.recv_async().await {
                     let sample = reply.result().map_err(refusal)?;
@@ -1271,7 +1288,10 @@ fn exchange(
                         return Ok(head);
                     }
                 }
-                Err("hub peer: the transfer was cut short".to_string())
+                Err(HubError::new(
+                    kind::OFFLINE,
+                    "hub peer: the transfer was cut short",
+                ))
             });
             let _ = runtime.block_on(async { session.close().await });
             result
@@ -1279,7 +1299,7 @@ fn exchange(
         let mut stored = Ok(());
         for chunk in queued {
             if let Err(e) = out.write_all(&chunk) {
-                stored = Err(format!("store pack: {e}"));
+                stored = Err(HubError::io(hub_dir, e).said_after("store pack: "));
                 break;
             }
         }
@@ -1329,10 +1349,12 @@ fn receive(
     code: &str,
     branch: &str,
     have: Option<Oid>,
-) -> Result<(String, Oid), String> {
+) -> Result<(String, Oid), HubError> {
     let have: Vec<String> = have.iter().map(Oid::to_string).collect();
     // The pack is indexed while it arrives.
-    let head = git_sync::index_pack(hub_dir, |pack| {
+    // index_pack passes on a sentence; the failure of the exchange is kept here.
+    let mut failure = None;
+    let indexed = git_sync::index_pack(hub_dir, |pack| {
         exchange(
             node,
             "fetch",
@@ -1344,7 +1366,13 @@ fn receive(
             hub_dir,
             pack,
         )
-    })?;
+        .map_err(|e| {
+            let message = e.message.clone();
+            failure = Some(e);
+            message
+        })
+    });
+    let head = indexed.map_err(|why| failure.unwrap_or_else(|| why.into()))?;
     let tip = parse_oid(&head.tip)?;
     stage("received");
     if head.total > 0 {
@@ -1374,7 +1402,7 @@ fn receive(
 }
 
 /// git_sync::fetch for an mrgd-node:// remote.
-pub(crate) fn fetch(hub_dir: &Path, remote: &str, branch: &str) -> Result<Option<Oid>, String> {
+pub(crate) fn fetch(hub_dir: &Path, remote: &str, branch: &str) -> Result<Option<Oid>, HubError> {
     let node = joined(hub_dir)?;
     let have = ref_oid(hub_dir, &format!("refs/remotes/{remote}/{branch}"));
     receive(&node, hub_dir, "", branch, have).map(|(_, tip)| Some(tip))
@@ -1387,7 +1415,7 @@ pub(crate) fn fetch(hub_dir: &Path, remote: &str, branch: &str) -> Result<Option
 //   output: Ok once the mailbox holds HEAD
 //   sideEffects: network; records refs/remotes/<remote>/sent
 // push:end
-pub(crate) fn push(hub_dir: &Path, remote: &str, branch: &str) -> Result<(), String> {
+pub(crate) fn push(hub_dir: &Path, remote: &str, branch: &str) -> Result<(), HubError> {
     let node = joined(hub_dir)?;
     let head = git_sync::head_oid(hub_dir)?;
     let sent_ref = format!("refs/remotes/{remote}/sent");
@@ -1418,7 +1446,7 @@ pub(crate) fn push(hub_dir: &Path, remote: &str, branch: &str) -> Result<(), Str
     if answer.tip != pack.tip.to_string() {
         return Err("hub peer: the mailbox did not take the commit".into());
     }
-    git_sync::set_ref(hub_dir, &sent_ref, pack.tip)
+    Ok(git_sync::set_ref(hub_dir, &sent_ref, pack.tip)?)
 }
 
 // unsent:start
@@ -1518,13 +1546,17 @@ fn drop_placeholder(hub_dir: &Path) -> Result<(), String> {
 //           without its code (inside .git), the remote, the local excludes and
 //           the worktree
 // join:end
-pub fn join(hub_dir: &Path, node_id: &str, invite_json: &str) -> Result<(), String> {
-    crate::hub_write::check(hub_dir).map_err(|e| e.to_string())?;
-    let mut invite = hub_invite::parse(invite_json).map_err(|r| r.explain().to_string())?;
+pub fn join(hub_dir: &Path, node_id: &str, invite_json: &str) -> Result<(), HubError> {
+    crate::hub_write::check(hub_dir).map_err(|e| HubError::new(kind::READ_ONLY, e.to_string()))?;
+    let mut invite =
+        hub_invite::parse(invite_json).map_err(|r| HubError::new(kind::RECORD, r.explain()))?;
     drop_placeholder(hub_dir)?;
     node_key(hub_dir, node_id)?;
     if git_sync::head_oid(hub_dir).is_ok() {
-        return Err("join: this hub already has a history of its own".into());
+        return Err(HubError::new(
+            kind::JOINED,
+            "join: this hub already has a history of its own",
+        ));
     }
     let code = std::mem::take(&mut invite.code);
     let state = hub_dir.join(".git").join(STATE_DIR);
@@ -1540,7 +1572,7 @@ pub fn join(hub_dir: &Path, node_id: &str, invite_json: &str) -> Result<(), Stri
     super::unpack::checkout_first(&git_sync::open(hub_dir)?, &branch, tip, &|_, _| ())?;
     stage("checked out");
     let url = format!("{NODE_SCHEME}{}", node.invite.node_id);
-    git_sync::add_remote(hub_dir, REMOTE, &url)
+    Ok(git_sync::add_remote(hub_dir, REMOTE, &url)?)
 }
 
 #[cfg(test)]
@@ -1595,17 +1627,17 @@ mod tests {
             "the app is older than the hub: update the app"
         );
         assert_eq!(
-            said(&understood(VERSION + 1).unwrap_err()),
+            said(&understood(VERSION + 1).unwrap_err()).message,
             "hub peer: refused: the hub is older than the app: update the hub"
         );
         assert!(understood(VERSION).is_ok());
         // The device: a node naming no version, a newer one, and one from before
         // the channel.
         let hub_older = "hub peer: refused: the hub is older than the app: update the hub";
-        assert_eq!(node_version(0).unwrap_err(), hub_older);
-        assert_eq!(greeting_said(UNREADABLE), hub_older);
+        assert_eq!(node_version(0).unwrap_err().message, hub_older);
+        assert_eq!(greeting_said(UNREADABLE).message, hub_older);
         assert_eq!(
-            node_version(VERSION + 1).unwrap_err(),
+            node_version(VERSION + 1).unwrap_err().message,
             "hub peer: refused: the app is older than the hub: update the app"
         );
     }

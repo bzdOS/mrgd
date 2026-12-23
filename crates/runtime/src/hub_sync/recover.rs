@@ -22,6 +22,7 @@ use std::time::SystemTime;
 use git2::build::CheckoutBuilder;
 use git2::{Oid, Repository};
 
+use crate::hub_error::HubError;
 use crate::hub_write;
 
 /// Holds the target tree of a checkout that has not finished.
@@ -37,11 +38,11 @@ const FAILED: &str = "mrgd-checkout-failed";
 //   output: the held owner lock; None when the hub is not this process's
 //   sideEffects: removes *.lock under .git, restores a cut checkout
 // own:end
-pub(crate) fn own(hub_dir: &Path, history_is_ours: bool) -> Result<Option<File>, String> {
+pub(crate) fn own(hub_dir: &Path, history_is_ours: bool) -> Result<Option<File>, HubError> {
     if hub_write::is_sealed(hub_dir) || !history_is_ours {
         return Ok(None);
     }
-    let at = |e: std::io::Error| format!("hub: {}: {e}", hub_dir.display());
+    let at = |e: std::io::Error| HubError::io(hub_dir, e);
     let state = hub_dir.join(".mxstate");
     hub_write::create_dir_all(&state).map_err(at)?;
     let owner = OpenOptions::new()

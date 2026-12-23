@@ -10,12 +10,12 @@
 //         when the repository has answered before and did not refuse: a wrong
 //         address or a revoked key is said once and left to the user.
 // DEPENDENCIES: crate::git_sync, crate::hub_write,
-//          crate::hub_sync::{remote, seal, unpack, HubSync}, git2, serde_json
+//          crate::hub_sync::{remote, seal, space, ssh, unpack, HubSync},
+//          crate::hub_error, git2, serde_json
 // PUBLIC_API (crate): join, resume, pending, details, history_is_ours, Hub,
 //          Retrier
 // END_AI_HEADER
 
-use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
@@ -28,11 +28,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use super::remote::{
-    self, at, failed, is_local, key_path, lock, state_dir, Failed, Link, Load, BRANCH,
-    CHECKING_OUT, EXCLUDE, OFFLINE, REFUSED_KIND, REMOTE, REVOKED,
+    self, at, failed, is_local, key_path, lock, state_dir, Link, Load, BRANCH, CHECKING_OUT,
+    EXCLUDE, REMOTE,
 };
 use super::seal::{self, StoreKey};
-use super::{unpack, HubSync};
+use super::{space, ssh, unpack, HubSync};
+use crate::hub_error::{kind, HubError};
 use crate::{git_sync, hub_write};
 
 const HELD_DIR: &str = "pre-join";
@@ -79,7 +80,7 @@ fn saved(hub_dir: &Path) -> Joining {
         .unwrap_or_default()
 }
 
-fn save(hub_dir: &Path, joining: &Joining) -> Result<(), String> {
+fn save(hub_dir: &Path, joining: &Joining) -> Result<(), HubError> {
     let path = state_dir(hub_dir).join(RECORD);
     let text = serde_json::to_string(joining).map_err(|e| e.to_string())?;
     hub_write::replace(&path, text).map_err(at(&path))
@@ -158,23 +159,34 @@ pub(crate) struct Hub<'a> {
 //   sideEffects: network; replaces the repository of the hub, writes the key,
 //           the worktree and the node name
 // join:end
-pub(crate) fn join(hub: &Hub, writer: &RwLock<String>, record: &str) -> Result<(), String> {
-    hub_write::check(hub.dir).map_err(|e| format!("hub: join: {e}"))?;
+pub(crate) fn join(hub: &Hub, writer: &RwLock<String>, record: &str) -> Result<(), HubError> {
+    writable(hub.dir)?;
+    let unreadable = |what: &str| HubError::new(kind::RECORD, what);
     // The parser's own message may quote the record, which holds the key.
     let connection: Connection = serde_json::from_str(record)
-        .map_err(|_| "hub: join: not a connection record".to_string())?;
+        .map_err(|_| unreadable("hub: join: not a connection record"))?;
     if !valid_node(&connection.node) {
-        return Err("hub: join: the node name is not bc- and eight of a-z0-9".into());
+        return Err(unreadable(
+            "hub: join: the node name is not bc- and eight of a-z0-9",
+        ));
     }
     let local = is_local(&connection.url);
     if !local && !connection.url.starts_with("ssh://") {
-        return Err("hub: join: the address is neither ssh:// nor a local path".into());
+        return Err(HubError::new(
+            kind::ADDRESS,
+            "hub: join: the address is neither ssh:// nor a local path",
+        ));
     }
     if !local {
+        ssh::check(&connection.url)
+            .map_err(|e| HubError::new(kind::ADDRESS, format!("hub: join: {e}")))?;
         remote::identity(&connection.host_key, &connection.key)?;
     }
     if remote::linked_node(hub.dir).is_some() {
-        return Err("hub: join: this hub has already joined".into());
+        return Err(HubError::new(
+            kind::JOINED,
+            "hub: join: this hub has already joined",
+        ));
     }
     let link = Link {
         url: connection.url,
@@ -211,8 +223,8 @@ pub(crate) fn join(hub: &Hub, writer: &RwLock<String>, record: &str) -> Result<(
 //   output: as `join`
 //   sideEffects: network; joining.json, the worktree, the remote, the node name
 // resume:end
-pub(crate) fn resume(hub: &Hub, writer: &RwLock<String>) -> Result<(), String> {
-    hub_write::check(hub.dir).map_err(|e| format!("hub: join: {e}"))?;
+pub(crate) fn resume(hub: &Hub, writer: &RwLock<String>) -> Result<(), HubError> {
+    writable(hub.dir)?;
     let link = stored_link(hub.dir).ok_or("hub: join: nothing to finish")?;
     let mut joining = saved(hub.dir);
     joining.attempt = joining.attempt.saturating_add(1);
@@ -228,26 +240,28 @@ pub(crate) fn resume(hub: &Hub, writer: &RwLock<String>) -> Result<(), String> {
             ..Load::default()
         },
     );
-    let kind = Cell::new(OFFLINE);
-    let done = remote::noted(hub.dir, || {
-        load(hub, &link, &mut joining, writer).inspect_err(|failure| kind.set(failure.kind))
-    });
+    let done = remote::noted(hub.dir, || load(hub, &link, &mut joining, writer));
     remote::shown_done(hub.dir);
-    if let Err(message) = done {
+    if let Err(failure) = done {
         // Closing is not a failure to wait after.
         if !hub.stop.load(Ordering::SeqCst) {
-            joining.stopped = [REVOKED, REFUSED_KIND].contains(&kind.get()) || !joining.answered;
+            let answered = [kind::REVOKED, kind::REFUSED, kind::SERVER_KEY];
+            joining.stopped = answered.contains(&failure.kind) || !joining.answered;
             joining.retry_at = (!joining.stopped).then(|| now() + pause(joining.attempt));
         }
         save(hub.dir, &joining)?;
-        return Err(message);
+        return Err(failure);
     }
     let record = state_dir(hub.dir).join(RECORD);
     hub_write::remove_file(&record).map_err(at(&record))?;
     // The hub is here either way. A refusal of the repository side is in the
     // verdict; anything else (a full disk, no answer) is said, not swallowed.
     remote::sync(hub.dir, hub.files, hub.store_key)
-        .map_err(|e| format!("hub: joined and loaded, but the first sync failed: {e}"))
+        .map_err(|e| e.said_after("hub: joined and loaded, but the first sync failed: "))
+}
+
+fn writable(hub_dir: &Path) -> Result<(), HubError> {
+    hub_write::check(hub_dir).map_err(|e| HubError::new(kind::READ_ONLY, format!("hub: join: {e}")))
 }
 
 // load:start
@@ -261,7 +275,8 @@ fn load(
     link: &Link,
     joining: &mut Joining,
     writer: &RwLock<String>,
-) -> Result<(), Failed> {
+) -> Result<(), HubError> {
+    space::require(hub.dir, 0)?;
     let have = joining
         .fetched
         .as_deref()
@@ -306,7 +321,7 @@ fn load(
 //           side ended the call with an error before any answer
 //   sideEffects: network; objects, the record
 // download:end
-fn download(hub: &Hub, link: &Link, joining: &mut Joining) -> Result<Oid, Failed> {
+fn download(hub: &Hub, link: &Link, joining: &mut Joining) -> Result<Oid, HubError> {
     let mut identity = remote::keys(hub.dir, link, hub.store_key)?;
     if let Some(identity) = &mut identity {
         identity.stop = hub.stop.clone();
@@ -338,17 +353,16 @@ fn download(hub: &Hub, link: &Link, joining: &mut Joining) -> Result<Oid, Failed
     let (fetched, heard) = remote::fetch_main(hub.dir, link, identity, depth, &taken);
     *joining = seen.into_inner().unwrap_or_else(|e| e.into_inner());
     joining.answered |= heard.answered;
-    let refused = |reason: String| Failed {
-        kind: REFUSED_KIND,
-        message: reason.clone(),
-        reason,
-    };
+
     let main = match fetched {
-        Ok((main, _)) => {
-            main.ok_or_else(|| refused("hub: join: the repository has no main".into()))?
+        Ok((main, _)) => main
+            .ok_or_else(|| HubError::new(kind::REFUSED, "hub: join: the repository has no main"))?,
+        Err(failure) if heard.denied && failure.kind == kind::OFFLINE => {
+            return Err(HubError::new(kind::REFUSED, failure.message))
         }
-        Err(failure) if heard.denied && failure.kind == OFFLINE => {
-            return Err(refused(failure.message))
+        // The repository has answered at this address before.
+        Err(failure) if joining.answered && failure.kind == kind::ADDRESS => {
+            return Err(HubError::new(kind::OFFLINE, failure.message))
         }
         Err(failure) => return Err(failure),
     };
@@ -411,14 +425,17 @@ fn prepare(
     link: &Link,
     key: &str,
     store_key: Option<&StoreKey>,
-) -> Result<(), String> {
+) -> Result<(), HubError> {
     hub_write::check(hub_dir).map_err(at(hub_dir))?;
     let git = hub_dir.join(".git");
     if git.exists() {
         let ours = state_dir(hub_dir).join("link.json").exists();
         // Without HEAD it is the leftover of an init that was cut off.
         if !ours && git.join("HEAD").exists() && has_own_history(hub_dir)? {
-            return Err("hub: join: this hub already has a history of its own".into());
+            return Err(HubError::new(
+                kind::JOINED,
+                "hub: join: this hub already has a history of its own",
+            ));
         }
         hub_write::remove_dir_all(&git).map_err(at(&git))?;
     }
@@ -456,7 +473,7 @@ fn check_out(
     node: &str,
     main: Oid,
     written: &dyn Fn(usize, usize),
-) -> Result<(), String> {
+) -> Result<(), HubError> {
     let repo = git_sync::open(hub_dir)?;
     let state = hub_dir.join(".mxstate");
     hub_write::create_dir_all(&state).map_err(at(&state))?;
@@ -478,11 +495,32 @@ fn check_out(
     if index.exists() {
         hub_write::remove_file(&index).map_err(at(&index))?;
     }
+    space::require(hub_dir, tree_bytes(&repo, main)?)?;
     set_aside(hub_dir, &held, node)?;
     hub_write::write(&marker, b"").map_err(at(&marker))?;
     unpack::checkout_first(&repo, BRANCH, main, written)?;
     hub_write::remove_file(&marker).map_err(at(&marker))?;
     put_back(&held, hub_dir)
+}
+
+// CONTRACT: What the files of a commit take when written out.
+fn tree_bytes(repo: &Repository, main: Oid) -> Result<u64, String> {
+    let odb = repo.odb().map_err(failed("join"))?;
+    let tree = repo
+        .find_commit(main)
+        .and_then(|commit| commit.tree())
+        .map_err(failed("join"))?;
+    let mut bytes = 0;
+    tree.walk(TreeWalkMode::PreOrder, |_, entry| {
+        if entry.kind() == Some(ObjectType::Blob) {
+            bytes += odb
+                .read_header(entry.id())
+                .map_or(0, |(size, _)| size as u64);
+        }
+        TreeWalkResult::Ok
+    })
+    .map_err(failed("join"))?;
+    Ok(bytes)
 }
 
 fn remove_tree_files(repo: &Repository, hub_dir: &Path, main: Oid) -> Result<(), String> {
@@ -503,7 +541,7 @@ fn remove_tree_files(repo: &Repository, hub_dir: &Path, main: Oid) -> Result<(),
 
 // CONTRACT: Files under `dir`, relative and with "/", without .git, .mxstate and
 // presence at the top.
-fn files_of(dir: &Path) -> Result<Vec<String>, String> {
+fn files_of(dir: &Path) -> Result<Vec<String>, HubError> {
     let mut found = Vec::new();
     let mut left = vec![String::new()];
     while let Some(prefix) = left.pop() {
@@ -549,7 +587,7 @@ fn named_for(relative: &str, node: &str) -> String {
 //   output: Ok; the source is gone
 //   sideEffects: writes the target
 // move_record:end
-fn move_record(source: &Path, target: &Path) -> Result<(), String> {
+fn move_record(source: &Path, target: &Path) -> Result<(), HubError> {
     let content = std::fs::read(source).map_err(at(source))?;
     if let Some(parent) = target.parent() {
         hub_write::create_dir_all(parent).map_err(at(parent))?;
@@ -562,7 +600,7 @@ fn move_record(source: &Path, target: &Path) -> Result<(), String> {
     hub_write::remove_file(source).map_err(at(source))
 }
 
-fn set_aside(hub_dir: &Path, held: &Path, node: &str) -> Result<(), String> {
+fn set_aside(hub_dir: &Path, held: &Path, node: &str) -> Result<(), HubError> {
     for relative in files_of(hub_dir)? {
         let source = hub_dir.join(&relative);
         let placeholder = [PLACEHOLDER_CARD, PLACEHOLDER_IGNORE]
@@ -581,7 +619,7 @@ fn set_aside(hub_dir: &Path, held: &Path, node: &str) -> Result<(), String> {
 
 // CONTRACT: Add what was set aside to the checked-out hub; a file main has stays
 // main's.
-fn put_back(held: &Path, hub_dir: &Path) -> Result<(), String> {
+fn put_back(held: &Path, hub_dir: &Path) -> Result<(), HubError> {
     for relative in files_of(held)? {
         move_record(&held.join(&relative), &hub_dir.join(&relative))?;
     }

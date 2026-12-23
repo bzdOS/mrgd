@@ -9,7 +9,7 @@
 // END_AI_HEADER
 #![cfg(all(unix, feature = "scripting", feature = "hub-git"))]
 
-use runtime::embed::HubNode;
+use runtime::embed::{HubError, HubNode};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -262,8 +262,15 @@ fn script(path: &Path, text: &str) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("mode");
 }
 
-fn parsed(s: Result<String, String>) -> Value {
+fn parsed<E: std::fmt::Debug>(s: Result<String, E>) -> Value {
     serde_json::from_str(&s.expect("hub call")).expect("json")
+}
+
+// CONTRACT: The call and the status say the same word.
+fn refused_as(hub: &HubNode, error: &HubError, kind: &str) {
+    assert_eq!(error.kind, kind, "{error}");
+    let status = parsed::<()>(Ok(hub.status()));
+    assert_eq!(status["verdict"]["kind"], kind, "{status}");
 }
 
 fn join(hub: &HubNode, record: &Value) -> Value {
@@ -324,13 +331,11 @@ fn two_devices_converge_and_write_only_their_own_refs() {
             .mode();
         assert_eq!(mode & 0o777, 0o600);
     }
-    assert!(
-        a.join(&server.record(A).to_string()).is_err(),
-        "joined twice"
-    );
+    let again = a.join(&server.record(A).to_string());
+    assert_eq!(again.expect_err("joined twice").kind, "joined");
 
     add(&a, "from a");
-    assert_eq!(parsed(Ok(a.status()))["unsent"], true);
+    assert_eq!(parsed::<()>(Ok(a.status()))["unsent"], true);
     let status = parsed(a.sync());
     assert_eq!(status["verdict"]["ok"], true, "{status}");
     assert!(status.get("unsent").is_none(), "{status}");
@@ -389,28 +394,30 @@ fn wrong_host_key_revoked_key_and_a_refused_push() {
     let mut wrong = server.record(A);
     wrong["host_key"] = json!(other);
     let error = a.join(&wrong.to_string()).expect_err("a wrong host key");
-    assert!(error.contains("host key"), "{error}");
-    without_key(&error, &server.device_key);
+    assert!(error.message.contains("host key"), "{error}");
+    refused_as(&a, &error, "server-key");
+    without_key(&error.message, &server.device_key);
     let mut broken = server.record(A).to_string();
     broken.pop();
     let error = a.join(&broken).expect_err("broken JSON");
-    without_key(&error, &server.device_key);
+    assert_eq!(error.kind, "record", "{error}");
+    without_key(&error.message, &server.device_key);
 
     server.allow(false);
     let error = a
         .join(&server.record(A).to_string())
         .expect_err("a revoked key");
-    without_key(&error, &server.device_key);
-    let status = parsed(Ok(a.status()));
-    assert_eq!(status["verdict"]["kind"], "revoked", "{status}");
+    without_key(&error.message, &server.device_key);
+    refused_as(&a, &error, "revoked");
     server.allow(true);
     join(&a, &server.record(A));
 
     server.allow(false);
     add(&a, "kept");
     let error = a.sync().expect_err("a revoked key");
-    without_key(&error, &server.device_key);
-    let status = parsed(Ok(a.status()));
+    assert_eq!(error.kind, "revoked", "{error}");
+    without_key(&error.message, &server.device_key);
+    let status = parsed::<()>(Ok(a.status()));
     assert_eq!(status["state"], "offline", "{status}");
     assert_eq!(status["unsent"], true, "{status}");
     assert_eq!(status["verdict"]["ok"], false, "{status}");
@@ -498,7 +505,7 @@ fn a_link_lost_during_sign_in_is_not_a_revoked_key() {
     for cut in (0..3200).step_by(20) {
         limit.store(cut, Ordering::SeqCst);
         let synced = a.sync();
-        let status = parsed(Ok(a.status()));
+        let status = parsed::<()>(Ok(a.status()));
         assert_ne!(status["verdict"]["kind"], "revoked", "cut at {cut}: {status}");
         if synced.is_err() {
             assert_eq!(status["verdict"]["kind"], "offline", "cut at {cut}: {status}");
@@ -511,10 +518,10 @@ fn a_link_lost_during_sign_in_is_not_a_revoked_key() {
     server.allow(false);
     add(&a, "kept");
     a.sync().expect_err("a revoked key");
-    assert_eq!(parsed(Ok(a.status()))["verdict"]["kind"], "revoked");
+    assert_eq!(parsed::<()>(Ok(a.status()))["verdict"]["kind"], "revoked");
     limit.store(100, Ordering::SeqCst);
     a.sync().expect_err("a cut connection");
-    assert_eq!(parsed(Ok(a.status()))["verdict"]["kind"], "revoked");
+    assert_eq!(parsed::<()>(Ok(a.status()))["verdict"]["kind"], "revoked");
 
     server.allow(true);
     limit.store(usize::MAX, Ordering::SeqCst);
@@ -530,7 +537,7 @@ fn of_the_servers_keys_the_pinned_ed25519_one_is_asked_for() {
     let public = std::fs::read_to_string(server.dir.join("host_ecdsa.pub")).expect("host key");
     record["host_key"] = json!(public.trim());
     let error = a.join(&record.to_string()).expect_err("an ecdsa pin");
-    assert!(error.contains("ssh-ed25519"), "{error}");
+    assert!(error.message.contains("ssh-ed25519"), "{error}");
     // sshd lists its rsa and ecdsa keys first.
     assert_eq!(join(&a, &server.record(A))["joined"], true);
 }
@@ -544,8 +551,9 @@ fn a_load_cut_off_midway_is_finished_by_the_next_join() {
     record["url"] = json!(server.url(port));
 
     let error = a.join(&record.to_string()).expect_err("a cut connection");
-    without_key(&error, &server.device_key);
-    assert_eq!(parsed(Ok(a.status()))["joined"], false);
+    assert_eq!(error.kind, "offline", "{error}");
+    without_key(&error.message, &server.device_key);
+    assert_eq!(parsed::<()>(Ok(a.status()))["joined"], false);
 
     limit.store(usize::MAX, Ordering::SeqCst);
     let status = join(&a, &record);
@@ -645,7 +653,7 @@ fn a_read_only_hub_is_neither_joined_nor_synced() {
     let refused = [a.sync(), b.join(&server.record(B).to_string()), b.sync()];
     for answer in refused {
         let why = answer.expect_err("a read-only hub was joined or synced");
-        assert!(why.contains("read-only"), "{why}");
+        assert_eq!(why.kind, "read-only", "{why}");
     }
     assert_eq!(server.pushes(), pushes);
     assert!(
@@ -748,8 +756,9 @@ fn a_repository_that_cannot_take_the_commit_is_an_error_not_a_verdict() {
     std::fs::remove_dir_all(&nodes).expect("refs");
     std::fs::write(&nodes, "").expect("obstacle");
     let error = a.sync().expect_err("a commit the repository did not take");
-    assert!(error.contains("hub sync: send"), "{error}");
-    assert_eq!(parsed(Ok(a.status()))["state"], "offline");
+    assert!(error.message.contains("hub sync: send"), "{error}");
+    assert_eq!(error.kind, "offline");
+    assert_eq!(parsed::<()>(Ok(a.status()))["state"], "offline");
     std::fs::remove_file(&nodes).expect("repaired");
     let status = parsed(a.sync());
     assert_eq!(status["state"], "synced", "{status}");
@@ -782,7 +791,7 @@ fn a_checkout_the_disk_cuts_off_is_not_sent_as_the_devices_change() {
     if let Ok(dir) = std::env::var(CHILD) {
         let b = HubNode::open(Path::new(&dir), "phone").expect("open");
         let why = b.sync().expect_err("a checkout past the limit");
-        assert!(why.contains("File too large"), "{why}");
+        assert!(why.message.contains("File too large"), "{why}");
         return;
     }
     let server = Server::start("fulldisk", 1000);
@@ -849,9 +858,10 @@ fn join_says_why_its_first_sync_failed() {
     let error = a
         .join(&server.record(A).to_string())
         .expect_err("an unsent first sync");
-    assert!(error.contains("first sync failed"), "{error}");
-    without_key(&error, &server.device_key);
-    let status = parsed(Ok(a.status()));
+    assert!(error.message.contains("first sync failed"), "{error}");
+    assert_eq!(error.kind, "offline");
+    without_key(&error.message, &server.device_key);
+    let status = parsed::<()>(Ok(a.status()));
     assert_eq!(status["joined"], true, "{status}");
     assert_eq!(status["state"], "offline", "{status}");
     assert_eq!(status["unsent"], true, "{status}");
@@ -859,7 +869,7 @@ fn join_says_why_its_first_sync_failed() {
     // The next start of the application does not call it synced either.
     drop(a);
     let a = HubNode::open(&dir, "phone").expect("open again");
-    let status = parsed(Ok(a.status()));
+    let status = parsed::<()>(Ok(a.status()));
     assert_eq!(status["state"], "offline", "{status}");
     assert_eq!(status["verdict"]["kind"], "offline", "{status}");
     std::fs::remove_file(server.dir.join("hangup")).expect("back");
@@ -894,7 +904,7 @@ fn the_device_key_is_sealed_under_the_applications_storage_key() {
     assert_eq!(status["key_storage"], "plain", "{status}");
 
     // The first start with a storage key seals it.
-    let status = parsed(Ok(open(Some([7; 32])).status()));
+    let status = parsed::<()>(Ok(open(Some([7; 32])).status()));
     assert_eq!(status["key_storage"], "sealed", "{status}");
     no_open_key(&dir);
     let status = parsed(open(Some([7; 32])).sync());
@@ -905,9 +915,10 @@ fn the_device_key_is_sealed_under_the_applications_storage_key() {
     for (key, said) in [(Some([8; 32]), "does not open"), (None, "no storage key")] {
         let hub = open(key);
         let error = hub.sync().expect_err("a key that cannot be read");
-        assert!(error.contains(said), "{error}");
-        without_key(&error, &server.device_key);
-        let status = parsed(Ok(hub.status()));
+        assert!(error.message.contains(said), "{error}");
+        assert_eq!(error.kind, "key-locked", "{error}");
+        without_key(&error.message, &server.device_key);
+        let status = parsed::<()>(Ok(hub.status()));
         assert_eq!(status["joined"], true, "{status}");
         assert_eq!(status["state"], "offline", "{status}");
     }
@@ -926,4 +937,46 @@ fn a_join_with_a_storage_key_never_writes_the_key_in_the_open() {
     let status = join(&hub, &server.record(A));
     assert_eq!(status["key_storage"], "sealed", "{status}");
     no_open_key(&dir);
+}
+
+#[test]
+fn an_address_that_cannot_be_used_is_told_apart() {
+    let server = Server::start("address", 1000);
+    let (a, _) = server.device("a");
+    let at = |url: &str| {
+        let mut record = server.record(A);
+        record["url"] = json!(url);
+        a.join(&record.to_string())
+            .expect_err("an address of nothing")
+    };
+    for url in ["https://example.invalid/repo", "ssh://git@[oops/repo"] {
+        assert_eq!(at(url).kind, "address", "{url}");
+    }
+    let error = at("ssh://git@no-such-host.invalid/repo");
+    refused_as(&a, &error, "address");
+}
+
+#[test]
+fn a_server_that_says_nothing_is_silent() {
+    let server = Server::start("silent", 1000);
+    let (a, _) = server.device("a");
+    // Accepts, by the backlog, and never speaks.
+    let mute = TcpListener::bind("127.0.0.1:0").expect("listener");
+    let mut record = server.record(A);
+    record["url"] = json!(server.url(mute.local_addr().expect("address").port()));
+    let error = a.join(&record.to_string()).expect_err("no answer");
+    refused_as(&a, &error, "silent");
+}
+
+#[test]
+fn a_file_changed_on_both_sides_is_a_conflict() {
+    let server = Server::start("conflict", 1000);
+    let (a, a_dir) = server.device("a");
+    join(&a, &server.record(A));
+    server.commit("card.md", "theirs\n");
+    std::fs::write(a_dir.join("card.md"), "ours\n").expect("card");
+    let error = a.sync().expect_err("both sides changed a file");
+    assert_eq!(error.kind, "conflict", "{error}");
+    let text = std::fs::read_to_string(a_dir.join("card.md")).expect("card");
+    assert_eq!(text, "theirs\n");
 }
