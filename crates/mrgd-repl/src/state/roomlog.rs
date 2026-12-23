@@ -163,8 +163,8 @@ impl AppState {
         if let Some(dir) = self.persist.data_dir.clone() {
             crate::persist::off_executor(|| {
                 crate::persist::persist_room_gc(&dir, room_id, cut);
-                crate::persist::prune_room_journal(&dir, room_id, &survivors);
-                crate::persist::compact_room_pdumeta(&dir, room_id, &survivors);
+                crate::persist::prune_room_journal(&dir, room_id, &survivors, cut);
+                crate::persist::compact_room_pdumeta_above(&dir, room_id, &survivors, cut);
             });
         }
         dropped

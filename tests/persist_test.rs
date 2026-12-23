@@ -561,17 +561,17 @@ mod persist_tests {
         Ok(())
     }
 
-    // ── test 5: compact_room deduplicates and compact_all idempotency ──────────
+    // ── test 5: compact_room_journal deduplicates and compact_all idempotency ──────────
 
     // test:persist:compaction:start
-    //   purpose: Verify that compact_room:
+    //   purpose: Verify that compact_room_journal:
     //              (a) rewrites the journal with only unique-by-event_id events;
     //              (b) preserves a stable order (first-occurrence wins);
     //              (c) the compacted journal replays to the same room state
     //                  (timeline count correct, no double-count).
     //            Also verifies compact_all via AppState iterates rooms correctly.
     //   input:  temp dir; a room journal written with three events (one duplicated);
-    //           compact_room called; replay called on fresh state
+    //           compact_room_journal called; replay called on fresh state
     //   output: journal has 3 lines (not 4); replay yields 3 timeline entries
     //   sideEffects: writes/reads temp journals; cleaned up after test
     // test:persist:compaction:end
@@ -584,7 +584,7 @@ mod persist_tests {
     }
 
     async fn compaction_inner(data_dir: &Path) -> Result<(), String> {
-        use mrgd::persist::{compact_all, compact_room, sanitize_filename};
+        use mrgd::persist::{compact_all, compact_room_journal, sanitize_filename};
         use std::io::{BufRead, BufReader};
 
         let room_id = "!compact-room:localhost";
@@ -753,70 +753,16 @@ mod persist_tests {
             ));
         }
 
-        // ── Phase D: test compact_room directly (crash-safe temp+rename) ─────
-        // Write a known set of events, compact with explicit events list, verify.
-        // Contract since the room-state persist fix: the rewrite carries the
-        // snapshot's messages (deduplicated, snapshot is the message authority)
-        // PLUS the room's state set re-read from the journal head — the compacted
-        // room must stay dressed (create/member/alias...) even when the caller's
-        // snapshot no longer holds the state events.
-        let test_events = vec![
-            json!({ "event_id": "$direct1", "room_id": room_id, "type": "m.room.message",
-                    "sender": "@u:localhost", "origin_server_ts": 1, "content": {} }),
-            json!({ "event_id": "$direct2", "room_id": room_id, "type": "m.room.message",
-                    "sender": "@u:localhost", "origin_server_ts": 2, "content": {} }),
-            // Duplicate of $direct1 — must be deduplicated.
-            json!({ "event_id": "$direct1", "room_id": room_id, "type": "m.room.message",
-                    "sender": "@u:localhost", "origin_server_ts": 1, "content": {} }),
-        ];
-
-        compact_room(data_dir, room_id, &test_events);
-
-        let compacted_lines: Vec<String> = {
-            let f = std::fs::File::open(&journal_path)
-                .map_err(|e| format!("open after direct compact: {e}"))?;
-            BufReader::new(f)
-                .lines()
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| format!("read compacted lines: {e}"))?
-        };
-
-        // Messages: exactly $direct1 and $direct2 (dup removed), nothing else —
-        // the earlier msg1/msg2 are outside the snapshot and must not return.
-        let state_lines = compacted_lines
-            .iter()
-            .filter(|l| l.contains("\"state_key\""))
-            .count();
-        if compacted_lines.len() != state_lines + 2 {
-            return Err(format!(
-                "direct compact_room: expected {} state lines + 2 snapshot messages, got {}; lines: {compacted_lines:?}",
-                state_lines,
-                compacted_lines.len()
-            ));
-        }
-        if state_lines == 0 {
-            return Err(format!(
-                "direct compact_room: state set lost from the rewrite; lines: {compacted_lines:?}"
-            ));
-        }
-        let has_d1 = compacted_lines.iter().any(|l| l.contains("$direct1"));
-        let has_d2 = compacted_lines.iter().any(|l| l.contains("$direct2"));
-        if !has_d1 || !has_d2 {
-            return Err(format!(
-                "direct compact_room: missing $direct1 or $direct2; lines: {compacted_lines:?}"
-            ));
-        }
-        let dup_d1 = compacted_lines.iter().filter(|l| l.contains("$direct1")).count();
-        if dup_d1 != 1 {
-            return Err(format!(
-                "direct compact_room: $direct1 must appear once, got {dup_d1}; lines: {compacted_lines:?}"
-            ));
-        }
-        let stale_msgs = compacted_lines.iter().filter(|l| l.contains(&eid1) || l.contains(&eid2)).count();
-        if stale_msgs != 0 {
-            return Err(format!(
-                "direct compact_room: snapshot-only messages resurrected eid1/eid2; lines: {compacted_lines:?}"
-            ));
+        // ── Phase D: compact_room_journal reads the journal, not a caller's view ──
+        // A duplicated line goes; every other line stays, byte for byte.
+        let before = std::fs::read_to_string(&journal_path).map_err(|e| format!("read: {e}"))?;
+        let first = before.lines().next().ok_or("empty journal")?;
+        std::fs::write(&journal_path, format!("{before}{first}\n"))
+            .map_err(|e| format!("write dup: {e}"))?;
+        compact_room_journal(data_dir, room_id);
+        let after = std::fs::read_to_string(&journal_path).map_err(|e| format!("reread: {e}"))?;
+        if after != before {
+            return Err(format!("dedup changed more than the duplicate:\n{before}\n---\n{after}"));
         }
 
         Ok(())
@@ -1829,7 +1775,7 @@ mod persist_tests {
         // 2. Prune keeps two survivors.
         let kept: std::collections::HashSet<String> =
             ["$p1".to_string(), "$p2".to_string()].into_iter().collect();
-        mrgd::persist::prune_room_journal(&data_dir, room_id, &kept);
+        mrgd::persist::prune_room_journal(&data_dir, room_id, &kept, u64::MAX);
 
         let after_prune = read_ids(&journal_path);
         assert_eq!(
@@ -1851,7 +1797,7 @@ mod persist_tests {
         let kept2: std::collections::HashSet<String> = ["$p1".to_string(), "$p2".to_string(), "$p4".to_string()]
             .into_iter()
             .collect();
-        mrgd::persist::prune_room_journal(&data_dir, room_id, &kept2);
+        mrgd::persist::prune_room_journal(&data_dir, room_id, &kept2, u64::MAX);
 
         let after_second = read_ids(&journal_path);
         assert_eq!(
@@ -1909,8 +1855,8 @@ mod persist_tests {
         let snapshot: std::collections::HashSet<String> =
             ["$old1".to_string(), "$old2".to_string()].into_iter().collect();
         // Callers shrink the journal to the same snapshot first (GC: prune_room_journal;
-        // post-merge: compact_room), so $gone is gone from the journal too.
-        mrgd::persist::prune_room_journal(&data_dir, room_id, &snapshot);
+        // post-merge compaction), so $gone is gone from the journal too.
+        mrgd::persist::prune_room_journal(&data_dir, room_id, &snapshot, u64::MAX);
         // The race: a send lands after the snapshot (journal then meta).
         put("$new", 4);
 
@@ -1963,7 +1909,7 @@ mod persist_tests {
         let kept: std::collections::HashSet<String> =
             ["$a".to_string(), "$b".to_string()].into_iter().collect();
         // $drop leaves the journal first (as in GC), its meta is what compaction must drop.
-        mrgd::persist::prune_room_journal(&data_dir, room_id, &kept);
+        mrgd::persist::prune_room_journal(&data_dir, room_id, &kept, u64::MAX);
         state.persist_room_event(room_id, &ev("$drop2", 5)); // journal-only, pruned below
 
         // pdumeta: append "$late" inside the read→swap window.
@@ -1988,26 +1934,19 @@ mod persist_tests {
                 st.persist_room_event(&r, &json!({"event_id":"$late2","room_id":r,"type":"m.room.message","sender":"@u:localhost","origin_server_ts":10,"content":{}}));
             }),
         ));
-        mrgd::persist::prune_room_journal(&data_dir, room_id, &kept);
+        mrgd::persist::prune_room_journal(&data_dir, room_id, &kept, u64::MAX);
         let j = ids_of(&journal_path);
         assert!(j.iter().any(|i| i == "$late2"), "journal line appended mid-prune was lost: {j:?}");
         assert!(!j.iter().any(|i| i == "$drop2"), "pruned event must be gone: {j:?}");
         let _ = std::fs::remove_dir_all(&data_dir);
     }
 
-    // compact_room_keeps_events_appended_after_snapshot:start
-    //   purpose: Regression for the compact_room window. compact_room rewrites the
-    //            journal from an in-memory snapshot taken earlier; a journal line
-    //            appended after the snapshot (or while the temp was being written)
-    //            was replaced away by the rename, so after a restart the event
-    //            was gone (permanently, for a not-yet-replicated local event).
-    //            Part 1: hook inside the snapshot-read -> rename window.
-    //            Part 2: append between snapshot and call (compact_room_at with the
-    //            length recorded at snapshot time, as the catch-up merge does).
-    //            Each checks the live file AND a replay.
-    // compact_room_keeps_events_appended_after_snapshot:end
+    // compaction_keeps_events_appended_while_it_runs:start
+    //   purpose: A journal line appended between compaction's read and its rename
+    //            must survive, on disk and through a replay.
+    // compaction_keeps_events_appended_while_it_runs:end
     #[test]
-    fn compact_room_keeps_events_appended_after_snapshot() {
+    fn compaction_keeps_events_appended_while_it_runs() {
         let data_dir = make_temp_dir();
         let state = AppState::with_data_dir(data_dir.to_path_buf());
         let room_id = "!croom_race_probe:localhost";
@@ -2030,9 +1969,7 @@ mod persist_tests {
         for (id, ts) in [("$a", 1), ("$a", 1), ("$b", 2)] {
             state.persist_room_event(room_id, &ev(id, ts));
         }
-        let snapshot = vec![ev("$a", 1), ev("$b", 2)];
-
-        // Part 1: append inside the window between temp-written and rename.
+        // Append inside the window between temp-written and rename.
         let (st, r) = (state.clone(), room_id.to_string());
         mrgd::persist::COMPACTION_HOOKS.lock().unwrap().push((
             journal_path.clone(),
@@ -2040,24 +1977,11 @@ mod persist_tests {
                 st.persist_room_event(&r, &json!({"event_id":"$late","room_id":r,"type":"m.room.message","sender":"@u:localhost","origin_server_ts":9,"content":{}}));
             }),
         ));
-        mrgd::persist::compact_room(&data_dir, room_id, &snapshot);
+        mrgd::persist::compact_room_journal(&data_dir, room_id);
         let j = ids_of(&journal_path);
-        assert!(j.iter().any(|i| i == "$late"), "event appended mid-compaction was lost: {j:?}");
-        assert_eq!(j.iter().filter(|i| *i == "$a").count(), 1, "dup of $a must be compacted: {j:?}");
+        assert_eq!(j, ["$a", "$b", "$late"], "dup gone, mid-compaction append kept");
         let replayed = mrgd::persist::read_room_journal_events_for_test(&journal_path);
         assert!(replayed.iter().any(|e| e["event_id"] == "$late"), "replay lost $late: {replayed:?}");
-
-        // Part 2: a send lands after the snapshot was taken but before compaction starts.
-        state.persist_room_event(room_id, &ev("$a", 1)); // dup again, forces rewrite
-        let snapshot2 = vec![ev("$a", 1), ev("$b", 2), ev("$late", 9)];
-        let snap_len = mrgd::persist::journal_len(&data_dir, room_id);
-        state.persist_room_event(room_id, &ev("$after", 11));
-        mrgd::persist::compact_room_at(&data_dir, room_id, &snapshot2, snap_len);
-        let j = ids_of(&journal_path);
-        assert!(j.iter().any(|i| i == "$after"), "event appended after snapshot was lost: {j:?}");
-        for id in ["$a", "$b", "$late"] {
-            assert_eq!(j.iter().filter(|i| *i == id).count(), 1, "{id} count in {j:?}");
-        }
         let _ = std::fs::remove_dir_all(&data_dir);
     }
 
@@ -2067,11 +1991,9 @@ mod persist_tests {
     //            their journals while six quiet ones kept them). State events live
     //            only in room_state — never in the RoomLog or the retention-capped
     //            timeline — so both disk rewriters treated them as garbage:
-    //            compact_room_at rebuilt from the capped-timeline snapshot (the
-    //            catch-up merge shape), and prune_room_journal's kept-set (RoomLog
+    //            compaction rebuilt from the capped timeline, and prune_room_journal's kept-set (RoomLog
     //            survivors) never contains state ids, on a capped room running
-    //            after every send. Part 1: a snapshot missing the state events
-    //            must still produce a journal carrying them, and a replay over it
+    //            after every send. Part 1: a compacted journal still carries them, and a replay over it
     //            must restore the state map. Part 2: a prune whose kept-set holds
     //            only message ids must retain the newest line per
     //            (type, state_key) while collected message ids stay dropped.
@@ -2101,10 +2023,9 @@ mod persist_tests {
             state.persist_room_event(room_id, &msg(&format!("$m{i}"), 10 + i));
         }
 
-        // Part 1: compaction from a capped-timeline snapshot (no state events in it).
-        let snapshot = vec![msg("$m4", 14), msg("$m5", 15), msg("$m6", 16), msg("$m7", 17)];
-        let snap_len = mrgd::persist::journal_len(&data_dir, room_id);
-        mrgd::persist::compact_room_at(&data_dir, room_id, &snapshot, snap_len);
+        // Part 1: compaction keeps the state events buried under messages.
+        state.persist_room_event(room_id, &msg("$m7", 17));
+        mrgd::persist::compact_room_journal(&data_dir, room_id);
         let j = mrgd::persist::read_room_journal_events_for_test(&journal_path);
         assert!(
             j.iter().any(|e| e["event_id"] == "$create" && e["type"] == "m.room.create"),
@@ -2131,7 +2052,7 @@ mod persist_tests {
         let kept: std::collections::HashSet<String> = ["$m5".to_string(), "$m6".to_string(), "$m7".to_string()]
             .into_iter()
             .collect();
-        mrgd::persist::prune_room_journal(&data_dir, room_id, &kept);
+        mrgd::persist::prune_room_journal(&data_dir, room_id, &kept, u64::MAX);
         let j2 = mrgd::persist::read_room_journal_events_for_test(&journal_path);
         assert!(
             j2.iter().any(|e| e["event_id"] == "$create"),
@@ -2151,11 +2072,7 @@ mod persist_tests {
     }
 
     // state_event_is_in_timeline_before_its_journal_line:start
-    //   purpose: compact_room_at's snapshot_len is only sound if an event is in the
-    //            timeline (the snapshot source) no later than its journal line:
-    //            otherwise a snapshot+offset taken between the two has the line
-    //            before the offset but the event missing from the snapshot, and the
-    //            rewrite drops it. apply_remote_state_event used to journal first.
+    //   purpose: An event is visible in the timeline no later than it is durable.
     //            The append hook observes the timeline at the instant the line lands.
     // state_event_is_in_timeline_before_its_journal_line:end
     #[test]

@@ -257,8 +257,7 @@ impl AppState {
         };
 
         {
-            // Timeline BEFORE journal: compact_room_at keeps only journal lines past
-            // the offset recorded with its timeline snapshot.
+            // Timeline BEFORE journal: visible no later than it is durable.
             self.append_room_timeline(&ev.room_id, winner_json.clone());
             self.persist_room_event(&ev.room_id, &winner_json);
         }

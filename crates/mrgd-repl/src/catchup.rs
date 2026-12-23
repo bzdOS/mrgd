@@ -11,7 +11,6 @@
 // END_AI_HEADER
 
 use crate::error::HsError;
-use crate::persist::compact_room_pdumeta;
 use crate::state::{ClusterState, StateDeltaMsg, StateEvent};
 use crate::substrate::matrix_events::{delta_from_bytes, delta_to_bytes};
 use crate::AppState;
@@ -1245,8 +1244,6 @@ pub fn merge_catchup_delta(
         if let Some(target) = AppState::redaction_target(&mut ev) {
             arrived_redactions.push((target, ev.clone()));
         }
-        // Persist new event to journal (best-effort).
-        state.persist_room_event(room_id, &ev);
         // internal-task: persist the signed-PDU meta sidecar for this catch-up PDU too, so a
         // later restart of THIS node replays it as verifiable rather than falling back
         // to an unsigned synthetic Pdu.
@@ -1259,6 +1256,8 @@ pub fn merge_catchup_delta(
             pdu.depth,
             &pdu.content,
         );
+        // Persist new event to journal (best-effort), after its meta.
+        state.persist_room_event(room_id, &ev);
         let mut entry = crate::state::TimelineEntry::from_json(ev);
         entry.pos = pos;
         timeline_vec.push(entry);
@@ -1273,30 +1272,12 @@ pub fn merge_catchup_delta(
     // Notify any waiters (long-poll sync).
     state.notify.notify_waiters();
 
-    // If we added events, compact the room journal so the newly-merged events
-    // are deduplicated on disk immediately.
+    drop(rt);
+
+    // The new events are already appended above; drop the duplicate lines on disk
+    // right away. The journal is the input: the timeline is capped.
     if let Some(dir) = data_dir {
-        let events: Vec<serde_json::Value> =
-            timeline_vec.iter().map(|e| e.to_json(room_id)).collect();
-        // Journal length at the moment of the snapshot (timeline lock still held:
-        // a local send inserts into the timeline BEFORE it journals, so any event
-        // missing from `events` journals past this offset). compact_room_at keeps
-        // everything past it.
-        let snapshot_len = crate::persist::journal_len(dir, room_id);
-        drop(rt); // release lock before compact_room
-        crate::persist::compact_room_at(dir, room_id, &events, snapshot_len);
-        // internal-task: keep the pdumeta sidecar in sync with the compacted timeline.
-        let ids_kept: std::collections::HashSet<String> = events
-            .iter()
-            .filter_map(|ev| {
-                ev.get("event_id")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string())
-            })
-            .collect();
-        compact_room_pdumeta(dir, room_id, &ids_kept);
-    } else {
-        drop(rt);
+        crate::persist::compact_room_journal(dir, room_id);
     }
 
     // Phase 1 GC: cap the RoomLog after a catch-up merge too — a node that has been

@@ -1077,8 +1077,6 @@ pub(crate) async fn drain_cluster_deltas(state: &Arc<AppState>) -> Result<(), Hs
                 if let Some(target) = AppState::redaction_target(&mut ev) {
                     arrived_redactions.push((target, ev.clone()));
                 }
-                // Persist remote PDU to the room journal (best-effort).
-                state.persist_room_event(&pdu.room_id, &ev);
                 // internal-task: persist the signed-PDU meta sidecar for this remote PDU too, so a
                 // restart of THIS node replays it as verifiable, not unsigned.
                 state.persist_room_pdu_meta(
@@ -1090,6 +1088,8 @@ pub(crate) async fn drain_cluster_deltas(state: &Arc<AppState>) -> Result<(), Hs
                     pdu.depth,
                     &pdu.content,
                 );
+                // Persist remote PDU to the room journal (best-effort), after its meta.
+                state.persist_room_event(&pdu.room_id, &ev);
                 let mut entry = mrgd_repl::state::TimelineEntry::from_json(ev);
                 entry.pos = pos;
                 timeline_vec.push(entry);

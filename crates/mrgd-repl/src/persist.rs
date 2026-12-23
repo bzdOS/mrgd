@@ -52,14 +52,13 @@
 //          the forbidden set {!, #, :, /, \, *, ?, <, >, |, "} plus NUL, and truncate at
 //          200 bytes to stay well within FS limits.
 //
-//          Compaction: compact_room rewrites a room journal atomically (temp-file + rename)
-//          as the deduped set of current events (unique by event_id, stable order), always
-//          carrying the room's state set (newest line per type+state_key) even when the
-//          caller's snapshot or GC survivor set lost it — state events are room_state-only,
-//          so a rebuild from the capped timeline or the RoomLog alone would erase
-//          m.room.create/name/alias from disk.
-//          compact_room_pdumeta (internal-task) does the same for the sibling pdumeta journal, keeping
-//          only meta lines whose event_id is still present after compaction.
+//          Compaction: compact_room_journal drops duplicate event_id lines from a
+//          journal and its pdumeta sidecar, reading the files themselves. Nothing
+//          rebuilds a journal from AppState: the timeline and the RoomLog are
+//          capped, and such a rebuild loses every event beyond the cap. The one
+//          pass that does delete history is the RoomLog GC (prune_room_journal,
+//          compact_room_pdumeta_above), bounded by its watermark; it keeps the
+//          room's state set (newest line per type+state_key).
 //          compact_all reads each <dir>/rooms/*.jsonl file straight off disk (NOT from
 //          AppState) and compacts each one (+ its pdumeta). Triggered at startup AFTER
 //          replay so that re-appended duplicates accumulated from previous runs are
@@ -71,7 +70,7 @@
 //
 // DEPENDENCIES: std::fs, std::io, serde_json, base64, crate::substrate::matrix_events::{Pdu,RoomLog},
 //               crate::state::{AppState,StateEvent,UserRecord}
-// PUBLIC_API: PersistCtx, replay_from_dir (standalone), compact_room, compact_room_pdumeta,
+// PUBLIC_API: PersistCtx, replay_from_dir (standalone), compact_room_journal, compact_room_pdumeta,
 //             compact_all, AppState persist_* helpers (incl. persist_room_pdu_meta,
 //             persist_media_blob)
 // END_AI_HEADER
@@ -331,7 +330,7 @@ fn fsync_due(interval: u64) -> bool {
 // APPEND_FILES:start
 //   purpose: Process-wide cache of O_APPEND handles for journal files, plus the
 //            lock that serialises appends against compaction renames (see
-//            append_line). Invalidated per-path by compact_room/_pdumeta in the
+//            append_line). Invalidated per-path by the compactions in the
 //            SAME critical section as the rename — a handle opened before the
 //            rename still refers to the replaced inode, and an append slipping
 //            between rename and cache-drop would write into the unlinked file
@@ -471,179 +470,99 @@ fn swap_journal_file_carry(
 
 // ── Compaction ─────────────────────────────────────────────────────────────────
 
-// compact_room:start
-//   purpose: Atomically rewrite the room journal at <dir>/rooms/<sanitized>.jsonl
-//            as the DEDUPED set of current events (unique by event_id), in a stable
-//            order (same as they appear when iterating the provided events slice).
-//            Uses write-to-temp then rename so a crash mid-compaction cannot corrupt
-//            the live journal: the old journal remains intact until rename succeeds.
-//            Best-effort: any fs error is printed to stderr and the function returns
-//            (old journal untouched).  No-op when events is empty.
-//   input:  dir    — data directory root (<data_dir>);
-//           room_id — Matrix room identifier (used to derive file name);
-//           events — ordered slice of client-event JSON values for this room
-//   output: none (errors printed to stderr, not propagated)
-//   sideEffects: may create/rename files inside <dir>/rooms/
-pub fn compact_room(dir: &Path, room_id: &str, events: &[Value]) {
-    compact_room_at(dir, room_id, events, journal_len(dir, room_id));
-}
-// compact_room:end
-
-// journal_len:start
-//   purpose: Current byte length of a room journal (0 when absent). A caller that
-//            builds a compaction snapshot records this together with the snapshot
-//            (under the lock that orders the snapshot against writers) and hands it
-//            to compact_room_at, which keeps every journal line past that offset.
-//   input:  dir; room_id
-//   output: byte length
+// REWRITE_LOCK:start
+//   purpose: One journal/sidecar rewrite at a time. Two rewriters of the same file
+//            would share a temp name, and the second would carry the appended tail
+//            from an offset of a file the first has already replaced.
+//   input:  none
+//   output: a mutex taken around read -> temp -> swap
 //   sideEffects: none
-// journal_len:end
-pub fn journal_len(dir: &Path, room_id: &str) -> u64 {
-    let p = dir.join("rooms").join(format!("{}.jsonl", sanitize_filename(room_id)));
-    fs::metadata(p).map(|m| m.len()).unwrap_or(0)
+// REWRITE_LOCK:end
+static REWRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+// CONTRACT: Take REWRITE_LOCK; a poisoned lock guards no data, so it is taken anyway.
+fn rewrite_guard() -> std::sync::MutexGuard<'static, ()> {
+    REWRITE_LOCK.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-// compact_room_at:start
-//   purpose: compact_room for a snapshot taken earlier. `snapshot_len` is the
-//            journal's byte length at the moment `events` was taken. The journal
-//            rewrite is built from the snapshot PLUS the room's state set re-read
-//            from the journal head (journal_state_events_before): the snapshot
-//            callers derive from the in-memory timeline, which the retention cap
-//            trims, so for a busy room it lost the state events long ago and a
-//            snapshot-only rebuild erased m.room.create / name / alias from disk
-//            on every compaction. Every line appended after that moment (an event
-//            inserted after the snapshot, including one made in the gap before
-//            this call, or while the temp was written) is absent from it; the swap
-//            carries over all bytes past `snapshot_len` under the append lock
-//            instead of letting the rename discard them. Carried lines may repeat
-//            an event already in the snapshot (journal line landed after the
-//            snapshot but its timeline insert did not): harmless, the next
-//            compaction and replay dedup by event_id.
-//   input:  dir; room_id; events — snapshot; snapshot_len — see above
-//   output: none (errors to stderr, journal untouched)
-//   sideEffects: may create/rename files inside <dir>/rooms/
-// compact_room_at:end
-pub fn compact_room_at(dir: &Path, room_id: &str, events: &[Value], snapshot_len: u64) {
-    if events.is_empty() {
+// compact_room_journal:start
+//   purpose: Remove duplicate event_id lines from one room's journal and pdumeta
+//            sidecar. The input is the file itself, never an in-memory view: the
+//            timeline and the RoomLog are capped, and a journal rebuilt from either
+//            loses every event beyond the cap. Line order and bytes are preserved.
+//   input:  dir — data directory root; room_id
+//   output: none (errors printed to stderr, file untouched)
+//   sideEffects: may rewrite <dir>/rooms/<sanitized>.jsonl and .pdumeta.jsonl
+// compact_room_journal:end
+pub fn compact_room_journal(dir: &Path, room_id: &str) {
+    let rooms = dir.join("rooms");
+    let name = sanitize_filename(room_id);
+    dedup_journal_file(&rooms.join(format!("{name}.jsonl")));
+    dedup_journal_file(&rooms.join(format!("{name}.pdumeta.jsonl")));
+}
+
+// dedup_journal_file:start
+//   purpose: Keep the first line of every event_id in a JSON-lines file. Lines that
+//            are not JSON or carry no event_id are dropped. A last line still being
+//            written (no newline) is not read; the swap carries it over.
+//   input:  path — journal or sidecar; absent file is a no-op
+//   output: none
+//   sideEffects: rewrites path (temp + rename) only when a line is dropped
+// dedup_journal_file:end
+fn dedup_journal_file(path: &Path) {
+    #[derive(serde::Deserialize)]
+    struct Id {
+        event_id: Option<String>,
+    }
+    let _guard = rewrite_guard();
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    if !path.exists() {
         return;
     }
-    let filename = format!("{}.jsonl", sanitize_filename(room_id));
-    let final_path = dir.join("rooms").join(&filename);
-    let tmp_path = dir.join("rooms").join(format!("{filename}.compact.tmp"));
-
-    // State set from the journal head in front of the snapshot: the snapshot is
-    // the capped in-memory timeline, which for a busy room no longer holds the
-    // room's state events (m.room.create / name / topic / avatar / alias /
-    // member were evicted long ago). Duplicate event_ids dedupe below, so a head
-    // state event that also lives in the snapshot collapses into one line and
-    // the skip-when-clean fast path below stays count-neutral for healthy rooms.
-    let mut merged: Vec<Value> = journal_state_events_before(&final_path, snapshot_len);
-    merged.extend_from_slice(events);
-
-    // Deduplicate by event_id while preserving first-occurrence order.
-    let mut seen_ids: HashSet<&str> = HashSet::new();
-    let mut lines: Vec<String> = Vec::with_capacity(merged.len());
-    for ev in &merged {
-        let event_id = ev.get("event_id").and_then(|v| v.as_str()).unwrap_or("");
-        // Skip events without an event_id (malformed) or already seen.
-        if event_id.is_empty() || !seen_ids.insert(event_id) {
-            continue;
-        }
-        let mut line = match serde_json::to_string(ev) {
-            Ok(l) => l,
-            Err(e) => {
-                eprintln!("matrix-hs compact_room: {room_id}: encode: {e}");
-                return;
+    let tmp_path = path.with_file_name(format!("{name}.compact.tmp"));
+    let result = (|| -> std::io::Result<()> {
+        let mut reader = BufReader::new(File::open(path)?);
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut kept: Vec<u8> = Vec::new();
+        let mut consumed: u64 = 0;
+        let mut dropped = false;
+        let mut buf: Vec<u8> = Vec::new();
+        loop {
+            buf.clear();
+            let n = reader.read_until(b'\n', &mut buf)?;
+            if n == 0 || buf.last() != Some(&b'\n') {
+                break;
             }
-        };
-        line.push('\n');
-        lines.push(line);
-    }
-
-    // SKIP-WHEN-CLEAN: compaction exists to remove duplicate event_ids. If the
-    // on-disk journal already contains EXACTLY the lines this rewrite would
-    // produce, the rewrite would be a byte-for-byte no-op — so don't do it.
-    // Measured 2026-08-22: without this check every startup and every
-    // post-catch-up merge rewrote the ENTIRE journal set (8 MB written to boot a
-    // 7.9 MB store with zero duplicates); on the household node (789 MB store,
-    // weak disk) that is minutes of pure write amplification per restart, and
-    // it is what "the system hangs" there reduced to. The comparison must be
-    // over the lines themselves, not their count: since the rewrite carries the
-    // journal-state state set, a capped snapshot's message lines can swap for
-    // restored state lines and keep the count while the content differs (04.12
-    // compaction test Phase D — the direct rewrite silently became a no-op).
-    // The identity check costs the same single pass the newline count did;
-    // any difference falls through to the real rewrite — the safe direction.
-    if journal_matches_lines(&final_path, &lines) {
-        return;
-    }
-
-    let result = (|| -> Result<(), Box<dyn std::error::Error>> {
-        // Write the deduped content to a temp file.
-        let mut tmp = File::create(&tmp_path)?;
-        for line in &lines {
-            tmp.write_all(line.as_bytes())?;
+            consumed += n as u64;
+            let id = serde_json::from_slice::<Id>(&buf).ok().and_then(|r| r.event_id);
+            match id {
+                Some(id) if !id.is_empty() && seen.insert(id.clone()) => kept.extend_from_slice(&buf),
+                _ => dropped = true,
+            }
         }
-        tmp.flush()?;
+        if !dropped {
+            return Ok(());
+        }
+        let mut tmp = File::create(&tmp_path)?;
+        tmp.write_all(&kept)?;
         tmp.sync_data()?;
         drop(tmp);
-
-        compaction_test_hook(&final_path);
-
-        // Atomically swap AND drop the stale cached handle in one critical
-        // section (see swap_journal_file for why they must be atomic together),
-        // carrying over every line appended after the snapshot.
-        swap_journal_file_carry(&tmp_path, &final_path, Some(snapshot_len))?;
-        Ok(())
+        compaction_test_hook(path);
+        swap_journal_file_carry(&tmp_path, path, Some(consumed))
     })();
-
     if let Err(e) = result {
-        eprintln!("matrix-hs compact_room: {room_id}: {e} (journal untouched)");
-        // Best-effort cleanup of orphaned temp file — ignore errors.
+        eprintln!("matrix-hs compact journal {}: {e} (untouched)", path.display());
         let _ = fs::remove_file(&tmp_path);
     }
-}
-
-// journal_matches_lines:start
-//   purpose: Identity check for compaction's skip-when-clean fast path: does the
-//            on-disk journal already contain exactly the lines this rewrite
-//            would produce? A line-count proxy stopped being sound once the
-//            rewrite started carrying the journal-state state set — a capped
-//            snapshot's message lines can swap for restored state lines and
-//            keep the count while the content differs — so the skip compares
-//            the lines themselves.
-//   input:  path — journal file path; lines — the rewrite payload, each
-//            ending '\n'
-//   output: true when the file equals the payload line-for-line (no extra
-//            file lines); false on any difference or unreadable file, which
-//            callers treat as "do the real rewrite"
-//   sideEffects: none
-// journal_matches_lines:end
-fn journal_matches_lines(path: &Path, lines: &[String]) -> bool {
-    let file = match File::open(path) {
-        Ok(f) => f,
-        Err(_) => return false,
-    };
-    let mut expected = lines.iter();
-    for line in BufReader::new(file).lines() {
-        let Ok(actual) = line else { return false };
-        match expected.next() {
-            Some(want) => {
-                if actual.trim_end() != want.trim_end() {
-                    return false;
-                }
-            }
-            None => return false, // file has lines the rewrite would drop
-        }
-    }
-    expected.next().is_none()
 }
 
 // compact_room_pdumeta:start
 //   purpose: Atomically rewrite <dir>/rooms/<sanitized>.pdumeta.jsonl (internal-task) so it
 //            contains only the FIRST occurrence of each event_id that is also present
 //            in `event_ids_kept` — dedup + drop meta for event_ids that no longer exist
-//            in the room's timeline.  Mirrors compact_room's write-temp-then-rename
+//            in the room's timeline.  Mirrors compaction's write-temp-then-rename
 //            atomicity: a crash mid-compaction leaves the old meta journal intact.
 //            No-op when the meta file does not exist yet (nothing to compact — e.g.
 //            a pre-internal-task journal with no pdumeta sidecar) or when event_ids_kept is empty.
@@ -659,6 +578,19 @@ pub fn compact_room_pdumeta(dir: &Path, room_id: &str, event_ids_kept: &HashSet<
     if event_ids_kept.is_empty() {
         return;
     }
+    compact_room_pdumeta_above(dir, room_id, event_ids_kept, u64::MAX);
+}
+
+// compact_room_pdumeta_above:start
+//   purpose: compact_room_pdumeta for the RoomLog GC: a record deeper than `cut`
+//            is not collected and stays, whether or not the in-memory survivor set
+//            has seen it (a send in flight, a room still being replayed).
+//   input:  dir; room_id; event_ids_kept; cut — the GC watermark (u64::MAX = none)
+//   output: none
+//   sideEffects: as compact_room_pdumeta
+// compact_room_pdumeta_above:end
+pub fn compact_room_pdumeta_above(dir: &Path, room_id: &str, event_ids_kept: &HashSet<String>, cut: u64) {
+    let _guard = rewrite_guard();
     let filename = format!("{}.pdumeta.jsonl", sanitize_filename(room_id));
     let final_path = dir.join("rooms").join(&filename);
     if !final_path.exists() {
@@ -679,7 +611,7 @@ pub fn compact_room_pdumeta(dir: &Path, room_id: &str, event_ids_kept: &HashSet<
         loop {
             buf.clear();
             let n = reader.read_line(&mut buf)?;
-            if n == 0 {
+            if n == 0 || !buf.ends_with('\n') {
                 break;
             }
             consumed += n as u64;
@@ -700,7 +632,8 @@ pub fn compact_room_pdumeta(dir: &Path, room_id: &str, event_ids_kept: &HashSet<
             if event_id.is_empty() {
                 continue;
             }
-            let kept = event_ids_kept.contains(&event_id);
+            let kept = event_ids_kept.contains(&event_id)
+                || rec.get("depth").and_then(Value::as_u64).is_some_and(|d| d > cut);
             let mut out_line = trimmed.to_string();
             out_line.push('\n');
             recs.push((event_id, out_line, kept));
@@ -736,7 +669,7 @@ pub fn compact_room_pdumeta(dir: &Path, room_id: &str, event_ids_kept: &HashSet<
             }
         }
 
-        // SKIP-WHEN-CLEAN, same reasoning as compact_room: if every parsed line
+        // SKIP-WHEN-CLEAN, as in dedup_journal_file: if every parsed line
         // survived filtering and dedup, the rewrite would reproduce the file's
         // content byte-for-byte (out_line is the original trimmed line) — so
         // the write is pure amplification. The pdumeta sidecar carries the
@@ -810,75 +743,20 @@ pub fn read_room_gc(dir: &Path, room_id: &str) -> u64 {
 }
 // read_room_gc:end
 
-// journal_state_events_before:start
-//   purpose: Newest journal line per room STATE event (a line carrying
-//            "state_key") inside the first `max_bytes` bytes of the journal,
-//            in first-seen (type, state_key) order. State events live only in
-//            room_state — never in the RoomLog or the retention-capped timeline
-//            — so the disk rewriters (compact_room_at from the catch-up merge,
-//            prune_room_journal from the RoomLog GC) used to treat them as
-//            garbage and erase m.room.create / name / alias / avatar from disk;
-//            on a busy room that happened within moments of being written, and
-//            a restart left the room naked (04.12 stand, restart №3: six active
-//            hub rooms without create/name in rooms/*.jsonl while six quiet
-//            ones stayed dressed). The rewriters re-read the state set from the
-//            journal with this helper and carry it through their rewrites.
-//   input:  path — journal file path; max_bytes — prefix length (for
-//            compact_room_at: the snapshot_len recorded with the snapshot — a
-//            line straddling the boundary belongs to the carried tail)
-//   output: Vec<Value> — one event per (type, state_key), the newest line
-//   sideEffects: none (a missing file yields an empty vec — nothing to restore)
-fn journal_state_events_before(path: &Path, max_bytes: u64) -> Vec<Value> {
-    let file = match File::open(path) {
-        Ok(f) => f,
-        Err(_) => return Vec::new(),
-    };
-    let mut consumed: u64 = 0;
-    let mut newest: HashMap<(String, String), Value> = HashMap::new();
-    let mut order: Vec<(String, String)> = Vec::new();
-    for line in BufReader::new(file).lines() {
-        let line = match line {
-            Ok(l) => l,
-            Err(_) => break,
-        };
-        consumed += line.len() as u64 + 1; // + the newline
-        if consumed > max_bytes {
-            break; // line straddles the offset — the carried tail owns it
-        }
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let ev: Value = match serde_json::from_str(line) {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-        if ev.get("state_key").is_none() {
-            continue;
-        }
-        let key = (
-            ev.get("type").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-            ev.get("state_key").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-        );
-        if !newest.contains_key(&key) {
-            order.push(key.clone());
-        }
-        newest.insert(key, ev);
-    }
-    order.into_iter().filter_map(|k| newest.remove(&k)).collect()
-}
-// journal_state_events_before:end
-
 // prune_room_journal:start
 //   purpose: Drop collected events from a room's on-disk journal, keeping only
 //            `event_ids_kept`. Memory is bounded by the watermark alone; this is what
 //            bounds DISK, which is the other half of what garbage collection is for.
 //            Mirrors compact_room_pdumeta: rewrite to a temp file, fsync, rename, and
 //            on any error leave the original untouched.
-//   input:  dir; room_id; event_ids_kept — ids surviving collection
+//   input:  dir; room_id; event_ids_kept — ids surviving collection; cut — the GC
+//            watermark: a line whose pdumeta depth is above it is not collected and
+//            stays even when the survivor set does not know it (a send in flight, a
+//            room still being replayed). u64::MAX = survivors only.
 //   output: none (best-effort; errors logged)
 //   sideEffects: rewrites <dir>/rooms/<sanitized>.jsonl
-pub fn prune_room_journal(dir: &Path, room_id: &str, event_ids_kept: &HashSet<String>) {
+pub fn prune_room_journal(dir: &Path, room_id: &str, event_ids_kept: &HashSet<String>, cut: u64) {
+    let _guard = rewrite_guard();
     let filename = format!("{}.jsonl", sanitize_filename(room_id));
     let final_path = dir.join("rooms").join(&filename);
     if !final_path.exists() {
@@ -904,13 +782,26 @@ pub fn prune_room_journal(dir: &Path, room_id: &str, event_ids_kept: &HashSet<St
         let mut state_newest: HashMap<(String, String), String> = HashMap::new();
         let mut state_order: Vec<(String, String)> = Vec::new();
         let mut state_kept: HashSet<(String, String)> = HashSet::new();
+        // Read the whole journal first, the sidecar second: writers append the meta
+        // line before the journal line, so every line read here has its depth there.
+        let mut read: Vec<String> = Vec::new();
         loop {
             buf.clear();
             let n = reader.read_line(&mut buf)?;
-            if n == 0 {
+            if n == 0 || !buf.ends_with('\n') {
                 break;
             }
             consumed += n as u64;
+            read.push(std::mem::take(&mut buf));
+        }
+        let above: HashSet<String> = read_room_journal_events(
+            &dir.join("rooms").join(format!("{}.pdumeta.jsonl", sanitize_filename(room_id))),
+        )
+        .iter()
+        .filter(|m| m.get("depth").and_then(Value::as_u64).is_some_and(|d| d > cut))
+        .filter_map(|m| m.get("event_id").and_then(Value::as_str).map(str::to_string))
+        .collect();
+        for buf in &read {
             let trimmed = buf.trim();
             if trimmed.is_empty() {
                 continue;
@@ -938,7 +829,7 @@ pub fn prune_room_journal(dir: &Path, room_id: &str, event_ids_kept: &HashSet<St
                 state_pair = Some(pair);
             }
             if event_id.is_empty()
-                || !event_ids_kept.contains(&event_id)
+                || !(event_ids_kept.contains(&event_id) || above.contains(&event_id))
                 || !seen.insert(event_id)
             {
                 continue;
@@ -974,7 +865,7 @@ pub fn prune_room_journal(dir: &Path, room_id: &str, event_ids_kept: &HashSet<St
         // rename leaves that handle pointing at the replaced (now unlinked) inode,
         // so the next append_line writes into a file nobody reads — the event
         // exists in the pdumeta sidecar and in the RoomLog, but never reaches the
-        // journal. compact_room/compact_room_pdumeta already go through it.
+        // journal. the compactions already go through it.
         compaction_test_hook(&final_path);
         // Lines appended after our read hit EOF are carried over, not dropped.
         swap_journal_file_carry(&tmp_path, &final_path, Some(consumed))?;
@@ -998,7 +889,7 @@ pub fn prune_room_journal(dir: &Path, room_id: &str, event_ids_kept: &HashSet<St
 //            boundary is the double-delivery avoidable).
 //
 //            Atomicity: write-to-temp then rename via swap_journal_file, the SAME
-//            shape as compact_room / prune_room_journal — a crash mid-rewrite leaves
+//            shape as the journal compaction / prune_room_journal — a crash mid-rewrite leaves
 //            the old journal intact (the temp is never visible). swap_journal_file
 //            also drops the stale O_APPEND handle from the APPEND_FILES cache in the
 //            SAME critical section as the rename: if the cache-drop were outside the
@@ -1011,7 +902,7 @@ pub fn prune_room_journal(dir: &Path, room_id: &str, event_ids_kept: &HashSet<St
 //
 //            Skip-when-clean: if every line's msg_id is in keep_msg_ids, the rewrite
 //            would be byte-for-byte identical, so it is skipped (same rationale as
-//            compact_room's count_newlines check — avoids fsync+rewrite on every
+//            as dedup_journal_file — avoids fsync+rewrite on every
 //            /sync when nothing new was delivered).
 //
 //            Empty keep-set (all messages for every device delivered): rewrites the
@@ -1139,9 +1030,9 @@ fn read_room_journal_events(path: &Path) -> Vec<Value> {
 //            startup replay so that duplicate re-appends from previous un-compacted
 //            runs are eliminated on-disk before any new events are written.
 //            Reads each <dir>/rooms/*.jsonl file straight off disk (NOT from
-//            AppState/room_timeline — see read_room_journal_events) so compaction
-//            never drops events that fell outside the in-memory retention cap; it
-//            only removes byte-identical duplicate lines for the same event_id.
+//            AppState/room_timeline) so compaction never drops events that fell
+//            outside the in-memory retention cap, and keeps the order of the lines;
+//            it only removes repeated lines of an event_id (see dedup_journal_file).
 //            No-op when the rooms directory does not exist yet (nothing persisted).
 //   input:  dir — data directory root
 //   output: none (errors printed to stderr per room)
@@ -1166,7 +1057,7 @@ pub fn compact_all(dir: &Path) {
             continue;
         }
         // <sanitized>.pdumeta.jsonl also ends in ".jsonl" — it is the sidecar
-        // compacted below via compact_room_pdumeta, never a room journal itself.
+        // compacted below together with its journal, never a room journal itself.
         let is_pdumeta = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -1176,29 +1067,8 @@ pub fn compact_all(dir: &Path) {
             continue;
         }
 
-        let read_len = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        let events = read_room_journal_events(&path);
-        let room_id = match events
-            .first()
-            .and_then(|ev| ev.get("room_id"))
-            .and_then(|v| v.as_str())
-        {
-            Some(id) => id.to_string(),
-            None => continue, // empty or malformed journal — nothing to compact
-        };
-
-        compact_room_at(dir, &room_id, &events, read_len);
-        // internal-task: keep the pdumeta sidecar in sync — dedup, keep only ids still present
-        // in the (full, uncapped) journal just read.
-        let ids_kept: HashSet<String> = events
-            .iter()
-            .filter_map(|ev| {
-                ev.get("event_id")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string())
-            })
-            .collect();
-        compact_room_pdumeta(dir, &room_id, &ids_kept);
+        dedup_journal_file(&path);
+        dedup_journal_file(&path.with_extension("pdumeta.jsonl"));
     }
 }
 // compact_all:end
