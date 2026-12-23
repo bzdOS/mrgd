@@ -504,3 +504,49 @@ fn a_local_path_joins_and_keeps_what_was_written_before() {
     b.sync().expect("sync b");
     assert_eq!(titles(&b), ["before joining"]);
 }
+
+// Every file and directory under `dir` with its bytes and time of change.
+fn listing(dir: &Path) -> Vec<(PathBuf, Option<Vec<u8>>, std::time::SystemTime)> {
+    let mut all = Vec::new();
+    let mut left = vec![dir.to_path_buf()];
+    while let Some(at) = left.pop() {
+        for entry in std::fs::read_dir(&at).expect("read_dir") {
+            let path = entry.expect("entry").path();
+            let meta = std::fs::symlink_metadata(&path).expect("metadata");
+            let bytes = if meta.is_dir() {
+                left.push(path.clone());
+                None
+            } else {
+                Some(std::fs::read(&path).expect("read"))
+            };
+            all.push((path, bytes, meta.modified().expect("mtime")));
+        }
+    }
+    all.sort_by(|a, b| a.0.cmp(&b.0));
+    all
+}
+
+#[test]
+fn a_read_only_hub_is_neither_joined_nor_synced() {
+    let server = Server::start("sealed", 1000);
+    let (a, a_dir) = server.device("a");
+    join(&a, &server.record(A));
+    add(&a, "not sent");
+    let (b, b_dir) = server.device("b");
+    let before = (listing(&a_dir), listing(&b_dir));
+    let pushes = server.pushes();
+    runtime::hub_write::seal(&a_dir);
+    runtime::hub_write::seal(&b_dir);
+
+    let refused = [
+        a.sync(),
+        b.join(&server.record(B).to_string()),
+        b.sync(),
+    ];
+    for answer in refused {
+        let why = answer.expect_err("a read-only hub was joined or synced");
+        assert!(why.contains("read-only"), "{why}");
+    }
+    assert_eq!(server.pushes(), pushes);
+    assert!((listing(&a_dir), listing(&b_dir)) == before, "the hub was written");
+}

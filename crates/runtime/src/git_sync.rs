@@ -79,6 +79,7 @@ pub(crate) fn open(dir: &Path) -> Result<Repository, String> {
 //   sideEffects: writes dir/.git
 // init:end
 pub(crate) fn init(dir: &Path) -> Result<(), String> {
+    crate::hub_write::check(dir).map_err(|e| e.to_string())?;
     Repository::init(dir).map(|_| ()).map_err(git_error("init"))
 }
 
@@ -89,6 +90,7 @@ pub(crate) fn init(dir: &Path) -> Result<(), String> {
 //   sideEffects: creates dir and its parents
 // init_bare:end
 pub(crate) fn init_bare(dir: &Path, branch: &str) -> Result<(), String> {
+    crate::hub_write::check(dir).map_err(|e| e.to_string())?;
     let mut options = RepositoryInitOptions::new();
     options.bare(true).mkpath(true).initial_head(branch);
     Repository::init_opts(dir, &options)
@@ -115,6 +117,12 @@ pub(crate) fn head_branch(dir: &Path) -> Result<String, String> {
         .ok_or_else(|| "git HEAD is not on a branch".to_string())
 }
 
+// CONTRACT: `open` for a caller that is about to write the repository.
+pub(crate) fn open_to_write(dir: &Path) -> Result<Repository, String> {
+    crate::hub_write::check(dir).map_err(|e| e.to_string())?;
+    open(dir)
+}
+
 // commit_all:start
 //   purpose: Stage every change of the worktree (additions, edits, removals;
 //            .gitignore respected) and commit it when the tree differs from
@@ -129,7 +137,7 @@ pub(crate) fn commit_all(
     email: &str,
     message: &str,
 ) -> Result<bool, String> {
-    let repo = open(dir)?;
+    let repo = open_to_write(dir)?;
     let mut index = repo.index().map_err(git_error("index"))?;
     index
         .add_all(["*"], IndexAddOption::DEFAULT, None)
@@ -181,7 +189,7 @@ pub(crate) fn remote_names(dir: &Path) -> Result<Vec<String>, String> {
 //   sideEffects: writes the repository config
 // add_remote:end
 pub(crate) fn add_remote(dir: &Path, name: &str, url: &str) -> Result<(), String> {
-    open(dir)?
+    open_to_write(dir)?
         .remote(name, url)
         .map(|_| ())
         .map_err(git_error("remote add"))
@@ -234,7 +242,7 @@ fn open_remote<'r>(repo: &'r Repository, remote: &str) -> Result<Remote<'r>, Str
 //   sideEffects: objects, FETCH_HEAD and the remote-tracking ref
 // fetch:end
 pub(crate) fn fetch(remote: &str, branch: &str, cwd: &Path) -> Result<Option<Oid>, String> {
-    let repo = open(cwd)?;
+    let repo = open_to_write(cwd)?;
     let url = remote_url(&repo, remote);
     if url.starts_with(NODE_SCHEME) {
         #[cfg(feature = "carrier")]
@@ -305,7 +313,7 @@ fn fetch_over_carrier(
 //   sideEffects: moves the peer's ref and transfers objects
 // push:end
 pub(crate) fn push(remote: &str, branch: &str, cwd: &Path) -> Result<(), String> {
-    let repo = open(cwd)?;
+    let repo = open_to_write(cwd)?;
     let url = remote_url(&repo, remote);
     if url.starts_with(NODE_SCHEME) {
         #[cfg(feature = "carrier")]
@@ -371,7 +379,7 @@ pub(crate) fn ahead_behind(dir: &Path, local: Oid, theirs: Oid) -> Result<(usize
 //   sideEffects: updates worktree, index and the current branch
 // fast_forward:end
 pub(crate) fn fast_forward(dir: &Path, target: Oid) -> Result<(), String> {
-    let repo = open(dir)?;
+    let repo = open_to_write(dir)?;
     let commit = repo
         .find_commit(target)
         .map_err(git_error("fast-forward"))?;
@@ -402,7 +410,7 @@ pub(crate) fn merge(
     name: &str,
     email: &str,
 ) -> Result<Vec<String>, String> {
-    let repo = open(dir)?;
+    let repo = open_to_write(dir)?;
     let ours = repo
         .head()
         .and_then(|head| head.peel_to_commit())
@@ -659,7 +667,7 @@ pub(crate) fn index_pack<T>(
             self.0.flush()
         }
     }
-    let repo = open(dir)?;
+    let repo = open_to_write(dir)?;
     let odb = repo.odb().map_err(git_error("store pack"))?;
     let mut writer = odb.packwriter().map_err(git_error("store pack"))?;
     let (value, written) = {
@@ -682,7 +690,7 @@ pub(crate) fn index_pack<T>(
 // end_history:end
 #[cfg(feature = "carrier")]
 pub(crate) fn end_history(dir: &Path, tip: Oid, boundary: &[Oid]) -> Result<(), String> {
-    let git_dir = open(dir)?.path().to_path_buf();
+    let git_dir = open_to_write(dir)?.path().to_path_buf();
     if !boundary.is_empty() {
         let path = git_dir.join("shallow");
         let mut ends = std::fs::read_to_string(&path).unwrap_or_default();
@@ -735,7 +743,7 @@ pub(crate) fn read_ref_file(dir: &Path, name: &str, path: &str) -> Result<Option
 
 #[cfg(feature = "carrier")]
 pub(crate) fn set_ref(dir: &Path, name: &str, target: Oid) -> Result<(), String> {
-    open(dir)?
+    open_to_write(dir)?
         .reference(name, target, true, "mrgd")
         .map(|_| ())
         .map_err(git_error("set ref"))
@@ -866,6 +874,7 @@ pub fn ingest_bundle(
     pairs: &[(String, String)],
 ) -> Result<(), String> {
     let repo = Repository::discover(repo_dir).map_err(git_error("bundle ingest"))?;
+    crate::hub_write::check(repo.path()).map_err(|e| e.to_string())?;
     let mut rest = data
         .strip_prefix(BUNDLE_HEADER.as_bytes())
         .ok_or("bundle: not a v2 git bundle")?;

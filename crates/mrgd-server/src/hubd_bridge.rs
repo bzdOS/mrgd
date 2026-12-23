@@ -168,7 +168,7 @@ pub struct BridgeConfig {
 
 /// Env switch for the read-only bridge. Exactly "1" — anything else is off, and the
 /// launch gates (stand-lift, rc) test the very same literal.
-pub const ENV_READONLY: &str = "MATRIX_HS_HUBD_READONLY";
+pub use runtime::hub_write::ENV_READONLY;
 /// External command that delivers a room message into the hub in readonly mode.
 pub const ENV_SEND_CMD: &str = "MATRIX_HS_HUBD_SEND_CMD";
 /// Comma/whitespace-separated entities (queue roles, project slugs) that are ALWAYS
@@ -182,15 +182,7 @@ pub const QUEUE_LIVE_SECS: u64 = 7 * 86_400;
 /// this window (живой проект — карточка ≤ 14 суток).
 pub const PROJECT_LIVE_SECS: u64 = 14 * 86_400;
 
-// readonly_requested:start
-//   purpose: Whether MATRIX_HS_HUBD_READONLY is exactly "1".
-//   input:  get: env lookup closure
-//   output: bool
-//   sideEffects: none
-// readonly_requested:end
-pub fn readonly_requested(get: &dyn Fn(&str) -> Option<String>) -> bool {
-    get(ENV_READONLY).is_some_and(|v| v.trim() == "1")
-}
+pub use runtime::hub_write::requested as readonly_requested;
 
 // resolve_lenient:start
 //   purpose: Absolute-ish form of a path that may not exist yet: canonicalise the
@@ -278,6 +270,12 @@ impl BridgeConfig {
     pub fn from_lookup(get: &dyn Fn(&str) -> Option<String>) -> Option<Self> {
         let queues_dir = PathBuf::from(get("MATRIX_HS_HUBD_QUEUES_DIR")?);
         let readonly = readonly_requested(get);
+        if readonly {
+            runtime::hub_write::seal(&queues_dir);
+            if let Some(h) = get("MATRIX_HS_HUBD_HUB_DIR").filter(|s| !s.trim().is_empty()) {
+                runtime::hub_write::seal(Path::new(&h));
+            }
+        }
         let state_dir = if readonly {
             let mut forbidden: Vec<PathBuf> = vec![queues_dir.clone()];
             if let Some(p) = queues_dir.parent() {
@@ -2302,7 +2300,7 @@ pub fn materialize_role(
     if by_origin.is_empty() {
         return 0;
     }
-    if let Err(e) = std::fs::create_dir_all(&cfg.queues_dir) {
+    if let Err(e) = runtime::hub_write::create_dir_all(&cfg.queues_dir) {
         mrgd_core::wall_eprintln!(
             "[matrix-hs] hubd-bridge: create {}: {e}",
             cfg.queues_dir.display()
@@ -2353,14 +2351,7 @@ pub fn materialize_role(
 //   sideEffects: creates/extends the file
 // append:end
 fn append(path: &Path, text: &str) -> std::io::Result<u64> {
-    use std::io::Write as _;
-    let mut f = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?;
-    f.write_all(text.as_bytes())?;
-    f.flush()?;
-    Ok(f.metadata()?.len())
+    runtime::hub_write::append(path, text)
 }
 
 // send_role:start

@@ -48,6 +48,7 @@ pub mod hub_git;
 #[cfg(feature = "carrier")]
 pub mod hub_invite;
 pub mod hub_sync;
+pub mod hub_write;
 #[cfg(test)]
 mod hub_git_loopback_test;
 #[cfg(test)]

@@ -16,7 +16,6 @@ use crate::hub_view;
 use crate::scripting::{json_to_lua, lua_to_json, read_project_rooms, Scripting};
 use mlua::{Lua, Value as LuaValue};
 use serde_json::{json, Value};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -57,7 +56,7 @@ impl HubNode {
             return Err(format!("hub: bad node name {node:?}"));
         }
         let fail = |e: std::io::Error| format!("hub: {}: {e}", dir.display());
-        std::fs::create_dir_all(dir.join("projects")).map_err(fail)?;
+        crate::hub_write::create_dir_all(&dir.join("projects")).map_err(fail)?;
         if read_project_rooms(dir).is_empty() {
             ensure_project(dir, FIRST_PROJECT).map_err(fail)?;
         }
@@ -209,17 +208,13 @@ fn ensure_project(dir: &Path, slug: &str) -> std::io::Result<()> {
     if let Some(first) = name.get_mut(0..1) {
         first.make_ascii_uppercase();
     }
-    std::fs::write(card, format!("# {name}\n"))
+    crate::hub_write::write(&card, format!("# {name}\n"))
 }
 
 // CONTRACT: Append one JSON line with a single write, so a reader or a merge
 // never sees half of it from this process.
 fn append_line(path: &Path, row: &Value) -> std::io::Result<()> {
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?;
-    file.write_all(format!("{row}\n").as_bytes())
+    crate::hub_write::append(path, format!("{row}\n")).map(|_| ())
 }
 
 // CONTRACT: Now in UTC as (year, month, day, hour, minute, second).
@@ -332,9 +327,9 @@ fn register_writes(lua: &Lua, dir: &Path, node: &Arc<RwLock<String>>) -> mlua::R
             "last_seen".into(),
             json!(format!("{y:04}-{mo:02}-{day:02}T{h:02}:{mi:02}:{s:02}Z")),
         );
-        std::fs::create_dir_all(d.join("presence")).map_err(io)?;
-        std::fs::write(
-            d.join("presence").join(file),
+        crate::hub_write::create_dir_all(&d.join("presence")).map_err(io)?;
+        crate::hub_write::write(
+            &d.join("presence").join(file),
             Value::Object(row).to_string(),
         )
         .map_err(io)

@@ -497,6 +497,10 @@ fn shutdown_drain_secs() -> u64 {
 //   sideEffects: spawns a tokio task; runs git in the hub catalog
 // spawn_hub_sync:end
 fn spawn_hub_sync(state: std::sync::Arc<AppState>) -> bool {
+    if state.hub_dir().is_some_and(|d| runtime::hub_write::is_sealed(&d)) {
+        mrgd_core::wall_eprintln!("[matrix-hs] hub-sync: off (the hub is read-only)");
+        return false;
+    }
     let Some(sync) = state.hub_sync() else {
         return false;
     };

@@ -38,7 +38,7 @@ pub(crate) fn ensure_hub_git(hub_dir: &Path) -> Result<(), String> {
     let excluded = std::fs::read_to_string(hub_dir.join(".git/info/exclude"))
         .is_ok_and(|rules| rules.contains(".mxstate/"));
     if !gitignore.exists() && !excluded {
-        std::fs::write(&gitignore, ".mxstate/\n")
+        crate::hub_write::write(&gitignore, ".mxstate/\n")
             .map_err(|e| format!("write {}: {e}", gitignore.display()))?;
     }
     git_sync::commit_all(

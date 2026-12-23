@@ -247,7 +247,7 @@ fn signer(state: &Path, node_id: &str) -> Result<NodeSigner, String> {
     if !valid_node_id(node_id) {
         return Err(format!("hub peer: bad node id {node_id:?}"));
     }
-    std::fs::create_dir_all(state).map_err(|e| format!("{}: {e}", state.display()))?;
+    crate::hub_write::create_dir_all(state).map_err(|e| format!("{}: {e}", state.display()))?;
     NodeSigner::load_or_generate(state, node_id.to_string())
 }
 
@@ -264,7 +264,7 @@ fn node_key(hub_dir: &Path, node_id: &str) -> Result<NodeSigner, String> {
     }
     let state = hub_dir.join(".git").join(STATE_DIR);
     let signer = signer(&state, node_id)?;
-    std::fs::write(state.join("node_id"), node_id)
+    crate::hub_write::write(&state.join("node_id"), node_id)
         .map_err(|e| format!("{}: {e}", state.display()))?;
     Ok(signer)
 }
@@ -934,8 +934,8 @@ fn keep_verdict(hub_dir: &Path, verdict: Option<&Verdict>) -> Result<(), String>
     let written = match verdict {
         Some(verdict) => serde_json::to_vec(verdict)
             .map_err(std::io::Error::from)
-            .and_then(|bytes| std::fs::write(&file, bytes)),
-        None => match std::fs::remove_file(&file) {
+            .and_then(|bytes| crate::hub_write::write(&file, bytes)),
+        None => match crate::hub_write::remove_file(&file) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             other => other,
         },
@@ -1362,7 +1362,7 @@ fn receive(
         tip,
     )?;
     let record = hub_dir.join(".git").join("FETCH_HEAD");
-    std::fs::write(
+    crate::hub_write::write(
         &record,
         format!(
             "{tip}\t\tbranch '{}' of {}\n",
@@ -1499,11 +1499,11 @@ fn drop_placeholder(hub_dir: &Path) -> Result<(), String> {
         return Ok(());
     }
     for path in &own {
-        std::fs::remove_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        crate::hub_write::remove_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
     }
     let git = hub_dir.join(".git");
     if git.exists() && !git.join(STATE_DIR).join("invite.json").exists() {
-        std::fs::remove_dir_all(&git).map_err(|e| format!("{}: {e}", git.display()))?;
+        crate::hub_write::remove_dir_all(&git).map_err(|e| format!("{}: {e}", git.display()))?;
     }
     Ok(())
 }
@@ -1519,6 +1519,7 @@ fn drop_placeholder(hub_dir: &Path) -> Result<(), String> {
 //           the worktree
 // join:end
 pub fn join(hub_dir: &Path, node_id: &str, invite_json: &str) -> Result<(), String> {
+    crate::hub_write::check(hub_dir).map_err(|e| e.to_string())?;
     let mut invite = hub_invite::parse(invite_json).map_err(|r| r.explain().to_string())?;
     drop_placeholder(hub_dir)?;
     node_key(hub_dir, node_id)?;
@@ -1528,13 +1529,13 @@ pub fn join(hub_dir: &Path, node_id: &str, invite_json: &str) -> Result<(), Stri
     let code = std::mem::take(&mut invite.code);
     let state = hub_dir.join(".git").join(STATE_DIR);
     let stored = serde_json::to_string(&invite).map_err(|e| e.to_string())?;
-    std::fs::write(state.join("invite.json"), stored)
+    crate::hub_write::write(&state.join("invite.json"), stored)
         .map_err(|e| format!("{}: {e}", state.display()))?;
     let node = joined(hub_dir)?;
     let (branch, tip) = receive(&node, hub_dir, &code, "", None)?;
     let info = hub_dir.join(".git").join("info");
-    std::fs::create_dir_all(&info).map_err(|e| format!("{}: {e}", info.display()))?;
-    std::fs::write(info.join("exclude"), ".mxstate/\n")
+    crate::hub_write::create_dir_all(&info).map_err(|e| format!("{}: {e}", info.display()))?;
+    crate::hub_write::write(&info.join("exclude"), ".mxstate/\n")
         .map_err(|e| format!("{}: {e}", info.display()))?;
     super::unpack::checkout_first(&git_sync::open(hub_dir)?, &branch, tip)?;
     stage("checked out");

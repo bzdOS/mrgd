@@ -10,9 +10,10 @@
 //         connection, because the repository side accepts no other from this
 //         device. The device key lives in the repository's own directory, which
 //         is never replicated, readable by its owner only, and is named in no
-//         log and no error.
-// DEPENDENCIES: crate::git_sync, crate::hub_sync::{ssh, unpack}, git2,
-//          serde_json
+//          log and no error. Every write into the hub passes crate::hub_write:
+//          on a read-only hub join and sync refuse before the network.
+// DEPENDENCIES: crate::git_sync, crate::hub_write,
+//          crate::hub_sync::{ssh, unpack}, git2, serde_json
 // PUBLIC_API (crate): names_repository, linked_node, join, sync, details
 // END_AI_HEADER
 
@@ -28,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use super::{ssh, unpack};
-use crate::git_sync;
+use crate::{git_sync, hub_write};
 
 /// Name of the git remote of a joined hub.
 pub(crate) const REMOTE: &str = "fleet";
@@ -187,7 +188,8 @@ fn keys(hub_dir: &Path, link: &Link) -> Result<Option<ssh::Identity>, String> {
 //   sideEffects: replaces the file
 // write_private:end
 fn write_private(path: &Path, content: &[u8]) -> Result<(), String> {
-    let _ = std::fs::remove_file(path);
+    hub_write::check(path).map_err(at(path))?;
+    let _ = hub_write::remove_file(path);
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -234,7 +236,7 @@ fn fetch_main(
     depth: i32,
 ) -> Result<(Option<Oid>, Option<Oid>), String> {
     let (result, said) = online(identity, || {
-        let repo = git_sync::open(hub_dir)?;
+        let repo = git_sync::open_to_write(hub_dir)?;
         let mut remote = repo.remote_anonymous(&link.url).map_err(failed("fetch"))?;
         let mut callbacks = git2::RemoteCallbacks::new();
         callbacks.transfer_progress(|progress| {
@@ -333,7 +335,7 @@ fn send(
         answered.insert(hub_dir.to_path_buf(), head);
     } else {
         answered.remove(hub_dir);
-        git_sync::open(hub_dir)?
+        git_sync::open_to_write(hub_dir)?
             .reference(&node_tracking(link), head, true, "send")
             .map_err(failed("send"))?;
     }
@@ -353,7 +355,7 @@ fn record(hub_dir: &Path, link: &Link, head: Oid, refused: Option<&str>) -> Resu
     };
     let path = state_dir(hub_dir).join("verdict.json");
     let text = serde_json::to_string(&verdict).map_err(|e| e.to_string())?;
-    std::fs::write(&path, text).map_err(at(&path))
+    hub_write::write(&path, text).map_err(at(&path))
 }
 
 fn commit(hub_dir: &Path, node: &str) -> Result<bool, String> {
@@ -394,6 +396,7 @@ fn take(hub_dir: &Path, node: &str, theirs: Oid) -> Result<Vec<String>, String> 
 //   sideEffects: network; commits, the worktree, the verdict
 // sync:end
 pub(crate) fn sync(hub_dir: &Path, files: &Mutex<()>) -> Result<(), String> {
+    hub_write::check(hub_dir).map_err(|e| format!("hub sync: {e}"))?;
     let link = link(hub_dir).ok_or("hub sync: this hub has not joined")?;
     let identity = keys(hub_dir, &link)?;
     {
@@ -408,7 +411,7 @@ pub(crate) fn sync(hub_dir: &Path, files: &Mutex<()>) -> Result<(), String> {
         let lost = take(hub_dir, &link.node, main)?;
         (lost, git_sync::head_oid(hub_dir)?)
     };
-    let repo = git_sync::open(hub_dir)?;
+    let repo = git_sync::open_to_write(hub_dir)?;
     let tracking = node_tracking(&link);
     match there {
         Some(oid) if repo.find_commit(oid).is_ok() => {
@@ -459,6 +462,7 @@ pub(crate) fn join(
     writer: &RwLock<String>,
     record: &str,
 ) -> Result<(), String> {
+    hub_write::check(hub_dir).map_err(|e| format!("hub: join: {e}"))?;
     // The parser's own message may quote the record, which holds the key.
     let connection: Connection = serde_json::from_str(record)
         .map_err(|_| "hub: join: not a connection record".to_string())?;
@@ -532,6 +536,7 @@ fn has_own_history(hub_dir: &Path) -> Result<bool, String> {
 //   sideEffects: replaces .git
 // prepare:end
 fn prepare(hub_dir: &Path, link: &Link, key: &str) -> Result<(), String> {
+    hub_write::check(hub_dir).map_err(at(hub_dir))?;
     let git = hub_dir.join(".git");
     if git.exists() {
         let ours = state_dir(hub_dir).join("link.json").exists();
@@ -539,17 +544,17 @@ fn prepare(hub_dir: &Path, link: &Link, key: &str) -> Result<(), String> {
         if !ours && git.join("HEAD").exists() && has_own_history(hub_dir)? {
             return Err("hub: join: this hub already has a history of its own".into());
         }
-        std::fs::remove_dir_all(&git).map_err(at(&git))?;
+        hub_write::remove_dir_all(&git).map_err(at(&git))?;
     }
     let mut options = git2::RepositoryInitOptions::new();
     options.initial_head(BRANCH);
     Repository::init_opts(hub_dir, &options).map_err(failed("join"))?;
     let info = git.join("info");
-    std::fs::create_dir_all(&info).map_err(at(&info))?;
+    hub_write::create_dir_all(&info).map_err(at(&info))?;
     let exclude = info.join("exclude");
-    std::fs::write(&exclude, EXCLUDE).map_err(at(&exclude))?;
+    hub_write::write(&exclude, EXCLUDE).map_err(at(&exclude))?;
     let state = state_dir(hub_dir);
-    std::fs::create_dir_all(&state).map_err(at(&state))?;
+    hub_write::create_dir_all(&state).map_err(at(&state))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -573,7 +578,7 @@ fn prepare(hub_dir: &Path, link: &Link, key: &str) -> Result<(), String> {
 fn check_out(hub_dir: &Path, node: &str, main: Oid) -> Result<(), String> {
     let repo = git_sync::open(hub_dir)?;
     let state = hub_dir.join(".mxstate");
-    std::fs::create_dir_all(&state).map_err(at(&state))?;
+    hub_write::create_dir_all(&state).map_err(at(&state))?;
     let marker = state.join(CHECKING_OUT);
     if marker.exists() {
         // A checkout was cut off: its files are main's, not records made here.
@@ -581,9 +586,9 @@ fn check_out(hub_dir: &Path, node: &str, main: Oid) -> Result<(), String> {
     }
     let held = state.join(HELD_DIR);
     set_aside(hub_dir, &held, node)?;
-    std::fs::write(&marker, b"").map_err(at(&marker))?;
+    hub_write::write(&marker, b"").map_err(at(&marker))?;
     unpack::checkout_first(&repo, BRANCH, main)?;
-    std::fs::remove_file(&marker).map_err(at(&marker))?;
+    hub_write::remove_file(&marker).map_err(at(&marker))?;
     put_back(&held, hub_dir)
 }
 
@@ -595,7 +600,7 @@ fn remove_tree_files(repo: &Repository, hub_dir: &Path, main: Oid) -> Result<(),
     tree.walk(TreeWalkMode::PreOrder, |dir, entry| {
         if entry.kind() != Some(ObjectType::Tree) {
             if let Ok(name) = entry.name() {
-                let _ = std::fs::remove_file(hub_dir.join(format!("{dir}{name}")));
+                let _ = hub_write::remove_file(&hub_dir.join(format!("{dir}{name}")));
             }
         }
         TreeWalkResult::Ok
@@ -654,19 +659,14 @@ fn named_for(relative: &str, node: &str) -> String {
 fn move_record(source: &Path, target: &Path) -> Result<(), String> {
     let content = std::fs::read(source).map_err(at(source))?;
     if let Some(parent) = target.parent() {
-        std::fs::create_dir_all(parent).map_err(at(parent))?;
+        hub_write::create_dir_all(parent).map_err(at(parent))?;
     }
     if target.extension().is_some_and(|e| e == "jsonl") {
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(target)
-            .map_err(at(target))?;
-        file.write_all(&content).map_err(at(target))?;
+        hub_write::append(target, &content).map_err(at(target))?;
     } else if !target.exists() {
-        std::fs::write(target, &content).map_err(at(target))?;
+        hub_write::write(target, &content).map_err(at(target))?;
     }
-    std::fs::remove_file(source).map_err(at(source))
+    hub_write::remove_file(source).map_err(at(source))
 }
 
 fn set_aside(hub_dir: &Path, held: &Path, node: &str) -> Result<(), String> {
@@ -678,7 +678,7 @@ fn set_aside(hub_dir: &Path, held: &Path, node: &str) -> Result<(), String> {
                 relative == *name && std::fs::read_to_string(&source).is_ok_and(|t| t == *text)
             });
         if placeholder {
-            std::fs::remove_file(&source).map_err(at(&source))?;
+            hub_write::remove_file(&source).map_err(at(&source))?;
         } else {
             move_record(&source, &held.join(named_for(&relative, node)))?;
         }

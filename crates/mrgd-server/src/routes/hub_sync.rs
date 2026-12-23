@@ -53,6 +53,17 @@ fn status_json(status: HubSyncStatus) -> Value {
     }
 }
 
+// CONTRACT: A read-only hub is never synchronised: both calls answer 403.
+fn refuse_read_only(state: &AppState) -> Result<(), HsError> {
+    if state.hub_dir().is_some_and(|d| runtime::hub_write::is_sealed(&d)) {
+        return Err(HsError::Forbidden(format!(
+            "hub sync is off: the hub is read-only on this node ({}=1)",
+            runtime::hub_write::ENV_READONLY
+        )));
+    }
+    Ok(())
+}
+
 // get_hub_sync:start
 //   purpose: Answer the current status without running a sync; the client
 //            polls this while it shows the state. No hub directory configured
@@ -66,6 +77,7 @@ pub async fn get_hub_sync(
     headers: HeaderMap,
 ) -> Result<Json<Value>, HsError> {
     let (_user_id, _device_id) = authenticate(&headers, &state)?;
+    refuse_read_only(&state)?;
     let status = state
         .hub_sync()
         .map(|sync| sync.status())
@@ -90,6 +102,7 @@ pub async fn post_hub_sync(
     headers: HeaderMap,
 ) -> Result<Json<Value>, HsError> {
     let (_user_id, _device_id) = authenticate(&headers, &state)?;
+    refuse_read_only(&state)?;
     let Some(sync) = state.hub_sync() else {
         return Ok(Json(status_json(HubSyncStatus::Offline)));
     };

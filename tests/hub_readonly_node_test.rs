@@ -1,0 +1,220 @@
+// START_AI_HEADER
+// MODULE: tests/hub_readonly_node_test.rs
+// PURPOSE: A whole node with MATRIX_HS_HUBD_READONLY=1 over a hub it COULD
+//          write: after its loops ran and clients asked for the view, the sync
+//          and sent messages, the hub lists the same files, sizes and times.
+//          With the owner switch on, only this node's journal changes.
+// DEPENDENCIES: the matrix-hs binary, std, serde_json.
+// END_AI_HEADER
+
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+struct Node(Child);
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+// CONTRACT: name -> "size mtime" of every entry under `dir`, directories included.
+fn listing(dir: &Path) -> BTreeMap<PathBuf, String> {
+    let mut out = BTreeMap::new();
+    let mut left = vec![dir.to_path_buf()];
+    while let Some(at) = left.pop() {
+        for entry in std::fs::read_dir(&at).unwrap().flatten() {
+            let path = entry.path();
+            let meta = std::fs::symlink_metadata(&path).unwrap();
+            if meta.is_dir() {
+                left.push(path.clone());
+            }
+            out.insert(
+                path.strip_prefix(dir).unwrap().to_path_buf(),
+                format!("{} {} {}", meta.len(), meta.mtime(), meta.mtime_nsec()),
+            );
+        }
+    }
+    out
+}
+
+// CONTRACT: One HTTP/1.1 request on a fresh loopback connection: status, body.
+fn http(port: u16, method: &str, path: &str, token: &str, body: &str) -> Option<(u16, String)> {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .ok()?;
+    let auth = if token.is_empty() {
+        String::new()
+    } else {
+        format!("Authorization: Bearer {token}\r\n")
+    };
+    write!(
+        stream,
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .ok()?;
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).ok()?;
+    let status = answer.split_whitespace().nth(1)?.parse().ok()?;
+    let body = answer.split_once("\r\n\r\n").map(|(_, b)| b.to_string())?;
+    Some((status, body))
+}
+
+// CONTRACT: A node over `root`, answering on a free loopback port.
+fn start(root: &Path, envs: &[(&str, &str)]) -> (Node, u16) {
+    let hub = root.join("srv/hub");
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let child = Command::new(env!("CARGO_BIN_EXE_matrix-hs"))
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("MATRIX_HS_LISTEN", format!("127.0.0.1:{port}"))
+        .env("MATRIX_HS_DATA_DIR", root.join("data"))
+        .env("MATRIX_HS_HUBD_HUB_DIR", &hub)
+        .env("MATRIX_HS_HUBD_QUEUES_DIR", hub.join("queues"))
+        .env("MATRIX_HS_HUBD_NODE", "alpha")
+        .env("MATRIX_HS_HUBD_HUB_ROOMS", "per-project")
+        .env("MATRIX_HS_HUBD_OPERATORS", "@alice:localhost")
+        .env("MATRIX_HS_HUBD_POLL_MS", "50")
+        .env("MATRIX_HS_HUB_SYNC_MS", "100")
+        .envs(envs.iter().copied())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let node = Node(child);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while http(port, "GET", "/_matrix/client/versions", "", "").is_none() {
+        assert!(Instant::now() < deadline, "the node did not start");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    (node, port)
+}
+
+// CONTRACT: A call that must answer 200; its JSON body.
+fn ok(port: u16, method: &str, path: &str, token: &str, body: Value) -> Value {
+    let (status, answer) = http(port, method, path, token, &body.to_string()).unwrap();
+    assert_eq!(status, 200, "{method} {path}: {answer}");
+    serde_json::from_str(&answer).unwrap()
+}
+
+// CONTRACT: Log the operator in, ask for the view, and type into the queue room
+// and the project room. Returns the token.
+fn use_the_node(port: u16, txn: &str) -> String {
+    let token = ok(
+        port,
+        "POST",
+        "/_matrix/client/v3/login",
+        "",
+        json!({"type": "m.login.password", "password": "a-long-test-password",
+               "identifier": {"type": "m.id.user", "user": "alice"}}),
+    )["access_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    ok(port, "GET", "/_mrgd/hub_state", &token, json!({}));
+    for (n, room) in ["!hubd-queue-sec:hubd", "!hub-p:hubd"].iter().enumerate() {
+        ok(
+            port,
+            "POST",
+            &format!("/_matrix/client/v3/join/{room}"),
+            &token,
+            json!({}),
+        );
+        ok(
+            port,
+            "PUT",
+            &format!("/_matrix/client/v3/rooms/{room}/send/m.room.message/{txn}{n}"),
+            &token,
+            json!({"msgtype": "m.text", "body": format!("answer {txn}")}),
+        );
+    }
+    std::thread::sleep(Duration::from_secs(2));
+    token
+}
+
+#[test]
+fn a_read_only_node_writes_nothing_but_the_owner_records() {
+    let root = std::env::temp_dir().join(format!("mrgd-ro-node-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let hub = root.join("srv/hub");
+    for dir in ["srv/hub/queues", "srv/hub/projects", "data"] {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    std::fs::write(
+        hub.join("queues/sec.alpha.queue.md"),
+        "\n## 2026-08-05 11:30 \u{b7} from someone\nrotate the key\n",
+    )
+    .unwrap();
+    std::fs::write(
+        hub.join("journal.alpha.jsonl"),
+        "{\"ts\":\"2026-08-05 11:30\",\"kind\":\"note\",\"project\":\"p\",\"text\":\"x\"}\n",
+    )
+    .unwrap();
+    std::fs::write(hub.join("projects/p.md"), "# P\n").unwrap();
+
+    // A writable run makes the account and the rooms in the node's own data.
+    {
+        let (_node, port) = start(&root, &[]);
+        let register = "/_matrix/client/v3/register";
+        let account = json!({"username": "alice", "password": "a-long-test-password"});
+        let (status, answer) = http(port, "POST", register, "", &account.to_string()).unwrap();
+        assert_eq!(status, 401, "{answer}");
+        let mut proven = account.clone();
+        proven["auth"] = json!({"type": "m.login.dummy",
+            "session": serde_json::from_str::<Value>(&answer).unwrap()["session"]});
+        ok(port, "POST", register, "", proven);
+        std::thread::sleep(Duration::from_secs(3));
+    }
+    // What it left of a repository must not hide a sync that runs later.
+    let _ = std::fs::remove_dir_all(hub.join(".git"));
+    let _ = std::fs::remove_file(hub.join(".gitignore"));
+    let before = listing(&hub);
+
+    {
+        let (_node, port) = start(&root, &[("MATRIX_HS_HUBD_READONLY", "1")]);
+        let token = use_the_node(port, "off");
+        assert_eq!(listing(&hub), before, "the read-only hub was written");
+        for method in ["GET", "POST"] {
+            let (status, body) = http(port, method, "/_mrgd/hub_sync", &token, "").unwrap();
+            assert_eq!(status, 403, "{method} hub_sync: {body}");
+            assert!(body.contains("read-only"), "{body}");
+        }
+        assert_eq!(listing(&hub), before, "the read-only hub was written");
+    }
+
+    {
+        let (_node, port) = start(
+            &root,
+            &[
+                ("MATRIX_HS_HUBD_READONLY", "1"),
+                ("MATRIX_HS_HUB_DECISIONS", "1"),
+            ],
+        );
+        use_the_node(port, "on");
+        let mut after = listing(&hub);
+        let mut expected = before.clone();
+        let journal = PathBuf::from("journal.alpha.jsonl");
+        assert_ne!(
+            after.remove(&journal),
+            expected.remove(&journal),
+            "no record"
+        );
+        assert_eq!(after, expected, "more than the journal was written");
+        let text = std::fs::read_to_string(hub.join(&journal)).unwrap();
+        assert!(text.contains("reply: from=@alice:localhost"), "{text}");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}

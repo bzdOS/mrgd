@@ -41,6 +41,8 @@ struct Large {
 pub(crate) fn checkout_first(repo: &Repository, branch: &str, tip: Oid) -> Result<(), String> {
     checkout(repo, tip, LARGE)?;
     let refname = format!("refs/heads/{branch}");
+    let dir = repo.workdir().unwrap_or_else(|| repo.path());
+    crate::hub_write::check(dir).map_err(failed)?;
     repo.reference(&refname, tip, true, "mrgd: join")
         .map_err(failed)?;
     repo.set_head(&refname).map_err(failed)

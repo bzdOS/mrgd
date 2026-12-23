@@ -486,11 +486,15 @@ impl AppState {
     //            clone and its bare peer out of the live hub path; the handle
     //            then works on those instead. A different directory gets a new handle.
     //   input:  none
-    //   output: Option<Arc<HubSync>> (None without a hub directory)
+    //   output: Option<Arc<HubSync>> (None without a hub directory or when the
+    //           hub is read-only: a sync writes it)
     //   sideEffects: may create the handle
     // AppState::hub_sync:end
     pub fn hub_sync(&self) -> Option<Arc<runtime::hub_sync::HubSync>> {
         let dir = self.hub_dir()?;
+        if runtime::hub_write::is_sealed(&dir) {
+            return None;
+        }
         let (catalog, bare) = match runtime::hub::git_transport_state_dir_from_env(&dir) {
             Some(state) => (state.join("catalog"), Some(state.join("peer.git"))),
             None => (dir.clone(), None),

@@ -30,6 +30,7 @@
 use serde_json::{json, Value};
 use sha1::{Digest as Sha1Digest, Sha1};
 use sha2::Sha256;
+use crate::hub_write::resolve_lenient;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -403,32 +404,6 @@ pub fn ensure_hub_room(host: &dyn HubHost, operators: &[String]) -> String {
 
 // ───────────────────────── config ────────────────────────────────────────────
 
-// resolve_lenient:start
-//   purpose: Absolute-ish form of a path that may not exist yet: canonicalise the
-//            deepest existing ancestor (so symlinks into the hub are seen) and append
-//            the missing tail.
-// resolve_lenient:end
-fn resolve_lenient(p: &Path) -> PathBuf {
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    let mut cur = p.to_path_buf();
-    loop {
-        if let Ok(c) = std::fs::canonicalize(&cur) {
-            let mut out = c;
-            for t in tail.iter().rev() {
-                out.push(t);
-            }
-            return out;
-        }
-        match (cur.file_name().map(|f| f.to_os_string()), cur.parent()) {
-            (Some(f), Some(par)) => {
-                tail.push(f);
-                cur = par.to_path_buf();
-            }
-            _ => return p.to_path_buf(),
-        }
-    }
-}
-
 // readonly_state_dir:start
 //   purpose: Where a readonly bridge keeps its cursors: <MATRIX_HS_HUBD_STATE_DIR or
 //            MATRIX_HS_DATA_DIR/hubd-state>/<sub>. Refuses (Err) when no such dir is
@@ -732,6 +707,8 @@ pub struct HubReplicConfig {
     /// `reply: from=… sig=… room=… text=…` line (see ingest_decisions /
     /// ingest_replies). It is NOT materialise and NOT behind
     /// MATRIX_HS_HUBD_READONLY; the fleet enables it only by the owner's word.
+    /// Those lines are the one write a read-only hub takes
+    /// (hub_write::append_owner_record).
     /// Resolved ONCE at driver start like `operators`.
     pub decisions: bool,
 }
@@ -770,7 +747,10 @@ impl HubReplicConfig {
         let poll_ms = get("MATRIX_HS_HUBD_POLL_MS")
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or(1000);
-        let readonly = get("MATRIX_HS_HUBD_READONLY").is_some_and(|v| v.trim() == "1");
+        let readonly = crate::hub_write::requested(get);
+        if readonly {
+            crate::hub_write::seal(&hub_dir);
+        }
         let state_dir = if readonly {
             let mut forbidden: Vec<PathBuf> = vec![hub_dir.clone()];
             if let Some(p) = hub_dir.parent() {
@@ -3075,9 +3055,9 @@ async fn ingest_cards(
 //            delivers on) and whose target (m.relates_to.event_id) is a hub
 //            card/task record appends ONE line
 //              decision: yes|no ref=<event_id> from=<mxid>
-//            (✅ = yes, ❌ = no) to journal.<node>.jsonl through the same append
-//            class materialise applies a foreign event with, so the decision
-//            joins the journal every consumer already reads. ref is the
+//            (✅ = yes, ❌ = no) to journal.<node>.jsonl through
+//            hub_write::append_owner_record, so the decision joins the journal
+//            every consumer already reads, on a read-only hub too. ref is the
 //            reaction's TARGET (the card/task event), from the reactor's mxid.
 //            Each reaction is filed once: its id is recorded in
 //            state_dir/hubrep-decisions.seen (loaded by the driver at start),
@@ -3145,23 +3125,13 @@ fn ingest_decisions(
             if !records.contains(target) {
                 continue;
             }
-            let view = HubEventView {
-                kind: "append".into(),
-                path: format!("journal.{}.jsonl", cfg.node),
-                node: cfg.node.clone(),
-                hash: String::new(),
-                body: format!("decision: {verdict} ref={target} from={}\n", pdu.sender),
-                section: None,
-                order: 0,
-                gone: false,
-                version: 0,
-                base: String::new(),
-                fallback_text: String::new(),
-                pointer: None,
-                task: None,
-                appended: false,
-            };
-            if let Err(e) = apply_event_to_disk(&cfg.hub_dir, &view) {
+            let line = format!("decision: {verdict} ref={target} from={}\n", pdu.sender);
+            if let Err(e) = crate::hub_write::append_owner_record(
+                &cfg.hub_dir,
+                &cfg.node,
+                cfg.decisions,
+                &line,
+            ) {
                 mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: decision append {room_id}: {e}");
                 continue; // not recorded — retried next tick
             }
@@ -3192,8 +3162,8 @@ fn ingest_decisions(
 //            no hub/queue content key (an echo of a hub file, never chat) and
 //            has a non-empty body appends ONE line
 //              reply: from=<mxid> sig=<origin> room=<room_id> text=<body>
-//            to journal.<node>.jsonl through the same append class
-//            (apply_event_to_disk) ingest_decisions/materialise use, so the
+//            to journal.<node>.jsonl through the same door
+//            (hub_write::append_owner_record) as ingest_decisions, so the
 //            role's answer joins the journal every consumer reads with the
 //            sender's verified signature preserved. Newlines/tabs in the body
 //            are flattened to spaces so one reply is exactly one journal line.
@@ -3275,26 +3245,16 @@ fn ingest_replies(
             if flat.is_empty() {
                 continue;
             }
-            let view = HubEventView {
-                kind: "append".into(),
-                path: format!("journal.{}.jsonl", cfg.node),
-                node: cfg.node.clone(),
-                hash: String::new(),
-                body: format!(
-                    "reply: from={} sig={} room={} text={}\n",
-                    pdu.sender, origin, room_id, flat
-                ),
-                section: None,
-                order: 0,
-                gone: false,
-                version: 0,
-                base: String::new(),
-                fallback_text: String::new(),
-                pointer: None,
-                task: None,
-                appended: false,
-            };
-            if let Err(e) = apply_event_to_disk(&cfg.hub_dir, &view) {
+            let line = format!(
+                "reply: from={} sig={} room={} text={}\n",
+                pdu.sender, origin, room_id, flat
+            );
+            if let Err(e) = crate::hub_write::append_owner_record(
+                &cfg.hub_dir,
+                &cfg.node,
+                cfg.decisions,
+                &line,
+            ) {
                 mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: reply append {room_id}: {e}");
                 continue; // not recorded — retried next tick
             }
@@ -3356,26 +3316,16 @@ fn apply_plugin_outbox(
         if seen.contains(&key) {
             continue;
         }
-        let view = HubEventView {
-            kind: "append".into(),
-            path: format!("journal.{}.jsonl", cfg.node),
-            node: cfg.node.clone(),
-            hash: String::new(),
-            body: format!(
-                "decision: {} ref={} from=plugin:{}\n",
-                write.value, card, write.kind
-            ),
-            section: None,
-            order: 0,
-            gone: false,
-            version: 0,
-            base: String::new(),
-            fallback_text: String::new(),
-            pointer: None,
-            task: None,
-            appended: false,
-        };
-        if let Err(e) = apply_event_to_disk(&cfg.hub_dir, &view) {
+        let line = format!(
+            "decision: {} ref={} from=plugin:{}\n",
+            write.value, card, write.kind
+        );
+        if let Err(e) = crate::hub_write::append_owner_record(
+            &cfg.hub_dir,
+            &cfg.node,
+            cfg.decisions,
+            &line,
+        ) {
             mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: plugin outbox append: {e}");
             continue; // not recorded — retried next tick
         }
@@ -4003,14 +3953,7 @@ static PROJECT_REPLY_WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::
 //   sideEffects: creates/appends to the file
 // append:end
 fn append(path: &Path, text: &str) -> std::io::Result<u64> {
-    use std::io::Write as _;
-    let mut f = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?;
-    f.write_all(text.as_bytes())?;
-    f.flush()?;
-    Ok(f.metadata()?.len())
+    crate::hub_write::append(path, text)
 }
 
 // front_matter_pairs:start
@@ -7171,24 +7114,13 @@ fn apply_event_to_disk(hub_dir: &Path, ev: &HubEventView) -> Result<(), String> 
     match ev.kind.as_str() {
         "append" => {
             if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                crate::hub_write::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
-            use std::io::Write;
-            let mut f = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&target)
-                .map_err(|e| e.to_string())?;
-            f.write_all(ev.body.as_bytes()).map_err(|e| e.to_string())?;
+            crate::hub_write::append(&target, &ev.body).map_err(|e| e.to_string())?;
             Ok(())
         }
         "full" => {
-            if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
-            let tmp = target.with_extension("mrgdhub.tmp");
-            std::fs::write(&tmp, ev.body.as_bytes()).map_err(|e| e.to_string())?;
-            std::fs::rename(&tmp, &target).map_err(|e| e.to_string())?;
+            crate::hub_write::replace(&target, &ev.body).map_err(|e| e.to_string())?;
             Ok(())
         }
         other => Err(format!("unknown kind {other:?}")),
@@ -7706,18 +7638,12 @@ fn apply_section_state(
             let path = cfg.hub_dir.join(&rel);
             let current = std::fs::read_to_string(&path).unwrap_or_default();
             if assembled != current {
-                if let Some(parent) = path.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                let tmp = path.with_extension("mrgdhub.tmp");
-                if std::fs::write(&tmp, assembled.as_bytes()).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
-                    if !local_kept {
-                        mem.cards.insert(
-                            rel.clone(),
-                            CardState { hash: sha256_hex(assembled.as_bytes()), applied: true },
-                        );
-                        mem.dirty = true;
-                    }
+                if crate::hub_write::replace(&path, &assembled).is_ok() && !local_kept {
+                    mem.cards.insert(
+                        rel.clone(),
+                        CardState { hash: sha256_hex(assembled.as_bytes()), applied: true },
+                    );
+                    mem.dirty = true;
                 }
             } else if !local_kept {
                 mem.cards.insert(
@@ -7858,12 +7784,7 @@ fn apply_task_events(
         if disk.len() >= assembled.len() {
             continue;
         }
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let tmp = path.with_extension("mrgdhub.tmp");
-        if std::fs::write(&tmp, assembled.as_bytes()).is_err() || std::fs::rename(&tmp, &path).is_err()
-        {
+        if crate::hub_write::replace(&path, &assembled).is_err() {
             mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: write task log {rel}");
         }
     }
@@ -7967,11 +7888,7 @@ fn apply_journal_events(
                 continue;
             }
         }
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let tmp = path.with_extension("mrgdhub.tmp");
-        if std::fs::write(&tmp, assembled.as_bytes()).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
+        if crate::hub_write::replace(&path, &assembled).is_ok() {
             jmem.files.insert(rel, reg);
             jmem.dirty = true;
         } else {
@@ -8405,13 +8322,7 @@ async fn materialise(
             if assembled == current {
                 continue;
             }
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let tmp = path.with_extension("mrgdhub.tmp");
-            if std::fs::write(&tmp, assembled.as_bytes()).is_ok() && std::fs::rename(&tmp, &path).is_ok()
-                && !local_kept
-            {
+            if crate::hub_write::replace(&path, &assembled).is_ok() && !local_kept {
                 // No local edit was kept: the file is exactly the registers now,
                 // so ingest must not echo it back.
                 mem.cards.insert(

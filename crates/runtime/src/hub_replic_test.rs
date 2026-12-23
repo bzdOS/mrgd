@@ -243,6 +243,34 @@ mod tests {
         );
     }
 
+    // test:hub_replic_decision_on_a_sealed_hub:start
+    //   purpose: A read-only node seals its hub; with the owner switch on the
+    //            decision line still lands, and it is the only file written.
+    //   input:  one project room: a task record + an operator's mark on it
+    //   output: the hub holds journal.hubtest.jsonl and nothing new beside it
+    //   sideEffects: temp hub and state dirs; one spawned driver
+    // test:hub_replic_decision_on_a_sealed_hub:end
+    #[tokio::test]
+    async fn hub_replic_decision_on_a_sealed_hub() {
+        let dir = tmp("sealed");
+        let hub = TestHub::new("hubtest");
+        let (room, target) = seed_task(&hub).await;
+        react(&hub, &room, "@op:hubtest", &target, "✅").await;
+        let mut config = cfg(&dir, true, &["@op:hubtest"]);
+        config.state_dir = dir.with_extension("state");
+        crate::hub_write::seal(&dir);
+        let before = std::fs::read_dir(&dir).unwrap().count();
+
+        spawn_with(Arc::new(hub.clone()), config);
+
+        let journal = dir.join("journal.hubtest.jsonl");
+        assert!(
+            wait_for(|| file_has(&journal, &format!("decision: yes ref={target}"))).await,
+            "the owner's record must pass the seal"
+        );
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), before + 1);
+    }
+
     // test:hub_replic_operator_decision_no_verdict:start
     //   purpose: An operator's ❌ on the same shape of target files the `no`
     //            verdict — the emoji maps to the verdict half of the format.
