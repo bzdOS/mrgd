@@ -2,7 +2,9 @@
 // MODULE: crates/runtime/src/sandbox.rs
 // PURPOSE: Locked-down Lua execution for untrusted plugin scripts (ADR section 2.2,
 //          "Lua without io, os and network, with memory and time ceilings"). Dangerous
-//          globals (io/os/package/module loaders/network) are removed, the Lua state
+//          globals (io/os/package/module loaders/network) are removed, so are the
+//          ways around the time ceiling (coroutines, finalizers, a protected call
+//          that keeps the interrupt), the Lua state
 //          memory allocator is capped, and an instruction hook interrupts runaway
 //          loops. Every violation is returned to the host as an mlua error, never as a
 //          panic. Also supplies new_sandboxed_lua, the persistent sandboxed state the
@@ -82,6 +84,8 @@ const DISABLED_GLOBALS: &[&str] = &[
     "https",
     "network",
     "luasocket",
+    // The instruction hook is per thread: a coroutine's loop is never interrupted.
+    "coroutine",
 ];
 
 // lock_down:start
@@ -97,6 +101,24 @@ fn lock_down(lua: &Lua) -> mlua::Result<()> {
     }
     Ok(())
 }
+
+// CONTRACT: The interrupt is an ordinary Lua error and a finalizer runs with
+// hooks off, so `pcall`/`xpcall` re-raise once the budget is spent and a
+// metatable with `__gc` is refused.
+const GUARD: &str = r#"
+local check = ...
+local pcall0, xpcall0, setmetatable0 = pcall, xpcall, setmetatable
+local rawget, type, error = rawget, type, error
+local function after(...) check() return ... end
+function pcall(...) return after(pcall0(...)) end
+function xpcall(...) return after(xpcall0(...)) end
+function setmetatable(t, mt)
+    if type(mt) == "table" and rawget(mt, "__gc") ~= nil then
+        error("sandbox: __gc is not available", 2)
+    end
+    return setmetatable0(t, mt)
+end
+"#;
 
 // sandbox_clock:start
 //   purpose: Resettable wall-clock deadline shared with a sandboxed Lua state's
@@ -133,6 +155,15 @@ impl SandboxClock {
             .elapsed()
             > self.deadline
     }
+
+    fn check(&self) -> mlua::Result<()> {
+        if self.expired() {
+            return Err(mlua::Error::RuntimeError(
+                "sandbox: script time limit exceeded".to_string(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 // new_sandboxed_lua:start
@@ -153,15 +184,14 @@ pub fn new_sandboxed_lua(limits: SandboxLimits) -> mlua::Result<(Lua, SandboxClo
     lua.set_hook(
         HookTriggers::new().every_nth_instruction(limits.hook_instructions),
         move |_lua, _debug| {
-            if hook_clock.expired() {
-                return Err(mlua::Error::RuntimeError(
-                    "sandbox: script time limit exceeded".to_string(),
-                ));
-            }
+            hook_clock.check()?;
             Ok(VmState::Continue)
         },
     );
+    let guard_clock = clock.clone();
+    let check = lua.create_function(move |_, ()| guard_clock.check())?;
     clock.arm();
+    lua.load(GUARD).set_name("sandbox").call::<()>(check)?;
     Ok((lua, clock))
 }
 
@@ -267,5 +297,50 @@ mod tests {
             return sum
         "#;
         run_sandboxed_with(src, test_limits()).expect("safe script should run within limits");
+    }
+
+    // CONTRACT: The script ends with an error within the budget; the run is on
+    // its own thread so an escaped loop fails the test instead of hanging it.
+    fn ends(src: &'static str) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(run_sandboxed_with(src, test_limits()).is_err());
+        });
+        let refused = rx
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap_or_else(|_| panic!("escaped the time ceiling: {src}"));
+        assert!(refused, "ran without an error: {src}");
+    }
+
+    #[test]
+    fn a_loop_in_a_coroutine_is_interrupted() {
+        ends("coroutine.wrap(function() while true do end end)()");
+    }
+
+    #[test]
+    fn a_protected_call_cannot_swallow_the_time_ceiling() {
+        ends("while true do pcall(function() while true do end end) end");
+        ends(
+            "while true do xpcall(function() while true do end end, function(e) return e end) end",
+        );
+        ends("while true do pcall(pcall, function() while true do end end) end");
+    }
+
+    #[test]
+    fn a_finalizer_cannot_run_past_the_time_ceiling() {
+        ends("setmetatable({}, { __gc = function() while true do end end }) collectgarbage()");
+    }
+
+    #[test]
+    fn protected_calls_and_metatables_still_work() {
+        let src = r#"
+            local ok, a, b = pcall(function() return nil, 2 end)
+            assert(ok and a == nil and b == 2)
+            local no, why = pcall(error, "x", 0)
+            assert(not no and why == "x")
+            local t = setmetatable({}, { __index = function() return 7 end })
+            assert(t.any == 7)
+        "#;
+        run_sandboxed_with(src, test_limits()).expect("ordinary use is untouched");
     }
 }

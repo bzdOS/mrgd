@@ -1077,6 +1077,12 @@ pub(crate) fn json_to_lua(lua: &Lua, v: &serde_json::Value) -> mlua::Result<LuaV
     })
 }
 
+// The most a value returned by a plugin may take once converted.
+#[cfg(feature = "scripting")]
+const JSON_MAX_DEPTH: usize = 64;
+#[cfg(feature = "scripting")]
+const JSON_MAX_BYTES: usize = 16 * 1024 * 1024;
+
 // lua_to_json:start
 //   purpose: Reverse of json_to_lua for the package builder: a hub_widget_view
 //            Lua table becomes serde_json::Value so it can be serialized to the
@@ -1085,10 +1091,32 @@ pub(crate) fn json_to_lua(lua: &Lua, v: &serde_json::Value) -> mlua::Result<LuaV
 //            directly. The view only carries JSON-friendly data.
 //   input:  one owned mlua value returned by the view hook
 //   output: the equivalent serde_json value; RuntimeError on a non-JSON Lua type
+//           and on a value nested or grown past the limits below: a table that
+//           holds itself would overflow the stack, shared tables expand
 //   sideEffects: allocates JSON values only; no I/O
 // lua_to_json:end
 #[cfg(feature = "scripting")]
 pub(crate) fn lua_to_json(v: LuaValue) -> mlua::Result<serde_json::Value> {
+    let mut left = JSON_MAX_BYTES;
+    json_within(v, JSON_MAX_DEPTH, &mut left)
+}
+
+// CONTRACT: Take `cost` from what is left of the converted value's size.
+#[cfg(feature = "scripting")]
+fn spend(left: &mut usize, cost: usize) -> mlua::Result<()> {
+    *left = left.checked_sub(cost).ok_or_else(|| {
+        mlua::Error::RuntimeError("sandbox: the returned value is too large".to_string())
+    })?;
+    Ok(())
+}
+
+// CONTRACT: lua_to_json with `depth` levels and `left` bytes still allowed.
+#[cfg(feature = "scripting")]
+fn json_within(v: LuaValue, depth: usize, left: &mut usize) -> mlua::Result<serde_json::Value> {
+    spend(left, 8)?;
+    if let LuaValue::String(s) = &v {
+        spend(left, s.as_bytes().len())?;
+    }
     Ok(match v {
         LuaValue::Nil => serde_json::Value::Null,
         LuaValue::Boolean(b) => serde_json::Value::Bool(b),
@@ -1097,6 +1125,9 @@ pub(crate) fn lua_to_json(v: LuaValue) -> mlua::Result<serde_json::Value> {
             .map_or(serde_json::Value::Null, serde_json::Value::Number),
         LuaValue::String(s) => serde_json::Value::String(s.to_str()?.to_owned()),
         LuaValue::Table(t) => {
+            let depth = depth.checked_sub(1).ok_or_else(|| {
+                mlua::Error::RuntimeError("sandbox: the returned value is nested too deep".into())
+            })?;
             let mut pairs: Vec<(LuaValue, LuaValue)> = Vec::new();
             for pair in t.pairs::<LuaValue, LuaValue>() {
                 let (k, val) = pair?;
@@ -1115,18 +1146,21 @@ pub(crate) fn lua_to_json(v: LuaValue) -> mlua::Result<serde_json::Value> {
                 items.sort_by_key(|(i, _)| *i);
                 let mut arr = Vec::with_capacity(items.len());
                 for (_, val) in items {
-                    arr.push(lua_to_json(val)?);
+                    arr.push(json_within(val, depth, left)?);
                 }
                 serde_json::Value::Array(arr)
             } else {
                 let mut map = serde_json::Map::new();
                 for (k, val) in pairs {
                     let key = match k {
-                        LuaValue::String(s) => s.to_str()?.to_owned(),
+                        LuaValue::String(s) => {
+                            spend(left, s.as_bytes().len())?;
+                            s.to_str()?.to_owned()
+                        }
                         LuaValue::Integer(i) => i.to_string(),
                         other => format!("{other:?}"),
                     };
-                    map.insert(key, lua_to_json(val)?);
+                    map.insert(key, json_within(val, depth, left)?);
                 }
                 serde_json::Value::Object(map)
             }
@@ -2339,5 +2373,29 @@ mod tests {
         assert_eq!(sends[2], ("timer".to_string(), "42".to_string()));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(all(test, feature = "scripting"))]
+mod conversion_tests {
+    use super::lua_to_json;
+    use mlua::{Lua, Value as LuaValue};
+
+    #[test]
+    fn a_hostile_value_is_refused() {
+        let lua = Lua::new();
+        for src in [
+            "local t = {} t.me = t return t",
+            "local t = {1} for _ = 1, 60 do t = {t, t} end return t",
+            "local s, t = string.rep('a', 1024 * 1024), {} for i = 1, 64 do t[i] = s end return t",
+        ] {
+            let value: LuaValue = lua.load(src).eval().unwrap();
+            assert!(lua_to_json(value).is_err(), "{src}");
+        }
+        let value: LuaValue = lua.load("return {a = {1, 2}, b = 'x'}").eval().unwrap();
+        assert_eq!(
+            lua_to_json(value).unwrap().to_string(),
+            r#"{"a":[1,2],"b":"x"}"#
+        );
     }
 }
