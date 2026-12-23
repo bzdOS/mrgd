@@ -12,8 +12,9 @@
 // END_AI_HEADER
 
 use crate::hub::{hub_room_id, project_slug_from_room_id, redact_secrets};
-use crate::hub_scan::{self, Fields};
+use crate::hub_scan::{self, Fields, Stamp};
 use serde_json::{json, Map, Value};
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -69,11 +70,26 @@ pub(crate) fn scrub(v: &mut Value) {
 struct Card<'a> {
     id: &'a str,
     fields: &'a Fields,
+    last: &'a Stamp,
 }
 
 impl Card<'_> {
     fn closed(&self) -> bool {
         matches!(self.fields.status.as_deref(), Some("done" | "closed"))
+    }
+
+    // CONTRACT: One of the words the client knows; anything else is open.
+    fn status(&self) -> &str {
+        match self.fields.status.as_deref() {
+            Some(s @ ("in_progress" | "blocked" | "done" | "closed")) => s,
+            _ => "open",
+        }
+    }
+
+    // CONTRACT: Unix seconds of the task's latest change, None when its events
+    // carry no readable time.
+    fn updated(&self) -> Option<u64> {
+        Some(hub_scan::stamp_ms(&self.last.ts) / 1000).filter(|at| *at > 0)
     }
 
     fn priority(&self) -> Option<&str> {
@@ -83,11 +99,12 @@ impl Card<'_> {
             .filter(|p| matches!(*p, "high" | "med" | "low"))
     }
 
+    // CONTRACT: Work under way and stuck work first, then high priority, so
+    // age alone never cuts it off, then the rest.
     fn rank(&self) -> u8 {
-        match self.priority() {
-            Some("high") => 0,
-            Some("med") => 1,
-            Some("low") => 3,
+        match self.status() {
+            "blocked" | "in_progress" => 0,
+            _ if self.priority() == Some("high") => 1,
             _ => 2,
         }
     }
@@ -115,6 +132,10 @@ impl Card<'_> {
             out.insert("depends_on".into(), json!(deps));
         }
         out.insert("closed".into(), json!(self.closed()));
+        out.insert("status".into(), json!(self.status()));
+        if let Some(at) = self.updated() {
+            out.insert("updated".into(), json!(at));
+        }
         Value::Object(out)
     }
 }
@@ -205,7 +226,8 @@ pub(crate) struct Kanban {
     pub(crate) items: Vec<Value>,
 }
 
-// CONTRACT: Open cards by priority then recency, then the most recently closed.
+// CONTRACT: Open cards: blocked and in progress, then high priority, then the
+// rest, freshest first within each; then the most recently closed.
 pub(crate) fn task_cards(dir: &Path, scope: &Scope) -> Kanban {
     if matches!(scope, Scope::Nothing) {
         return Kanban::default();
@@ -221,14 +243,15 @@ pub(crate) fn task_cards(dir: &Path, scope: &Scope) -> Kanban {
                 Card {
                     id,
                     fields: &t.fields,
+                    last: &t.last,
                 },
                 t.seq,
             )
         })
         .partition(|(c, _)| c.closed());
     let (total, open_count) = (open.len() + closed.len(), open.len());
-    open.sort_by_key(|(c, seq)| (c.rank(), std::cmp::Reverse(*seq)));
-    closed.sort_by_key(|(_, seq)| std::cmp::Reverse(*seq));
+    open.sort_by_cached_key(|(c, seq)| (c.rank(), Reverse(c.updated()), Reverse(*seq)));
+    closed.sort_by_cached_key(|(c, seq)| (Reverse(c.updated()), Reverse(*seq)));
     open.truncate(OPEN_CARDS_MAX);
     closed.truncate(CLOSED_CARDS_MAX);
     Kanban {
@@ -252,6 +275,7 @@ pub(crate) fn activity(dir: &Path, slugs: &[String]) -> Vec<(usize, Option<u64>)
         let card = Card {
             id,
             fields: &t.fields,
+            last: &t.last,
         };
         if let Some(project) = t.fields.project.as_deref().filter(|_| !card.closed()) {
             *open.entry(project).or_default() += 1;
@@ -294,6 +318,7 @@ pub(crate) fn task_card(dir: &Path, id: &str) -> Option<Value> {
         Card {
             id,
             fields: &task.fields,
+            last: &task.last,
         }
         .to_value(),
     )
@@ -319,7 +344,8 @@ pub(crate) fn journal_tail(dir: &Path, scope: &Scope, limit: usize) -> Vec<Value
 
 // CONTRACT: One row per agent, freshest first: presence/*.json, presence.jsonl,
 // presence.json and the per-node presence.<node>.json files (their "agents").
-// With `within`, only those whose last_seen is no older than that.
+// With `within`, only those whose last_seen is no older than that, and `fresh`
+// on those still inside their own ttlMin (15 minutes when not said).
 pub(crate) fn presence(dir: &Path, within: Option<Duration>) -> Vec<Value> {
     fn take(rows: &mut Vec<Value>, v: Value) {
         match v {
@@ -370,7 +396,7 @@ pub(crate) fn presence(dir: &Path, within: Option<Duration>) -> Vec<Value> {
             .unwrap_or("")
             .to_string()
     };
-    rows.sort_by_key(|v| std::cmp::Reverse(seen(v)));
+    rows.sort_by_key(|v| Reverse(seen(v)));
     let mut names = HashSet::new();
     rows.retain(|v| {
         match v
@@ -388,6 +414,17 @@ pub(crate) fn presence(dir: &Path, within: Option<Duration>) -> Vec<Value> {
             .unwrap_or_default();
         let since = now.saturating_sub(within).as_millis();
         rows.retain(|v| u128::from(hub_scan::stamp_ms(&seen(v))) >= since);
+        for row in &mut rows {
+            let ttl = row.get("ttlMin").and_then(Value::as_u64).unwrap_or(15);
+            let age = now
+                .as_millis()
+                .saturating_sub(u128::from(hub_scan::stamp_ms(&seen(row))));
+            if age <= u128::from(ttl) * 60_000 {
+                if let Value::Object(o) = row {
+                    o.insert("fresh".into(), json!(true));
+                }
+            }
+        }
     }
     rows.truncate(PEOPLE_MAX);
     rows.iter_mut().for_each(scrub);

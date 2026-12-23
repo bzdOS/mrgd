@@ -1054,7 +1054,11 @@ pub(crate) fn json_to_lua(lua: &Lua, v: &serde_json::Value) -> mlua::Result<LuaV
     Ok(match v {
         serde_json::Value::Null => LuaValue::Nil,
         serde_json::Value::Bool(b) => LuaValue::Boolean(*b),
-        serde_json::Value::Number(n) => LuaValue::Number(n.as_f64().unwrap_or(f64::NAN)),
+        // A whole number stays whole: it reaches the plugin and comes back as 8, not 8.0.
+        serde_json::Value::Number(n) => match n.as_i64() {
+            Some(i) => LuaValue::Integer(i),
+            None => LuaValue::Number(n.as_f64().unwrap_or(f64::NAN)),
+        },
         serde_json::Value::String(s) => LuaValue::String(lua.create_string(s)?),
         serde_json::Value::Array(a) => {
             let t = lua.create_table()?;

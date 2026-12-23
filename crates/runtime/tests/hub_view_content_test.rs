@@ -55,7 +55,7 @@ fn view(tag: &str, room: &str) -> Value {
     std::fs::write(
         hub.join("presence.two.json"),
         // One checked in within the day (never goes stale), one long ago.
-        r#"{"node":"two","agents":[{"agent":"ops","status":"on call","state":"turn","last_seen":"2999-01-01T12:00:00Z"},{"agent":"gone","state":"turn","last_seen":"2026-01-01T12:00:00Z"}]}"#,
+        r#"{"node":"two","agents":[{"agent":"ops","status":"on call","state":"turn","task_id":"a2","last_seen":"2999-01-01T12:00:00Z"},{"agent":"gone","state":"turn","last_seen":"2026-01-01T12:00:00Z"}]}"#,
     )
     .unwrap();
     let vocab = dir.join("VOCAB.md");
@@ -134,8 +134,80 @@ fn kanban_cards_carry_what_the_client_draws() {
     let v = view("cards", "!hub-alpha:hubd");
     assert_eq!(
         column(&v, "open"),
-        &json!([{"id":"a2","title":"second task renamed","priority":"low","assignee":"ops","dep":"a1"}])
+        &json!([{"id":"a2","title":"second task renamed","priority":"low","assignee":"ops","dep":"a1",
+                 "status":"open","updated":1767265260,"live":true}])
     );
+}
+
+#[test]
+fn an_old_high_task_is_not_cut_off_by_newer_ones() {
+    let dir = std::env::temp_dir().join(format!("hub-high-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("projects")).unwrap();
+    std::fs::write(dir.join("projects/alpha.md"), "# Alpha\n").unwrap();
+    let add = |id: &str, ts: &str, status: &str, importance: &str| {
+        let t = json!({"text": id, "project": "alpha", "status": status, "importance": importance});
+        format!(
+            "{}\n",
+            json!({"ev": "add", "id": id, "node": "a", "ts": ts, "t": t})
+        )
+    };
+    let mut log = add("old-high", "2025-01-01 09:00", "open", "high");
+    log += &add("old-runs", "2025-01-01 08:00", "in_progress", "low");
+    // More newer tasks than the view holds.
+    for n in 0..120 {
+        log += &add(&format!("new-{n}"), "2026-01-01 10:00", "open", "med");
+    }
+    std::fs::write(dir.join("tasks.a.events.jsonl"), log).unwrap();
+    let node = runtime::embed::HubNode::open(&dir, "view").unwrap();
+    let list: Value = serde_json::from_str(&node.call("task_list", "{}").unwrap()).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let items = list["items"].as_array().unwrap();
+    assert_eq!(items.len(), 100);
+    assert_eq!(items[0]["id"], "old-runs");
+    assert_eq!(items[1]["id"], "old-high");
+}
+
+#[test]
+fn blocked_and_running_tasks_stand_first_the_freshest_on_top() {
+    // All of one priority, so only status and time decide.
+    let dir = std::env::temp_dir().join(format!("hub-order-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("projects")).unwrap();
+    std::fs::write(dir.join("projects/alpha.md"), "# Alpha\n").unwrap();
+    let add = |id: &str, ts: &str, status: &str| {
+        let t = json!({"text": id, "project": "alpha", "status": status, "importance": "high"});
+        format!(
+            "{}\n",
+            json!({"ev": "add", "id": id, "node": "a", "ts": ts, "t": t})
+        )
+    };
+    let log = [
+        add("waits", "2026-01-01 12:00", "open"),
+        add("runs", "2026-01-01 10:00", "in_progress"),
+        add("stuck", "2026-01-01 11:00", "blocked"),
+        add("older", "2026-01-01 09:00", "open"),
+    ]
+    .concat();
+    std::fs::write(dir.join("tasks.a.events.jsonl"), log).unwrap();
+    let node = runtime::embed::HubNode::open(&dir, "view").unwrap();
+    let list: Value = serde_json::from_str(&node.call("task_list", "{}").unwrap()).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let order: Vec<(&str, &str)> = list["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| (c["id"].as_str().unwrap(), c["status"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        order,
+        [
+            ("stuck", "blocked"),
+            ("runs", "in_progress"),
+            ("waits", "open"),
+            ("older", "open")
+        ]
+    );
+    // A whole number, not 1767268800.0.
+    assert_eq!(list["items"][2]["updated"], json!(1767268800));
 }
 
 #[test]
