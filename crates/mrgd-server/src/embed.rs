@@ -47,8 +47,12 @@ fn next_handle() -> u64 {
 //   output: u64 handle, 0 means start failed
 //   sideEffects: binds a listening socket, spawns a tokio runtime on a thread
 // mrgd_embed_start:end
+///
+/// # Safety
+/// `data_dir` and `bind` are each NULL or point to a NUL-terminated string that
+/// stays readable for the call.
 #[no_mangle]
-pub extern "C" fn mrgd_embed_start(
+pub unsafe extern "C" fn mrgd_embed_start(
     data_dir: *const c_char,
     bind: *const c_char,
     port: u16,
