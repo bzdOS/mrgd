@@ -168,8 +168,10 @@ fn stalling_relay(to: u16, limit: usize) -> (u16, Arc<AtomicUsize>, Arc<AtomicBo
                 let mut buffer = [0; 16 * 1024];
                 let mut sent = 0;
                 while let Ok(n @ 1..) = server.read(&mut buffer) {
-                    while stalled && sent >= limit {
-                        std::thread::sleep(Duration::from_secs(60));
+                    if stalled && sent >= limit {
+                        loop {
+                            std::thread::park();
+                        }
                     }
                     if client.write_all(&buffer[..n]).is_err() {
                         break;

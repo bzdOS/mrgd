@@ -331,7 +331,7 @@ impl HubSync {
                 if let Ok(mut slot) = self.last_transport.lock() {
                     *slot = Some(format!("{carrier}/err"));
                 }
-                Err(reason.into())
+                Err(reason)
             }
         }
     }
@@ -550,7 +550,13 @@ impl HubSync {
         if local == theirs {
             return Ok(());
         }
-        match ahead_behind(&self.hub_dir, local, theirs)? {
+        let apart = ahead_behind(&self.hub_dir, local, theirs)?;
+        #[cfg(feature = "hub-git")]
+        if apart.1 > 0 {
+            let repo = crate::git_sync::open(&self.hub_dir)?;
+            space::require_checkout(&repo, Some(local), theirs)?;
+        }
+        match apart {
             (0, 0) => Ok(()),
             (_, 0) => self.push_to(peer, branch),
             (0, _) => Ok(fast_forward(&self.hub_dir, theirs)?),

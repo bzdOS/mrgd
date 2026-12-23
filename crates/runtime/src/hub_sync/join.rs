@@ -495,32 +495,12 @@ fn check_out(
     if index.exists() {
         hub_write::remove_file(&index).map_err(at(&index))?;
     }
-    space::require(hub_dir, tree_bytes(&repo, main)?)?;
+    space::require_checkout(&repo, None, main)?;
     set_aside(hub_dir, &held, node)?;
     hub_write::write(&marker, b"").map_err(at(&marker))?;
     unpack::checkout_first(&repo, BRANCH, main, written)?;
     hub_write::remove_file(&marker).map_err(at(&marker))?;
     put_back(&held, hub_dir)
-}
-
-// CONTRACT: What the files of a commit take when written out.
-fn tree_bytes(repo: &Repository, main: Oid) -> Result<u64, String> {
-    let odb = repo.odb().map_err(failed("join"))?;
-    let tree = repo
-        .find_commit(main)
-        .and_then(|commit| commit.tree())
-        .map_err(failed("join"))?;
-    let mut bytes = 0;
-    tree.walk(TreeWalkMode::PreOrder, |_, entry| {
-        if entry.kind() == Some(ObjectType::Blob) {
-            bytes += odb
-                .read_header(entry.id())
-                .map_or(0, |(size, _)| size as u64);
-        }
-        TreeWalkResult::Ok
-    })
-    .map_err(failed("join"))?;
-    Ok(bytes)
 }
 
 fn remove_tree_files(repo: &Repository, hub_dir: &Path, main: Oid) -> Result<(), String> {

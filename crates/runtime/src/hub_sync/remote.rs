@@ -300,6 +300,9 @@ fn online<T: Send>(
     })
 }
 
+/// main of the server as fetched, and as it was before.
+type Tips = (Option<Oid>, Option<Oid>);
+
 // fetch_main:start
 //   purpose: Bring the repository's main here and see what it holds under this
 //            device's ref.
@@ -315,7 +318,7 @@ pub(super) fn fetch_main(
     identity: Option<ssh::Identity>,
     depth: i32,
     taken: &(dyn Fn(u64) -> bool + Sync),
-) -> (Result<(Option<Oid>, Option<Oid>), HubError>, ssh::Heard) {
+) -> (Result<Tips, HubError>, ssh::Heard) {
     // A download that would fill the disk is given up while there is room.
     let full = AtomicBool::new(false);
     let checked = AtomicU64::new(0);
@@ -479,16 +482,26 @@ fn commit(hub_dir: &Path, node: &str) -> Result<bool, String> {
 //   output: paths where main's version replaced a local change
 //   sideEffects: moves the branch and the worktree
 // take:end
-fn take(hub_dir: &Path, node: &str, theirs: Oid) -> Result<Vec<String>, String> {
+fn take(hub_dir: &Path, node: &str, theirs: Oid) -> Result<Vec<String>, HubError> {
     let local = git_sync::head_oid(hub_dir)?;
     if local == theirs {
         return Ok(Vec::new());
     }
-    match git_sync::ahead_behind(hub_dir, local, theirs)? {
-        (_, 0) => Ok(Vec::new()),
-        (0, _) => git_sync::fast_forward(hub_dir, theirs).map(|()| Vec::new()),
-        _ => git_sync::merge(hub_dir, theirs, node, &format!("{node}@local")),
+    let (ahead, behind) = git_sync::ahead_behind(hub_dir, local, theirs)?;
+    if behind == 0 {
+        return Ok(Vec::new());
     }
+    space::require_checkout(&git_sync::open(hub_dir)?, Some(local), theirs)?;
+    if ahead == 0 {
+        git_sync::fast_forward(hub_dir, theirs)?;
+        return Ok(Vec::new());
+    }
+    Ok(git_sync::merge(
+        hub_dir,
+        theirs,
+        node,
+        &format!("{node}@local"),
+    )?)
 }
 
 // sync:start

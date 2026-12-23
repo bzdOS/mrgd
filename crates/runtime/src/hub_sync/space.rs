@@ -3,11 +3,13 @@
 // PURPOSE: The room left on the file system of a hub, asked before a step that
 //          would fill it: libgit2 reports a full disk as a sentence only, so
 //          the refusal is made here, with its kind.
-// DEPENDENCIES: libc (unix), kernel32 (windows), crate::hub_error
-// PUBLIC_API (crate): RESERVE, free, require
+// DEPENDENCIES: libc (unix), kernel32 (windows), git2, crate::hub_error
+// PUBLIC_API (crate): RESERVE, free, require, require_checkout
 // END_AI_HEADER
 
 use std::path::Path;
+
+use git2::{Delta, Oid, Repository};
 
 use crate::hub_error::{kind, HubError};
 
@@ -85,6 +87,44 @@ pub(super) fn require(dir: &Path, bytes: u64) -> Result<(), HubError> {
     }
 }
 
+// require_checkout:start
+//   purpose: Refuse before the worktree is moved from one commit to another
+//            when the files that would be written do not fit.
+//   input:  repository, the commit checked out (None for an empty worktree),
+//           the commit to check out
+//   output: Ok, or "no-space"
+//   sideEffects: reads object headers
+// require_checkout:end
+pub(super) fn require_checkout(
+    repo: &Repository,
+    from: Option<Oid>,
+    to: Oid,
+) -> Result<(), HubError> {
+    let dir = repo.workdir().unwrap_or_else(|| repo.path());
+    let bytes = written(repo, from, to).map_err(|e| format!("hub: checkout: {e}"))?;
+    require(dir, bytes)
+}
+
+// CONTRACT: The size of the files `to` has and `from` has not in that form.
+fn written(repo: &Repository, from: Option<Oid>, to: Oid) -> Result<u64, git2::Error> {
+    let tree = |id: Oid| repo.find_commit(id).and_then(|commit| commit.tree());
+    let from = from.map(tree).transpose()?;
+    let diff = repo.diff_tree_to_tree(from.as_ref(), Some(&tree(to)?), None)?;
+    let odb = repo.odb()?;
+    let mut bytes = 0;
+    for delta in diff
+        .deltas()
+        .filter(|delta| delta.status() != Delta::Deleted)
+    {
+        // A submodule has no object here.
+        let size = odb
+            .read_header(delta.new_file().id())
+            .map_or(0, |(size, _)| size);
+        bytes += size as u64;
+    }
+    Ok(bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -97,5 +137,29 @@ mod tests {
         require(&dir, 0).expect("room for the reserve");
         let error = require(&dir, u64::MAX).expect_err("no room for that");
         assert_eq!(error.kind, kind::NO_SPACE, "{error}");
+    }
+
+    // CONTRACT: Only the files that change are counted.
+    #[test]
+    fn what_a_checkout_writes_is_counted() {
+        let dir = std::env::temp_dir().join(format!("hub-space-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let repo = Repository::init_bare(&dir).expect("repository");
+        let commit = |files: &[(&str, usize)]| {
+            let mut tree = repo.treebuilder(None).expect("builder");
+            for (name, size) in files {
+                let blob = repo.blob(&vec![name.as_bytes()[0]; *size]).expect("blob");
+                tree.insert(name, blob, 0o100644).expect("entry");
+            }
+            let tree = repo.find_tree(tree.write().expect("tree")).expect("tree");
+            let who = git2::Signature::now("t", "t@example.invalid").expect("signature");
+            repo.commit(None, &who, &who, "c", &tree, &[])
+                .expect("commit")
+        };
+        let old = commit(&[("kept", 100), ("gone", 1000)]);
+        let new = commit(&[("kept", 100), ("added", 10_000)]);
+        assert_eq!(written(&repo, None, new).expect("all"), 10_100);
+        assert_eq!(written(&repo, Some(old), new).expect("changed"), 10_000);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

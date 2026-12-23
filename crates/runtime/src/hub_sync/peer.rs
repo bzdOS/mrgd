@@ -1569,7 +1569,10 @@ pub fn join(hub_dir: &Path, node_id: &str, invite_json: &str) -> Result<(), HubE
     crate::hub_write::create_dir_all(&info).map_err(|e| format!("{}: {e}", info.display()))?;
     crate::hub_write::write(&info.join("exclude"), ".mxstate/\n")
         .map_err(|e| format!("{}: {e}", info.display()))?;
-    super::unpack::checkout_first(&git_sync::open(hub_dir)?, &branch, tip, &|_, _| ())?;
+    let repo = git_sync::open(hub_dir)?;
+    #[cfg(feature = "hub-git")]
+    super::space::require_checkout(&repo, None, tip)?;
+    super::unpack::checkout_first(&repo, &branch, tip, &|_, _| ())?;
     stage("checked out");
     let url = format!("{NODE_SCHEME}{}", node.invite.node_id);
     Ok(git_sync::add_remote(hub_dir, REMOTE, &url)?)
