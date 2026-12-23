@@ -75,6 +75,7 @@
 //             persist_media_blob)
 // END_AI_HEADER
 
+use crate::journal_repair::journal_lines;
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File, OpenOptions},
@@ -924,7 +925,7 @@ pub fn compact_to_device_journal(dir: &Path, keep_msg_ids: &HashSet<String>) {
         let reader = BufReader::new(File::open(&final_path)?);
         let mut kept: Vec<String> = Vec::new();
         let mut total = 0usize;
-        for line_result in reader.lines() {
+        for line_result in journal_lines(reader) {
             let line = line_result?;
             let trimmed = line.trim();
             if trimmed.is_empty() {
@@ -996,7 +997,7 @@ fn read_room_journal_events(path: &Path) -> Vec<Value> {
     };
     let reader = BufReader::new(file);
     let mut events = Vec::new();
-    for (line_no, line_result) in reader.lines().enumerate() {
+    for (line_no, line_result) in journal_lines(reader).enumerate() {
         let line = match line_result {
             Ok(l) => l,
             Err(e) => {
@@ -1084,6 +1085,9 @@ impl AppState {
     //   output: none
     //   sideEffects: appends one JSON line to rooms/<sanitized_room_id>.jsonl
     pub fn persist_room_event(&self, room_id: &str, ev: &Value) {
+        if self.room_set_aside(room_id) {
+            return;
+        }
         let ctx = &self.persist;
         let dir = match &ctx.data_dir {
             Some(d) => d,
@@ -1133,6 +1137,9 @@ impl AppState {
         depth: u64,
         content: &[u8],
     ) {
+        if self.room_set_aside(room_id) {
+            return;
+        }
         let ctx = &self.persist;
         let dir = match &ctx.data_dir {
             Some(d) => d,
@@ -1610,6 +1617,7 @@ impl AppState {
 //   sideEffects: populates state.rooms, room_state, room_timeline, users, aliases;
 //                updates stream_pos
 pub fn replay_from_dir(state: &std::sync::Arc<AppState>, data_dir: &Path) -> Result<(), String> {
+    crate::journal_repair::mend_tails(data_dir);
     replay_rooms_from_dir_sync(state, data_dir)?;
     replay_non_rooms_from_dir(state, data_dir)
 }
@@ -1848,6 +1856,7 @@ pub fn replay_non_rooms_from_dir(
     state: &std::sync::Arc<AppState>,
     data_dir: &Path,
 ) -> Result<(), String> {
+    crate::journal_repair::mend_tails(data_dir);
 
     // ── 2. Accounts journal ──────────────────────────────────────────────────
     let accounts_path = data_dir.join("accounts.jsonl");
@@ -1949,7 +1958,7 @@ fn replay_to_device(state: &std::sync::Arc<AppState>, path: &Path) {
                 return;
             }
         };
-        for (line_no, line_result) in reader.lines().enumerate() {
+        for (line_no, line_result) in journal_lines(reader).enumerate() {
             let line = match line_result {
                 Ok(l) => l,
                 Err(e) => {
@@ -2023,7 +2032,7 @@ fn replay_room_key_versions(state: &std::sync::Arc<AppState>, path: &Path) {
         }
     };
     let reader = BufReader::new(file);
-    for (line_no, line_result) in reader.lines().enumerate() {
+    for (line_no, line_result) in journal_lines(reader).enumerate() {
         let line = match line_result {
             Ok(l) => l,
             Err(e) => {
@@ -2143,7 +2152,7 @@ fn replay_room_key_data(state: &std::sync::Arc<AppState>, path: &Path) {
         }
     };
     let reader = BufReader::new(file);
-    for (line_no, line_result) in reader.lines().enumerate() {
+    for (line_no, line_result) in journal_lines(reader).enumerate() {
         let line = match line_result {
             Ok(l) => l,
             Err(e) => {
@@ -2631,6 +2640,10 @@ impl PduMetaStream {
                         self.line_no,
                         self.path.display()
                     );
+                    if e.kind() != std::io::ErrorKind::InvalidData {
+                        self.eof = true;
+                        return None;
+                    }
                     continue;
                 }
             };
@@ -2754,7 +2767,7 @@ pub(crate) fn read_room_journal_messages_before(
     };
     let reader = BufReader::new(file);
     let mut out = Vec::new();
-    for line_result in reader.lines() {
+    for line_result in journal_lines(reader) {
         let line = match line_result {
             Ok(l) => l,
             Err(_) => continue,
@@ -2810,7 +2823,7 @@ pub(crate) fn count_room_journal_messages_before(
     };
     let reader = BufReader::new(file);
     let mut count = 0usize;
-    for line_result in reader.lines() {
+    for line_result in journal_lines(reader) {
         let line = match line_result {
             Ok(l) => l,
             Err(_) => continue,
@@ -2864,7 +2877,7 @@ pub(crate) fn read_room_journal_delta(
     let mut pdu_meta = PduMetaStream::open(&journal_path);
     let collected_depth = read_room_gc(dir, room_id);
     let mut pdus = Vec::new();
-    for line_result in reader.lines() {
+    for line_result in journal_lines(reader) {
         let line = match line_result {
             Ok(l) => l,
             Err(_) => continue,
@@ -3037,6 +3050,9 @@ impl BoundedIdSet {
 //   output: none (errors logged to stderr)
 //   sideEffects: mutates state.rooms, room_state, room_timeline; increments stream_pos
 fn replay_room_journal(state: &std::sync::Arc<AppState>, path: &Path) {
+    if crate::journal_repair::set_aside_if_damaged(path) {
+        return;
+    }
     let file = match File::open(path) {
         Ok(f) => f,
         Err(e) => {
@@ -3065,7 +3081,7 @@ fn replay_room_journal(state: &std::sync::Arc<AppState>, path: &Path) {
     let mut buffered: Option<BoundedRoomBuffer> =
         if ram_window > 0 { Some(BoundedRoomBuffer::new(ram_window)) } else { None };
 
-    for (line_no, line_result) in reader.lines().enumerate() {
+    for (line_no, line_result) in journal_lines(reader).enumerate() {
         let line = match line_result {
             Ok(l) => l,
             Err(e) => {
@@ -3344,7 +3360,7 @@ fn replay_accounts(state: &std::sync::Arc<AppState>, path: &Path) {
         }
     };
     let reader = BufReader::new(file);
-    for (line_no, line_result) in reader.lines().enumerate() {
+    for (line_no, line_result) in journal_lines(reader).enumerate() {
         let line = match line_result {
             Ok(l) => l,
             Err(e) => {
@@ -3422,7 +3438,7 @@ fn replay_aliases(state: &std::sync::Arc<AppState>, path: &Path) {
         }
     };
     let reader = BufReader::new(file);
-    for (line_no, line_result) in reader.lines().enumerate() {
+    for (line_no, line_result) in journal_lines(reader).enumerate() {
         let line = match line_result {
             Ok(l) => l,
             Err(e) => {

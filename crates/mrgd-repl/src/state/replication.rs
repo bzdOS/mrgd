@@ -185,6 +185,10 @@ impl AppState {
 
     // CONTRACT: Apply a remote room-state event by LWW on (origin_server_ts, event_id); observes the peer clock first. Full contract: the AppState::apply_remote_state_event block above (before may_set_state).
     pub fn apply_remote_state_event(&self, ev: StateEvent) -> Result<bool, String> {
+        // A set-aside room takes no state: neither a seed nor a peer's.
+        if self.room_set_aside(&ev.room_id) {
+            return Ok(false);
+        }
         self.ensure_room_state(&ev.room_id);
         // Learn from the peer's clock before anything else, so our next write is
         // ordered after theirs even if our own wall clock lags.

@@ -17,6 +17,7 @@ pub use mrgd_core::cluster_psk_required;
 pub mod error;
 #[cfg(feature = "cluster")]
 pub mod node_invite;
+pub mod journal_repair;
 pub mod persist;
 pub use mrgd_core::requery_backoff;
 #[cfg(feature = "cluster")]

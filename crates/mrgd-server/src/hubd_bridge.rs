@@ -1932,7 +1932,7 @@ pub async fn ensure_queue_room(state: &Arc<AppState>, role: &str) -> String {
             }
         }
         // Persist sidecar next to room journal (E3b selective replication, doc section 5).
-        if let Some(dir) = state.persist.data_dir.as_ref() {
+        if let Some(dir) = state.persist.data_dir.as_ref().filter(|_| !state.room_set_aside(&room_id)) {
             let path = dir.join("rooms").join(format!("{}.secret", sanitize_filename(&room_id)));
             if let Err(e) = std::fs::write(&path, &room_secret) {
                 mrgd_core::wall_eprintln!("[matrix-hs] hubd-bridge: selective: secret sidecar for {room_id}: {e}");

@@ -478,6 +478,9 @@ impl HubHost for HubState {
 //                calls cluster.set_room_secret
 // persist_room_secret:end
     fn persist_room_secret(&self, room_id: &str, secret: &[u8]) {
+        if self.state.room_set_aside(room_id) {
+            return;
+        }
         if let Some(dir) = self.state.persist.data_dir.as_ref() {
             let path = dir.join("rooms").join(format!(
                 "{}.secret",

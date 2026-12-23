@@ -299,3 +299,50 @@ fn nothing_touches_the_rooms_before_they_are_read() {
     assert_eq!(creations, 1, "a saved room was seeded again");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+// CONTRACT: A journal cut short by a kill loses that line only, and what is
+// written next survives. A journal broken in the middle is set aside: its room
+// is unavailable and is not seeded again; the node serves the others.
+#[test]
+fn a_damaged_journal_costs_no_more_than_itself() {
+    let root = a_hub_the_node_has_served("damaged");
+    let cut = root.join("data/rooms/%21hubd-queue-sec%3ahubd.jsonl");
+    let broken = root.join("data/rooms/%21hub-p%3ahubd.jsonl");
+    let mut tail = std::fs::OpenOptions::new().append(true).open(&cut).unwrap();
+    tail.write_all(b"{\"event_id\":\"$cut").unwrap();
+    let mut lines: Vec<_> = std::fs::read(&broken).unwrap();
+    let second = lines.iter().position(|b| *b == b'\n').unwrap() + 1;
+    lines.splice(second..second, *b"\0\0 not a record\n");
+    std::fs::write(&broken, &lines).unwrap();
+    let kept = std::fs::read(secret(&root, "hub-p")).unwrap();
+
+    for round in ["first", "again"] {
+        let (_node, port) = start(&root, &[]);
+        let token = log_in(port);
+        let room = "/_matrix/client/v3/join/!hubd-queue-sec:hubd";
+        ok(port, "POST", room, &token, json!({}));
+        let send =
+            format!("/_matrix/client/v3/rooms/!hubd-queue-sec:hubd/send/m.room.message/{round}");
+        let message = json!({"msgtype": "m.text", "body": format!("after the cut, {round}")});
+        ok(port, "PUT", &send, &token, message);
+        let gone = "/_matrix/client/v3/join/!hub-p:hubd";
+        let (status, body) = http(port, "POST", gone, &token, "{}").unwrap();
+        assert_eq!(status, 404, "{body}");
+        std::thread::sleep(Duration::from_secs(1));
+    }
+
+    let text = std::fs::read_to_string(&cut).unwrap();
+    for line in text.lines() {
+        serde_json::from_str::<Value>(line).unwrap_or_else(|e| panic!("{e}: {line}"));
+    }
+    assert!(text.contains("after the cut, first") && text.contains("after the cut, again"));
+    let torn = std::fs::read_to_string(cut.with_extension("jsonl.torn")).unwrap();
+    assert_eq!(torn, "{\"event_id\":\"$cut\n");
+    assert!(!broken.exists(), "the set-aside room was written anew");
+    assert_eq!(
+        std::fs::read(broken.with_extension("jsonl.damaged")).unwrap(),
+        lines
+    );
+    assert_eq!(std::fs::read(secret(&root, "hub-p")).unwrap(), kept);
+    let _ = std::fs::remove_dir_all(&root);
+}
