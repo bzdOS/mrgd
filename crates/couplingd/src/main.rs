@@ -87,6 +87,9 @@ fn load_jails(dir: &str) -> Vec<couplingd::jailspec::CouplingJail> {
     jails
 }
 
+#[path = "../../../src/argv.rs"]
+mod argv;
+
 // main:start
 //   purpose: Daemon entry — resolve socket path from COUPLINGD_SOCK env
 //            (default /tmp/bsdos/couplingd.sock), bind Unix socket, set 0o660
@@ -101,6 +104,11 @@ fn load_jails(dir: &str) -> Vec<couplingd::jailspec::CouplingJail> {
 // main:end
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let help = "the coupling store daemon, configured by COUPLINGD_* variables";
+    if let Some(code) = argv::answered(&args, &[], help) {
+        std::process::exit(code);
+    }
     let sock_path = std::env::var("COUPLINGD_SOCK")
         .unwrap_or_else(|_| "/tmp/bsdos/couplingd.sock".to_string());
 

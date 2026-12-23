@@ -14,8 +14,16 @@
 //   HUBD_QROUTER_LISTEN  zenoh listen endpoint (default tcp/127.0.0.1:7449)
 // END_AI_HEADER
 
+#[path = "../../../../src/argv.rs"]
+mod argv;
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let help = "the queue broker, listens on HUBD_QROUTER_LISTEN";
+    if let Some(code) = argv::answered(&args, &[], help) {
+        std::process::exit(code);
+    }
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()

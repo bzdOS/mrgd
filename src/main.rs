@@ -82,6 +82,8 @@ mod memprobe;
 use mrgd::carriers;
 use mrgd::cluster_env;
 
+mod argv;
+
 // ONE program (matrix-hs) instead of 21: the former bin programs are now
 // probe/admin/git-remote subcommands of this binary.
 #[cfg(feature = "cluster")]
@@ -166,6 +168,11 @@ mod probe_dispatch_tests {
 // REPLAY_CHUNK_FILES:end
 const REPLAY_CHUNK_FILES: usize = 32;
 
+// CONTRACT: Whether the program was started under the git helper's name.
+fn is_git_helper(prog: &str) -> bool {
+    prog.rsplit('/').next() == Some("git-remote-mrgd")
+}
+
 // main:start
 //   purpose: Process entry: install memprobe or the SIGUSR2 guard, build AppState, optionally open
 //            the cluster layer and bridges, serve the router until a shutdown signal.
@@ -175,6 +182,23 @@ const REPLAY_CHUNK_FILES: usize = 32;
 //   sideEffects: binds the listen socket, spawns background tasks, reads and writes the data dir
 // main:end
 fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let args: Vec<_> = std::env::args_os().collect();
+    // git calls the helper with the remote's name and URL; those are its own.
+    let helper = args.first().is_some_and(|prog| is_git_helper(&prog.to_string_lossy()));
+    let subcommands: &[&str] = if cfg!(feature = "cluster") {
+        &["hub-invite", "hub-serve", "probe", "admin"]
+    } else {
+        &["probe", "admin"]
+    };
+    let help = format!(
+        "a node configured by MATRIX_HS_* variables; subcommands {}",
+        subcommands.join(", ")
+    );
+    if !helper {
+        if let Some(code) = argv::answered(args.get(1..).unwrap_or_default(), subcommands, &help) {
+            std::process::exit(code);
+        }
+    }
     lifecycle::run(node())
 }
 
@@ -262,7 +286,7 @@ async fn node() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         return Ok(());
     }
     if let Some(prog) = args.first() {
-        if prog.rsplit('/').next() == Some("git-remote-mrgd") {
+        if is_git_helper(prog) {
             #[cfg(feature = "http-client")]
             {
                 if let Err(e) = git_remote_mrgd::run() {
