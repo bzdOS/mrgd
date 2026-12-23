@@ -183,7 +183,8 @@ fn is_git_helper(prog: &str) -> bool {
 // main:end
 fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let args: Vec<_> = std::env::args_os().collect();
-    // git calls the helper with the remote's name and URL; those are its own.
+    // git calls the helper with the remote's name and URL; those are its own,
+    // and neither begins with a dash.
     let helper = args.first().is_some_and(|prog| is_git_helper(&prog.to_string_lossy()));
     let subcommands: &[&str] = if cfg!(feature = "cluster") {
         &["hub-invite", "hub-serve", "probe", "admin"]
@@ -194,7 +195,8 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         "a node configured by MATRIX_HS_* variables; subcommands {}",
         subcommands.join(", ")
     );
-    if !helper {
+    let option = args.get(1).is_some_and(|a| a.to_string_lossy().starts_with('-'));
+    if !helper || option {
         if let Some(code) = argv::answered(args.get(1..).unwrap_or_default(), subcommands, &help) {
             std::process::exit(code);
         }

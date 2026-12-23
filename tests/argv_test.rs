@@ -62,6 +62,30 @@ fn version_and_help_are_answered_and_nothing_is_started() {
     assert_eq!(said.lines().count(), 1, "{said}");
 }
 
+// git runs the program under this name with the remote's name and URL.
+#[cfg(unix)]
+#[test]
+fn under_the_git_helper_name_an_option_is_answered_too() {
+    let dir = std::env::temp_dir().join(format!("argv-helper-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("dir");
+    let helper = dir.join("git-remote-mrgd");
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_matrix-hs"), &helper).expect("link");
+    for (argument, code) in [("--version", 0), ("--verison", 2)] {
+        let status = Command::new(&helper)
+            .arg(argument)
+            .current_dir(&dir)
+            .env("MRGD_GIT_SERVE", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("start");
+        assert_eq!(status.code(), Some(code), "{argument}");
+    }
+    std::fs::remove_dir_all(&dir).expect("remove");
+}
+
 #[test]
 fn an_unknown_argument_is_refused_before_anything_is_opened() {
     for args in [
