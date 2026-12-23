@@ -1537,7 +1537,7 @@ pub fn join(hub_dir: &Path, node_id: &str, invite_json: &str) -> Result<(), Stri
     crate::hub_write::create_dir_all(&info).map_err(|e| format!("{}: {e}", info.display()))?;
     crate::hub_write::write(&info.join("exclude"), ".mxstate/\n")
         .map_err(|e| format!("{}: {e}", info.display()))?;
-    super::unpack::checkout_first(&git_sync::open(hub_dir)?, &branch, tip)?;
+    super::unpack::checkout_first(&git_sync::open(hub_dir)?, &branch, tip, &|_, _| ())?;
     stage("checked out");
     let url = format!("{NODE_SCHEME}{}", node.invite.node_id);
     git_sync::add_remote(hub_dir, REMOTE, &url)

@@ -8,7 +8,7 @@
 //         process never see each other's. libgit2 calls block, and so does
 //         this: the caller runs it on a thread outside any async runtime.
 // DEPENDENCIES: git2 (smart subtransport), russh, tokio
-// PUBLIC_API (crate): Identity, with
+// PUBLIC_API (crate): Identity, Heard, with
 // END_AI_HEADER
 
 use std::cell::{Cell, RefCell};
@@ -33,30 +33,55 @@ pub(crate) struct Identity {
     pub device_key: Arc<PrivateKey>,
     /// Longest silence before the connection counts as lost.
     pub idle: Duration,
+    /// Set to give up a wait for the server at once.
+    pub stop: Arc<AtomicBool>,
+}
+
+/// What the calls of one `with` learned of the server.
+#[derive(Clone, Default)]
+pub(crate) struct Heard {
+    /// What it wrote on stderr.
+    pub said: String,
+    /// It did not accept the device's key.
+    pub key_refused: bool,
+    /// It answered in the git protocol: the address leads to a repository.
+    pub answered: bool,
+    /// It has another host key, or ended the command with an error before any
+    /// answer.
+    pub denied: bool,
 }
 
 thread_local! {
     static CURRENT: RefCell<Option<Identity>> = const { RefCell::new(None) };
     static SAID: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     static KEY_REFUSED: Cell<bool> = const { Cell::new(false) };
+    static ANSWERED: Cell<bool> = const { Cell::new(false) };
+    static DENIED: Cell<bool> = const { Cell::new(false) };
 }
 
 // with:start
 //   purpose: Run git calls whose ssh:// remotes use `identity`.
 //   input:  identity (None for an address that needs none), the calls
-//   output: what the calls returned, what the server wrote on stderr, and
-//           whether it did not accept the device's key
+//   output: what the calls returned and what was heard of the server
 //   sideEffects: registers the ssh transport once per process
 // with:end
-pub(crate) fn with<T>(identity: Option<Identity>, work: impl FnOnce() -> T) -> (T, String, bool) {
+pub(crate) fn with<T>(identity: Option<Identity>, work: impl FnOnce() -> T) -> (T, Heard) {
     register();
     CURRENT.set(identity);
     SAID.take();
     KEY_REFUSED.set(false);
+    ANSWERED.set(false);
+    DENIED.set(false);
     let value = work();
     CURRENT.set(None);
     let said = String::from_utf8_lossy(&SAID.take()).into_owned();
-    (value, said, KEY_REFUSED.get())
+    let heard = Heard {
+        said,
+        key_refused: KEY_REFUSED.get(),
+        answered: ANSWERED.get(),
+        denied: DENIED.get(),
+    };
+    (value, heard)
 }
 
 // register:start
@@ -166,6 +191,7 @@ struct Stream {
     writer: ChannelWriteHalf<Msg>,
     inbound: Inbound,
     idle: Duration,
+    stop: Arc<AtomicBool>,
 }
 
 impl Drop for Stream {
@@ -179,8 +205,13 @@ impl Drop for Stream {
                     inbound.data.clear();
                 }
             };
-            let _ = tokio::time::timeout(Duration::from_secs(5), rest).await;
+            if !self.stop.load(Ordering::SeqCst) {
+                let _ = tokio::time::timeout(Duration::from_secs(5), rest).await;
+            }
         });
+        if !self.inbound.answered && self.inbound.exit.is_some_and(|code| code != 0) {
+            DENIED.set(true);
+        }
         SAID.with_borrow_mut(|said| said.extend_from_slice(&self.inbound.stderr));
     }
 }
@@ -192,12 +223,18 @@ struct Inbound {
     stderr: Vec<u8>,
     exit: Option<u32>,
     closed: bool,
+    /// Any byte of the protocol has come.
+    answered: bool,
 }
 
 impl Inbound {
     fn take(&mut self, message: Option<ChannelMsg>) {
         match message {
-            Some(ChannelMsg::Data { data }) => self.data.push_back(data),
+            Some(ChannelMsg::Data { data }) => {
+                self.answered = true;
+                ANSWERED.set(true);
+                self.data.push_back(data)
+            }
             Some(ChannelMsg::ExtendedData { data, .. }) => {
                 let room = SAID_MAX.saturating_sub(self.stderr.len());
                 self.stderr.extend_from_slice(&data[..data.len().min(room)]);
@@ -235,13 +272,32 @@ impl Stream {
             .enable_all()
             .build()
             .map_err(|e| format!("ssh: {e}"))?;
-        let idle = identity.idle;
+        let (idle, stop) = (identity.idle, identity.stop.clone());
         let (session, reader, writer) = runtime.block_on(async {
-            tokio::time::timeout(idle, connect(&address, command, identity))
+            unless_stopped(&stop, idle, connect(&address, command, identity))
                 .await
-                .map_err(|_| "ssh: the server did not answer in time".to_string())?
+                .ok_or_else(|| "ssh: the server did not answer in time".to_string())?
         })?;
-        Ok(Stream { runtime, _session: session, reader, writer, inbound: Inbound::default(), idle })
+        let inbound = Inbound::default();
+        Ok(Stream { runtime, _session: session, reader, writer, inbound, idle, stop })
+    }
+}
+
+// CONTRACT: What `work` returns, or None after `idle` or once `stop` is set.
+async fn unless_stopped<T>(
+    stop: &AtomicBool,
+    idle: Duration,
+    work: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    let asked = async {
+        while !stop.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    tokio::select! {
+        done = work => Some(done),
+        _ = tokio::time::sleep(idle) => None,
+        _ = asked => None,
     }
 }
 
@@ -269,6 +325,7 @@ async fn connect(
         .await
         .map_err(|e| {
             if refused.load(Ordering::SeqCst) {
+                DENIED.set(true);
                 "ssh: the host key is not the one of this connection".to_string()
             } else {
                 format!("ssh connect: {e}")
@@ -319,11 +376,11 @@ impl Read for Stream {
             if self.inbound.closed {
                 return Err(lost(self.inbound.failure()));
             }
-            let (reader, idle) = (&mut self.reader, self.idle);
+            let (reader, idle, stop) = (&mut self.reader, self.idle, &self.stop);
             let message = self
                 .runtime
-                .block_on(async { tokio::time::timeout(idle, reader.wait()).await })
-                .map_err(|_| lost("the server went silent".into()))?;
+                .block_on(unless_stopped(stop, idle, reader.wait()))
+                .ok_or_else(|| lost("the server went silent".into()))?;
             self.inbound.take(message);
         }
     }

@@ -33,8 +33,11 @@ const FIRST_PROJECT: &str = "home";
 // CONTRACT: One open hub. `call` is serialised: two actions never allocate the
 // same task id or interleave a line.
 pub struct HubNode {
+    /// Finishes a join that was cut off. First: it stops before the rest goes.
+    #[cfg(feature = "hub-git")]
+    retrier: crate::hub_sync::join::Retrier,
     plugin: Arc<Plugin>,
-    sync: HubSync,
+    sync: Arc<HubSync>,
     dir: PathBuf,
     /// The name records are written under; joining a repository changes it.
     node: Arc<RwLock<String>>,
@@ -83,7 +86,7 @@ impl HubNode {
         // Before anything reads or writes the repository.
         #[cfg(feature = "hub-git")]
         let owner =
-            crate::hub_sync::recover::own(dir, crate::hub_sync::remote::history_is_ours(dir))?;
+            crate::hub_sync::recover::own(dir, crate::hub_sync::join::history_is_ours(dir))?;
         if read_project_rooms(dir).is_empty() {
             ensure_project(dir, FIRST_PROJECT).map_err(fail)?;
         }
@@ -107,8 +110,19 @@ impl HubNode {
         }
         #[cfg(not(feature = "hub-git"))]
         let _ = store_key;
+        let plugin = Arc::new(plugin);
+        let sync = Arc::new(sync);
+        #[cfg(feature = "hub-git")]
+        let retrier = {
+            let (plugin, files) = (plugin.clone(), sync.files());
+            crate::hub_sync::join::Retrier::start(sync.clone(), node.clone(), move || {
+                plugin.reload(&files)
+            })
+        };
         let hub = HubNode {
-            plugin: Arc::new(plugin),
+            #[cfg(feature = "hub-git")]
+            retrier,
+            plugin,
             writing: sync.files(),
             sync,
             dir: dir.to_path_buf(),
@@ -186,6 +200,12 @@ impl HubNode {
     /// Bring the hub in line with the configured peers, then take the plugin it
     /// now carries; answers like `status`.
     pub fn sync(&self) -> Result<String, String> {
+        #[cfg(feature = "hub-git")]
+        let synced = match crate::hub_sync::join::pending(&self.dir) {
+            true => self.sync.finish_join(&self.node),
+            false => self.sync.sync(),
+        };
+        #[cfg(not(feature = "hub-git"))]
         let synced = self.sync.sync();
         self.plugin.reload(&self.writing);
         synced.map(|s| self.status_json(&s))
@@ -193,7 +213,8 @@ impl HubNode {
 
     // HubNode::join:start
     //   purpose: Attach the hub and load it: from a git repository when the
-    //            record has "url" ({"url","host_key","node","key"}), from a node
+    //            record has "url" ({"url","host_key","node","key"}; a load that is
+    //            cut off goes on by itself, see `status`), from a node
     //            when it is that node's invite. Later `sync` calls bring only
     //            what is new; `status` shows done and total while it runs.
     //   input:  connection record or invite, JSON
@@ -209,7 +230,10 @@ impl HubNode {
     fn attach(&self, record: &str) -> Result<HubSyncStatus, String> {
         #[cfg(feature = "hub-git")]
         if crate::hub_sync::remote::names_repository(record) {
-            return self.sync.join_repository(&self.node, record);
+            let joined = self.sync.join_repository(&self.node, record);
+            // A join cut off here is taken up by the retrier.
+            self.retrier.look();
+            return joined;
         }
         #[cfg(feature = "carrier")]
         {
@@ -224,10 +248,18 @@ impl HubNode {
         }
     }
 
-    /// `{"state":"offline"|"synced"|"syncing","at":<unix secs|null>,
+    /// `{"state":"offline"|"synced"|"syncing"|"joining","at":<unix secs|null>,
     /// "joined":<taken from a fleet node>}`, and for a
-    /// hub taken from a fleet node also "done"/"total" (a running load),
-    /// "unsent" and "verdict" (`{"node","head","ok","reason","kind"}`, what
+    /// hub taken from a fleet node also, while a call runs, "phase"
+    /// ("connect"|"download"|"unpack"), "received" (bytes taken from the
+    /// server; their total is not known beforehand) and, unpacking, "done" and
+    /// "total" files; a hub taken from a repository by `join` that was cut off
+    /// is "joining": the node takes it up by itself, also after a restart, with
+    /// "attempt" (number of the running or last one) and "retry_at" (unix secs
+    /// of the next, null while one runs), "phase" and "received" being those of
+    /// the last one while it waits; a join that ended in "revoked" or "refused",
+    /// or whose repository never answered, is "offline" and waits for `join`
+    /// or `sync`. "unsent" and "verdict" (`{"node","head","ok","reason","kind"}`, what
     /// became of this device's commits). "kind" is there when "ok" is false:
     /// "revoked" (the key is not accepted), "refused" (the repository refused,
     /// "reason" as it said) or "offline" (not reached, no room, network). It
@@ -244,7 +276,10 @@ impl HubNode {
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map(|d| d.as_secs());
         let mut answer = self.sync.details();
-        answer.insert("state".into(), json!(status.state()));
+        // A join that goes on by itself names its own state.
+        answer
+            .entry("state")
+            .or_insert_with(|| json!(status.state()));
         answer.insert("at".into(), json!(at));
         answer.insert("plugin".into(), self.plugin.info().json());
         Value::Object(answer).to_string()

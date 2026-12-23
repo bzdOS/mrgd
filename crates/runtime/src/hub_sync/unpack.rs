@@ -34,12 +34,18 @@ struct Large {
 
 // checkout_first:start
 //   purpose: Give a repository without commits its first branch and files.
-//   input:  repository, branch, commit already in the object store
+//   input:  repository, branch, commit already in the object store, a watcher
+//           of (files written, files in all)
 //   output: Ok; an existing untracked file that differs is an error
 //   sideEffects: writes the worktree, the index, the branch and HEAD
 // checkout_first:end
-pub(crate) fn checkout_first(repo: &Repository, branch: &str, tip: Oid) -> Result<(), String> {
-    if let Err(e) = checkout(repo, tip, LARGE) {
+pub(crate) fn checkout_first(
+    repo: &Repository,
+    branch: &str,
+    tip: Oid,
+    written: &dyn Fn(usize, usize),
+) -> Result<(), String> {
+    if let Err(e) = checkout(repo, tip, LARGE, written) {
         // A file cut short would stand in the way of every later try.
         remove_cut(repo, tip);
         return Err(e);
@@ -79,11 +85,16 @@ fn remove_cut(repo: &Repository, tip: Oid) {
 // checkout:start
 //   purpose: The files and the index of a commit, files over `large` bytes
 //            written a buffer at a time.
-//   input:  repository, commit, size above which a file is streamed
+//   input:  repository, commit, size above which a file is streamed, watcher
 //   output: Ok once the worktree and the index hold the commit
 //   sideEffects: writes the worktree and the index
 // checkout:end
-fn checkout(repo: &Repository, tip: Oid, large: usize) -> Result<(), String> {
+fn checkout(
+    repo: &Repository,
+    tip: Oid,
+    large: usize,
+    written: &dyn Fn(usize, usize),
+) -> Result<(), String> {
     let commit = repo.find_commit(tip).map_err(failed)?;
     let tree = commit.tree().map_err(failed)?;
     let odb = repo.odb().map_err(failed)?;
@@ -114,6 +125,8 @@ fn checkout(repo: &Repository, tip: Oid, large: usize) -> Result<(), String> {
 
     let mut options = CheckoutBuilder::new();
     options.safe();
+    let (few, all) = (rest.len(), rest.len() + big.len());
+    options.progress(move |_, done, _| written(done.min(few), all));
     if !big.is_empty() {
         options.disable_pathspec_match(true);
         for path in &rest {
@@ -131,7 +144,8 @@ fn checkout(repo: &Repository, tip: Oid, large: usize) -> Result<(), String> {
 
     let root = repo.workdir().ok_or_else(|| failed("no worktree"))?;
     let mut index = repo.index().map_err(failed)?;
-    for file in big {
+    for (before, file) in big.into_iter().enumerate() {
+        written(few + before, all);
         let meta = write_large(repo, root, &file)?;
         index.add(&index_entry(&meta, &file)).map_err(failed)?;
     }
@@ -368,7 +382,7 @@ mod tests {
         assert_eq!(unpacked, big);
 
         let to = Repository::open(base.join("to")).unwrap();
-        checkout_first(&to, "main", tip).unwrap();
+        checkout_first(&to, "main", tip, &|_, _| ()).unwrap();
         assert_eq!(std::fs::read(base.join("to/deep/er/big.bin")).unwrap(), big);
         assert_eq!(
             std::fs::read(base.join("to/small.txt")).unwrap(),
@@ -376,13 +390,13 @@ mod tests {
         );
         assert!(to.statuses(None).unwrap().is_empty());
         // The same with the streaming path, over files already there.
-        checkout(&to, tip, 1000).unwrap();
+        checkout(&to, tip, 1000, &|_, _| ()).unwrap();
         std::fs::remove_file(base.join("to/deep/er/big.bin")).unwrap();
-        checkout(&to, tip, 1000).unwrap();
+        checkout(&to, tip, 1000, &|_, _| ()).unwrap();
         assert_eq!(std::fs::read(base.join("to/deep/er/big.bin")).unwrap(), big);
         assert!(to.statuses(None).unwrap().is_empty());
         std::fs::write(base.join("to/deep/er/big.bin"), "mine").unwrap();
-        assert!(checkout(&to, tip, 1000).is_err());
+        assert!(checkout(&to, tip, 1000, &|_, _| ()).is_err());
         let _ = std::fs::remove_dir_all(&base);
     }
 }

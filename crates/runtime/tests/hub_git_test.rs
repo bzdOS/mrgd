@@ -18,6 +18,9 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
+#[path = "hub_git_test/resume.rs"]
+mod resume;
+
 const A: &str = "bc-aaaaaaaa";
 const B: &str = "bc-bbbbbbbb";
 

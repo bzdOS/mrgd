@@ -36,6 +36,8 @@ mod direct;
 pub mod peer;
 pub(crate) mod recover;
 #[cfg(feature = "hub-git")]
+pub(crate) mod join;
+#[cfg(feature = "hub-git")]
 pub(crate) mod remote;
 #[cfg(feature = "hub-git")]
 pub(crate) mod seal;
@@ -119,6 +121,9 @@ pub struct HubSync {
     /// What the application seals the device key with, see hub_sync::seal.
     #[cfg(feature = "hub-git")]
     pub(crate) store_key: Option<seal::StoreKey>,
+    /// Set when the node is closing: a running load gives up.
+    #[cfg(feature = "hub-git")]
+    pub(crate) stopping: Arc<AtomicBool>,
 }
 
 // HubSync::new:start
@@ -157,6 +162,8 @@ impl HubSync {
             files: Arc::default(),
             #[cfg(feature = "hub-git")]
             store_key: None,
+            #[cfg(feature = "hub-git")]
+            stopping: Arc::default(),
         }
     }
 
@@ -283,6 +290,11 @@ impl HubSync {
             }
             return Ok(self.status_when_idle());
         }
+        // A commit made here now would stand in the way of the first checkout.
+        #[cfg(feature = "hub-git")]
+        if join::pending(&self.hub_dir) {
+            return Err("hub sync: the join has not finished".into());
+        }
         let carrier = if self.bare_dir.is_some() {
             "bare"
         } else {
@@ -357,20 +369,47 @@ impl HubSync {
             return Err("hub: a sync is already running".into());
         }
         let _in_flight = InFlight(&self.syncing);
-        let key = self.store_key.as_ref();
-        let joined = remote::join(&self.hub_dir, &self.files, writer, key, record);
-        self.last_failed.store(joined.is_err(), Ordering::Release);
-        joined?;
+        self.joined(join::join(&self.hub(), writer, record))
+    }
+    // HubSync::finish_join:start
+    //   purpose: Try now to finish a join that is not finished.
+    //   input:  the name records are written under
+    //   output: as join_repository
+    //   sideEffects: as join::resume
+    // HubSync::finish_join:end
+    #[cfg(feature = "hub-git")]
+    pub(crate) fn finish_join(
+        &self,
+        writer: &std::sync::RwLock<String>,
+    ) -> Result<HubSyncStatus, String> {
+        if self.syncing.swap(true, Ordering::AcqRel) {
+            return Ok(HubSyncStatus::Syncing);
+        }
+        let _in_flight = InFlight(&self.syncing);
+        self.joined(join::resume(&self.hub(), writer))
+    }
+    #[cfg(feature = "hub-git")]
+    fn hub(&self) -> join::Hub<'_> {
+        join::Hub {
+            dir: &self.hub_dir,
+            files: &self.files,
+            store_key: self.store_key.as_ref(),
+            stop: &self.stopping,
+        }
+    }
+    #[cfg(feature = "hub-git")]
+    fn joined(&self, done: Result<(), String>) -> Result<HubSyncStatus, String> {
+        self.last_failed.store(done.is_err(), Ordering::Release);
+        done?;
         if let Ok(mut slot) = self.last_ok.lock() {
             *slot = Some(SystemTime::now());
         }
         Ok(self.status_when_idle())
     }
-
     // HubSync::details:start
     //   purpose: What the status says about the fleet: "joined", whether the hub
-    //            was taken from a node, and for such a hub the bytes of a running
-    //            load ("done", "total"), whether something has not reached the
+    //            was taken from a node, and for such a hub the running
+    //            load (see remote::details), whether something has not reached the
     //            fleet node ("unsent") and the hub side's answer ("verdict").
     //   input:  none
     //   output: JSON object, only "joined" for a hub without a fleet node
