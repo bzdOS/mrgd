@@ -160,6 +160,29 @@ fn wait_for(path: &Path) {
     }
 }
 
+// CONTRACT: Returns once the room's journal lets the operator in (invited to a
+// queue room, joined to a project room): the last thing a new room needs.
+fn wait_for_operator(root: &Path, room: &str) {
+    let path = secret(root, room).with_extension("jsonl");
+    let let_in = |text: String| {
+        text.lines().any(|line| {
+            let event: Value = serde_json::from_str(line).unwrap_or_default();
+            let membership = &event["content"]["membership"];
+            event["state_key"] == "@alice:localhost"
+                && (membership == "invite" || membership == "join")
+        })
+    };
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !std::fs::read_to_string(&path).is_ok_and(let_in) {
+        assert!(
+            Instant::now() < deadline,
+            "the operator is not in {}",
+            path.display()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 // CONTRACT: A hub with a queue and a project, and a node that has run over it:
 // the account and the rooms are in the node's data.
 fn a_hub_the_node_has_served(name: &str) -> PathBuf {
@@ -197,9 +220,8 @@ fn make_the_rooms(root: &Path) {
         proven["auth"] = json!({"type": "m.login.dummy",
             "session": serde_json::from_str::<Value>(&answer).unwrap()["session"]});
         ok(port, "POST", register, "", proven);
-        // The secret is the last thing a new room writes.
-        wait_for(&secret(root, "hubd-queue-sec"));
-        wait_for(&secret(root, "hub-p"));
+        wait_for_operator(root, "hubd-queue-sec");
+        wait_for_operator(root, "hub-p");
     }
 }
 
