@@ -38,6 +38,8 @@
 pub mod catalog;
 pub mod hub;
 #[cfg(feature = "scripting")]
+mod cpu_time;
+#[cfg(feature = "scripting")]
 mod hub_plugin;
 #[cfg(feature = "scripting")]
 mod hub_scan;

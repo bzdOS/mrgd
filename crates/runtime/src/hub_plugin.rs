@@ -14,6 +14,7 @@
 // END_AI_HEADER
 
 use crate::manifest::{parse_manifest, EntryPoint, Manifest};
+use crate::cpu_time;
 use crate::sandbox::SANDBOX_TIME_LIMIT;
 use crate::scripting::Scripting;
 use mlua::Lua;
@@ -31,6 +32,10 @@ const VOCAB_LIMIT: u64 = 64 * 1024;
 /// How long past the sandbox's own limit a call is waited for: enough for the
 /// interrupt to arrive; what cannot be interrupted is left behind.
 const GRACE: Duration = Duration::from_secs(1);
+/// How often a waiting caller looks at what its thread has used.
+const LOOK: Duration = Duration::from_millis(100);
+/// A call that neither ends nor uses its processor time is given up after this.
+const STALLED: Duration = Duration::from_secs(120);
 /// The room whose view a new package must produce before it is taken.
 const WHOLE_HUB: &str = "!hubd-hub:hubd";
 /// Hashes of the packages that overran here, one per line. Beside link.json:
@@ -361,8 +366,9 @@ fn remember_overran(hub: &Path, hashes: &HashSet<String>) {
 }
 
 // within:start
-//   purpose: Run foreign code on a thread of its own and stop waiting for it at
-//            the sandbox limit: a loop inside a C function has no hook.
+//   purpose: Run foreign code on a thread of its own and stop waiting for it
+//            when it has used the sandbox's processor time: a loop inside a C
+//            function has no hook. A busy device only makes the wait longer.
 //   input:  the work
 //   output: what it returned, or how it stopped
 //   sideEffects: a thread; one that overran is left behind at idle priority
@@ -375,21 +381,28 @@ fn within<T: Send + 'static>(
     let thread = std::thread::Builder::new()
         .name("hub-plugin".into())
         .spawn(move || {
-            let _ = tx.send(work());
+            let from = cpu_time::current();
+            let done = work();
+            let _ = tx.send((done, cpu_time::current().saturating_sub(from)));
         })
         .map_err(|e| Stopped::Failed(e.to_string()))?;
-    let done = rx.recv_timeout(SANDBOX_TIME_LIMIT + GRACE);
-    match done {
-        Ok(Ok(value)) => Ok(value),
-        Ok(Err(_)) if started.elapsed() >= SANDBOX_TIME_LIMIT => Err(Stopped::Overran),
-        Ok(Err(e)) => Err(Stopped::Failed(e)),
-        Err(mpsc::RecvTimeoutError::Timeout) => {
-            demote(&thread);
-            Err(Stopped::Overran)
-        }
-        Err(mpsc::RecvTimeoutError::Disconnected) => {
-            Err(Stopped::Failed("the plugin call panicked".into()))
-        }
+    loop {
+        return match rx.recv_timeout(LOOK) {
+            Ok((Ok(value), _)) => Ok(value),
+            Ok((Err(_), used)) if used >= SANDBOX_TIME_LIMIT => Err(Stopped::Overran),
+            Ok((Err(e), _)) => Err(Stopped::Failed(e)),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let used = cpu_time::of(&thread).unwrap_or_else(|| started.elapsed());
+                if used < SANDBOX_TIME_LIMIT + GRACE && started.elapsed() < STALLED {
+                    continue;
+                }
+                demote(&thread);
+                Err(Stopped::Overran)
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err(Stopped::Failed("the plugin call panicked".into()))
+            }
+        };
     }
 }
 
@@ -630,6 +643,17 @@ mod hub_plugin_tests {
         assert_eq!(policy, libc::SCHED_IDLE);
         drop(stop);
         thread.join().expect("thread");
+    }
+
+    // A device busy with other work looks like this to the caller: the time
+    // passes and the plugin's thread gets little of it.
+    #[test]
+    fn waiting_without_processor_time_is_not_overrunning() {
+        let done = super::within(|| {
+            std::thread::sleep(super::SANDBOX_TIME_LIMIT + 2 * super::GRACE);
+            Ok::<_, String>(7)
+        });
+        assert!(matches!(done, Ok(7)));
     }
 
     #[test]

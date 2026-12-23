@@ -26,7 +26,8 @@
 //! scripting host can re-arm the budget before each top-level Lua entry point.
 
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::thread::ThreadId;
+use std::time::Duration;
 
 use mlua::{HookTriggers, Lua, VmState};
 
@@ -34,7 +35,7 @@ use mlua::{HookTriggers, Lua, VmState};
 /// data/logic chunks; a table/string allocation past this is a misbehaving plugin.
 pub const SANDBOX_MEMORY_LIMIT_BYTES: usize = 128 * 1024 * 1024; // 128 MiB
 
-/// Default wall-clock budget for one sandboxed chunk. A runaway loop is interrupted
+/// Default processor-time budget for one sandboxed chunk. A runaway loop is interrupted
 /// shortly after this elapses by the instruction hook.
 pub const SANDBOX_TIME_LIMIT: Duration = Duration::from_secs(5);
 
@@ -49,7 +50,7 @@ pub const SANDBOX_HOOK_INSTRUCTIONS: u32 = 10_000;
 pub struct SandboxLimits {
     /// Hard cap on Lua state allocations, in bytes.
     pub memory_bytes: usize,
-    /// Wall-clock budget before the instruction hook aborts the chunk.
+    /// Processor time of the running thread before the instruction hook aborts the chunk.
     pub time_limit: Duration,
     /// VM instructions between instruction-hook callbacks.
     pub hook_instructions: u32,
@@ -121,39 +122,47 @@ end
 "#;
 
 // sandbox_clock:start
-//   purpose: Resettable wall-clock deadline shared with a sandboxed Lua state's
-//            instruction hook. A persistent host arms it before each top-level Lua
-//            entry (load, hook call) so a long-lived state does not stay expired from
-//            the moment it was built.
+//   purpose: Resettable budget of processor time shared with a sandboxed Lua
+//            state's instruction hook: a busy device must not refuse a script
+//            that did little. A persistent host arms it before each top-level
+//            Lua entry (load, hook call) so a long-lived state does not stay
+//            expired from the moment it was built.
 //   input:  time budget from SandboxLimits; arm() takes no input.
-//   output: arm() starts a fresh budget; expired() reports whether it was exceeded.
-//   sideEffects: mutates only the shared timestamp; no host filesystem or network.
+//   output: arm() starts a fresh budget for the calling thread; expired()
+//           reports whether it has used it up. A check on another thread starts
+//           that thread's budget.
+//   sideEffects: mutates only the shared mark; no host filesystem or network.
 // sandbox_clock:end
 #[derive(Clone)]
 pub struct SandboxClock {
-    started: Arc<Mutex<Instant>>,
-    deadline: Duration,
+    started: Arc<Mutex<(ThreadId, Duration)>>,
+    budget: Duration,
 }
 
 impl SandboxClock {
-    fn new(deadline: Duration) -> Self {
+    fn new(budget: Duration) -> Self {
         Self {
-            started: Arc::new(Mutex::new(Instant::now())),
-            deadline,
+            started: Arc::new(Mutex::new(Self::now())),
+            budget,
         }
     }
 
-    /// Start a fresh wall-clock budget for the next Lua execution.
+    fn now() -> (ThreadId, Duration) {
+        (std::thread::current().id(), crate::cpu_time::current())
+    }
+
+    /// Start a fresh processor-time budget for the next Lua execution.
     pub fn arm(&self) {
-        *self.started.lock().expect("sandbox clock lock poisoned") = Instant::now();
+        *self.started.lock().expect("sandbox clock lock poisoned") = Self::now();
     }
 
     fn expired(&self) -> bool {
-        self.started
-            .lock()
-            .expect("sandbox clock lock poisoned")
-            .elapsed()
-            > self.deadline
+        let mut started = self.started.lock().expect("sandbox clock lock poisoned");
+        let now = Self::now();
+        if started.0 != now.0 {
+            *started = now;
+        }
+        now.1.saturating_sub(started.1) > self.budget
     }
 
     fn check(&self) -> mlua::Result<()> {
@@ -168,7 +177,7 @@ impl SandboxClock {
 
 // new_sandboxed_lua:start
 //   purpose: Build one sandboxed Lua state: dangerous globals removed, memory ceiling
-//            set, and an instruction hook that enforces the wall-clock budget. The
+//            set, and an instruction hook that enforces the processor-time budget. The
 //            returned clock re-arms that budget before each top-level Lua entry point.
 //   input:  explicit memory/time/hook limits (SandboxLimits::default in production).
 //   output: the locked-down Lua state and its resettable clock; mlua error on setup.
@@ -265,6 +274,52 @@ mod tests {
         let err = run_sandboxed_with(src, test_limits())
             .expect_err("over-limit allocation must return an error, not run");
         assert!(!err.to_string().is_empty(), "memory error should carry a message");
+    }
+
+    // CONTRACT: One processor shared with eight spinning threads: the chunk
+    // takes several times its budget by the wall clock and a third of it by its
+    // own processor time, so it must finish.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_loaded_processor_does_not_run_out_the_time_ceiling() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        std::thread::spawn(|| {
+            let chunk = "local x = 0 for i = 1, 20000000 do x = x + i end";
+            let free = SandboxLimits {
+                time_limit: Duration::from_secs(600),
+                ..SandboxLimits::default()
+            };
+            let from = crate::cpu_time::current();
+            run_sandboxed_with(chunk, free).expect("calibration");
+            let own = crate::cpu_time::current() - from;
+            // SAFETY: a zeroed set is empty; 0 means this thread.
+            unsafe {
+                let cpu = libc::sched_getcpu() as usize;
+                let mut one: libc::cpu_set_t = std::mem::zeroed();
+                libc::CPU_SET(cpu, &mut one);
+                assert_eq!(libc::sched_setaffinity(0, std::mem::size_of_val(&one), &one), 0);
+            }
+            let stop = Arc::new(AtomicBool::new(false));
+            let spinners: Vec<_> = (0..8)
+                .map(|_| {
+                    let stop = stop.clone();
+                    std::thread::spawn(move || while !stop.load(Ordering::Relaxed) {})
+                })
+                .collect();
+            let limits = SandboxLimits {
+                time_limit: own * 3,
+                ..SandboxLimits::default()
+            };
+            let from = std::time::Instant::now();
+            let done = run_sandboxed_with(chunk, limits);
+            let took = from.elapsed();
+            stop.store(true, Ordering::Relaxed);
+            spinners.into_iter().for_each(|s| s.join().expect("spinner"));
+            done.expect("the processor was shared, not used up by the chunk");
+            assert!(took > own * 3, "not loaded: {took:?} for {own:?}");
+        })
+        .join()
+        .expect("loaded run");
     }
 
     // time_ceiling:start
