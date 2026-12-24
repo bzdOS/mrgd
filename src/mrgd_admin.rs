@@ -188,7 +188,13 @@ fn observer_main(args: &[String]) -> std::process::ExitCode {
 
     let user_id = format!("@{user}:{server}");
     let password_hash = mrgd::auth::unusable_password_hash();
-    let epoch = 0u32;
+    let epoch = match recorded_state(&data_dir, &user) {
+        Ok(epoch) => epoch,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return std::process::ExitCode::from(2);
+        }
+    };
     let token = mrgd::auth::sign_token(&secret, &user_id, &device, epoch);
 
     let accounts_path = match append_account_record(
@@ -205,6 +211,35 @@ fn observer_main(args: &[String]) -> std::process::ExitCode {
     println!("observer account {user_id} device {device} appended to {}", accounts_path.display());
     println!("token written to {} (mode 600)", token_file.display());
     std::process::ExitCode::SUCCESS
+}
+
+// recorded_state:start
+//   purpose: What account_state.jsonl says about a name: a deactivated one is
+//            refused, and a token must be of the recorded revocation epoch.
+//   input:  data_dir, localpart
+//   output: Ok(epoch, 0 when nothing is recorded); Err for a deactivated name
+//           or an unreadable journal
+//   sideEffects: none
+// recorded_state:end
+fn recorded_state(data_dir: &Path, user: &str) -> Result<u32, String> {
+    let journal = data_dir.join(mrgd::persist::ACCOUNT_STATE_JOURNAL);
+    let recorded = match std::fs::read_to_string(&journal) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("mrgd-admin: read {}: {e}", journal.display())),
+    };
+    let mut epoch = 0u64;
+    for record in recorded
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|r| r["localpart"] == user)
+    {
+        if record["deactivated"] == true {
+            return Err(format!("mrgd-admin: account {user} is deactivated"));
+        }
+        epoch = epoch.max(record["epoch"].as_u64().unwrap_or(0));
+    }
+    Ok(u32::try_from(epoch).unwrap_or(u32::MAX))
 }
 
 // append_account_record:start
@@ -236,20 +271,14 @@ fn append_account_record(
     if let Err(e) = std::fs::create_dir_all(data_dir) {
         return Err(format!("mrgd-admin: create {}: {e}", data_dir.display()));
     }
-    let journal = data_dir.join(mrgd::persist::ACCOUNT_STATE_JOURNAL);
-    let recorded = match std::fs::read_to_string(&journal) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(format!("mrgd-admin: read {}: {e}", journal.display())),
-    };
-    let deactivated = recorded
-        .lines()
-        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-        .any(|r| r["localpart"] == user && r["deactivated"] == true);
-    if deactivated {
-        return Err(format!("mrgd-admin: account {user} is deactivated"));
-    }
+    recorded_state(data_dir, user)?;
     let accounts_path = data_dir.join("accounts.jsonl");
+    match mrgd::persist::mend_tail(&accounts_path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(format!("mrgd-admin: mend {}: {e}", accounts_path.display()));
+        }
+        _ => {}
+    }
     let mut line = serde_json::json!({
         "localpart":     user,
         "password_hash": password_hash,
@@ -323,7 +352,13 @@ fn double_main(args: &[String]) -> std::process::ExitCode {
     let user_id = format!("@{user}:{server}");
     let join_of_id = format!("@{join_of}:{server}");
     let password_hash = mrgd::auth::unusable_password_hash();
-    let epoch = 0u32;
+    let epoch = match recorded_state(&data_dir, &user) {
+        Ok(epoch) => epoch,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return std::process::ExitCode::from(2);
+        }
+    };
     let token = mrgd::auth::sign_token(&secret, &user_id, &device, epoch);
 
     let accounts_path = match append_account_record(

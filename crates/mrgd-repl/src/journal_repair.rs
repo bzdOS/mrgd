@@ -60,7 +60,7 @@ pub fn mend_tails(data_dir: &Path) {
 
 // CONTRACT: A last line without a newline is completed if it is a whole record,
 // otherwise saved to <path>.torn and cut.
-fn mend_tail(path: &Path) -> io::Result<()> {
+pub fn mend_tail(path: &Path) -> io::Result<()> {
     let mut file = OpenOptions::new().read(true).write(true).open(path)?;
     let len = file.metadata()?.len();
     let mut tail = Vec::new();

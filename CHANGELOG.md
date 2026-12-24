@@ -2,6 +2,10 @@
 
 ## 0.1.1
 
+- Security: changing the password now logs out every other session, unless the
+  client sends `"logout_devices": false`.
+- A journal left with an unfinished line by a failed write no longer swallows the
+  record written after it.
 - Security: one one-time registration token could open several accounts when
   registrations arrived at the same time; it now opens one.
 - Deactivating an account now lasts: it survives a restart, ends every session,

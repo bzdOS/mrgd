@@ -18,14 +18,7 @@
 //                   token — the token only proves session identity, not that the
 //                   caller still knows the password), then hash+store new_password.
 //
-//          SEAM (documented, not fixed here): `logout_devices` (Matrix spec default
-//          true) is accepted in the request body but NOT actually honored — this
-//          server's access tokens (auth::sign_token/verify_token) are stateless
-//          self-verifying HMACs with no revocation list or per-user epoch, so
-//          there is currently no mechanism to invalidate any previously-issued
-//          token for this user. A password change does NOT log out existing
-//          sessions. Fixing this would need a token-revocation/epoch mechanism —
-//          a separate, larger feature.
+//          logout_devices (default true) ends every other session.
 // DEPENDENCIES: axum, serde, serde_json, AppState, auth::{verify_password,hash_password}
 // PUBLIC_API: post_change_password
 // END_AI_HEADER
@@ -75,7 +68,7 @@ pub struct PasswordChangeAuthBlock {
 pub struct PasswordChangeBody {
     pub new_password: Option<String>,
     pub auth: Option<PasswordChangeAuthBlock>,
-    /// Accepted for spec compatibility; NOT honored — see module header SEAM note.
+    /// Absent means true: every session but the current one ends.
     pub logout_devices: Option<bool>,
 }
 
@@ -101,6 +94,41 @@ fn error_response(status: StatusCode, errcode: &str, error: &str) -> Response {
     (status, Json(json!({ "errcode": errcode, "error": error }))).into_response()
 }
 
+// end_other_sessions:start
+//   purpose: The logout_devices half of a password change: every token but the
+//            current one stops working and the other devices go, with their
+//            keys. Pushers are not tied to a device, so all go; a client sets
+//            its own again when it starts.
+//   input:  state; localpart, user_id, the current device; keep — fingerprint of
+//           the current token
+//   output: Err when a step did not happen
+//   sideEffects: account_state.jsonl, devices, device keys, pushers
+// end_other_sessions:end
+fn end_other_sessions(
+    state: &AppState,
+    localpart: &str,
+    user_id: &str,
+    current_device: &str,
+    keep: Option<String>,
+) -> Result<(), String> {
+    state.revoke_sessions(localpart, keep)?;
+    let mut others: std::collections::BTreeSet<String> = state
+        .list_devices(user_id)
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    let keyed = state.e2ee.device_keys.lock().map_err(|e| e.to_string())?;
+    others.extend(keyed.keys().filter(|k| k.0 == user_id).map(|k| k.1.clone()));
+    drop(keyed);
+    others.remove(current_device);
+    for device in others {
+        state.remove_device(user_id, &device);
+    }
+    let mut pushers = state.push.pushers.lock().map_err(|e| e.to_string())?;
+    pushers.retain(|key, _| key.0 != user_id);
+    Ok(())
+}
+
 // post_change_password:start
 //   purpose: POST /_matrix/client/v3/account/password — UIA-gated self-service
 //            password change for the AUTHENTICATED caller's own account.
@@ -123,7 +151,7 @@ fn error_response(status: StatusCode, errcode: &str, error: &str) -> Response {
 //                      replay_accounts doc comment).
 //              4. Unknown auth type or unknown session → re-issue 401 challenge.
 //
-//            logout_devices is accepted but not honored — see module header SEAM.
+//            logout_devices (default true) ends every other session.
 //   input:  State(AppState), headers (Authorization: Bearer), JSON body
 //   output: 200 {} on success; 401 UIA challenge or M_UNKNOWN_TOKEN;
 //           400/403 Matrix error JSON
@@ -135,7 +163,7 @@ pub async fn post_change_password(
     headers: HeaderMap,
     body: Option<Json<PasswordChangeBody>>,
 ) -> Response {
-    let (user_id, _device_id) = match authenticate(&headers, &state) {
+    let (user_id, current_device) = match authenticate(&headers, &state) {
         Ok(caller) => caller,
         Err(HsError::MissingToken(_)) => {
             return error_response(
@@ -267,10 +295,7 @@ pub async fn post_change_password(
             }
         };
         match users.get_mut(&localpart) {
-            Some(rec) if rec.password_hash == current_hash => {
-                rec.password_hash = new_hash.clone();
-                rec.device_id.clone()
-            }
+            Some(rec) if rec.password_hash == current_hash => rec.device_id.clone(),
             _ => {
                 return error_response(
                     StatusCode::FORBIDDEN,
@@ -281,7 +306,32 @@ pub async fn post_change_password(
         }
     };
     // Persist (last-write-wins per localpart — see persist.rs replay_accounts).
-    state.persist_user(&localpart, &new_hash, &device_id);
+    if let Err(e) = state.persist_user(&localpart, &new_hash, &device_id) {
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, "M_UNKNOWN", &e);
+    }
+    match state.users.lock() {
+        Ok(mut users) => match users.get_mut(&localpart) {
+            Some(rec) => rec.password_hash = new_hash,
+            None => {
+                return error_response(StatusCode::FORBIDDEN, "M_FORBIDDEN", "account is gone")
+            }
+        },
+        Err(e) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "M_UNKNOWN",
+                &e.to_string(),
+            )
+        }
+    }
+    // The new password is in force before the sessions end, so none can be
+    // opened with the old one in between.
+    if body.logout_devices.unwrap_or(true) {
+        let keep = crate::auth::bearer_token(&headers).map(|t| crate::auth::token_fingerprint(&t));
+        if let Err(e) = end_other_sessions(&state, &localpart, &user_id, &current_device, keep) {
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "M_UNKNOWN", &e);
+        }
+    }
 
     (StatusCode::OK, Json(json!({}))).into_response()
 }

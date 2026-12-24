@@ -424,6 +424,9 @@ pub struct UserRecord {
     /// logout_devices real, password change end sessions, and admin session-kill possible.
     /// Default 0 for backward compatibility (newly registered users).
     pub epoch: u32,
+    /// Fingerprint of the one token of an earlier epoch that still works: the
+    /// session that changed the password and logged the others out.
+    pub kept_token: Option<String>,
     /// Observer account: can read every room on the server as a participant (including
     /// rooms not joined/invited and rooms created later) but MUST NOT write anything.
     /// Created only through the server admin CLI; never through self-registration.
@@ -3629,6 +3632,7 @@ impl AppState {
                 provisional,
                 rename_required: false,
                 epoch: 0,
+                kept_token: None,
                 observer: false,
                 displayname: None,
                 avatar_url: None,
@@ -3666,12 +3670,34 @@ impl AppState {
         marked && removed
     }
 
+    // AppState::revoke_sessions:start
+    //   purpose: End every session of an account but the one whose token has the
+    //            fingerprint `keep`: the next epoch is on disk, then applied.
+    //   output: Err when it did not reach the disk; nothing changes then
+    //   sideEffects: account_state.jsonl; the record's epoch and kept_token
+    // AppState::revoke_sessions:end
+    pub fn revoke_sessions(&self, localpart: &str, keep: Option<String>) -> Result<(), String> {
+        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let epoch = match self.users.lock().map_err(|e| e.to_string())?.get(localpart) {
+            Some(record) => record.epoch.saturating_add(1),
+            None => return Ok(()),
+        };
+        let mut line = serde_json::json!({ "localpart": localpart, "epoch": epoch });
+        if let Some(keep) = &keep {
+            line["keep"] = keep.as_str().into();
+        }
+        self.persist_account_state(&line)?;
+        self.restore_epoch(localpart, epoch, keep);
+        Ok(())
+    }
+
     // AppState::restore_epoch:start
-    //   purpose: Bring back a recorded revocation epoch at replay.
+    //   purpose: Set a revocation epoch that is on disk, at replay or after the write.
     //   sideEffects: raises the record's epoch; makes a passwordless placeholder
     //                (device_id "") when there is no record
     // AppState::restore_epoch:end
-    pub fn restore_epoch(&self, localpart: &str, epoch: u32) {
+    pub fn restore_epoch(&self, localpart: &str, epoch: u32, keep: Option<String>) {
         if self.is_deactivated(localpart) {
             return;
         }
@@ -3684,11 +3710,15 @@ impl AppState {
                     provisional: false,
                     rename_required: false,
                     epoch: 0,
+                    kept_token: None,
                     observer: false,
                     displayname: None,
                     avatar_url: None,
                 });
-            record.epoch = record.epoch.max(epoch);
+            if epoch >= record.epoch {
+                record.epoch = epoch;
+                record.kept_token = keep;
+            }
         }
     }
 
