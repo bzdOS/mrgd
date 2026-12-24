@@ -41,20 +41,19 @@ that open Zenoh sessions may discover the running node and fail.
 
 ## 4. Configure
 
-```bash
-cp .env.example .env
-$EDITOR .env                       # at minimum set MATRIX_HS_TOKEN_SECRET
-```
+The server reads `MATRIX_HS_*` environment variables; [`../.env.example`](../.env.example)
+describes each of them. It does not read a `.env` file by itself: export the
+variables you need in the shell or in the service unit. The minimum for a server
+with accounts is in [`../README.md`](../README.md), section "Run".
 
 `MATRIX_HS_TOKEN_SECRET` should be generated (`openssl rand -hex 32`). Without
-it the server starts but every restart invalidates all access tokens. For a
-single-machine dev run, all other vars can stay at defaults.
+it the server starts but every restart invalidates all access tokens.
 
 ## 5. Run
 
 ```bash
-# in-memory, single-node (reads .env if you source it, or export the vars)
-export $(grep -v '^#' .env | xargs) && cargo run --bin matrix-hs
+# in memory, single node
+cargo run --bin matrix-hs
 
 # or, with explicit listen:
 MATRIX_HS_LISTEN=127.0.0.1:8448 cargo run --bin matrix-hs
