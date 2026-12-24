@@ -75,7 +75,10 @@ fn write(dir: &Path, map: &Pushers) -> std::io::Result<()> {
     file.write_all(&serde_json::to_vec(&stored)?)?;
     file.sync_all()?;
     std::fs::rename(&tmp, dir.join(PUSHERS_FILE))?;
-    std::fs::File::open(dir)?.sync_all()
+    // A directory cannot be opened for a sync elsewhere.
+    #[cfg(unix)]
+    std::fs::File::open(dir)?.sync_all()?;
+    Ok(())
 }
 
 impl AppState {
