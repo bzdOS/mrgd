@@ -348,7 +348,7 @@ mod tests {
 
     #[test]
     fn large_files_are_streamed_and_the_worktree_is_clean() {
-        let base = std::env::temp_dir().join(format!("hub-unpack-{}", std::process::id()));
+        let base = test_dir::TestDir::new(format!("hub-unpack-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let from = Repository::init(base.join("from")).unwrap();
         // Contents unlike each other, so neither is stored as a delta.

@@ -1098,8 +1098,8 @@ mod loopback_bare_tests {
     //   output:  created empty directory path
     //   sideEffects: removes any previous same-named dir, then creates it
     // hub_git_test_tmp:end
-    fn tmp(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("mhs_gitsync_{tag}_{}", std::process::id()));
+    fn tmp(tag: &str) -> test_dir::TestDir {
+        let d = test_dir::TestDir::new(format!("mhs_gitsync_{tag}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d

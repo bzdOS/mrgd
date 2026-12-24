@@ -1,0 +1,11 @@
+[package]
+name = "test-dir"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "test_dir"
+path = "src/lib.rs"
+
+[dependencies]

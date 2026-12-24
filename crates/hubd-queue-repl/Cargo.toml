@@ -40,3 +40,6 @@ zenoh-util         = { git = "https://github.com/bzdOS/zenoh-freebsd" }
 zenoh-link-commons = { git = "https://github.com/bzdOS/zenoh-freebsd" }
 zenoh-link-tls     = { git = "https://github.com/bzdOS/zenoh-freebsd" }
 zenoh-link         = { git = "https://github.com/bzdOS/zenoh-freebsd" }
+
+[dev-dependencies]
+test-dir = { path = "../test-dir" }

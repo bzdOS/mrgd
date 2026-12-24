@@ -1458,8 +1458,8 @@ mod task_state_v3_guard {
     use serde_json::Value;
     use std::path::{Path, PathBuf};
 
-    fn tmp(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("mhs_taskguard_{tag}_{}", std::process::id()));
+    fn tmp(tag: &str) -> test_dir::TestDir {
+        let d = test_dir::TestDir::new(format!("mhs_taskguard_{tag}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(d.join(".mxstate")).unwrap();
         d
@@ -1639,8 +1639,8 @@ mod journal_state_v3_guard {
     use serde_json::Value;
     use std::path::{Path, PathBuf};
 
-    fn tmp(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("mhs_journalguard_{tag}_{}", std::process::id()));
+    fn tmp(tag: &str) -> test_dir::TestDir {
+        let d = test_dir::TestDir::new(format!("mhs_journalguard_{tag}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(d.join(".mxstate")).unwrap();
         d
@@ -8733,8 +8733,8 @@ mod journal_cursor_rewrite_tests {
     use super::{sha256_hex, JournalCursors};
     use std::path::PathBuf;
 
-    fn tmp(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("mhs_jcursor_{tag}_{}", std::process::id()));
+    fn tmp(tag: &str) -> test_dir::TestDir {
+        let d = test_dir::TestDir::new(format!("mhs_jcursor_{tag}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
@@ -9213,9 +9213,9 @@ mod notice_flush_dedupe_tests {
     }
 
     // CONTRACT: Fresh per-test temp dir with projects/ and resources/.
-    fn tmp(tag: &str) -> PathBuf {
+    fn tmp(tag: &str) -> test_dir::TestDir {
         install_test_projection();
-        let d = std::env::temp_dir().join(format!("mhs_notdedup_{tag}_{}", std::process::id()));
+        let d = test_dir::TestDir::new(format!("mhs_notdedup_{tag}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(d.join("projects")).unwrap();
         std::fs::create_dir_all(d.join("resources")).unwrap();

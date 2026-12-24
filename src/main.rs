@@ -134,10 +134,10 @@ mod probe_dispatch_tests {
 
     #[test]
     fn probe_tail_extracts_name_and_tail() {
-        let a = args(&["matrix-hs", "probe", "heap-survey", "/tmp/dir", "label"]);
+        let a = args(&["matrix-hs", "probe", "heap-survey", "/some/dir", "label"]);
         let (name, tail) = probe_tail(&a);
         assert_eq!(name, "heap-survey");
-        assert_eq!(tail, &["/tmp/dir".to_string(), "label".to_string()][..]);
+        assert_eq!(tail, &["/some/dir".to_string(), "label".to_string()][..]);
     }
 
     #[test]

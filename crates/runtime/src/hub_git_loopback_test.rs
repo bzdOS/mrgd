@@ -20,8 +20,8 @@ mod tests {
     use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
 
-    fn tmp(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("mhs_gitloop_{tag}_{}", std::process::id()));
+    fn tmp(tag: &str) -> test_dir::TestDir {
+        let d = test_dir::TestDir::new(format!("mhs_gitloop_{tag}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d

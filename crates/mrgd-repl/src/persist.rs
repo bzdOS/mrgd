@@ -3164,6 +3164,18 @@ impl StateLoad {
     }
 }
 
+// replay_room_journal:start
+//   purpose: Read one room journal file and merge its events into AppState.
+//            Events are client-event JSON objects as written by persist_room_event.
+//            Message events (no state_key) go to RoomLog, as a Pdu rebuilt from
+//            the room's pdumeta.jsonl sidecar when it has a record (real
+//            signature, signer, prev_events and depth, so a peer accepts it after
+//            a restart), else unsigned; and to room_timeline, once per event_id.
+//            State events (has state_key) go to room_timeline and, through a
+//            StateLoad, to room_state, which is written when the file is read.
+//   input:  state — Arc<AppState>; path — path to the .jsonl file
+//   output: none (errors logged to stderr)
+//   sideEffects: mutates state.rooms, room_state, room_timeline; increments stream_pos
 fn replay_room_journal(state: &std::sync::Arc<AppState>, path: &Path) {
     if crate::journal_repair::set_aside_if_damaged(path) {
         return;
@@ -3614,8 +3626,8 @@ mod window_pagination_tests {
     use std::sync::Arc;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    fn tmpdir(name: &str) -> std::path::PathBuf {
-        let p = std::env::temp_dir().join(format!("mrgd-{}-{}-{}", name, std::process::id(),
+    fn tmpdir(name: &str) -> test_dir::TestDir {
+        let p = test_dir::TestDir::new(format!("mrgd-{}-{}-{}", name, std::process::id(),
             SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
         std::fs::create_dir_all(&p).unwrap();
         p
@@ -3900,7 +3912,7 @@ mod replay_load_tests {
     // later record with the same id before its turn; a repeated id is kept.
     #[test]
     fn metadata_read_ahead_is_evicted_oldest_first() {
-        let dir = std::env::temp_dir().join(format!("mrgd-pdumeta-order-{}", std::process::id()));
+        let dir = test_dir::TestDir::new(format!("mrgd-pdumeta-order-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let big = URL_SAFE_NO_PAD.encode(vec![0u8; PDU_META_PENDING_MAX_BYTES * 3 / 5]);
         let lines: String = [

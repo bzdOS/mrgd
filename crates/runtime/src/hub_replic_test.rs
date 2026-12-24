@@ -31,8 +31,8 @@ mod tests {
     //   output: the directory path
     //   sideEffects: removes any previous dir with the same name
     // tmp:end
-    fn tmp(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("mhs_hubdec_{tag}_{}", std::process::id()));
+    fn tmp(tag: &str) -> test_dir::TestDir {
+        let d = test_dir::TestDir::new(format!("mhs_hubdec_{tag}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(d.join(".mxstate")).unwrap();
         d

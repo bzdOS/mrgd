@@ -6407,7 +6407,7 @@ mod hub_dir_env_test {
     // hub_dir_env_set_seeds_some:end
     #[test]
     fn hub_dir_env_set_seeds_some() {
-        let dir = "/tmp/mrgd-hub-dir-env-test";
+        let dir = "/srv/mrgd-hub-dir-env-test";
         assert_eq!(
             hub_dir_from_var(Some(dir.to_string())),
             Some(PathBuf::from(dir)),
@@ -6600,8 +6600,7 @@ mod to_device_delivery_test {
     // order, not by the persisted pos field.
     #[test]
     fn to_device_persist_across_restart() {
-        let dir = std::env::temp_dir()
-            .join(format!("mrgd_td_persist_{}", std::process::id()));
+        let dir = test_dir::TestDir::new(format!("mrgd_td_persist_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::create_dir_all(&dir);
 
@@ -6650,8 +6649,7 @@ mod to_device_delivery_test {
     // replay the delivered entries and re-deliver them.
     #[test]
     fn evict_after_delivery() {
-        let dir = std::env::temp_dir()
-            .join(format!("mrgd_td_evict_{}", std::process::id()));
+        let dir = test_dir::TestDir::new(format!("mrgd_td_evict_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::create_dir_all(&dir);
 
@@ -6701,8 +6699,7 @@ mod to_device_delivery_test {
     // re-delivered. Undelivered messages for a different device MUST survive.
     #[test]
     fn no_redelivery_after_restart() {
-        let dir = std::env::temp_dir()
-            .join(format!("mrgd_td_noredeliver_{}", std::process::id()));
+        let dir = test_dir::TestDir::new(format!("mrgd_td_noredeliver_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::create_dir_all(&dir);
 

@@ -385,7 +385,7 @@ mod tests {
     // copy of its lock's descriptor is still open.
     #[test]
     fn a_dropped_owner_frees_the_hub_under_a_copy_of_its_descriptor() {
-        let dir = std::env::temp_dir().join(format!("mrgd_owner_{}", std::process::id()));
+        let dir = test_dir::TestDir::new(format!("mrgd_owner_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("dir");
         let held = own(&dir, true).expect("own").expect("the first");
@@ -402,7 +402,7 @@ mod tests {
     // stop the next one, and a lock that is not its own stays.
     #[test]
     fn the_next_writer_clears_what_a_stopped_one_left() {
-        let dir = std::env::temp_dir().join(format!("mrgd_writing_{}", std::process::id()));
+        let dir = test_dir::TestDir::new(format!("mrgd_writing_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("dir");
         let repo = Repository::init(&dir).expect("init");
@@ -426,7 +426,7 @@ mod tests {
     // what another writer has written since stays.
     #[test]
     fn a_nodes_cut_checkout_keeps_what_was_written_since() {
-        let dir = std::env::temp_dir().join(format!("mrgd_cut_{}", std::process::id()));
+        let dir = test_dir::TestDir::new(format!("mrgd_cut_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("dir");
         let repo = Repository::init(&dir).expect("init");

@@ -303,6 +303,7 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
+ "test-dir",
  "thiserror 1.0.69",
  "tokio",
  "zenoh",
@@ -2234,6 +2235,10 @@ dependencies = [
  "quote",
  "syn 3.0.6",
 ]
+
+[[package]]
+name = "test-dir"
+version = "0.1.0"
 
 [[package]]
 name = "thiserror"

@@ -124,7 +124,7 @@ mod tests {
     // CONTRACT: A full file system is "no-space", a sealed hub "read-only".
     #[test]
     fn file_errors_get_their_kind() {
-        let path = std::env::temp_dir().join(format!("hub-error-{}", std::process::id()));
+        let path = test_dir::TestDir::new(format!("hub-error-{}", std::process::id()));
         let of = |e: io::ErrorKind| HubError::io(&path, e.into()).kind;
         assert_eq!(of(io::ErrorKind::StorageFull), kind::NO_SPACE);
         assert_eq!(of(io::ErrorKind::QuotaExceeded), kind::NO_SPACE);

@@ -2539,6 +2539,7 @@ dependencies = [
  "serde_json",
  "sha1",
  "sha2 0.10.9",
+ "test-dir",
  "thiserror 1.0.69",
  "tokio",
  "tower",
@@ -2562,6 +2563,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "test-dir",
  "thiserror 1.0.69",
  "tokio",
  "zenoh",
@@ -2586,6 +2588,7 @@ dependencies = [
  "serde_json",
  "sha1",
  "sha2 0.10.9",
+ "test-dir",
  "thiserror 1.0.69",
  "tokio",
  "tracing",
@@ -2616,6 +2619,7 @@ dependencies = [
  "serde_json",
  "sha1",
  "sha2 0.10.9",
+ "test-dir",
  "thiserror 1.0.69",
  "tokio",
  "tower",
@@ -3560,6 +3564,7 @@ dependencies = [
  "sha1",
  "sha2 0.10.9",
  "snow",
+ "test-dir",
  "thiserror 1.0.69",
  "tokio",
  "toml",
@@ -4415,6 +4420,10 @@ dependencies = [
  "quote",
  "syn 2.0.118",
 ]
+
+[[package]]
+name = "test-dir"
+version = "0.1.0"
 
 [[package]]
 name = "thiserror"

@@ -1,0 +1,3 @@
+# Every test program runs in an empty TMPDIR and must leave it empty.
+[target.'cfg(unix)']
+runner = "scripts/test-runner.sh"

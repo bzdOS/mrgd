@@ -184,8 +184,8 @@ pub(crate) fn accept(
 mod tests {
     use super::*;
 
-    fn node(name: &str) -> (NodeSigner, String, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(format!("hub-channel-{name}-{}", std::process::id()));
+    fn node(name: &str) -> (NodeSigner, String, test_dir::TestDir) {
+        let dir = test_dir::TestDir::new(format!("hub-channel-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let signer = NodeSigner::load_or_generate(&dir, name.to_string()).unwrap();

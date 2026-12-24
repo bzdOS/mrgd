@@ -25,6 +25,7 @@ sha1          = "0.10"
 reqwest       = { version = "0.12", default-features = false, features = ["json", "rustls-tls"], optional = true }
 
 [dev-dependencies]
+test-dir = { path = "../test-dir" }
 tokio = { version = "1", features = ["test-util"] }
 
 [features]

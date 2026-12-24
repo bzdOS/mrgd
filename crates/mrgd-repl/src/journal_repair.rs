@@ -178,7 +178,7 @@ mod tests {
 
     #[test]
     fn a_journal_that_cannot_be_read_is_set_aside_and_its_lines_end() {
-        let dir = std::env::temp_dir().join(format!("mrgd_repair_{}", std::process::id()));
+        let dir = test_dir::TestDir::new(format!("mrgd_repair_{}", std::process::id()));
         let journal = dir.join("x.jsonl");
         fs::create_dir_all(&journal).unwrap();
         let reader = BufReader::new(File::open(&journal).unwrap());
@@ -190,7 +190,7 @@ mod tests {
 
     #[test]
     fn a_tail_longer_than_a_block_is_cut_whole() {
-        let path = std::env::temp_dir().join(format!("mrgd_tail_{}.jsonl", std::process::id()));
+        let path = test_dir::TestDir::new(format!("mrgd_tail_{}.jsonl", std::process::id()));
         let torn = beside(&path, ".torn");
         let tail = format!("{{\"event_id\":\"{}", "x".repeat(10_000));
         fs::write(&path, format!("{{}}\n{tail}")).unwrap();

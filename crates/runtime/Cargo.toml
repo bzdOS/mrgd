@@ -2,6 +2,7 @@
 name = "runtime"
 version = "0.1.0"
 edition = "2021"
+autotests = false
 
 [features]
 # Full Lua scripting host (mlua/lua54). On by default so `cargo test -p runtime`
@@ -64,6 +65,7 @@ flate2 = { version = "1", optional = true }
 libc = { version = "0.2", optional = true }
 
 [dev-dependencies]
+test-dir = { path = "../test-dir" }
 # The crate's own tests cover the hub kept in a repository.
 runtime = { path = ".", features = ["hub-git"] }
 # The seam tests live with the runtime (the owner of the hub rules); the server
@@ -73,3 +75,7 @@ hub-rooms = { path = "../hub-rooms" }
 axum-test = "21"
 axum = "0.8"
 zenoh = { version = "1", default-features = false, features = ["transport_tcp", "unstable"] }
+
+[[test]]
+name = "all"
+path = "tests/all/main.rs"
