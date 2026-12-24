@@ -22,7 +22,8 @@
 //            Caller passes it explicitly (no hidden global state in hot-path functions).
 //
 // DEPENDENCIES: argon2, hmac, sha2, rand, base64
-// PUBLIC_API: hash_password, verify_password, sign_token, verify_token, TokenSecret
+// PUBLIC_API: hash_password, verify_password, hash_password_off, verify_password_off,
+//             unusable_password_hash_off, sign_token, verify_token, TokenSecret
 // END_AI_HEADER
 
 use argon2::{
@@ -378,6 +379,54 @@ pub fn unusable_password_hash() -> String {
     OsRng.fill_bytes(&mut b);
     let plaintext: String = b.iter().map(|x| format!("{x:02x}")).collect();
     hash_password(&plaintext).unwrap_or_else(|_| "?".to_string())
+}
+
+// off_workers:start
+//   purpose: Run one Argon2 computation where it does not stop the server. It
+//            takes a core and 19 MiB for tens of milliseconds, far longer on
+//            a loaded or slow machine: on an async worker it holds up every
+//            request that worker carries. No more run at once than there are
+//            cores to spare, so a burst of logins leaves the workers a core and
+//            bounds the memory.
+//   input:  work — the computation
+//   output: its result
+//   sideEffects: waits for a turn, then runs on a blocking thread; the turn
+//            goes back when the computation ends, also if the caller left
+// off_workers:end
+async fn off_workers<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+    static TURNS: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
+        std::sync::OnceLock::new();
+    let turns = TURNS.get_or_init(|| {
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        std::sync::Arc::new(tokio::sync::Semaphore::new(cores.saturating_sub(1).max(1)))
+    });
+    let turn = turns.clone().acquire_owned().await.expect("the semaphore is never closed");
+    let done = tokio::task::spawn_blocking(move || {
+        let _turn = turn;
+        work()
+    });
+    match done.await {
+        Ok(out) => out,
+        Err(e) => std::panic::resume_unwind(e.into_panic()),
+    }
+}
+
+// CONTRACT: hash_password for a request handler.
+pub async fn hash_password_off(password: &str) -> Result<String, String> {
+    let password = password.to_string();
+    off_workers(move || hash_password(&password)).await
+}
+
+// CONTRACT: verify_password for a request handler. Never call it, or wait for
+// it, with a state lock held.
+pub async fn verify_password_off(hash: &str, password: &str) -> bool {
+    let (hash, password) = (hash.to_string(), password.to_string());
+    off_workers(move || verify_password(&hash, &password)).await
+}
+
+// CONTRACT: unusable_password_hash for a request handler.
+pub async fn unusable_password_hash_off() -> String {
+    off_workers(unusable_password_hash).await
 }
 
 // random_device_suffix:start

@@ -58,8 +58,13 @@ fn get(port: u16, path: &str, token: Option<&str>) -> Option<String> {
 //   sideEffects: opens one TCP connection
 // post:end
 fn post(port: u16, path: &str, body: &str, token: Option<&str>) -> Option<String> {
+    post_waiting(port, path, body, token, Duration::from_secs(5))
+}
+
+// CONTRACT: post with its own read timeout.
+fn post_waiting(port: u16, path: &str, body: &str, token: Option<&str>, wait: Duration) -> Option<String> {
     let mut s = TcpStream::connect(("127.0.0.1", port)).ok()?;
-    s.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+    s.set_read_timeout(Some(wait)).ok()?;
     let mut req = format!(
         "POST {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
         body.len()
@@ -180,14 +185,10 @@ fn register_user(port: u16, username: &str) -> (String, String, String) {
     let step2 = format!(
         r#"{{"username":"{username}","password":"pw","auth":{{"type":"m.login.registration_token","token":"{REG_TOKEN}","session":"{sess}"}}}}"#
     );
-    let reg = retry("register response", || {
-        post(port, "/_matrix/client/v3/register", &step2, None).filter(|raw| {
-            let v = body_json(raw);
-            v["user_id"].as_str().is_some()
-                && v["device_id"].as_str().is_some()
-                && v["access_token"].as_str().is_some()
-        })
-    });
+    // Sent once: the session and the registration token are spent by the first
+    // request, so a repeat after a slow answer is only ever refused.
+    let reg = post_waiting(port, "/_matrix/client/v3/register", &step2, None, common::retry::DEADLINE)
+        .unwrap_or_default();
     let v = body_json(&reg);
     let user_id = v["user_id"].as_str().unwrap_or_else(|| panic!("no user_id: {reg}")).to_string();
     let device_id = v["device_id"].as_str().unwrap_or_else(|| panic!("no device_id: {reg}")).to_string();

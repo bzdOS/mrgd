@@ -70,6 +70,37 @@ fn session_device_id(requested: Option<String>) -> String {
         .unwrap_or_else(|| format!("DEV{}", auth::random_device_suffix()))
 }
 
+// check_password:start
+//   purpose: Is `supplied` the password of the local account `localpart`. The
+//            user table is locked only to read the record, never while the
+//            password is hashed: every request reads that table.
+//   input:  state; localpart; supplied
+//   output: Ok(account epoch) | Err(Forbidden) for an unknown user, a wrong
+//           password, or a password changed while it was being checked
+//   sideEffects: none
+// check_password:end
+pub(crate) async fn check_password(
+    state: &AppState,
+    localpart: &str,
+    supplied: &str,
+) -> Result<u32, HsError> {
+    let record = |want_hash: Option<&str>| -> Result<(String, u32), HsError> {
+        let users = state.users.lock().map_err(|e| HsError::Internal(e.to_string()))?;
+        let record = users
+            .get(localpart)
+            .ok_or_else(|| HsError::Forbidden("unknown user".to_string()))?;
+        if want_hash.is_some_and(|h| h != record.password_hash) {
+            return Err(HsError::Forbidden("invalid password".to_string()));
+        }
+        Ok((record.password_hash.clone(), record.epoch))
+    };
+    let (hash, _) = record(None)?;
+    if !auth::verify_password_off(&hash, supplied).await {
+        return Err(HsError::Forbidden("invalid password".to_string()));
+    }
+    Ok(record(Some(&hash))?.1)
+}
+
 // post_login:start
 //   purpose: Accept a login request and return a signed access_token + user_id.
 //            Registered users: password is verified against the Argon2id hash in
@@ -201,29 +232,11 @@ pub async fn post_login(
             .and_then(|s| s.split(':').next())
             .unwrap_or(username);
 
-        let users = state
-            .users
-            .lock()
-            .map_err(|e| HsError::Internal(e.to_string()))?;
-
-        let (hash, user_id, epoch) = if let Some(record) = users.get(new_localpart) {
-            let supplied = body.password.as_deref().unwrap_or("");
-            if !auth::verify_password(&record.password_hash, supplied) {
-                info!(user_id = %new_user_id, outcome = 403, "login attempt");
-                return Err(HsError::Forbidden("invalid password".to_string()));
-            }
-            (
-                record.password_hash.clone(),
-                new_user_id.clone(),
-                record.epoch,
-            )
-        } else {
-            // Renamed but new record not found locally (shouldn't happen) — reject.
-            info!(user_id = %new_user_id, outcome = 403, "login attempt");
-            return Err(HsError::Forbidden("unknown user".to_string()));
-        };
-        drop(users);
-        let _ = hash;
+        let supplied = body.password.as_deref().unwrap_or("");
+        let epoch = check_password(&state, new_localpart, supplied)
+            .await
+            .inspect_err(|_| info!(user_id = %new_user_id, outcome = 403, "login attempt"))?;
+        let user_id = new_user_id.clone();
 
         let device_id = session_device_id(body.device_id.clone());
 
@@ -248,27 +261,11 @@ pub async fn post_login(
     // ── Password validation for registered users ──────────────────────────────
     // If the username exists in the local store, validate the password.
     // If not registered, return 403 M_FORBIDDEN.
-    let (user_id, epoch): (String, u32) = {
-        let users = state
-            .users
-            .lock()
-            .map_err(|e| HsError::Internal(e.to_string()))?;
-
-        if let Some(record) = users.get(username) {
-            // Registered user — verify password with Argon2.
-            let supplied = body.password.as_deref().unwrap_or("");
-            if !auth::verify_password(&record.password_hash, supplied) {
-                info!(user_id = %username, outcome = 403, "login attempt");
-                return Err(HsError::Forbidden("invalid password".to_string()));
-            }
-            let uid = format!("@{username}:{}", state.server_name);
-            (uid, record.epoch)
-        } else {
-            // Unregistered — reject.
-            info!(user_id = %username, outcome = 403, "login attempt");
-            return Err(HsError::Forbidden("unknown user".to_string()));
-        }
-    };
+    let supplied = body.password.as_deref().unwrap_or("");
+    let epoch = check_password(&state, username, supplied)
+        .await
+        .inspect_err(|_| info!(user_id = %username, outcome = 403, "login attempt"))?;
+    let user_id = format!("@{username}:{}", state.server_name);
 
     let device_id = session_device_id(body.device_id.clone());
 
@@ -297,4 +294,36 @@ pub async fn post_login(
             }
         }
     })))
+}
+
+#[cfg(test)]
+mod password_off_workers_tests {
+    use super::*;
+
+    // test:the_user_table_is_free_while_a_password_is_checked:start
+    //   purpose: A login that is checking its password neither runs the hash on
+    //            the worker polling it nor holds the user table meanwhile.
+    //   input:  one account
+    //   output: the first poll is pending and the table can be locked; the
+    //           check then ends true for the right password, false otherwise
+    //   sideEffects: none outside the test state
+    // test:the_user_table_is_free_while_a_password_is_checked:end
+    #[tokio::test]
+    async fn the_user_table_is_free_while_a_password_is_checked() {
+        let state = AppState::with_server_name("localhost".to_string());
+        let hash = auth::hash_password("right").expect("hash");
+        state.register_user("u", &hash, "D", false).expect("register");
+
+        let mut check = Box::pin(check_password(&state, "u", "right"));
+        // One poll of the check, then the other branch wins.
+        tokio::select! {
+            biased;
+            _ = &mut check => panic!("the hash ran on the polling thread"),
+            _ = std::future::ready(()) => {}
+        }
+        assert!(state.users.try_lock().is_ok(), "the user table is held during the hash");
+        assert!(check.await.is_ok());
+        assert!(check_password(&state, "u", "wrong").await.is_err());
+        assert!(check_password(&state, "nobody", "right").await.is_err());
+    }
 }

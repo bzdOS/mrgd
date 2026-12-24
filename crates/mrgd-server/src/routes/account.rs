@@ -356,7 +356,7 @@ fn device_delete_uia_challenge(state: &Arc<AppState>) -> Response {
     }
 }
 
-fn verify_device_delete_password(
+async fn verify_device_delete_password(
     state: &Arc<AppState>,
     user_id: &str,
     auth: &DeviceDeleteAuth,
@@ -389,32 +389,17 @@ fn verify_device_delete_password(
         .strip_prefix('@')
         .and_then(|s| s.split(':').next())
         .unwrap_or(user_id);
-    let password_hash = {
-        let users = state.users.lock().map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "errcode": "M_UNKNOWN", "error": e.to_string() })),
+    // check_password also refuses a password changed while it was being checked.
+    crate::routes::login::check_password(state, localpart, password)
+        .await
+        .map_err(|e| match e {
+            HsError::Forbidden(_) => (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "errcode": "M_FORBIDDEN", "error": "password does not match" })),
             )
-                .into_response()
+                .into_response(),
+            other => other.into_response(),
         })?;
-        match users.get(localpart) {
-            Some(rec) => rec.password_hash.clone(),
-            None => {
-                return Err((
-                    StatusCode::FORBIDDEN,
-                    Json(json!({ "errcode": "M_FORBIDDEN", "error": "password does not match" })),
-                )
-                    .into_response())
-            }
-        }
-    };
-    if !crate::auth::verify_password(&password_hash, password) {
-        return Err((
-            StatusCode::FORBIDDEN,
-            Json(json!({ "errcode": "M_FORBIDDEN", "error": "password does not match" })),
-        )
-            .into_response());
-    }
     Ok(())
 }
 
@@ -464,7 +449,7 @@ pub async fn post_delete_devices(
     if auth.auth_type.as_deref() != Some("m.login.password") {
         return device_delete_uia_challenge(&state);
     }
-    if let Err(resp) = verify_device_delete_password(&state, &user_id, &auth) {
+    if let Err(resp) = verify_device_delete_password(&state, &user_id, &auth).await {
         return resp;
     }
 
@@ -529,7 +514,7 @@ pub async fn delete_device(
     if auth.auth_type.as_deref() != Some("m.login.password") {
         return device_delete_uia_challenge(&state);
     }
-    if let Err(resp) = verify_device_delete_password(&state, &user_id, &auth) {
+    if let Err(resp) = verify_device_delete_password(&state, &user_id, &auth).await {
         return resp;
     }
 

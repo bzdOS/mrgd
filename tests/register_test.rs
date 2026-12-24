@@ -1024,6 +1024,50 @@ mod tests {
         p
     }
 
+    // test:one_token_opens_one_account_under_concurrency:start
+    //   purpose: Registrations that run at the same time with one one-time
+    //            token all pass the first comparison and then wait for their
+    //            password hash; exactly one of them gets an account.
+    //   input:  token-gated server, four challenges, four registrations joined
+    //   output: one 200, the rest 403; one user in the table
+    //   sideEffects: creates a token file under the temp dir
+    // test:one_token_opens_one_account_under_concurrency:end
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn one_token_opens_one_account_under_concurrency() {
+        let file = reg_gate_token_file("one-time-token\n");
+        let state = AppState::with_registration_gate(
+            AppState::new(),
+            mrgd::state::RegistrationGate::TokenFile(file),
+        );
+        let server = TestServer::new(router(state.clone()));
+        let mut bodies = Vec::new();
+        for n in 0..4 {
+            let name = format!("racer{n}");
+            let challenge: Value = server
+                .post("/_matrix/client/v3/register")
+                .json(&json!({ "username": name, "password": "pw" }))
+                .await
+                .json();
+            bodies.push(json!({
+                "username": name,
+                "password": "pw",
+                "auth": {
+                    "type": "m.login.registration_token",
+                    "session": challenge["session"],
+                    "token": "one-time-token",
+                }
+            }));
+        }
+        let send = |i: usize| {
+            let request = server.post("/_matrix/client/v3/register").json(&bodies[i]);
+            async move { request.await.status_code().as_u16() }
+        };
+        let mut codes = <[u16; 4]>::from(tokio::join!(send(0), send(1), send(2), send(3)));
+        codes.sort_unstable();
+        assert_eq!(codes, [200, 403, 403, 403]);
+        assert_eq!(state.users.lock().unwrap().len(), 1);
+    }
+
     // test:token_registration_claims_synthetic_account:start
     //   purpose: A one-time-token registration must CLAIM the
     //            passwordless placeholder that ensure_agent_user created for a

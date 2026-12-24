@@ -487,7 +487,7 @@ pub async fn post_device_signing_upload(
     let body = body.map(|b| b.0).unwrap_or_else(|| json!({}));
 
     // ── UIA gate ─────────────────────────────────────────────────────────────
-    match uia_password_check(&state, &user_id, body.get("auth"))? {
+    match uia_password_check(&state, &user_id, body.get("auth")).await? {
         UiaOutcome::Passed => {}
         UiaOutcome::Challenge(session) => {
             return Ok((
@@ -547,7 +547,7 @@ enum UiaOutcome {
 //   output: Ok(Passed) | Ok(Challenge(session_id)) | Err(Forbidden) on a bad password
 //   sideEffects: issues a UIA session on challenge; consumes one on success
 // uia_password_check:end
-fn uia_password_check(
+async fn uia_password_check(
     state: &Arc<AppState>,
     user_id: &str,
     auth: Option<&Value>,
@@ -595,13 +595,7 @@ fn uia_password_check(
     }
 
     let supplied = auth.get("password").and_then(|v| v.as_str()).unwrap_or("");
-    let users = state.users.lock().map_err(|e| HsError::Internal(e.to_string()))?;
-    let Some(record) = users.get(localpart) else {
-        return Err(HsError::Forbidden("unknown user".to_string()));
-    };
-    if !crate::auth::verify_password(&record.password_hash, supplied) {
-        return Err(HsError::Forbidden("invalid password".to_string()));
-    }
+    crate::routes::login::check_password(state, localpart, supplied).await?;
     Ok(UiaOutcome::Passed)
 }
 
