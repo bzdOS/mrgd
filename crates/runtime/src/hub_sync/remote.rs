@@ -599,11 +599,17 @@ fn exchange(
 //            join::details), "unsent" (this device's ref holds another commit
 //            than the hub does), "verdict" and "key_storage" ("plain" or
 //            "sealed").
-//   input:  hub directory, whether a call is running, the answer to fill
+//   input:  hub directory, whether a call is running, whether "unsent" is
+//           wanted, the answer to fill
 //   output: true when the hub is joined or being loaded from a repository
 //   sideEffects: none
 // details:end
-pub(crate) fn details(hub_dir: &Path, syncing: bool, answer: &mut Map<String, Value>) -> bool {
+pub(crate) fn details(
+    hub_dir: &Path,
+    syncing: bool,
+    count_unsent: bool,
+    answer: &mut Map<String, Value>,
+) -> bool {
     let load = PROGRESS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -631,7 +637,7 @@ pub(crate) fn details(hub_dir: &Path, syncing: bool, answer: &mut Map<String, Va
     if let Some(how) = seal::storage(&key_path(hub_dir)) {
         answer.insert("key_storage".into(), how.into());
     }
-    if !syncing && unsent(hub_dir, &link).unwrap_or(false) {
+    if count_unsent && !syncing && unsent(hub_dir, &link).unwrap_or(false) {
         answer.insert("unsent".into(), true.into());
     }
     let verdict = std::fs::read_to_string(state_dir(hub_dir).join("verdict.json"))

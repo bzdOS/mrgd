@@ -308,6 +308,8 @@ fn load(
             },
         )
     })?;
+    // As after every exchange: the state is asked before the first one.
+    let _ = git_sync::refresh_index(hub.dir);
     *writer.write().unwrap_or_else(|e| e.into_inner()) = link.node.clone();
     git_sync::add_remote(hub.dir, REMOTE, &link.url)?;
     Ok(())

@@ -977,3 +977,50 @@ fn a_file_changed_on_both_sides_is_a_conflict() {
     let text = std::fs::read_to_string(a_dir.join("card.md")).expect("card");
     assert_eq!(text, "theirs\n");
 }
+
+#[test]
+fn the_last_exchange_says_joined_and_verdict_but_not_unsent() {
+    let server = Server::start("lastx", 1000);
+    let a_dir = joined_by_path(&server);
+    let a = HubNode::open(&a_dir, "phone").expect("open");
+    parsed(a.sync());
+    add(&a, "not sent yet");
+    let sync = runtime::hub_sync::HubSync::new(&a_dir);
+    assert_eq!(sync.details()["unsent"], true);
+    let last = sync.last_exchange();
+    assert_eq!(last["joined"], true);
+    assert_eq!(last["verdict"]["ok"], true);
+    assert!(last.get("unsent").is_none());
+}
+
+// CONTRACT: Bytes this thread has asked read() for.
+#[cfg(target_os = "linux")]
+fn read_by_this_thread() -> u64 {
+    let io = std::fs::read_to_string("/proc/thread-self/io").expect("io");
+    let line = io.lines().find_map(|l| l.strip_prefix("rchar: "));
+    line.expect("rchar").parse().expect("number")
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn asking_after_an_exchange_reads_no_unchanged_file() {
+    let server = Server::start("stale", 1000);
+    server.commit("big.txt", &"line\n".repeat(400_000));
+    let a_dir = joined_by_path(&server);
+    let sync = runtime::hub_sync::HubSync::new(&a_dir);
+    sync.sync().expect("first exchange");
+    // As a copy or a restore leaves a file: the same bytes under another time.
+    let file = std::fs::File::options()
+        .append(true)
+        .open(a_dir.join("big.txt"))
+        .expect("big");
+    let earlier = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+    file.set_modified(earlier).expect("time");
+    sync.sync().expect("exchange");
+
+    let before = read_by_this_thread();
+    let details = sync.details();
+    let read = read_by_this_thread() - before;
+    assert!(details.get("unsent").is_none(), "{details:?}");
+    assert!(read < 1_000_000, "{read} bytes read for the state");
+}

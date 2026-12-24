@@ -286,6 +286,7 @@ impl HubSync {
         #[cfg(feature = "hub-git")]
         if remote::linked_node(&self.hub_dir).is_some() {
             let done = remote::sync(&self.hub_dir, &self.files, self.store_key.as_ref());
+            self.refresh_index();
             self.last_failed.store(done.is_err(), Ordering::Release);
             done?;
             if let Ok(mut slot) = self.last_ok.lock() {
@@ -306,7 +307,9 @@ impl HubSync {
         } else {
             "hub"
         };
-        match self.sync_peers() {
+        let reconciled = self.sync_peers();
+        self.refresh_index();
+        match reconciled {
             // At least one peer reconciled: remember the moment as a success.
             Ok((true, peers)) => {
                 if let Ok(mut slot) = self.last_ok.lock() {
@@ -334,6 +337,14 @@ impl HubSync {
                 Err(reason)
             }
         }
+    }
+
+    // CONTRACT: After an exchange, whatever came of it, the index matches the
+    // files, so that asking for the state reads none of them. A failure costs
+    // only that reading, and is not the exchange's.
+    fn refresh_index(&self) {
+        let _writers = self.files.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = crate::git_sync::refresh_index(&self.hub_dir);
     }
 
     // HubSync::join:start
@@ -422,12 +433,28 @@ impl HubSync {
     //   sideEffects: none
     // HubSync::details:end
     pub fn details(&self) -> serde_json::Map<String, serde_json::Value> {
+        self.read_details(true)
+    }
+
+    // HubSync::last_exchange:start
+    //   purpose: The same answer without "unsent", for a caller that asks often:
+    //            telling whether something has not left compares the whole tree.
+    //   input:  none
+    //   output: as details, never "unsent"
+    //   sideEffects: none
+    // HubSync::last_exchange:end
+    pub fn last_exchange(&self) -> serde_json::Map<String, serde_json::Value> {
+        self.read_details(false)
+    }
+
+    // CONTRACT: The body of details; `count_unsent` asks for "unsent" too.
+    fn read_details(&self, count_unsent: bool) -> serde_json::Map<String, serde_json::Value> {
         #[allow(unused_mut)]
         let mut details = serde_json::Map::new();
         #[cfg(feature = "hub-git")]
         {
             let syncing = self.syncing.load(Ordering::Acquire);
-            if remote::details(&self.hub_dir, syncing, &mut details) {
+            if remote::details(&self.hub_dir, syncing, count_unsent, &mut details) {
                 return details;
             }
         }
@@ -441,7 +468,7 @@ impl HubSync {
                 details.insert("done".into(), done.into());
                 details.insert("total".into(), total.into());
             }
-            if !self.syncing.load(Ordering::Acquire) {
+            if count_unsent && !self.syncing.load(Ordering::Acquire) {
                 if let Ok(true) = peer::unsent(&self.hub_dir) {
                     details.insert("unsent".into(), true.into());
                 }
@@ -454,6 +481,8 @@ impl HubSync {
         }
         #[cfg(not(feature = "carrier"))]
         details.insert("joined".into(), false.into());
+        #[cfg(not(any(feature = "carrier", feature = "hub-git")))]
+        let _ = count_unsent;
         details
     }
 

@@ -123,6 +123,25 @@ pub(crate) fn open_to_write(dir: &Path) -> Result<Repository, String> {
     open(dir)
 }
 
+// refresh_index:start
+//   purpose: Bring the stat facts in the index up to the files, so that a later
+//            comparison reads no file whose content has not changed. Such a
+//            file is read once here: one whose times moved under it, and one
+//            written so close to the index that git cannot tell (racy).
+//   input:  dir
+//   output: Ok; nothing is staged, a changed file stays changed
+//   sideEffects: writes the index when a stat fact in it was out of date
+// refresh_index:end
+pub(crate) fn refresh_index(dir: &Path) -> Result<(), String> {
+    let repo = open_to_write(dir)?;
+    let _writing = crate::hub_sync::recover::writing(&repo)?;
+    let mut options = git2::StatusOptions::new();
+    options.include_untracked(false).update_index(true);
+    repo.statuses(Some(&mut options))
+        .map_err(git_error("refresh index"))?;
+    Ok(())
+}
+
 // commit_all:start
 //   purpose: Stage every change of the worktree (additions, edits, removals;
 //            .gitignore respected) and commit it when the tree differs from
