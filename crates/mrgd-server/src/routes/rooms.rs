@@ -67,7 +67,7 @@ pub struct CreateRoomRequest {
 //            collision risk. The prior version built the ID by filtering and
 //            TRUNCATING each component to 16 chars while still allowing ':'
 //            and '@' through — for a state_key like a full MXID
-//            ("@user:m.hubd.net", >16 chars after the domain's dots were
+//            ("@user:matrix.example.org", >16 chars after the domain's dots were
 //            stripped) this produced a malformed, cut-mid-domain ID (e.g.
 //            "$st_m_room_member_room_11_@debugtest2:mhub") that also carried a
 //            real collision risk if two distinct state_keys shared the same

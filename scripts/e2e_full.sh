@@ -83,7 +83,7 @@ run_registration() {
     m=$(mark); tap 493 1093; sleep 3; show_since "$m"   # tap "Create new account"
     shot "reg_01_after_create_tap"
 
-    m=$(mark); tap 536 875; sleep 1; type_text "m.hubd.net"; sleep 2; show_since "$m"
+    m=$(mark); tap 536 875; sleep 1; type_text "matrix.example.org"; sleep 2; show_since "$m"
     shot "reg_02_homeserver_typed"
 
     m=$(mark); tap 536 950; sleep 2; show_since "$m"   # tap discovered suggestion
@@ -111,7 +111,7 @@ run_login_plain_username() {
     m=$(mark); tap 538 1271; sleep 3; show_since "$m"  # tap "Sign in"
     shot "login_01_signin_screen"
 
-    m=$(mark); tap 536 875; sleep 1; type_text "m.hubd.net"; sleep 2; show_since "$m"
+    m=$(mark); tap 536 875; sleep 1; type_text "matrix.example.org"; sleep 2; show_since "$m"
     shot "login_02_homeserver_typed"
 
     m=$(mark); tap 536 950; sleep 2; show_since "$m"

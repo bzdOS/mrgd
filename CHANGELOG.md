@@ -1,0 +1,34 @@
+# Changelog
+
+## 0.1.0
+
+The first tagged release. mrgd is a message and state bus between your own
+machines, and a small Matrix homeserver through which you look at it.
+
+### What you get
+
+- **A homeserver for your own use.** Ordinary Matrix clients can register, log
+  in, chat, send files, use end-to-end encryption with cross-signing and key
+  backup, report messages and remove their devices.
+- **Several nodes, no leader.** With the `cluster` feature every node accepts
+  writes. A node that was off or cut off catches up when it returns, and media
+  uploaded on one node can be read from another.
+- **Links that survive filtering.** Nodes can reach each other over a LAN, an
+  ssh tunnel or an obfuscated transport.
+- **A socket for agents.** One account per tenant, each worker a device, no
+  passwords.
+- **A shared hub for people and agents.** Projects, tasks and journals of a
+  [hubd](https://github.com/bzdOS/hubd) hub travel between machines. An
+  application can embed the hub, keep it in a git repository and sync it over
+  ssh without any external program. A device can also take the hub from a node
+  with a one-time invite.
+- **Plugins in a sandbox.** Lua with limits on memory and processor time.
+
+### Limits
+
+- No Matrix federation and no Matrix state resolution: conflicting room state is
+  settled by the latest write, checked against power levels.
+- Only the parts of the client API that real clients were seen to use.
+- A room keeps 10000 events by default.
+- No prebuilt binaries: build from source.
+- Before 1.0, the wire format and the data layout may change.

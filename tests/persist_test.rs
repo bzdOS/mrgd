@@ -2442,14 +2442,14 @@ mod persist_tests {
     //            a number (allocator stats, not RSS: code pages and allocator
     //            retention made an RSS delta spread 35-78 MiB over identical runs). The child is this same test binary filtered to
     //            replay_peak_child. Fixture: the real memprobe base when
-    //            MRGD_MEMPROBE_BASE points at a data dir (the stand data behind
-    //            memprobe-stand-restart-peak.txt: 4146 room files, 4.7 GiB peak
+    //            MRGD_MEMPROBE_BASE points at a data dir (measured on a stand:
+    //            4146 room files, 4.7 GiB peak
     //            before this fix), else a generated one (1 room x 16000 events,
     //            ~200 B journal body, ~4 KiB signed meta content) so the guard runs
     //            everywhere. Caps are set in the child:
     //            MATRIX_HS_TIMELINE_MAX_EVENTS=100, MATRIX_HS_ROOMLOG_RAM_WINDOW=8.
     //            Bound: MRGD_REPLAY_PEAK_LIMIT_KB, default 8 MiB synthetic / 1.5 GiB
-    //            real base (option C of memprobe-stand-restart-peak.txt).
+    //            real base (the bound chosen for that measurement).
     //   input:  none (env MRGD_MEMPROBE_BASE optional)
     //   output: child's REPLAY_PEAK_DELTA_KB under the bound, by name
     //   sideEffects: writes a temp fixture unless the real base is given
