@@ -1000,16 +1000,11 @@ fn in_causal_order<'a>(
         return pool;
     };
     if !held_back.is_empty() {
-        let known: std::collections::HashSet<String> = state
-            .room_timeline
-            .lock()
-            .ok()
-            .and_then(|rt| {
-                rt.get(room_id)
-                    .map(|v| v.iter().map(|e| e.event_id.to_string()).collect())
-            })
-            .unwrap_or_default();
-        pool.extend(held_back.iter().filter(|p| !known.contains(&p.event_id)));
+        let rt = state.room_timeline.lock().ok();
+        let known = rt.as_ref().and_then(|rt| rt.get(room_id));
+        pool.extend(
+            held_back.iter().filter(|p| !known.is_some_and(|t| t.contains(&p.event_id))),
+        );
     }
     if !log.missing_prevs().is_empty() {
         let shown: std::collections::HashSet<&str> =
@@ -1319,9 +1314,7 @@ pub fn merge_catchup_delta(
 
     // Phase 1 GC: apply retention cap to the batch just appended.
     let cap = state.timeline_max_events;
-    if cap > 0 && timeline_vec.len() > cap {
-        timeline_vec.drain(0..timeline_vec.len() - cap);
-    }
+    timeline_vec.trim_to(cap);
 
     // Notify any waiters (long-poll sync).
     state.notify.notify_waiters();

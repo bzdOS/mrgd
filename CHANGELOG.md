@@ -2,6 +2,8 @@
 
 ## 0.1.1
 
+- Loading a room journal at start takes time in proportion to its length, not to
+  its square; `/sync` and `/messages` render only the events they return.
 - A message sent again because its answer got lost is no longer posted twice,
   also after a server restart; the sending device sees its transaction id.
 - Security: changing the password now logs out every other session, unless the

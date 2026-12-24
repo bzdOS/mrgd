@@ -340,21 +340,11 @@ fn build_rooms(
         count += 1;
         let timeline_entries = rt_guard
             .get(room_id.as_str())
-            .map(|v| v.as_slice())
+            .map(|v| &v[..])
             .unwrap_or(&[]);
 
-        let mut msgs: Vec<Value> = timeline_entries
-            .iter()
-            .filter(|e| e.state_key.is_none())
-            .map(|e| {
-                let j = e.to_json(room_id.as_str());
-                state.apply_redaction(&j)
-            })
-            .collect();
-        let total = msgs.len();
-        if msgs.len() > timeline_limit {
-            msgs = msgs.split_off(msgs.len() - timeline_limit);
-        }
+        let msgs = crate::routes::sync::newest_messages(state, room_id, timeline_entries, timeline_limit);
+        let total = timeline_entries.iter().filter(|e| e.state_key.is_none()).count();
         let limited = total > timeline_limit;
 
         let req_state: Vec<Value> = state_events
