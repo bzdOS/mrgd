@@ -48,7 +48,7 @@ pub struct HubNode {
     writing: Arc<Mutex<()>>,
     /// Held while this process is the hub's writer, see hub_sync::recover.
     #[cfg(feature = "hub-git")]
-    _owner: Option<std::fs::File>,
+    _owner: Option<crate::hub_sync::recover::Owner>,
 }
 
 impl HubNode {
