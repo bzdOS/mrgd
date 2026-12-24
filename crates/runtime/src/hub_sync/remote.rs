@@ -223,6 +223,39 @@ pub(super) fn is_local(url: &str) -> bool {
     url.starts_with("file://") || Path::new(url).is_absolute()
 }
 
+// CONTRACT: How a joined hub is reached, as the status says it: "disk" only for
+// an address that is certainly on this device, "ssh" for every other one. An
+// application decides by it whether the hub may have no device key.
+fn transport(url: &str) -> &'static str {
+    if is_local(url) {
+        "disk"
+    } else {
+        "ssh"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::transport;
+
+    #[test]
+    fn only_a_path_of_this_device_is_disk() {
+        for url in ["/srv/hub.git", "file:///srv/hub.git"] {
+            assert_eq!(transport(url), "disk", "{url}");
+        }
+        for url in [
+            "ssh://git@host.example/hub.git",
+            "git@host.example:hub.git",
+            "host.example:/srv/hub.git",
+            "https://host.example/hub.git",
+            "hub.git",
+            "",
+        ] {
+            assert_eq!(transport(url), "ssh", "{url}");
+        }
+    }
+}
+
 // identity:start
 //   purpose: The keys of an ssh connection, checked before anything is stored.
 //   input:  server key line, private key in OpenSSH form
@@ -596,7 +629,7 @@ fn exchange(
 //   purpose: What the status says about a hub kept in a repository: "joined",
 //            what a running call is at ("phase", "received" bytes, "done" and
 //            "total" files while unpacking), a join that is not finished (see
-//            join::details), "unsent" (this device's ref holds another commit
+//            join::details), "transport" of a joined hub ("disk" or "ssh"), "unsent" (this device's ref holds another commit
 //            than the hub does), "verdict" and "key_storage" ("plain" or
 //            "sealed").
 //   input:  hub directory, whether a call is running, whether "unsent" is
@@ -634,6 +667,7 @@ pub(crate) fn details(
         return load.is_some() || failed || pending;
     };
     answer.insert("joined".into(), true.into());
+    answer.insert("transport".into(), transport(&link.url).into());
     if let Some(how) = seal::storage(&key_path(hub_dir)) {
         answer.insert("key_storage".into(), how.into());
     }
