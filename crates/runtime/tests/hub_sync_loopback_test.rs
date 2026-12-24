@@ -337,7 +337,8 @@ mod tests {
         let mut warm = false;
         for i in 0..30 {
             journal_line(&dir_a, "node-a", &format!("warm {i}"));
-            if wait_for(|| file_has(&dir_b.join("journal.node-a.jsonl"), &format!("warm {i}"))).await {
+            // Any warm line proves the link: one that took longer than a try still counts.
+            if wait_for(|| file_has(&dir_b.join("journal.node-a.jsonl"), "warm ")).await {
                 warm = true;
                 break;
             }

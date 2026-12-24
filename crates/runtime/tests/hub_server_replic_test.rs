@@ -407,9 +407,10 @@ mod tests {
                     .unwrap();
                 writeln!(f, "{}", serde_json::json!({"ev":"add","id":"warm","text":format!("warm {i}")})).unwrap();
             }
+            // Any warm line proves the link: one that took longer than a try still counts.
             if wait_for(|| {
                 std::fs::read_to_string(dir_b.join("tasks.poola.events.jsonl"))
-                    .map(|s| s.contains(&format!("warm {i}")))
+                    .map(|s| s.contains("warm "))
                     .unwrap_or(false)
             })
             .await
@@ -747,9 +748,10 @@ mod tests {
                 )
                 .unwrap();
             }
+            // Any warm line proves the link: one that took longer than a try still counts.
             if wait_for(|| {
                 std::fs::read_to_string(dir_b.join("journal.statea.jsonl"))
-                    .map(|s| s.contains(&format!("warm {i}")))
+                    .map(|s| s.contains("warm "))
                     .unwrap_or(false)
             })
             .await
