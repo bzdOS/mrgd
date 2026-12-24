@@ -24,6 +24,12 @@ machines, and a small Matrix homeserver through which you look at it.
   with a one-time invite.
 - **Plugins in a sandbox.** Lua with limits on memory and processor time.
 
+### Changed since the last public sync
+
+- In the `cluster` build, registration was open when no token file was set. It
+  is now closed; whoever relied on it sets
+  `MATRIX_HS_REGISTRATION_TOKEN_FILE`.
+
 ### Limits
 
 - No Matrix federation and no Matrix state resolution: conflicting room state is

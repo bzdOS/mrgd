@@ -85,10 +85,11 @@ Things to know before exposing it:
   invalidates them. The API is plain HTTP, so put a TLS reverse proxy in front.
 - A room keeps 10000 events by default (`MATRIX_HS_ROOMLOG_MAX_EVENTS`, `0`
   turns the limit off). The cut is irreversible and replicates to peers.
-- A cluster node refuses to start without `MATRIX_HS_KEYS_PSK` (or
-  `MATRIX_HS_KEYS_PSK_FILE`), the same value on every node.
+- A node configured to talk to peers refuses to start without
+  `MATRIX_HS_KEYS_PSK`, the same value on every node. The binary does not read
+  `MATRIX_HS_KEYS_PSK_FILE`; the FreeBSD rc.d script loads it into the variable.
 
-All settings are described in [`.env.example`](.env.example);
+The common settings are described in [`.env.example`](.env.example);
 [`docs/SETUP.md`](docs/SETUP.md) covers a new machine, including FreeBSD.
 
 ## Test
@@ -108,8 +109,6 @@ cargo test --workspace --features cluster
 | [`docs/WIRE.md`](docs/WIRE.md) | the node-to-node protocol, with a test vector. |
 | [`docs/adr-seam.md`](docs/adr-seam.md) | the boundary between the bus and the plugin runtime. |
 | [`docs/AGENT-USE-CASES.md`](docs/AGENT-USE-CASES.md) | which parts of the client API agents need. |
-
-Records of the author's own deployments are not part of this repository.
 
 The bus's first non-chat consumer is hubd's agent queues, carried as room
 traffic. The queue format is hubd's:

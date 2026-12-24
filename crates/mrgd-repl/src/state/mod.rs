@@ -654,6 +654,9 @@ pub struct ClusterConfig {
     /// Relay hints carried in a delivered invite (design section 6): locators the
     /// invitee can reach the room's holders at, PSK params stripped by the caller.
     pub relays: Vec<String>,
+    /// Self-registration policy of the node. None = the server default (the token
+    /// file, closed without one). An open node is only ever this explicit choice.
+    pub registration_gate: Option<RegistrationGate>,
 }
 
 #[cfg(feature = "cluster")]
@@ -682,10 +685,15 @@ impl ClusterConfig {
             startup_gate: None,
             cluster_psk: None,
             relays: Vec::new(),
+            registration_gate: None,
         }
     }
     pub fn with_cluster_psk(mut self, psk: Option<String>) -> Self {
         self.cluster_psk = psk;
+        self
+    }
+    pub fn with_registration_gate(mut self, gate: RegistrationGate) -> Self {
+        self.registration_gate = Some(gate);
         self
     }
     pub fn with_relays(mut self, relays: Vec<String>) -> Self {
@@ -2616,10 +2624,10 @@ pub struct AppState {
     // registration_gate_field:start
     //   purpose: Which self-registration policy POST /register and
     //            GET /register/available enforce — see `RegistrationGate`.
-    //            Constructors read MATRIX_HS_REGISTRATION_TOKEN_FILE (set → TokenFile,
-    //            unset → Open, so library/test defaults stay open without env races);
-    //            the server binary applies the production closed-by-default policy once
-    //            via `AppState::apply_server_registration_default`.
+    //            A cluster node (`with_cluster`) is closed without a token file unless its
+    //            ClusterConfig says otherwise. The single-node constructors are Open
+    //            without one (library and test use); the server binary closes them via
+    //            `AppState::apply_server_registration_default`.
     //   input:   none (data)
     //   output:  none (data)
     //   sideEffects: none
@@ -2803,6 +2811,15 @@ pub enum RegistrationGate {
 //   sideEffects: reads one environment variable
 // RegistrationGate::from_env:end
 impl RegistrationGate {
+    // CONTRACT: The policy of a serving node: the one-time token of the file in
+    // MATRIX_HS_REGISTRATION_TOKEN_FILE, closed when there is none.
+    pub fn server_default() -> Self {
+        match Self::from_env() {
+            RegistrationGate::Open => RegistrationGate::Closed,
+            gate => gate,
+        }
+    }
+
     pub fn from_env() -> Self {
         std::env::var("MATRIX_HS_REGISTRATION_TOKEN_FILE")
             .ok()
@@ -3080,14 +3097,13 @@ impl AppState {
         let token_secret = crate::auth::TokenSecret::global().bytes().to_vec();
         let registration_shared_secret = std::env::var("MATRIX_HS_REGISTRATION_SHARED_SECRET").ok();
         let (signer, key_store) = build_signer(&server_name, data_dir.as_deref());
-        // Server registration default: Open unless MATRIX_HS_REGISTRATION_TOKEN_FILE
-        // is set. Applied here during AppState construction, before Arc::new shares the
-        // state with the cluster discovery task, so refcount stays 1 and no
-        // Arc::get_mut panic occurs at post-wrap time. (Production binaries go through
-        // apply_server_registration_default in main.rs, which defaults to Closed.)
-        let registration_gate = std::env::var("MATRIX_HS_REGISTRATION_TOKEN_FILE")
-            .map(|p| RegistrationGate::TokenFile(PathBuf::from(p)))
-            .unwrap_or(RegistrationGate::Open);
+        // A node built here serves: its gate is set during construction (a later
+        // setter cannot be used once the discovery task holds the state) and is
+        // closed unless the configuration says otherwise.
+        let registration_gate = cfg
+            .registration_gate
+            .take()
+            .unwrap_or_else(RegistrationGate::server_default);
 
         let app = AppState {
             rooms: Mutex::new(HashMap::new()),
@@ -3439,10 +3455,7 @@ impl AppState {
     //   sideEffects: mutates registration_gate via Arc::get_mut (panics if refcount > 1)
     // AppState::apply_server_registration_default:end
     pub fn apply_server_registration_default(state: Arc<Self>) -> Arc<Self> {
-        let gate = std::env::var("MATRIX_HS_REGISTRATION_TOKEN_FILE")
-            .map(|p| RegistrationGate::TokenFile(PathBuf::from(p)))
-            .unwrap_or(RegistrationGate::Closed);
-        Self::with_registration_gate(state, gate)
+        Self::with_registration_gate(state, RegistrationGate::server_default())
     }
 
     // AppState::verify_registration_token:start

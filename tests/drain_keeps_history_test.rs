@@ -28,9 +28,9 @@ async fn drain_under_timeline_cap_keeps_journal() {
         sess_a,
         prefix.to_string(),
         "cap-node-a".to_string(),
-    ));
+    ).with_registration_gate(mrgd::state::RegistrationGate::Open));
     let state_b = AppState::with_cluster(
-        ClusterConfig::new(sess_b, prefix.to_string(), "cap-node-b".to_string())
+        ClusterConfig::new(sess_b, prefix.to_string(), "cap-node-b".to_string()).with_registration_gate(mrgd::state::RegistrationGate::Open)
             .with_data_dir(Some(dir.clone())),
     );
     assert_eq!(

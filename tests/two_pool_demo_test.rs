@@ -114,7 +114,7 @@ mod tests {
                 sess_a,
                 prefix.clone(),
                 "poola".to_string(),
-            )),
+            ).with_registration_gate(mrgd::state::RegistrationGate::Open)),
             AppServiceConfig {
                 token: "poola-as-token".to_string(),
                 prefix: "poola_".to_string(),
@@ -125,7 +125,7 @@ mod tests {
                 sess_b,
                 prefix.clone(),
                 "poolb".to_string(),
-            )),
+            ).with_registration_gate(mrgd::state::RegistrationGate::Open)),
             AppServiceConfig {
                 token: "poolb-as-token".to_string(),
                 prefix: "poolb_".to_string(),
