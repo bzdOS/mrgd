@@ -71,7 +71,8 @@ pub async fn post_sliding_sync(
     #[cfg(feature = "cluster")]
     crate::routes::sync::drain_all_cluster(&state).await?;
 
-    let since_pos = parse_pos(&q.pos);
+    // As in /sync: a position that says nothing starts the connection anew.
+    let since_pos = parse_pos(&q.pos).filter(|&n| state.token_is_exact(n));
     let timeout_ms = q.timeout.unwrap_or(0);
 
     if since_pos.is_some() && timeout_ms > 0 {
@@ -154,8 +155,15 @@ pub async fn post_sliding_sync(
     let (global_account_data, rooms_account_data) =
         build_account_data_extension(&state, Some(&caller));
 
+    // The extension has its own token; only it acknowledges to-device messages,
+    // for a client may run a connection that does not read them.
+    let to_device_since = req
+        .pointer("/extensions/to_device/since")
+        .and_then(Value::as_str)
+        .and_then(|s| parse_pos(&Some(s.to_string())))
+        .filter(|&n| state.token_is_exact(n));
     let to_device_events = state
-        .drain_to_device(&caller.0, &caller.1, since_pos)
+        .drain_to_device(&caller.0, &caller.1, to_device_since, current_pos)
         .map_err(HsError::Internal)?;
 
     // e2ee.device_one_time_keys_count: caller's own remaining OTK inventory (reuses

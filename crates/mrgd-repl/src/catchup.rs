@@ -1274,7 +1274,7 @@ pub fn merge_catchup_delta(
     let mut arrived_redactions: Vec<(String, serde_json::Value)> = Vec::new();
 
     for pdu in &new_pdus {
-        let pos = state.stream_pos.fetch_add(1, Ordering::SeqCst);
+        let pos = state.event_pos(room_id, &pdu.event_id);
         crate::sweep_alloc::add(
             crate::sweep_alloc::Site::JsonContentParse,
             pdu.content.len() as u64,

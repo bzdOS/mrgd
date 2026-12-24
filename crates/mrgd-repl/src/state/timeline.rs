@@ -60,6 +60,12 @@ impl RoomTimeline {
         self.entries.push(entry);
     }
 
+    // CONTRACT: Restore the ascending order of positions, which a replay in
+    // journal order need not keep.
+    pub fn sort_by_pos(&mut self) {
+        self.entries[self.dead..].sort_by_key(|e| e.pos);
+    }
+
     // RoomTimeline::trim_to:start
     //   purpose: Keep the newest `cap` entries; 0 keeps all.
     //   input:  cap

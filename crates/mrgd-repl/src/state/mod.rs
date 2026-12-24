@@ -75,14 +75,10 @@
 //
 //          To-device relay (real sendToDevice — replaces the old no-op stub):
 //            - to_device_queue: per-(user_id,device_id) ordered Vec<(stream_pos, msg_id,
-//              event)>. stream_pos is drawn from the SAME counter as room sync (used for FIFO
-//              ordering ONLY — the delivery ack is the per-device `delivered` watermark,
-//              see drain_to_device; using the room since as the ack would silently drop
-//              messages enqueued below a device's room cursor). See routes/to_device.rs
-//              (PUT handler + cross-node gossip) and AppState::enqueue_to_device /
-//              drain_to_device.
-//            - delivered: per-(user_id,device_id) watermark of the highest stream_pos
-//              actually returned by drain_to_device — the sole to-device delivery ack.
+//              event)>. stream_pos is drawn from the SAME counter as room sync; it
+//              orders the queue, and a later token above it acknowledges the message
+//              (see drain_to_device). See routes/to_device.rs (PUT handler + cross-node
+//              gossip) and AppState::enqueue_to_device / drain_to_device.
 //            - to_device_seen: dedup set of msg_ids already enqueued (direct send + gossip
 //              loop-back safety).
 //
@@ -2253,23 +2249,11 @@ pub struct ToDevice {
     /// target_device_id) → Vec<(stream_pos, event_json)> where event_json =
     /// {"sender", "type", "content"}. stream_pos is drawn from the SAME global
     /// counter used for room sync (AppState.stream_pos) — the position is used
-    /// ONLY for FIFO ordering here, never as a delivery ack (see delivered).
+    /// for FIFO order and for acknowledging (see drain_to_device).
     /// Delivery: enqueue_to_device() appends here; sync.rs/sliding_sync.rs call
-    /// drain_to_device() on every GET, which returns pending events and advances
-    /// the per-device delivered watermark (see delivered).
+    /// drain_to_device() on every GET, which returns the pending events and drops
+    /// those the client's token acknowledges.
     pub to_device_queue: Mutex<ToDeviceQueue>,
-
-    /// Per-(user,device) HIGHEST stream_pos actually returned to that device by
-    /// drain_to_device(). This is the ONLY delivery ack for to-device messages.
-    /// It must NOT be derived from the room-sync since token: to-device and room
-    /// events share one global stream_pos counter, so on a busy node a freshly
-    /// enqueued to-device message's pos can sit BELOW a device's room-sync
-    /// cursor — using the since as the ack would silently GC the message on
-    /// first read and it would never be delivered (the room_key-loss bug, see
-    /// drain_to_device doc). The watermark is in-memory only (best-effort,
-    /// at-least-once delivery, mirroring to_device_seen) and resets to zero on
-    /// restart, which only ever re-delivers, never drops.
-    pub delivered: Mutex<HashMap<(String, String), u64>>,
 
     /// Dedup set of to-device msg_ids ALREADY ENQUEUED but NOT YET DELIVERED —
     /// an in-flight index, not a grow-only history. A to-device message sent on
@@ -2475,6 +2459,9 @@ pub struct AppState {
 
     /// Global monotonic stream position counter for incremental sync (s<N> tokens).
     pub stream_pos: Arc<AtomicU64>,
+
+    /// What keeps a position valid across a restart, see stream_log.
+    pub stream: crate::stream_log::StreamLog,
 
     /// Hybrid logical clock, in milliseconds, used as `origin_server_ts` for state
     /// events and therefore as the LWW ordering key. Seeded from the wall clock and
@@ -2871,6 +2858,7 @@ impl Default for AppState {
             aliases: Mutex::new(HashMap::new()),
             alias_provisional: Mutex::new(HashSet::new()),
             stream_pos: Arc::new(AtomicU64::new(0)),
+            stream: Default::default(),
             hlc: Arc::new(AtomicU64::new(0)),
             notify: Arc::new(tokio::sync::Notify::new()),
             room_timeline: Mutex::new(HashMap::new()),
@@ -2982,6 +2970,7 @@ impl AppState {
             aliases: Mutex::new(HashMap::new()),
             alias_provisional: Mutex::new(HashSet::new()),
             stream_pos: Arc::new(AtomicU64::new(0)),
+            stream: Default::default(),
             hlc: Arc::new(AtomicU64::new(0)),
             notify: Arc::new(tokio::sync::Notify::new()),
             room_timeline: Mutex::new(HashMap::new()),
@@ -3048,6 +3037,7 @@ impl AppState {
             aliases: Mutex::new(HashMap::new()),
             alias_provisional: Mutex::new(HashSet::new()),
             stream_pos: Arc::new(AtomicU64::new(0)),
+            stream: Default::default(),
             hlc: Arc::new(AtomicU64::new(0)),
             notify: Arc::new(tokio::sync::Notify::new()),
             room_timeline: Mutex::new(HashMap::new()),
@@ -3134,6 +3124,7 @@ impl AppState {
             aliases: Mutex::new(HashMap::new()),
             alias_provisional: Mutex::new(HashSet::new()),
             stream_pos: Arc::new(AtomicU64::new(0)),
+            stream: Default::default(),
             hlc: Arc::new(AtomicU64::new(0)),
             notify: Arc::new(tokio::sync::Notify::new()),
             room_timeline: Mutex::new(HashMap::new()),
@@ -4081,9 +4072,6 @@ impl AppState {
         if let Ok(mut queue) = self.to_device.to_device_queue.lock() {
             queue.remove(&key);
         }
-        if let Ok(mut delivered) = self.to_device.delivered.lock() {
-            delivered.remove(&key);
-        }
         if let Ok(mut guard) = self.to_device.to_device_delivered_ids.lock() {
             guard.remove(&key);
         }
@@ -4271,64 +4259,28 @@ impl AppState {
     }
 
     // AppState::drain_to_device:start
-    //   purpose: Return the pending to-device events for (user_id, device_id) that this
-    //            device has not yet received, and GC the entries it has.
-    //
-    //            The delivery ack is a PER-DEVICE watermark (self.to_device.delivered),
-    //            NOT the caller's room-sync since token. This is the load-bearing fix:
-    //            to-device messages and room events draw from the SAME global
-    //            AppState::stream_pos counter, so on a busy node a to-device message can
-    //            be enqueued at a position BELOW the device's room-sync cursor. Using the
-    //            since token as the ack (the pre-fix behaviour) deleted such a message —
-    //            not yet delivered — on first read: a room_key sent right after an
-    //            invite/{{createRoom}} sequence was silently GC'd and never reached the
-    //            target device. A device's room since says nothing about which to-device
-    //            messages it has actually seen; the only true ack is "drain returned it".
-    //
-    //            since_pos is still accepted (sync.rs/sliding_sync.rs pass it) but is not
-    //            consulted for to-device GC; it is retained only to keep the call site
-    //            signature stable and to allow the initial-sync/None path to return the
-    //            full pending set.
-    //
-    //            After GC, delivered entries are ALSO evicted from the on-disk journal
-    //            (data_dir/to_device.jsonl) via compact_to_device_journal — otherwise the
-    //            append-only journal would replay delivered messages on restart and
-    //            re-deliver them. The compaction only runs when persistence is enabled and
-    //            something was actually delivered; the queue lock serialises with
-    //            enqueue_to_device's persist (now under the same lock) so the keep-set
-    //            and the file rewrite are race-free.
-    //
-    //            Delivered msg_ids are EVICTED from the in-flight `to_device_seen` set and
-    //            pushed into the bounded per-device redrain ring `to_device_delivered_ids`
-    //            (oldest evicted past TO_DEVICE_DELIVERED_GUARD). This is the leak fix:
-    //            `seen` now drains to ~0 after a device fully fetches, instead of growing
-    //            ∝ traffic forever. The red line that made the naive "just clear seen"
-    //            wrong — a gossip redrain of an already-acked message re-enqueueing and
-    //            re-delivering on every future /sync — is closed by the ring: the redrain
-    //            is caught by enqueue_to_device's delivered-guard check (tier 1) long
-    //            after it left `seen`. A per-device stream_pos watermark cannot replace
-    //            the msg_id here, because a gossip sample carries the ORIGIN node's pos
-    //            (a different counter) — comparing it to this node's cursor is the
-    //            room-key-loss bug; the ring keys on the msg_id that actually travels.
-    //
-    //   input:  user_id, device_id — target device identity;
-    //           since_pos — ignored for to-device acking (kept for signature stability);
-    //                       None for initial sync
-    //   output: Ok(Vec<Value>) — event JSON values {"sender","type","content"}, oldest
-    //           first, for every queued message the device has not yet had returned;
-    //           Err(String) on mutex poison
-    //   sideEffects: mutates to_device_queue (removes delivered entries in place) and
-    //                to_device.delivered (advances the per-device watermark to the highest
-    //                position handed back); moves delivered msg_ids from to_device_seen into
-    //                to_device_delivered_ids (bounded ring); (persist enabled, when something
-    //                was delivered) rewrites data_dir/to_device.jsonl via
-    //                compact_to_device_journal, evicting entries no longer pending in memory
+    //   purpose: The pending to-device messages of a device, dropping those its
+    //            client has acknowledged. A message stays until the client asks
+    //            with a token that covers it: a response that never arrived loses
+    //            nothing. A response with next_batch N carries every message
+    //            below N (positions are taken under the queue lock, and N is read
+    //            before the queue), so a token N acknowledges exactly those.
+    //            Dropped ids leave `to_device_seen` for the bounded ring
+    //            to_device_delivered_ids, which keeps a late gossip copy from
+    //            being queued again, and the journal is compacted.
+    //   input:  user_id, device_id; since — the client's token, only one of this
+    //           server's exact tokens (token_is_exact), None acknowledges nothing;
+    //           until — the next_batch of the response being built
+    //   output: Ok(events {"sender","type","content"}), oldest first
+    //   sideEffects: mutates to_device_queue; rewrites data_dir/to_device.jsonl
+    //                when something was acknowledged
     // AppState::drain_to_device:end
     pub fn drain_to_device(
         &self,
         user_id: &str,
         device_id: &str,
-        _since_pos: Option<u64>,
+        since: Option<u64>,
+        until: u64,
     ) -> Result<Vec<Value>, String> {
         let mut queue = self
             .to_device
@@ -4340,53 +4292,19 @@ impl AppState {
         let Some(entries) = queue.get_mut(&key) else {
             return Ok(Vec::new());
         };
-
-        let mut delivered = self
-            .to_device
-            .delivered
-            .lock()
-            .map_err(|e| e.to_string())?;
-        let watermark: Option<u64> = delivered.get(&key).copied();
-
         // Oldest-first FIFO.
         entries.sort_by_key(|(pos, _, _)| *pos);
-
-        // What do we hand back? On a device's VERY FIRST drain there is no watermark
-        // entry yet — it has never been acked anything, so the whole queue is new.
-        // Afterwards only messages strictly above the per-device watermark are new.
-        let deliver_entries: Vec<(u64, String, Value)> = match watermark {
-            None => entries.clone(),
-            Some(w) => entries
-                .iter()
-                .filter(|(pos, _, _)| *pos > w)
-                .cloned()
-                .collect(),
-        };
-        let deliver: Vec<Value> = deliver_entries
+        let acked = entries.partition_point(|(pos, _, _)| since.is_some_and(|s| *pos < s));
+        let acked: Vec<String> = entries.drain(..acked).map(|(_, msg_id, _)| msg_id).collect();
+        let deliver: Vec<Value> = entries
             .iter()
+            .take_while(|(pos, _, _)| *pos < until)
             .map(|(_, _, ev)| ev.clone())
             .collect();
 
-        // New watermark = highest position this call returns; if none returned, keep
-        // the existing watermark (or 0 for a device that has nothing at all).
-        let new_watermark = deliver_entries
-            .iter()
-            .map(|(pos, _, _)| *pos)
-            .max()
-            .unwrap_or(watermark.unwrap_or(0));
-        delivered.insert(key.clone(), new_watermark);
-
-        // GC everything at or below the new watermark — a message becomes disposable
-        // only once drain has actually returned it to this device.
-        entries.retain(|(pos, _, _)| *pos > new_watermark);
-
-        // Evict delivered entries from the on-disk journal.  Only when we actually
-        // delivered something (an empty deliver means the journal already matches
-        // memory — no eviction needed) and persistence is enabled.  The queue lock
-        // is still held: this serialises with enqueue_to_device (which now persists
-        // under this same lock) so the keep-set and the file rewrite are race-free
-        // — no message can be appended between collecting msg_ids and rewriting.
-        if !deliver.is_empty() {
+        if !acked.is_empty() {
+            // The queue lock is still held: enqueue_to_device persists under it,
+            // so nothing is appended between collecting the ids and rewriting.
             if let Some(ref dir) = self.persist.data_dir {
                 let keep_ids: HashSet<String> = queue
                     .values()
@@ -4394,45 +4312,30 @@ impl AppState {
                     .collect();
                 crate::persist::compact_to_device_journal(dir, &keep_ids);
             }
-
-            // Move each delivered msg_id OUT of the in-flight `seen` set and INTO this
-            // device's bounded redrain ring. The handoff holds BOTH locks, in the order
-            // seen -> delivered_ids — the SAME order enqueue_to_device takes them for its
-            // two-tier dedup check. That shared order is what closes the redrain window:
-            // enqueue's tier-1 (ring) + tier-2 (seen) decision runs atomically against this
-            // handoff, so a msg_id can never be observed as "not in the ring AND not in
-            // seen" by a concurrent enqueue. Either the handoff has not run yet (id still
-            // in seen — tier-2 catches it) or it has completed (id now in the ring — tier-1
-            // catches it). It cannot be caught mid-move, where the id would be in neither
-            // structure and a redrain would slip through to a re-enqueue.
-            {
-                let mut seen = self
-                    .to_device
-                    .to_device_seen
-                    .lock()
-                    .map_err(|e| e.to_string())?;
-                let mut guard = self
-                    .to_device
-                    .to_device_delivered_ids
-                    .lock()
-                    .map_err(|e| e.to_string())?;
-                let ring = guard.entry(key.clone()).or_default();
-                for (_, msg_id, _) in deliver_entries.iter() {
-                    seen.remove(msg_id);
-                    // Dedup within the ring too (a replayed id must not double-push),
-                    // then push newest to the back, evicting oldest past the cap.
-                    if let Some(pos) = ring.iter().position(|m| m == msg_id) {
-                        ring.remove(pos);
-                    }
-                    ring.push_back(msg_id.clone());
-                    while ring.len() > TO_DEVICE_DELIVERED_GUARD {
-                        ring.pop_front();
-                    }
+            // Both locks, in the order enqueue_to_device takes them, so an id is
+            // never seen in neither set.
+            let mut seen = self
+                .to_device
+                .to_device_seen
+                .lock()
+                .map_err(|e| e.to_string())?;
+            let mut guard = self
+                .to_device
+                .to_device_delivered_ids
+                .lock()
+                .map_err(|e| e.to_string())?;
+            let ring = guard.entry(key).or_default();
+            for msg_id in &acked {
+                seen.remove(msg_id);
+                if let Some(at) = ring.iter().position(|m| m == msg_id) {
+                    ring.remove(at);
+                }
+                ring.push_back(msg_id.clone());
+                while ring.len() > TO_DEVICE_DELIVERED_GUARD {
+                    ring.pop_front();
                 }
             }
         }
-        drop(delivered);
-        drop(queue);
 
         Ok(deliver)
     }
@@ -4965,7 +4868,7 @@ impl AppState {
         // Mint the position INSIDE the register lock: a position handed out before it
         // can be inserted after a reader already took stream_pos as its since-token,
         // and device_list_changes_since (pos >= since) then skips the change forever.
-        let pos = self.stream_pos.fetch_add(1, Ordering::SeqCst);
+        let pos = self.device_list_pos(user_id);
         guard.insert(user_id.to_string(), pos);
         drop(guard);
         self.notify.notify_waiters();
@@ -5279,7 +5182,7 @@ impl AppState {
         // lets this writer be overtaken by a later one: a reader then takes
         // stream_pos=N as its next_batch while this entry (pos<N) is not in the
         // timeline yet, advances its since token past it, and never delivers it.
-        let pos = self.stream_pos.fetch_add(1, Ordering::SeqCst);
+        let pos = self.event_pos(room_id, ev.get("event_id").and_then(Value::as_str).unwrap_or(""));
         let mut entry = TimelineEntry::from_json(ev);
         entry.pos = pos;
         v.push(entry);
@@ -6435,70 +6338,31 @@ mod to_device_delivery_test {
     use super::*;
     use serde_json::json;
 
-    // Regression for the room_key-loss bug (reported by the E2EE audit against a
-    // busy node): a to-device message enqueued at a stream_pos BELOW the receiver's
-    // room-sync cursor must STILL be delivered. The old drain_to_device used the
-    // room since token as the delivery ack, so on a node where room traffic had
-    // already advanced the device's cursor past the message's pos, the message was
-    // GC'd on first read — to_device.events stayed empty forever and the Olm room
-    // key never arrived. The ack is now the per-device `delivered` watermark.
+    // A message stays until a token covers it: a response that never arrived
+    // loses nothing, and a token acknowledges only what was queued before it.
     #[test]
-    fn to_device_enqueued_below_room_since_is_not_dropped() {
+    fn to_device_stays_until_a_token_covers_it() {
         let st = AppState::new();
+        let send = |id: &str| {
+            st.enqueue_to_device("@bob:localhost", "BOBDEV", "@alice:localhost", "m.room_key",
+                &json!({"session_id": id}), id)
+                .unwrap()
+        };
+        let ask = |since| {
+            let until = st.stream_pos.load(std::sync::atomic::Ordering::SeqCst);
+            (st.drain_to_device("@bob:localhost", "BOBDEV", since, until).unwrap(), until)
+        };
 
-        // Device's room sync has already advanced the shared counter past 100 —
-        // e.g. the invite/{{createRoom}} sequence that precedes the room_key send.
-        // Simulate that traffic so the to-device pos lands well below the cursor.
-        st.stream_pos.store(1000, std::sync::atomic::Ordering::SeqCst);
-
-        // Sender hands out the Olm session key AFTER the receiver's cursor already
-        // passed this region — exactly the invite→send E2EE sequence.
-        st.enqueue_to_device(
-            "@bob:localhost",
-            "BOBDEV",
-            "@alice:localhost",
-            "m.room_key",
-            &json!({"session_id": "sess-1"}),
-            "a:keys/:bob:BOBDEV",
-        )
-        .unwrap();
-
-        // Receiver syncs whose since token already exceeds the message's pos (1001
-        // vs. a cursor ≥ the enqueued pos). Old code dropped it here.
-        let got = st
-            .drain_to_device("@bob:localhost", "BOBDEV", Some(1000))
-            .unwrap();
-        assert_eq!(got.len(), 1, "message below the room cursor must still be delivered");
-        assert_eq!(got[0]["type"], "m.room_key");
-        assert_eq!(got[0]["sender"], "@alice:localhost");
-        assert_eq!(got[0]["content"]["session_id"], "sess-1");
-    }
-
-    // Exactly-once-per-delivery retained: once drain hands an event back, a later
-    // drain must not redeliver it (the pre-existing cross-node test's assertion).
-    #[test]
-    fn to_device_delivered_once_per_device() {
-        let st = AppState::new();
-
-        st.enqueue_to_device(
-            "@bob:localhost",
-            "BOBDEV",
-            "@alice:localhost",
-            "m.room_key",
-            &json!({"session_id": "sess-2"}),
-            "a:keys/:bob:BOBDEV",
-        )
-        .unwrap();
-
-        let first = st
-            .drain_to_device("@bob:localhost", "BOBDEV", None)
-            .unwrap();
+        send("one");
+        let (first, next_batch) = ask(None);
         assert_eq!(first.len(), 1);
+        assert_eq!(ask(None).0, first, "the response got lost: asked again, given again");
 
-        let second = st
-            .drain_to_device("@bob:localhost", "BOBDEV", None)
-            .unwrap();
-        assert!(second.is_empty(), "must not redeliver after the first drain");
+        send("two");
+        let (second, next_batch) = ask(Some(next_batch));
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0]["content"]["session_id"], "two");
+        assert!(ask(Some(next_batch)).0.is_empty());
     }
 
     // Two devices of the same user have independent watermarks: delivering to one
@@ -6526,8 +6390,8 @@ mod to_device_delivery_test {
         )
         .unwrap();
 
-        assert_eq!(st.drain_to_device("@bob:localhost", "BOBDEV1", None).unwrap().len(), 1);
-        assert_eq!(st.drain_to_device("@bob:localhost", "BOBDEV2", None).unwrap().len(), 1);
+        assert_eq!(st.drain_to_device("@bob:localhost", "BOBDEV1", None, u64::MAX).unwrap().len(), 1);
+        assert_eq!(st.drain_to_device("@bob:localhost", "BOBDEV2", None, u64::MAX).unwrap().len(), 1);
     }
 
     // The three memprobe structure gauges count the maps they name, and the
@@ -6629,7 +6493,7 @@ mod to_device_delivery_test {
         crate::persist::replay_from_dir(&st2, &dir).unwrap();
 
         let got = st2
-            .drain_to_device("@bob:localhost", "BOBDEV", None)
+            .drain_to_device("@bob:localhost", "BOBDEV", None, u64::MAX)
             .unwrap();
         assert_eq!(got.len(), 5, "all 5 messages must survive restart");
         // Order and content preserved (file-order replay, fresh stream_pos).
@@ -6668,13 +6532,13 @@ mod to_device_delivery_test {
 
         // First drain delivers all 3 — in-memory GC + journal compaction.
         let first = st
-            .drain_to_device("@bob:localhost", "BOBDEV", None)
+            .drain_to_device("@bob:localhost", "BOBDEV", None, u64::MAX)
             .unwrap();
         assert_eq!(first.len(), 3, "first drain delivers all 3");
 
-        // Second drain: 0 (in-memory queue is empty).
+        // The next request acknowledges: nothing is left.
         let second = st
-            .drain_to_device("@bob:localhost", "BOBDEV", None)
+            .drain_to_device("@bob:localhost", "BOBDEV", Some(u64::MAX), u64::MAX)
             .unwrap();
         assert_eq!(
             second.len(),
@@ -6733,9 +6597,11 @@ mod to_device_delivery_test {
         // Drain BOBDEV1 → compacts journal, evicts BOBDEV1's delivered entries.
         // BOBDEV2's entries survive because they're still in the queue (keep-set).
         let d1 = st1
-            .drain_to_device("@bob:localhost", "BOBDEV1", None)
+            .drain_to_device("@bob:localhost", "BOBDEV1", None, u64::MAX)
             .unwrap();
         assert_eq!(d1.len(), 3, "BOBDEV1 gets all 3 messages");
+
+        st1.drain_to_device("@bob:localhost", "BOBDEV1", Some(u64::MAX), u64::MAX).unwrap();
 
         // Second instance: restart → replay only undelivered entries.
         let st2 = AppState::with_data_dir(dir.clone());
@@ -6743,7 +6609,7 @@ mod to_device_delivery_test {
 
         // BOBDEV1: no redelivery — delivered entries were evicted from journal.
         let redelivered1 = st2
-            .drain_to_device("@bob:localhost", "BOBDEV1", None)
+            .drain_to_device("@bob:localhost", "BOBDEV1", None, u64::MAX)
             .unwrap();
         assert_eq!(
             redelivered1.len(),
@@ -6753,7 +6619,7 @@ mod to_device_delivery_test {
 
         // BOBDEV2: undelivered messages survive on disk and are delivered.
         let d2 = st2
-            .drain_to_device("@bob:localhost", "BOBDEV2", None)
+            .drain_to_device("@bob:localhost", "BOBDEV2", None, u64::MAX)
             .unwrap();
         assert_eq!(
             d2.len(),
@@ -6793,8 +6659,9 @@ mod to_device_delivery_test {
         );
 
         // Full fetch: one drain returns all N.
-        let got = st.drain_to_device("@bob:localhost", "BOBDEV", None).unwrap();
+        let got = st.drain_to_device("@bob:localhost", "BOBDEV", None, u64::MAX).unwrap();
         assert_eq!(got.len(), N as usize, "full fetch returns all N");
+        st.drain_to_device("@bob:localhost", "BOBDEV", Some(u64::MAX), u64::MAX).unwrap();
 
         // THE leak assertion: seen must have drained.
         assert_eq!(
@@ -6834,8 +6701,9 @@ mod to_device_delivery_test {
         .unwrap();
 
         // First /sync delivers it (the ack).
-        let first = st.drain_to_device("@bob:localhost", "BOBDEV", None).unwrap();
+        let first = st.drain_to_device("@bob:localhost", "BOBDEV", None, u64::MAX).unwrap();
         assert_eq!(first.len(), 1, "first sync delivers the message");
+        st.drain_to_device("@bob:localhost", "BOBDEV", Some(u64::MAX), u64::MAX).unwrap();
 
         // A late gossip redrain of the SAME msg_id arrives — this is what
         // drain_to_device_gossip does per sample. It must be a no-op (tier-1 guard).
@@ -6850,7 +6718,7 @@ mod to_device_delivery_test {
         .unwrap();
 
         // Second /sync: 0 new. No re-delivery after ack, gossip path included.
-        let second = st.drain_to_device("@bob:localhost", "BOBDEV", None).unwrap();
+        let second = st.drain_to_device("@bob:localhost", "BOBDEV", None, u64::MAX).unwrap();
         assert_eq!(
             second.len(),
             0,
@@ -6896,7 +6764,7 @@ mod to_device_delivery_test {
             .sum();
         assert_eq!(queue_len, 1, "duplicate pending msg_id must not double-store");
 
-        let got = st.drain_to_device("@bob:localhost", "BOBDEV", None).unwrap();
+        let got = st.drain_to_device("@bob:localhost", "BOBDEV", None, u64::MAX).unwrap();
         assert_eq!(got.len(), 1, "dedup before delivery: exactly one copy delivered");
         assert_eq!(got[0]["content"]["session_id"], "sess-dedup");
     }

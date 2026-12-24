@@ -1190,6 +1190,9 @@ async fn build_state(
             });
         }
 
+        if data_dir.is_none() {
+            state.begin_stream();
+        }
         if let Some(ref dir) = data_dir {
             println!("persistence: replaying from {}", dir.display());
             // Room replay is the startup RSS peak (thousands of room journals in

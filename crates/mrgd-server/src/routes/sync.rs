@@ -166,7 +166,11 @@ pub async fn get_sync(
     #[cfg(feature = "cluster")]
     drain_all_cluster(&state).await?;
 
-    let since_pos = parse_since(&params.since);
+    // A token this server cannot tell anything from (another run without stored
+    // positions) is answered like a first sync, marked limited where it omits.
+    let asked = parse_since(&params.since);
+    let since_pos = asked.filter(|&n| state.token_is_exact(n));
+    let resumed = asked.is_some() && since_pos.is_none();
     let timeout_ms = params.timeout.unwrap_or(0);
 
     // Long-poll: if incremental sync with no new events and timeout > 0, wait.
@@ -219,6 +223,8 @@ pub async fn get_sync(
     let join_rooms = build_join_rooms(
         &state,
         since_pos,
+        current_pos,
+        resumed,
         Some(account_data_user),
         &sync_filter,
         &ignored,
@@ -226,7 +232,7 @@ pub async fn get_sync(
     let invite_rooms = build_invite_rooms(&state, account_data_user, &ignored);
 
     let to_device_events = state
-        .drain_to_device(&caller.0, &caller.1, since_pos)
+        .drain_to_device(&caller.0, &caller.1, since_pos, current_pos)
         .map_err(HsError::Internal)?;
 
     // device_lists.changed: Matrix-correct only on an INCREMENTAL sync (since given) — an
@@ -250,7 +256,15 @@ pub async fn get_sync(
             changed.sort();
             changed
         }
-        _ => Vec::new(),
+        // Which changed is not known: have the client ask for all of them.
+        None if resumed => {
+            let mut all = state.users_sharing_room_with(&caller.0);
+            all.insert(caller.0.clone());
+            let mut all: Vec<String> = all.into_iter().collect();
+            all.sort();
+            all
+        }
+        None => Vec::new(),
     };
 
     // device_one_time_keys_count: the CALLER's own remaining OTK inventory (reuses
@@ -480,6 +494,8 @@ fn event_senders(events: &[Value]) -> HashSet<&str> {
 fn build_join_rooms(
     state: &Arc<AppState>,
     since_pos: Option<u64>,
+    until: u64,
+    resumed: bool,
     account_data_user: Option<&str>,
     sync_filter: &SyncFilter,
     ignored: &HashSet<String>,
@@ -550,6 +566,9 @@ fn build_join_rooms(
             .get(room_id.as_str())
             .map(|v| &v[..])
             .unwrap_or(&[]);
+        // What arrived after next_batch was read belongs to the next response.
+        let timeline_entries =
+            &timeline_entries[..timeline_entries.partition_point(|e| e.pos < until)];
 
         let (timeline_events, state_json_events): (Vec<Value>, Vec<Value>) = match since_pos {
             None => {
@@ -561,7 +580,7 @@ fn build_join_rooms(
                 let msgs =
                     newest_messages(&state, room_id, timeline_entries, sync_filter.room_timeline_limit);
 
-                if sync_filter.lazy_load_members {
+                if sync_filter.lazy_load_members && !resumed {
                     // Members kept: the caller and the senders of the timeline
                     // that would have been returned. The snapshot itself carries
                     // no timeline: timeline.limited (set below) tells the client
@@ -651,6 +670,15 @@ fn build_join_rooms(
             }
         };
 
+        // Messages a resumed client is not handed here, counted before the
+        // ignored ones are taken out.
+        let omitted = if resumed {
+            let messages = timeline_entries.iter().filter(|e| e.state_key.is_none()).count();
+            messages.saturating_sub(timeline_events.len())
+        } else {
+            0
+        };
+
         // Ignored senders' TIMELINE events are withheld from /sync, initial and
         // incremental alike. Filter before the incremental "room has new events"
         // check so a room whose only new events are from ignored users is not
@@ -715,8 +743,11 @@ fn build_join_rooms(
             0
         };
         let trimmed = dropped_head_len > 0;
-        let prev_batch = if trimmed {
-            format!("t{dropped_head_len}")
+        // Where /messages goes on from: with a cap it pages over the dropped
+        // head and the timeline, without one over the timeline alone.
+        let before = if state.timeline_max_events > 0 { dropped_head_len } else { omitted };
+        let prev_batch = if before > 0 {
+            format!("t{before}")
         } else {
             String::new()
         };
@@ -725,7 +756,7 @@ fn build_join_rooms(
         // given and must page through /messages. A trimmed timeline is limited
         // for the same reason in every other mode.
         let history_withheld = since_pos.is_none() && sync_filter.lazy_load_members;
-        let limited = trimmed || history_withheld;
+        let limited = trimmed || history_withheld || omitted > 0;
 
         join_rooms.insert(
             room_id.clone(),
@@ -1071,7 +1102,7 @@ pub(crate) async fn drain_cluster_deltas(state: &Arc<AppState>) -> Result<(), Hs
                 .map_err(|e| HsError::Internal(e.to_string()))?;
             let timeline_vec = rt.entry(room_id.clone()).or_default();
             for pdu in &new_pdus {
-                let pos = state.stream_pos.fetch_add(1, Ordering::SeqCst);
+                let pos = state.event_pos(&room_id, &pdu.event_id);
                 let content_val: Value =
                     serde_json::from_slice(&pdu.content).unwrap_or_else(|_| json!({}));
                 let mut ev = json!({

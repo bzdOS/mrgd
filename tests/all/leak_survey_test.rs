@@ -138,14 +138,13 @@ mod tests {
                 .values()
                 .map(|m| m.len())
                 .sum();
-            let delivered = state.to_device.delivered.lock().expect("delivered").len();
             let users = state.users.lock().expect("users").len();
             let uia = state.uia_sessions.lock().expect("uia").len();
             println!(
                 "  {tag:<10} to_device_seen={to_device_seen:<6} to_device_queue={to_device_queue:<6} \
                  redactions={redactions:<5} room_state={room_state:<5} roomlog={roomlog:<5} \
                  timeline={timeline:<5} typing_rooms={typing_rooms:<3} typing_users={typing_users:<4} \
-                 delivered={delivered:<4} users={users:<3} uia_sessions={uia}"
+                 users={users:<3} uia_sessions={uia}"
             );
         };
 
@@ -487,18 +486,16 @@ mod tests {
         );
     }
 
-    // delivered_watermark_advances_on_sync:start
-    //   purpose: Close the third "NOT MEASURED". `delivered` is a watermark map keyed by
-    //            (user, device), not a growing set — so the number that matters is not the
-    //            size but whether the VALUE advances, and whether the key count stays at
-    //            one per device no matter how many to-device messages pass through.
-    //   input:  N to-device messages to self, then a sync (which is what delivers them)
-    //   output: () — prints delivered size and watermark before and after
+    // to_device_queue_empties_on_ack:start
+    //   purpose: The queue of a device holds what its client has not acknowledged:
+    //            all of it after the sync that returns it, nothing after the next.
+    //   input:  N to-device messages to self, then two syncs
+    //   output: () — prints the queue and seen sizes
     //   sideEffects: in-memory AppState only
-    // delivered_watermark_advances_on_sync:end
+    // to_device_queue_empties_on_ack:end
     #[tokio::test]
     #[ignore = "survey, not a gate: run with --ignored --nocapture"]
-    async fn delivered_watermark_advances_on_sync() {
+    async fn to_device_queue_empties_on_ack() {
         const N_TD: usize = 200;
 
         let state = AppState::new();
@@ -506,28 +503,22 @@ mod tests {
         let server = TestServer::new(app);
         let alice = register_and_bearer(&server, "alice_td").await;
 
-        let watermark = |tag: &str| {
-            let d = state.to_device.delivered.lock().expect("delivered");
-            let keys = d.len();
-            let values: Vec<u64> = d.values().copied().collect();
+        let sizes = |tag: &str| {
             let queue: usize = state
                 .to_device
                 .to_device_queue
                 .lock()
                 .expect("queue")
-                .iter()
-                .map(|(_, v)| v.len())
+                .values()
+                .map(Vec::len)
                 .sum();
             let seen = state.to_device.to_device_seen.lock().expect("seen").len();
-            println!(
-                "  {tag:<12} delivered_keys={keys} watermarks={values:?} queue={queue} seen={seen}"
-            );
-            (keys, values)
+            println!("  {tag:<12} queue={queue} seen={seen}");
         };
 
         println!("
-  === delivered watermark survey: N = {N_TD} to-device messages ===");
-        let (keys0, _) = watermark("before");
+  === to-device queue survey: N = {N_TD} to-device messages ===");
+        sizes("before");
 
         for i in 0..N_TD {
             server
@@ -542,7 +533,7 @@ mod tests {
                 }))
                 .await;
         }
-        watermark("after-send");
+        sizes("after-send");
 
         // The delivery path: a sync that actually returns the queue. timeout=0 keeps it to
         // an initial sync so the test does not sit in a long poll.
@@ -558,19 +549,13 @@ mod tests {
             .unwrap_or(0);
         println!("  sync rc={sync_rc} to_device events in response={td_in_response}");
 
-        let (keys1, values1) = watermark("after-sync");
-        println!(
-            "  VERDICT delivered: keys {} → {} (one per device), watermark {:?} → {:?} {}",
-            keys0,
-            keys1,
-            watermark("noop").1,
-            values1,
-            if keys1 <= keys0.max(1) {
-                "— NOT a leak: bounded by device count, the VALUE is the live part"
-            } else {
-                "— key count grows, investigate"
-            }
-        );
+        sizes("after-sync");
+        let next = sync_body["next_batch"].as_str().expect("next_batch");
+        server
+            .get(&format!("/_matrix/client/v3/sync?timeout=0&since={next}"))
+            .add_header(alice.0.clone(), alice.1.clone())
+            .await;
+        sizes("after-ack");
     }
 
 }

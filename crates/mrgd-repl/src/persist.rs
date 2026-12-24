@@ -1665,8 +1665,11 @@ impl AppState {
 //                updates stream_pos
 pub fn replay_from_dir(state: &std::sync::Arc<AppState>, data_dir: &Path) -> Result<(), String> {
     crate::journal_repair::mend_tails(data_dir);
+    state.open_stream(data_dir);
     replay_rooms_from_dir_sync(state, data_dir)?;
-    replay_non_rooms_from_dir(state, data_dir)
+    replay_non_rooms_from_dir(state, data_dir)?;
+    state.finish_stream();
+    Ok(())
 }
 
 // room_journal_paths:start
@@ -1883,6 +1886,7 @@ pub async fn replay_rooms_from_dir(
             }
         }
     }
+    state.finish_stream();
     backfill_missing_room_secrets(state, data_dir);
     // Same peak as the sync path, released as soon as the replay task ends.
     crate::alloc_bound::release_retained_extents();
@@ -1904,6 +1908,7 @@ pub fn replay_non_rooms_from_dir(
     data_dir: &Path,
 ) -> Result<(), String> {
     crate::journal_repair::mend_tails(data_dir);
+    state.open_stream(data_dir);
 
     // ── 2. Accounts journal ──────────────────────────────────────────────────
     let accounts_path = data_dir.join("accounts.jsonl");
@@ -2045,7 +2050,10 @@ fn replay_to_device(state: &std::sync::Arc<AppState>, path: &Path) {
                 Some(s) => s.to_string(),
                 None => continue,
             };
-            let pos = state.stream_pos.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            // The position it had: a token taken after it acknowledged it.
+            let pos = rec.get("pos").and_then(|v| v.as_u64()).unwrap_or_else(|| {
+                state.stream_pos.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            });
             let ev = json!({
                 "sender":  rec.get("sender").and_then(|v| v.as_str()).unwrap_or(""),
                 "type":    rec.get("event_type").and_then(|v| v.as_str()).unwrap_or(""),

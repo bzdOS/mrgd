@@ -7,6 +7,11 @@
 - An event stored without signing data no longer leaves the events after it
   unsigned on the next start (past 1 MiB of records), which other nodes
   refused.
+- After a server restart a client that keeps its sync token gets what it has not
+  had yet; before, it got nothing new until it logged in again. A to-device
+  message (end-to-end keys travel in them) stays until the client's next request
+  confirms it, and `/sync` no longer hands out a message twice when it arrives
+  while the answer is being built.
 - A message sent again because its answer got lost is no longer posted twice,
   also after a server restart; the sending device sees its transaction id.
 - Security: changing the password now logs out every other session, unless the
