@@ -178,6 +178,65 @@ mod tests {
         );
     }
 
+    // of_two_concurrent_changes_one_passes:start
+    //   purpose: Two changes that both present the old password at the same
+    //            time: one passes, the other is refused, and after a restart
+    //            the password of the one that passed is the account's.
+    //   input:  a server with a data directory; two UIA sessions; both
+    //            completing requests joined
+    //   output: codes {200, 403}; login before and after the replay
+    //   sideEffects: writes and removes a temp data directory
+    // of_two_concurrent_changes_one_passes:end
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn of_two_concurrent_changes_one_passes() {
+        let dir = std::env::temp_dir().join(format!("mrgd-pwrace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("data dir");
+        let server = TestServer::new(router(AppState::with_data_dir(dir.clone())));
+        let alice = register_and_bearer(&server, "alice_race", "oldpw123").await;
+
+        let mut bodies = Vec::new();
+        for new in ["first-new", "second-new"] {
+            let challenge: Value = server
+                .post("/_matrix/client/v3/account/password")
+                .add_header(alice.0.clone(), alice.1.clone())
+                .json(&json!({ "new_password": new }))
+                .await
+                .json();
+            bodies.push(json!({
+                "new_password": new,
+                "auth": {
+                    "type": "m.login.password",
+                    "session": challenge["session"],
+                    "password": "oldpw123",
+                }
+            }));
+        }
+        let send = |i: usize| {
+            let request = server
+                .post("/_matrix/client/v3/account/password")
+                .add_header(alice.0.clone(), alice.1.clone())
+                .json(&bodies[i]);
+            async move { request.await.status_code().as_u16() }
+        };
+        let (first, second) = tokio::join!(send(0), send(1));
+        let (winner, loser) = match (first, second) {
+            (200, 403) => ("first-new", "second-new"),
+            (403, 200) => ("second-new", "first-new"),
+            codes => panic!("exactly one change must pass, got {codes:?}"),
+        };
+        assert!(login_ok(&server, "alice_race", winner).await);
+        assert!(!login_ok(&server, "alice_race", loser).await);
+
+        let restarted = AppState::with_data_dir(dir.clone());
+        mrgd::persist::replay_from_dir(&restarted, &dir).expect("replay");
+        let server = TestServer::new(router(restarted));
+        assert!(login_ok(&server, "alice_race", winner).await);
+        assert!(!login_ok(&server, "alice_race", loser).await);
+        assert!(!login_ok(&server, "alice_race", "oldpw123").await);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     // missing_bearer_token_rejected:start
     //   purpose: No Authorization header at all must be rejected (401
     //            M_MISSING_TOKEN), never silently proceeding as some anonymous
