@@ -64,8 +64,9 @@ The server binary is `target/release/matrix-hs`.
 
 ```bash
 export MATRIX_HS_TOKEN_SECRET=$(openssl rand -hex 32)   # keep it between restarts
-export MATRIX_HS_REGISTRATION_SHARED_SECRET=$(openssl rand -hex 16)
 export MATRIX_HS_DATA_DIR="$PWD/data"
+(umask 077; openssl rand -hex 16 > registration-token)
+export MATRIX_HS_REGISTRATION_TOKEN_FILE="$PWD/registration-token"
 ./target/release/matrix-hs
 ```
 
@@ -77,7 +78,9 @@ curl http://127.0.0.1:8448/_matrix/client/versions
 
 Things to know before exposing it:
 
-- Without `MATRIX_HS_REGISTRATION_SHARED_SECRET` registration is open.
+- Registration is closed unless `MATRIX_HS_REGISTRATION_TOKEN_FILE` is set. The
+  token in that file creates one account and is then erased; write a new one for
+  the next. A client asks for it as the "registration token".
 - Set `MATRIX_HS_SERVER_NAME` before creating users; changing it later
   invalidates them. The API is plain HTTP, so put a TLS reverse proxy in front.
 - A room keeps 10000 events by default (`MATRIX_HS_ROOMLOG_MAX_EVENTS`, `0`

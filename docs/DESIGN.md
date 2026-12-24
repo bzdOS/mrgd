@@ -147,7 +147,7 @@ works on Linux/macOS.
 
 Records of particular deployments are kept outside this repository. A public
 node sits behind a TLS reverse proxy that forwards to the plain HTTP listener;
-keep registration closed there (`MATRIX_HS_REGISTRATION_SHARED_SECRET`). Check
+registration there stays closed unless a registration token file is configured. Check
 that sliding sync is reachable through the proxy:
 
 ```bash
