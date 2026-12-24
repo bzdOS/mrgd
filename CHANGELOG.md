@@ -4,6 +4,9 @@
 
 - Security: changing the password now logs out every other session, unless the
   client sends `"logout_devices": false`.
+- Notifications survive a server restart. Each belongs to the session that set
+  it: it ends with a logout, a removed device or a password change made from
+  another session.
 - A journal left with an unfinished line by a failed write no longer swallows the
   record written after it.
 - Security: one one-time registration token could open several accounts when

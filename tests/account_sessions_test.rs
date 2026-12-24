@@ -150,3 +150,93 @@ async fn a_record_after_an_unfinished_line_is_not_lost() {
     }
     assert_eq!(accounts.lines().count(), 2);
 }
+
+const PUSHERS: &str = "/_matrix/client/v3/pushers";
+
+async fn set_pusher(server: &TestServer, token: &str, key: &str) {
+    server
+        .post("/_matrix/client/v3/pushers/set")
+        .authorization_bearer(token)
+        .json(&json!({ "app_id": "a", "pushkey": key, "kind": "http", "app_display_name": "A",
+                       "device_display_name": "D", "lang": "en",
+                       "data": { "url": "http://127.0.0.1:9/_matrix/push/v1/notify" } }))
+        .await
+        .assert_status_ok();
+}
+
+async fn pushkeys(server: &TestServer, token: &str) -> Vec<String> {
+    let body: Value = server.get(PUSHERS).authorization_bearer(token).await.json();
+    let mut keys: Vec<String> = body["pushers"]
+        .as_array()
+        .expect("pushers")
+        .iter()
+        .map(|p| p["pushkey"].as_str().expect("pushkey").to_string())
+        .collect();
+    keys.sort();
+    keys
+}
+
+#[tokio::test]
+async fn pushers_survive_a_restart() {
+    let dir = data_dir("push-restart");
+    let server = start(&dir);
+    register(&server, "u").await;
+    let phone = login(&server, "u", "pw", "PHONE").await;
+    set_pusher(&server, &phone, "phone").await;
+    let server = start(&dir);
+    assert_eq!(pushkeys(&server, &phone).await, ["phone"]);
+}
+
+#[tokio::test]
+async fn a_password_change_keeps_only_the_current_sessions_pusher() {
+    let dir = data_dir("push-password");
+    let server = start(&dir);
+    register(&server, "u").await;
+    let phone = login(&server, "u", "pw", "PHONE").await;
+    let other = login(&server, "u", "pw", "OTHER").await;
+    set_pusher(&server, &phone, "phone").await;
+    set_pusher(&server, &other, "other").await;
+    assert_eq!(change(&server, &phone, json!({})).await, 200);
+    assert_eq!(pushkeys(&server, &phone).await, ["phone"]);
+    let server = start(&dir);
+    assert_eq!(pushkeys(&server, &phone).await, ["phone"]);
+}
+
+#[tokio::test]
+async fn a_pusher_ends_with_its_device_and_with_a_logout() {
+    let dir = data_dir("push-logout");
+    let server = start(&dir);
+    register(&server, "u").await;
+    let keeper = login(&server, "u", "pw", "KEEPER").await;
+    let gone = login(&server, "u", "pw", "GONE").await;
+    let left = login(&server, "u", "pw", "LEFT").await;
+    set_pusher(&server, &keeper, "keeper").await;
+    set_pusher(&server, &gone, "gone").await;
+    set_pusher(&server, &left, "left").await;
+    server
+        .post("/_matrix/client/v3/logout")
+        .authorization_bearer(&left)
+        .await
+        .assert_status_ok();
+    let challenge: Value = server
+        .delete("/_matrix/client/v3/devices/GONE")
+        .authorization_bearer(&keeper)
+        .await
+        .json();
+    server
+        .delete("/_matrix/client/v3/devices/GONE")
+        .authorization_bearer(&keeper)
+        .json(&json!({ "auth": { "type": "m.login.password", "password": "pw",
+                                 "session": challenge["session"] } }))
+        .await
+        .assert_status_ok();
+    assert_eq!(pushkeys(&server, &keeper).await, ["keeper"]);
+    server
+        .post("/_matrix/client/v3/logout/all")
+        .authorization_bearer(&keeper)
+        .await
+        .assert_status_ok();
+    let server = start(&dir);
+    let again = login(&server, "u", "pw", "KEEPER").await;
+    assert!(pushkeys(&server, &again).await.is_empty());
+}

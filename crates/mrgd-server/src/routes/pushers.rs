@@ -38,7 +38,7 @@ pub async fn post_pushers_set(
     headers: HeaderMap,
     body: Option<Json<Value>>,
 ) -> Result<Json<Value>, HsError> {
-    let (user_id, _device_id) = authenticate(&headers, &state)?;
+    let (user_id, device_id) = authenticate(&headers, &state)?;
 
     let body = body.map(|b| b.0).unwrap_or_else(|| json!({}));
 
@@ -103,6 +103,7 @@ pub async fn post_pushers_set(
         lang,
         data,
         pushkey_ts: crate::state::now_ms(),
+        device_id,
     };
     state
         .set_pusher(&user_id, record)

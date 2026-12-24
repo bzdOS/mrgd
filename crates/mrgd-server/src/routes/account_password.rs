@@ -97,8 +97,7 @@ fn error_response(status: StatusCode, errcode: &str, error: &str) -> Response {
 // end_other_sessions:start
 //   purpose: The logout_devices half of a password change: every token but the
 //            current one stops working and the other devices go, with their
-//            keys. Pushers are not tied to a device, so all go; a client sets
-//            its own again when it starts.
+//            keys and pushers; the current device keeps its notifications.
 //   input:  state; localpart, user_id, the current device; keep — fingerprint of
 //           the current token
 //   output: Err when a step did not happen
@@ -124,9 +123,9 @@ fn end_other_sessions(
     for device in others {
         state.remove_device(user_id, &device);
     }
-    let mut pushers = state.push.pushers.lock().map_err(|e| e.to_string())?;
-    pushers.retain(|key, _| key.0 != user_id);
-    Ok(())
+    state.change_pushers(|map| {
+        map.retain(|key, p| key.0 != user_id || p.device_id == current_device)
+    })
 }
 
 // post_change_password:start

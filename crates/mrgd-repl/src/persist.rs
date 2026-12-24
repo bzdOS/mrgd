@@ -1911,6 +1911,7 @@ pub fn replay_non_rooms_from_dir(
         replay_accounts(state, &accounts_path);
     }
     replay_account_state(state, &data_dir.join(ACCOUNT_STATE_JOURNAL));
+    state.load_pushers(data_dir);
 
     // ── 3. Aliases journal ───────────────────────────────────────────────────
     let aliases_path = data_dir.join("aliases.jsonl");

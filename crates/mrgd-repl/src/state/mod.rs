@@ -108,10 +108,12 @@
 // END_AI_HEADER
 
 mod node_keys;
+mod pushers;
 mod replication;
 mod roomlog;
 
 use node_keys::build_signer;
+pub use pushers::PusherRecord;
 use roomlog::{redactions_max_entries_from_env, roomlog_max_events_from_env, roomlog_ram_window_from_env};
 use crate::persist::PersistCtx;
 use crate::substrate::barrier::ClaimStore;
@@ -573,32 +575,6 @@ pub struct CrossSigningKeys {
 }
 
 // ── Push notifications (routes/pushers.rs, routes/push.rs) ──────────────────
-
-// PusherRecord:start
-//   purpose: One registered pusher (POST /pushers/set), keyed by (user_id, app_id,
-//            pushkey) in AppState.push.pushers. Mirrors the Matrix Pusher object exactly;
-//            `data` is stored opaquely (the client-supplied {"url":..., "format":...}
-//            object) — this server never interprets `format`, it only reads
-//            data.url as the Push Gateway endpoint to POST notifications to
-//            (see routes/push.rs::dispatch_push).
-//   input:  constructed by routes/pushers.rs::post_pushers_set
-//   output: PusherRecord value
-//   sideEffects: none
-// PusherRecord:end
-#[derive(Debug, Clone)]
-pub struct PusherRecord {
-    pub app_id: String,
-    pub pushkey: String,
-    pub kind: String,
-    pub app_display_name: String,
-    pub device_display_name: String,
-    pub lang: String,
-    /// Opaque client-supplied pusher data, e.g. {"url": "https://gw/_matrix/push/v1/notify", "format": "event_id_only"}.
-    pub data: Value,
-    /// Registration time (ms since epoch) — echoed back as devices[].pushkey_ts in
-    /// outbound notify POSTs per the Push Gateway API.
-    pub pushkey_ts: u64,
-}
 
 // ── ClusterConfig (cluster feature only) ─────────────────────────────────────
 
@@ -4067,6 +4043,12 @@ impl AppState {
                 set.remove(device_id);
             }
         }
+        // A device that is gone is not notified any more.
+        if let Err(e) = self.change_pushers(|map| {
+            map.retain(|key, p| key.0 != user_id || p.device_id != device_id)
+        }) {
+            mrgd_core::wall_eprintln!("[matrix-hs] pushers: removing a device's: {e}");
+        }
         let newly_revoked = self
             .revoked_devices
             .lock()
@@ -5180,60 +5162,6 @@ impl AppState {
             "content":          json!({}),
             "unsigned":         { "redacted_because": redaction_event.clone() }
         })
-    }
-
-    // AppState::set_pusher:start
-    //   purpose: Upsert a pusher for (user_id, app_id, pushkey) — the per-(user,app,
-    //            pushkey) identity the Matrix spec uses for pusher uniqueness.
-    //            Called by POST /pushers/set when kind is non-null.
-    //   input:  user_id, record — PusherRecord (app_id/pushkey duplicated inside the
-    //           record for dispatch's convenience; the map key is the source of truth)
-    //   output: Ok(()) on success; Err(String) on mutex poison
-    //   sideEffects: inserts/overwrites into self.push.pushers
-    // AppState::set_pusher:end
-    pub fn set_pusher(&self, user_id: &str, record: PusherRecord) -> Result<(), String> {
-        let mut guard = self.push.pushers.lock().map_err(|e| e.to_string())?;
-        guard.insert(
-            (
-                user_id.to_string(),
-                record.app_id.clone(),
-                record.pushkey.clone(),
-            ),
-            record,
-        );
-        Ok(())
-    }
-
-    // AppState::delete_pusher:start
-    //   purpose: Remove a pusher for (user_id, app_id, pushkey).
-    //            Called by POST /pushers/set when kind is explicitly null (the
-    //            Matrix-spec deletion signal).
-    //   input:  user_id, app_id, pushkey — the composite key
-    //   output: Ok(()) on success (no-op if absent); Err(String) on mutex poison
-    //   sideEffects: removes from self.push.pushers
-    // AppState::delete_pusher:end
-    pub fn delete_pusher(&self, user_id: &str, app_id: &str, pushkey: &str) -> Result<(), String> {
-        let mut guard = self.push.pushers.lock().map_err(|e| e.to_string())?;
-        guard.remove(&(user_id.to_string(), app_id.to_string(), pushkey.to_string()));
-        Ok(())
-    }
-
-    // AppState::pushers_for_user:start
-    //   purpose: Return every pusher registered for `user_id` (used by GET /pushers
-    //            and by dispatch_push to find where to notify a given joined member).
-    //   input:  user_id — full MXID
-    //   output: Vec<PusherRecord> (cloned); empty on mutex poison
-    //   sideEffects: none
-    // AppState::pushers_for_user:end
-    pub fn pushers_for_user(&self, user_id: &str) -> Vec<PusherRecord> {
-        let Ok(guard) = self.push.pushers.lock() else {
-            return Vec::new();
-        };
-        guard
-            .iter()
-            .filter(|((uid, _, _), _)| uid == user_id)
-            .map(|(_, rec)| rec.clone())
-            .collect()
     }
 
     // AppState::users_sharing_room_with:start
