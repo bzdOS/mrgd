@@ -3164,6 +3164,18 @@ impl StateLoad {
     }
 }
 
+// replay_room_journal:start
+//   purpose: Read one room journal file and merge its events into AppState.
+//            Events are client-event JSON objects as written by persist_room_event.
+//            Message events (no state_key) go to RoomLog, as a Pdu rebuilt from
+//            the room's pdumeta.jsonl sidecar when it has a record (real
+//            signature, signer, prev_events and depth, so a peer accepts it after
+//            a restart), else unsigned; and to room_timeline, once per event_id.
+//            State events (has state_key) go to room_timeline and, through a
+//            StateLoad, to room_state, which is written when the file is read.
+//   input:  state — Arc<AppState>; path — path to the .jsonl file
+//   output: none (errors logged to stderr)
+//   sideEffects: mutates state.rooms, room_state, room_timeline; increments stream_pos
 fn replay_room_journal(state: &std::sync::Arc<AppState>, path: &Path) {
     if crate::journal_repair::set_aside_if_damaged(path) {
         return;
