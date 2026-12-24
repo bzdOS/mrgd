@@ -16,7 +16,7 @@ template: [`../.env.example`](../.env.example).
   system `liblua` needed.
   - Fedora/RHEL: `dnf install gcc make`
   - Debian/Ubuntu: `apt install build-essential`
-- No other system libraries. All crypto (argon2, sha2/1, ed25519), image
+- No other system libraries (libgit2 is also built from source). All crypto (argon2, sha2/1, ed25519), image
   decoding (jpeg/png), and HTTP are pure-Rust crates.
 
 ## 2. Build
@@ -32,17 +32,12 @@ a few minutes on a cold cache.
 ## 3. Verify
 
 ```bash
-cargo test                         # substrate + HTTP handler tests (single crate)
-cargo test --features cluster      # + cluster-gated tests
+cargo test --workspace
+cargo test --workspace --features cluster   # + cluster-gated tests
 ```
 
-These must be fully green before any development. Baseline re-measured
-2026-08-20: **256 tests** with `--features cluster`, **221** without.
-
-On a host that is *also running* a matrix-hs node — Alpha is, since 2026-08-19 —
-stop it first (`systemctl stop matrix-hs`). The cluster tests open Zenoh sessions
-with default scouting and will otherwise discover the running node, which makes a
-handful of them fail with a different set each run. See the agent handoff record (kept private).
+On a host that is *also running* a matrix-hs node, stop it first: cluster tests
+that open Zenoh sessions may discover the running node and fail.
 
 ## 4. Configure
 

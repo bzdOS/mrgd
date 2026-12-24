@@ -143,32 +143,14 @@ See `vendor/zenoh-util-freebsd/freebsd-upstream.patch` (and its README) for the 
 rationale. Without this, `cargo build --release --features cluster` only
 works on Linux/macOS.
 
-## Live deployment
+## Deployment
 
-> **Operational state lives in the deployment topology record (kept private)**, which is
-> re-measured and date-stamped. Do not duplicate node/transport tables here —
-> they rot, and two copies rot differently.
-
-Historical note, kept because older docs and configs still assume it: the
-2026-07-11 design was a three-node mesh with **plaintext Zenoh on TCP 7448**
-between beta, delta and the gamma edge node. As measured on 2026-08-03 that mesh
-no longer exists — 7448 is filtered on both FreeBSD nodes while ssh stays open,
-which is what motivated the transport ladder above. Any config still naming
-`tcp/…:7448` is pointing at a dead carrier.
-
-What remains accurate from that era:
-
-`m.hubd.net` (Caddy on delta) reverse-proxies to `127.0.0.1:8448` and returns
-403 for `/register*` (public registration stays disabled; the homeserver is
-for the existing cluster only). MSC4186 sliding sync
-(`org.matrix.simplified_msc3575` / `/_matrix/client/v1/sync`) is reachable
-through this same public path as of the internal-task rollout — verify with:
+Records of particular deployments are kept outside this repository. A public
+node sits behind a TLS reverse proxy that forwards to the plain HTTP listener;
+keep registration closed there (`MATRIX_HS_REGISTRATION_SHARED_SECRET`). Check
+that sliding sync is reachable through the proxy:
 
 ```bash
-curl -s https://m.hubd.net/_matrix/client/versions | grep simplified_msc3575
+curl -s https://matrix.example.org/_matrix/client/versions | grep simplified_msc3575
 ```
 
-Rc.d service on FreeBSD nodes: `bsdos_matrix` (see
-the bsdOS workspace rc.d scripts for per-node `sysrc` config and the
-build/install steps). Binaries are staged through the existing
-`artefacts/myvm-bin/` 9p-shared path, same as the rest of bsdOS.
