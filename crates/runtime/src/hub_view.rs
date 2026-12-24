@@ -20,6 +20,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const TEXT_MAX_CHARS: usize = 400;
+/// A task event's own title and text: what a reader opens a task for.
+const EVENT_TEXT_MAX_CHARS: usize = 20_000;
 const TITLE_MAX_CHARS: usize = 160;
 const OPEN_CARDS_MAX: usize = 100;
 const CLOSED_CARDS_MAX: usize = 20;
@@ -63,6 +65,30 @@ pub(crate) fn scrub(v: &mut Value) {
         Value::Object(o) => o.values_mut().for_each(scrub),
         _ => {}
     }
+}
+
+// CONTRACT: A task event for the plugin: secrets cut from every string, title
+// and text kept up to EVENT_TEXT_MAX_CHARS, the rest bounded as elsewhere.
+// True when a title or a text lost its end.
+fn scrub_event(v: &mut Value) -> bool {
+    let mut cut = false;
+    match v {
+        Value::Object(o) => {
+            for (key, value) in o.iter_mut() {
+                match value {
+                    Value::String(s) if key == "title" || key == "text" => {
+                        let clean = redact_secrets(s);
+                        cut |= clean.chars().count() > EVENT_TEXT_MAX_CHARS;
+                        *s = clip_chars(&clean, EVENT_TEXT_MAX_CHARS);
+                    }
+                    _ => cut |= scrub_event(value),
+                }
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(|item| cut |= scrub_event(item)),
+        _ => scrub(v),
+    }
+    cut
 }
 
 // CONTRACT: The card of one task as the client's TaskCard reads it; absent means
@@ -213,7 +239,11 @@ pub(crate) fn task_events(dir: &Path, scope: &Scope) -> Vec<Value> {
         .into_iter()
         .filter_map(|e| hub_scan::line_at(&folded.files[e.file as usize], e.span))
         .collect();
-    events.iter_mut().for_each(scrub);
+    for event in &mut events {
+        if scrub_event(event) {
+            event["cut"] = Value::Bool(true);
+        }
+    }
     events
 }
 

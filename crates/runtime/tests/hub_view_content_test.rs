@@ -371,3 +371,42 @@ fn projects_come_freshest_first_with_open_tasks_and_the_last_write() {
     );
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn a_task_text_reaches_the_plugin_whole_and_without_its_secret() {
+    let dir = std::env::temp_dir().join(format!("hub-long-text-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("projects")).unwrap();
+    std::fs::write(dir.join("projects/alpha.md"), "# Alpha\n").unwrap();
+    let secret = format!("Bearer {}", "Zx9".repeat(12));
+    let long = format!("{} {secret} {} end", "word ".repeat(120), "tail ".repeat(120));
+    let huge = "y".repeat(20_001);
+    let add = |id: &str, text: &str| {
+        let t = json!({"text": text, "project": "alpha", "status": "open"});
+        format!(
+            "{}\n",
+            json!({"ev": "add", "id": id, "node": "a", "ts": "2026-01-01 10:00", "t": t})
+        )
+    };
+    std::fs::write(
+        dir.join("tasks.a.events.jsonl"),
+        add("long", &long) + &add("huge", &huge),
+    )
+    .unwrap();
+    let node =
+        runtime::embed::HubNode::open(&dir, "view", fixture::package()).unwrap();
+    let get = |id: &str| -> Value {
+        let args = json!({"id": id}).to_string();
+        let got: Value = serde_json::from_str(&node.call("task_get", &args).unwrap()).unwrap();
+        got["events"][0].clone()
+    };
+    let event = get("long");
+    let text = event["t"]["text"].as_str().unwrap();
+    assert!(text.len() > 1000 && text.ends_with(" end"), "{text}");
+    assert!(!text.contains("Zx9Zx9"), "the secret stayed");
+    assert!(event.get("cut").is_none());
+    let event = get("huge");
+    assert_eq!(event["t"]["text"].as_str().unwrap().len(), 20_000);
+    assert_eq!(event["cut"], json!(true));
+    std::fs::remove_dir_all(&dir).unwrap();
+}

@@ -166,6 +166,17 @@ function ACTIONS.task_list(args)
     return { total = cards.total, open = cards.open, items = items }
 end
 
+function ACTIONS.task_get(args)
+    local id = required(args, "id")
+    local events = {}
+    for _, ev in ipairs(hub_tasks(ALL)) do
+        if ev.id == id then
+            events[#events + 1] = ev
+        end
+    end
+    return { events = events }
+end
+
 function ACTIONS.report(args)
     local project = target(args)
     hub_write_journal({
