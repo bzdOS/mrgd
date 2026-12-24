@@ -132,6 +132,30 @@ async fn a_long_run_of_lost_events_takes_a_question_per_64() {
     assert_eq!(heals(201, &lost).await, 4);
 }
 
+// The room is known and complete when the loss happens.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_event_lost_in_a_room_already_watched_is_fetched() {
+    let _zg = mrgd::test_util::ZENOH_TEST_LOCK.acquire().await.unwrap();
+    let [sa, sb] = mrgd::test_util::open_mesh().await;
+    let prefix = mrgd::test_util::unique_prefix("mrgd/matrix/room/gap-watched");
+    let a = node("node-a", sa, &prefix, None);
+    let b = node("node-b", sb, &prefix, None);
+    trust(&a, &b);
+    let events = room_on(&a, 6);
+    deliver(&b, &events[..3], &[]).await;
+    assert!(drain_until(&b, || shown(&b) == 3).await);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    deliver(&b, &events, &[0, 1, 2, 3]).await;
+    assert!(
+        drain_until(&b, || shown(&b) == 6 && in_timeline(&b) == 6).await,
+        "shows {} waiting {:?}",
+        shown(&b),
+        waiting(&b)
+    );
+    let cluster = b.cluster.as_ref().unwrap();
+    assert_eq!(cluster.gap_queries.load(Ordering::Relaxed), 1);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_lost_events_in_a_row_come_in_one_answer() {
     assert_eq!(heals(6, &[2, 3]).await, 1);
@@ -270,6 +294,9 @@ async fn a_stored_room_without_its_newest_events_is_completed() {
     let events = room_on(&a, 100);
     let b = node("node-b", sb, &prefix, None);
     trust(&a, &b);
+    // The room is there before its first event, long enough to be looked at.
+    b.rooms.lock().unwrap().entry(ROOM.to_string()).or_default();
+    tokio::time::sleep(Duration::from_secs(2)).await;
     {
         let mut rooms = b.rooms.lock().unwrap();
         let log = rooms.entry(ROOM.to_string()).or_default();

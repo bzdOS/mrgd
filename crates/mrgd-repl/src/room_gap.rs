@@ -164,7 +164,7 @@ async fn watch(
     prefix: String,
     mut shutdown: tokio::sync::watch::Receiver<()>,
 ) {
-    let mut sizes: HashMap<String, usize> = HashMap::new();
+    let mut sizes: HashMap<String, u64> = HashMap::new();
     let mut pending: HashMap<String, Pending> = HashMap::new();
     let mut newest: HashMap<String, Pending> = HashMap::new();
     loop {
@@ -244,7 +244,7 @@ async fn watch(
 fn scan(
     state: &AppState,
     cluster: &ClusterState,
-    sizes: &mut HashMap<String, usize>,
+    sizes: &mut HashMap<String, u64>,
     pending: &mut HashMap<String, Pending>,
 ) -> Vec<String> {
     let mut appeared = Vec::new();
@@ -252,11 +252,12 @@ fn scan(
     {
         let rooms = state.lock_rooms();
         for (room_id, log) in rooms.iter() {
-            let changed = sizes.get(room_id) != Some(&log.len());
+            let changed = sizes.get(room_id) != Some(&log.grown());
             if !changed && !pending.contains_key(room_id) {
                 continue;
             }
-            if sizes.insert(room_id.clone(), log.len()).is_none() && !log.is_empty() {
+            // An entry may exist before its first event: that one is the sight.
+            if sizes.insert(room_id.clone(), log.grown()).unwrap_or(0) == 0 && log.grown() > 0 {
                 appeared.push(room_id.clone());
             }
             let missing: Vec<String> = log.missing_prevs().into_iter().collect();
@@ -320,14 +321,14 @@ impl Ask {
         loop {
             let want: Vec<&String> = self.gap.missing.iter().take(BATCH).collect();
             let Ok(payload) = serde_json::to_vec(&want) else { return answered };
-            let held = self.held();
+            let held = self.taken_in();
             let answers = self.get(GAP_LEAF, Some(payload)).await;
             answered |= answers > 0;
             // The whole room is heavy: asked rarely.
             if answers == 0 && self.gap.asked % HISTORY_EVERY == HISTORY_FIRST {
                 self.get("history", None).await;
             }
-            if self.held() <= held {
+            if self.taken_in() <= held {
                 return answered;
             }
             let missing = self.state.upgrade().and_then(|state| {
@@ -340,9 +341,9 @@ impl Ask {
         }
     }
 
-    fn held(&self) -> usize {
+    fn taken_in(&self) -> u64 {
         self.state.upgrade().map_or(0, |state| {
-            state.lock_rooms().get(&self.gap.room_id).map_or(0, |l| l.len())
+            state.lock_rooms().get(&self.gap.room_id).map_or(0, |l| l.grown())
         })
     }
 
