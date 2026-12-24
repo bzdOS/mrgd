@@ -96,8 +96,8 @@ mod hub_git_tests {
     use crate::git_sync::{add_remote, init, init_bare, remote_names};
     use std::path::PathBuf;
 
-    fn tmp(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("mhs_hubgit_{tag}_{}", std::process::id()));
+    fn tmp(tag: &str) -> test_dir::TestDir {
+        let d = test_dir::TestDir::new(format!("mhs_hubgit_{tag}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d

@@ -898,6 +898,7 @@ name = "hubd-queue-repl"
 version = "0.1.0"
 dependencies = [
  "sha2",
+ "test-dir",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -2233,6 +2234,10 @@ dependencies = [
  "quote",
  "syn 3.0.6",
 ]
+
+[[package]]
+name = "test-dir"
+version = "0.1.0"
 
 [[package]]
 name = "thiserror"

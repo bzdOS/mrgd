@@ -385,8 +385,8 @@ use std::sync::Arc;
         );
     }
 
-    fn react_tmp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("mrgd-react-test-{name}"));
+    fn react_tmp_dir(name: &str) -> test_dir::TestDir {
+        let dir = test_dir::TestDir::new(format!("mrgd-react-test-{name}"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create react test dir");
         dir

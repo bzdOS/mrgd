@@ -1264,14 +1264,14 @@ mod tests {
     // ── FILE-APPEND MODEL TESTS ──────────────────────────────────────────────
     // All tests use temp files in the OS temp dir — never a live hub directory.
 
-    fn tmp_journal() -> std::path::PathBuf {
+    fn tmp_journal() -> test_dir::TestDir {
         // Use a unique filename per test by including the thread id.
         use std::time::{SystemTime, UNIX_EPOCH};
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        std::env::temp_dir().join(format!("hub_bridge_test_{ts}.jsonl"))
+        test_dir::TestDir::new(format!("hub_bridge_test_{ts}.jsonl"))
     }
 
     fn local_ev(kind: HubEventKind, project: &str, text: &str, ts: u64) -> HubEvent {

@@ -1276,7 +1276,7 @@ mod tests {
     #[test]
     fn production_load_dir_enforces_sandbox() {
         let base =
-            std::env::temp_dir().join(format!("mhs_sandbox_guard_{}", std::process::id()));
+            test_dir::TestDir::new(format!("mhs_sandbox_guard_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
 
         let denied = base.join("denied");
@@ -1330,7 +1330,7 @@ mod tests {
 
     #[test]
     fn hub_plugin_package_reads_fixture_hub() {
-        let hub = std::env::temp_dir().join(format!("mhs_hubplugin_{}", std::process::id()));
+        let hub = test_dir::TestDir::new(format!("mhs_hubplugin_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&hub);
         std::fs::create_dir_all(hub.join("projects")).unwrap();
         std::fs::write(
@@ -1427,7 +1427,7 @@ mod tests {
     // test:hub_view_package_builds_pointer:end
     #[test]
     fn hub_view_package_builds_pointer() {
-        let dir = std::env::temp_dir().join(format!("mhs_pkg_{}", std::process::id()));
+        let dir = test_dir::TestDir::new(format!("mhs_pkg_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let hub = dir.join("hub");
         std::fs::create_dir_all(hub.join("projects")).unwrap();
@@ -1540,7 +1540,7 @@ mod tests {
     // test:hub_widgets_vocab_synthetic:end
     #[test]
     fn hub_widgets_vocab_synthetic() {
-        let dir = std::env::temp_dir().join(format!("mhs_vocab_{}", std::process::id()));
+        let dir = test_dir::TestDir::new(format!("mhs_vocab_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("VOCAB.md");
@@ -1604,7 +1604,7 @@ mod tests {
     // test:hub_widgets_vocab_env_binding:end
     #[test]
     fn hub_widgets_vocab_env_binding() {
-        let dir = std::env::temp_dir().join(format!("mhs_vocabenv_{}", std::process::id()));
+        let dir = test_dir::TestDir::new(format!("mhs_vocabenv_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("VOCAB.md");
@@ -1698,7 +1698,7 @@ mod tests {
     #[test]
     fn script_callbacks_run_under_sandbox() {
         let base =
-            std::env::temp_dir().join(format!("mhs_callbacks_{}", std::process::id()));
+            test_dir::TestDir::new(format!("mhs_callbacks_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
 
         let denied = base.join("denied_time");

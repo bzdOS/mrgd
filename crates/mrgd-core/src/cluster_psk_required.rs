@@ -232,10 +232,10 @@ mod tests {
     }
 
     // CONTRACT: Unique per-test scratch dir (pid + counter), removed first so a rerun starts clean.
-    fn scratch(tag: &str) -> std::path::PathBuf {
+    fn scratch(tag: &str) -> test_dir::TestDir {
         use std::sync::atomic::{AtomicU32, Ordering};
         static N: AtomicU32 = AtomicU32::new(0);
-        let p = std::env::temp_dir().join(format!(
+        let p = test_dir::TestDir::new(format!(
             "mrgd-pskfile-{tag}-{}-{}",
             std::process::id(),
             N.fetch_add(1, Ordering::SeqCst)

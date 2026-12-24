@@ -142,7 +142,7 @@ mod tests {
     // CONTRACT: Only the files that change are counted.
     #[test]
     fn what_a_checkout_writes_is_counted() {
-        let dir = std::env::temp_dir().join(format!("hub-space-{}", std::process::id()));
+        let dir = test_dir::TestDir::new(format!("hub-space-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let repo = Repository::init_bare(&dir).expect("repository");
         let commit = |files: &[(&str, usize)]| {

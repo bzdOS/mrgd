@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 // CONTRACT: Run the program in an empty directory that its variables point
 // into; returns exit code and stdout. Staying up or leaving anything fails.
 fn run(program: &str, name: &str, argument: &str) -> (i32, String) {
-    let dir = std::env::temp_dir().join(format!("argv-{name}{argument}-{}", std::process::id()));
+    let dir = test_dir::TestDir::new(format!("argv-{name}{argument}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("dir");
     let mut child = Command::new(program)

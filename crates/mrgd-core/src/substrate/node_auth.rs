@@ -1374,11 +1374,11 @@ mod tests {
     //   output: PathBuf (created, mode implied by umask)
     //   sideEffects: creates the directory
     // make_temp_dir:end
-    fn make_temp_dir(name: &str) -> std::path::PathBuf {
+    fn make_temp_dir(name: &str) -> test_dir::TestDir {
         use std::sync::atomic::{AtomicU32, Ordering};
         static SEQ: AtomicU32 = AtomicU32::new(0);
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
+        let dir = test_dir::TestDir::new(format!(
             "matrix_hs_node_auth_{}_{name}_{n}",
             std::process::id()
         ));

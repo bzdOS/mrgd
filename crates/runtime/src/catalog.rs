@@ -782,9 +782,9 @@ type = "lua_module"
 module = "demo"
 "#;
 
-    fn temp_base(tag: &str) -> PathBuf {
+    fn temp_base(tag: &str) -> test_dir::TestDir {
         let d =
-            std::env::temp_dir().join(format!("mhs_catalog_{tag}_{}", std::process::id()));
+            test_dir::TestDir::new(format!("mhs_catalog_{tag}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d

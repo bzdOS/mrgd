@@ -2,7 +2,7 @@
 # hub-rooms is the one home for hub-room dressing policy; the server tree and a
 # client core both consume it. The sibling crates under crates/ keep their own
 # standalone workspaces and stay out of this one.
-members = ["crates/hub-rooms", "crates/bus", "crates/runtime", "crates/mrgd-core", "crates/mrgd-repl", "crates/mrgd-server"]
+members = ["crates/hub-rooms", "crates/bus", "crates/runtime", "crates/mrgd-core", "crates/mrgd-repl", "crates/mrgd-server", "crates/test-dir"]
 exclude = ["crates/couplingd", "crates/hubd-queue-repl"]
 
 [package]
@@ -16,7 +16,7 @@ edition = "2021"
 autobins = false
 autoexamples = false
 autobenches = false
-autotests = true
+autotests = false
 
 [[bin]]
 name = "matrix-hs"
@@ -64,6 +64,7 @@ reqwest     = { version = "0.12", default-features = false, features = ["json", 
 p256        = { version = "0.13", features = ["ecdsa", "pkcs8"] }
 
 [dev-dependencies]
+test-dir = { path = "crates/test-dir" }
 axum-test   = "21"
 tokio       = { version = "1", features = ["test-util"] }
 walkdir     = "2"
@@ -109,3 +110,7 @@ opt-level = 3
 
 [profile.dev.package.blake2]
 opt-level = 3
+
+[[test]]
+name = "all"
+path = "tests/all/main.rs"

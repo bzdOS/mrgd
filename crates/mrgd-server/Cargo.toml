@@ -32,6 +32,7 @@ reqwest       = { version = "0.12", default-features = false, features = ["json"
 p256          = { version = "0.13", features = ["ecdsa", "pkcs8"] }
 
 [dev-dependencies]
+test-dir = { path = "../test-dir" }
 axum-test   = "21"
 tokio       = { version = "1", features = ["test-util"] }
 walkdir     = "2"

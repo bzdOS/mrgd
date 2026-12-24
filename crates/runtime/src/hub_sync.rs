@@ -649,8 +649,8 @@ mod hub_sync_tests {
     //   output:  created empty directory path
     //   sideEffects: removes any previous same-named dir, then creates it
     // hub_sync_test_tmp:end
-    fn tmp(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("mhs_hubsync_{tag}_{}", std::process::id()));
+    fn tmp(tag: &str) -> test_dir::TestDir {
+        let d = test_dir::TestDir::new(format!("mhs_hubsync_{tag}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         d

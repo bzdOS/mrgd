@@ -303,7 +303,7 @@ mod hub_write_tests {
 
     #[test]
     fn a_sealed_directory_refuses_every_write_and_its_neighbour_does_not() {
-        let root = std::env::temp_dir().join(format!("mrgd-hubwrite-{}", std::process::id()));
+        let root = test_dir::TestDir::new(format!("mrgd-hubwrite-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("hub")).unwrap();
         std::fs::write(root.join("hub/card.md"), "x").unwrap();
@@ -328,7 +328,7 @@ mod hub_write_tests {
 
     #[test]
     fn a_sealed_hub_takes_only_the_owner_records_of_its_own_journal() {
-        let root = std::env::temp_dir().join(format!("mrgd-hubpass-{}", std::process::id()));
+        let root = test_dir::TestDir::new(format!("mrgd-hubpass-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         seal(&root);
@@ -345,7 +345,7 @@ mod hub_write_tests {
 
     #[test]
     fn an_append_after_a_torn_line_is_a_line_of_its_own() {
-        let root = std::env::temp_dir().join(format!("mrgd-hubtorn-{}", std::process::id()));
+        let root = test_dir::TestDir::new(format!("mrgd-hubtorn-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let journal = root.join("journal.n.jsonl");
@@ -382,7 +382,7 @@ mod hub_write_tests {
             append(&journal, "{\"b\":2}\n").unwrap();
             return;
         }
-        let root = std::env::temp_dir().join(format!("mrgd-hubfull-{}", std::process::id()));
+        let root = test_dir::TestDir::new(format!("mrgd-hubfull-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("journal.n.jsonl"), "{\"a\":1}\n").unwrap();

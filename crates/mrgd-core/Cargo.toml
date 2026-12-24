@@ -18,6 +18,7 @@ chacha20poly1305 = "0.10"
 hmac = "0.12"
 
 [dev-dependencies]
+test-dir = { path = "../test-dir" }
 tokio = { version = "1", features = ["test-util"] }
 
 [features]

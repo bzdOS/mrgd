@@ -511,7 +511,7 @@ mod tests {
     #[cfg(target_os = "freebsd")]
     #[test]
     fn release_frees_the_lock_under_a_copy_of_its_descriptor() {
-        let dir = std::env::temp_dir().join(format!("couplingd-flock-{}", std::process::id()));
+        let dir = test_dir::TestDir::new(format!("couplingd-flock-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("dir");
         let fs = FreeBsdCouplingFs::new(dir.to_string_lossy());
         fs.flock_acquire("key", true, 1).expect("acquire");
