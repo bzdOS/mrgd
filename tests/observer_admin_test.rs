@@ -480,3 +480,32 @@ fn admin_double_is_writable_and_joins_owner_rooms() {
     let _ = child2.wait_timeout(Duration::from_secs(20));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// admin_refuses_a_deactivated_name:start
+//   purpose: The admin CLI does not make an account under a deactivated name: a
+//            server would refuse the token it printed.
+//   input:  a data dir whose account_state.jsonl deactivates "gone"
+//   output: non-zero exit; no accounts.jsonl line
+//   sideEffects: creates a temp directory
+// admin_refuses_a_deactivated_name:end
+#[test]
+fn admin_refuses_a_deactivated_name() {
+    let dir = std::env::temp_dir().join(format!("mrgd-admin-deact-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("data dir");
+    std::fs::write(
+        dir.join("account_state.jsonl"),
+        "{\"deactivated\":true,\"localpart\":\"gone\"}\n",
+    )
+    .expect("journal");
+    let out = Command::new(common::matrix_hs_bin())
+        .env("MATRIX_HS_TOKEN_SECRET", "0123456789abcdef".repeat(4))
+        .args(["admin", "observer", "--data-dir"])
+        .arg(&dir)
+        .args(["--user", "gone", "--server", "test.local", "--token-file"])
+        .arg(dir.join("token"))
+        .output()
+        .expect("run admin");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && said.contains("is deactivated"), "{said}");
+    assert!(!dir.join("accounts.jsonl").exists());
+}

@@ -236,6 +236,19 @@ fn append_account_record(
     if let Err(e) = std::fs::create_dir_all(data_dir) {
         return Err(format!("mrgd-admin: create {}: {e}", data_dir.display()));
     }
+    let journal = data_dir.join(mrgd::persist::ACCOUNT_STATE_JOURNAL);
+    let recorded = match std::fs::read_to_string(&journal) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("mrgd-admin: read {}: {e}", journal.display())),
+    };
+    let deactivated = recorded
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .any(|r| r["localpart"] == user && r["deactivated"] == true);
+    if deactivated {
+        return Err(format!("mrgd-admin: account {user} is deactivated"));
+    }
     let accounts_path = data_dir.join("accounts.jsonl");
     let mut line = serde_json::json!({
         "localpart":     user,

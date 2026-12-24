@@ -526,20 +526,39 @@ pub async fn delete_device(
     (StatusCode::OK, Json(json!({}))).into_response()
 }
 
+// internal_error:start
+//   purpose: The 500 answer of an account action whose step did not happen.
+//   input:  what — the step, for the log only
+//   output: Response
+//   sideEffects: one stderr line
+// internal_error:end
+fn internal_error(what: &str) -> Response {
+    mrgd_core::wall_eprintln!("[matrix-hs] account: {what}");
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({ "errcode": "M_UNKNOWN", "error": "internal error" })),
+    )
+        .into_response()
+}
+
 // post_deactivate:start
-//   purpose: POST /_matrix/client/v3/account/deactivate — authenticated.
-//            Removes the caller's account from AppState.users and persist.
-//            Records the localpart in AppState.deactivated so the slot is tracked.
-//            Spec-standard; lets stale/test users be purged without a server restart.
-//            Missing/invalid token → 401 M_UNKNOWN_TOKEN.
-//   input:  State(AppState), headers with Authorization: Bearer <token>
-//   output: 200 {} on success; 401 on bad token
-//   sideEffects: removes user from AppState.users; inserts into AppState.deactivated
+//   purpose: POST /_matrix/client/v3/account/deactivate — authenticated, then
+//            confirmed with the password (UIA, as device deletion). The
+//            deactivation is on disk before anything else changes; after the 200
+//            no token of the account works, it cannot log in and its name is not
+//            given out again. An account nobody knows the password of (hub
+//            placeholder, operator-made observer) cannot be deactivated here.
+//   input:  State(AppState), headers with Authorization: Bearer <token>, JSON
+//           {"auth": {type, session, password}}
+//   output: 200 {}; 401 challenge or bad token; 403 wrong password; 500 when any
+//           step did not happen
+//   sideEffects: account_state.jsonl; users, deactivated, devices, pushers;
+//                device-list change gossiped
 // post_deactivate:end
 pub async fn post_deactivate(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    _body: Option<Json<Value>>,
+    body: Option<Json<DeleteDeviceBody>>,
 ) -> Response {
     let (user_id, _device_id) = match authenticate(&headers, &state) {
         Ok(caller) => caller,
@@ -555,37 +574,64 @@ pub async fn post_deactivate(
                 Json(json!({ "errcode": "M_UNKNOWN_TOKEN", "error": "invalid or revoked token", "soft_logout": false })),
             ).into_response();
         }
-        Err(_) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "errcode": "M_UNKNOWN", "error": "internal error" })),
-            ).into_response();
-        }
+        Err(e) => return internal_error(&format!("authenticate: {e:?}")),
     };
 
-    let localpart = user_id
-        .strip_prefix('@')
-        .and_then(|s| s.split(':').next())
-        .unwrap_or(&user_id)
-        .to_string();
+    let auth = match body.and_then(|b| b.0.auth) {
+        Some(a) if a.auth_type.as_deref() == Some("m.login.password") => a,
+        _ => return device_delete_uia_challenge(&state),
+    };
 
-    // Remove from users map.
-    if let Ok(mut users) = state.users.lock() {
-        users.remove(&localpart);
+    let own = crate::state::localpart(&user_id).to_string();
+    // A token of a renamed account still carries the old name.
+    let held = match state.users.lock() {
+        Ok(users) => users.contains_key(&own),
+        Err(e) => return internal_error(&format!("users: {e}")),
+    };
+    let target = match state.renamed.lock() {
+        Ok(renamed) => match renamed.get(&own) {
+            Some(new) if !held => crate::state::localpart(new).to_string(),
+            _ => own.clone(),
+        },
+        Err(e) => return internal_error(&format!("renamed: {e}")),
+    };
+    let target_id = format!("@{target}:{}", state.server_name);
+    if let Err(resp) = verify_device_delete_password(&state, &target_id, &auth).await {
+        return resp;
     }
 
-    // Track in deactivated set.
-    if let Ok(mut deactivated) = state.deactivated.lock() {
-        deactivated.insert(localpart);
+    // The old name of a renamed account goes first: if the second write fails
+    // the account is still whole.
+    let mut names = vec![own.clone()];
+    if target != own {
+        names.push(target.clone());
+    }
+    for name in &names {
+        let record = json!({ "localpart": name, "deactivated": true });
+        if let Err(e) = state.persist_account_state(&record) {
+            return internal_error(&e);
+        }
+    }
+    for name in &names {
+        if !state.deactivate_account(name) {
+            return internal_error("deactivate: a lock is poisoned");
+        }
     }
 
-    // Device-list change tracking (E2EE device-lists feature): deactivation removes
-    // this user's device(s) — a device-list change for anyone sharing a room with
-    // them. Record it and gossip cross-node (mirrors the keys/upload hook in
-    // routes/keys.rs).
-    let _ = state.mark_device_list_changed(&user_id);
+    for device in state.list_devices(&target_id).unwrap_or_default() {
+        state.remove_device(&target_id, &device);
+    }
+    match state.push.pushers.lock() {
+        Ok(mut pushers) => pushers.retain(|key, _| key.0 != target_id),
+        Err(e) => return internal_error(&format!("pushers: {e}")),
+    }
+    if let Err(e) = state.mark_device_list_changed(&target_id) {
+        return internal_error(&format!("device list: {e}"));
+    }
     #[cfg(feature = "cluster")]
-    let _ = crate::routes::keys::gossip_device_list_change(&state, &user_id).await;
+    if let Err(e) = crate::routes::keys::gossip_device_list_change(&state, &target_id).await {
+        return internal_error(&format!("device list gossip: {e:?}"));
+    }
 
     (StatusCode::OK, Json(json!({}))).into_response()
 }
@@ -678,9 +724,17 @@ pub async fn post_logout_all(State(state): State<Arc<AppState>>, headers: Header
         .strip_prefix('@')
         .and_then(|s| s.split(':').next())
         .unwrap_or(&user_id);
-    if let Ok(mut users) = state.users.lock() {
-        if let Some(record) = users.get_mut(localpart) {
+    let epoch = match state.users.lock() {
+        Ok(mut users) => users.get_mut(localpart).map(|record| {
             record.epoch = record.epoch.saturating_add(1);
+            record.epoch
+        }),
+        Err(e) => return internal_error(&format!("users: {e}")),
+    };
+    if let Some(epoch) = epoch {
+        let record = json!({ "localpart": localpart, "epoch": epoch });
+        if let Err(e) = state.persist_account_state(&record) {
+            return internal_error(&e);
         }
     }
 
