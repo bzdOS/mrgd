@@ -87,6 +87,7 @@ mod tests {
             owner_mxid: None,
             owner_name: None,
             notice_gap_ms: 60_000,
+            notice_clock: Default::default(),
             operators: Vec::new(),
             decisions: false,
             keep: Default::default(),
