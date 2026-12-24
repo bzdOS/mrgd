@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.1
+
+- Plugins can read the hub's resource cards with `hub_resources`: names, kinds
+  and the links between them.
+
 ## 0.1.0
 
 The first tagged release. mrgd is a message and state bus between your own

@@ -168,10 +168,10 @@ impl Card<'_> {
 
 // CONTRACT: The projects a scope takes in: the whole hub, or one project under
 // every name HUB/project-aliases.json gives it (old -> canonical).
-struct Members(Option<HashSet<String>>);
+pub(crate) struct Members(Option<HashSet<String>>);
 
 impl Members {
-    fn of(dir: &Path, scope: &Scope) -> Members {
+    pub(crate) fn of(dir: &Path, scope: &Scope) -> Members {
         let slug = match scope {
             Scope::All => return Members(None),
             Scope::Project(slug) => slug,
@@ -202,7 +202,7 @@ impl Members {
         Members(Some(set))
     }
 
-    fn has(&self, project: Option<&str>) -> bool {
+    pub(crate) fn has(&self, project: Option<&str>) -> bool {
         match &self.0 {
             None => true,
             Some(set) => project.is_some_and(|p| set.contains(p)),

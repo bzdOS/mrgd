@@ -50,6 +50,11 @@ that carrier diversity. The full argument is in [`ROADMAP.md`](ROADMAP.md)
   run time. An embedding application passes it to `HubNode::open`; the server
   loads it from the directory named by `MATRIX_HS_SCRIPTS_DIR`. A newer package
   in the hub's own `plugins/hub/` is picked up while running.
+  A plugin reads the hub through read-only functions such as `hub_tasks`,
+  `hub_task_cards` and `hub_resources`; any loaded plugin may call them, the
+  rights in its manifest do not restrict reading. `hub_resources` returns the
+  resource cards as names, kinds and links only (at most 100 names and 200
+  links); card text and other fields are not given out.
 
 ## Build
 

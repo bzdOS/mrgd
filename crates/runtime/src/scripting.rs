@@ -31,6 +31,10 @@
 //            hub_presence(secs?) -> {presence, ...}    agents present on the node,
 //              with secs only those seen within that many seconds
 //            hub_laws(room_id|slug) -> {string, ...}  laws of one project
+//            hub_resources(room_id|slug|"") -> {total, items, edges} resource
+//              cards as names, kinds and links; "" is the whole hub
+//          Any loaded plugin may call these; the rights of its manifest do not
+//          restrict reading.
 //            hub_widgets_vocab() -> {names={...}, by_role={role={...}}}
 //              widget vocabulary parsed from the Markdown file bound via
 //              MATRIX_HS_WIDGETS_VOCAB (or set_widgets_vocab); empty when the
@@ -657,8 +661,8 @@ fn load_package(lua: &Lua, pkg: &Path) -> mlua::Result<()> {
 //   input:  Lua state, shared hub-directory handle, shared vocab-path handle,
 //           shared host outbox handle
 //   output: Ok(()) when hub_rooms, hub_room_events, hub_journal_tail,
-//           hub_tasks, hub_presence, hub_laws, hub_widgets_vocab and the native
-//           hub_send are set
+//           hub_tasks, hub_task_cards, hub_resources, hub_presence, hub_laws,
+//           hub_widgets_vocab and the native hub_send are set
 //   sideEffects: adds the globals; file reads happen only when Lua calls them;
 //                hub_send appends to the host outbox, never to a network
 // register_hub_surface:end
@@ -753,6 +757,24 @@ fn register_hub_surface(
         Ok(out)
     })?;
     globals.set("hub_task_cards", cards)?;
+
+    // CONTRACT: hub_resources(room|slug|"") -> { total, items = {{slug, type}},
+    // edges = {{from, rel, to}} }; "" is the whole hub. Any loaded plugin may
+    // read it, manifest rights do not restrict reading (hub_resources::graph).
+    let h = Arc::clone(&hub);
+    let resources = lua.create_function(move |lua, arg: Option<String>| {
+        let arg = arg.unwrap_or_default();
+        let scope = match arg.as_str() {
+            "" => hub_view::Scope::All,
+            named => hub_view::scope_of(named, true),
+        };
+        let graph = match hub_dir_path(&h) {
+            Some(dir) => crate::hub_resources::graph(&dir, &scope),
+            None => serde_json::json!({"total": 0, "items": [], "edges": []}),
+        };
+        json_to_lua(lua, &graph)
+    })?;
+    globals.set("hub_resources", resources)?;
 
     // presence_surface:start
     //   purpose: Read-only presence of agents on this node: reads the
