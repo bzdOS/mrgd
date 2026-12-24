@@ -385,6 +385,14 @@ fn append_files(
 }
 // append_files:end
 
+// CONTRACT: Call after replacing a journal by another file: the next line must
+// not go to the old one.
+pub(crate) fn forget_append_handle(path: &Path) {
+    if let Ok(mut files) = append_files().lock() {
+        files.remove(path);
+    }
+}
+
 // compaction_test_hook:start
 //   purpose: Test-only seam. Lets a test run code at the exact point a compaction
 //            has finished reading and writing its temp file but not yet swapped
@@ -1226,8 +1234,16 @@ impl AppState {
         let Some(dir) = &self.persist.data_dir else {
             return Ok(());
         };
+        self.write_account_line(record, true)
+    }
+
+    // CONTRACT: One line of account_state.jsonl; `durable` syncs it now.
+    pub(crate) fn write_account_line(&self, record: &Value, durable: bool) -> Result<(), String> {
+        let Some(dir) = &self.persist.data_dir else {
+            return Ok(());
+        };
         let line = format!("{record}\n");
-        off_executor(|| write_line(&dir.join(ACCOUNT_STATE_JOURNAL), &line, true))
+        off_executor(|| write_line(&dir.join(ACCOUNT_STATE_JOURNAL), &line, durable))
     }
 
     // AppState::persist_alias:start
@@ -1909,6 +1925,7 @@ pub fn replay_non_rooms_from_dir(
 ) -> Result<(), String> {
     crate::journal_repair::mend_tails(data_dir);
     state.open_stream(data_dir);
+    state.account_journal.replaying.store(true, std::sync::atomic::Ordering::SeqCst);
 
     // ── 2. Accounts journal ──────────────────────────────────────────────────
     let accounts_path = data_dir.join("accounts.jsonl");
@@ -1975,6 +1992,8 @@ pub fn replay_non_rooms_from_dir(
     if revoked_path.exists() {
         replay_revoked_devices(state, &revoked_path);
     }
+    state.load_account_journal(data_dir);
+    state.account_journal.replaying.store(false, std::sync::atomic::Ordering::SeqCst);
 
     Ok(())
 }

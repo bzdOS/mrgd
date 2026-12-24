@@ -75,6 +75,8 @@ mod soak_caps_test;
 mod stand_replay_peak_test;
 mod state_replication_cluster_test;
 mod sweep_alloc_test;
+mod real_server;
+mod restart_keeps_test;
 mod sync_exact_test;
 mod sync_longpoll_budget_test;
 mod sync_timeline_limit_test;

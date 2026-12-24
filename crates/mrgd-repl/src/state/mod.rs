@@ -256,6 +256,9 @@ impl TimelineEntry {
 
 type ToDeviceQueue = HashMap<(String, String), Vec<(u64, String, Value)>>;
 type TypingRemoteMap = HashMap<String, HashMap<String, HashMap<String, u64>>>;
+/// Account data type of the moderator's report inbox.
+pub const ROOM_REPORTS_TYPE: &str = "m.room_reports";
+
 type ReceiptsMap = HashMap<String, HashMap<String, (String, String, u64)>>;
 type AccountDataRoomMap = HashMap<String, HashMap<String, HashMap<String, Value>>>;
 
@@ -571,6 +574,16 @@ pub struct CrossSigningKeys {
     pub master_key: Option<Value>,
     pub self_signing_key: Option<Value>,
     pub user_signing_key: Option<Value>,
+}
+
+impl CrossSigningKeys {
+    fn named(&self, which: &str) -> Option<&Value> {
+        match which {
+            "master" => self.master_key.as_ref(),
+            "self_signing" => self.self_signing_key.as_ref(),
+            _ => self.user_signing_key.as_ref(),
+        }
+    }
 }
 
 // ── Push notifications (routes/pushers.rs, routes/push.rs) ──────────────────
@@ -2462,6 +2475,7 @@ pub struct AppState {
 
     /// What keeps a position valid across a restart, see stream_log.
     pub stream: crate::stream_log::StreamLog,
+    pub account_journal: crate::account_journal::AccountJournal,
 
     /// Hybrid logical clock, in milliseconds, used as `origin_server_ts` for state
     /// events and therefore as the LWW ordering key. Seeded from the wall clock and
@@ -2859,6 +2873,7 @@ impl Default for AppState {
             alias_provisional: Mutex::new(HashSet::new()),
             stream_pos: Arc::new(AtomicU64::new(0)),
             stream: Default::default(),
+            account_journal: Default::default(),
             hlc: Arc::new(AtomicU64::new(0)),
             notify: Arc::new(tokio::sync::Notify::new()),
             room_timeline: Mutex::new(HashMap::new()),
@@ -2971,6 +2986,7 @@ impl AppState {
             alias_provisional: Mutex::new(HashSet::new()),
             stream_pos: Arc::new(AtomicU64::new(0)),
             stream: Default::default(),
+            account_journal: Default::default(),
             hlc: Arc::new(AtomicU64::new(0)),
             notify: Arc::new(tokio::sync::Notify::new()),
             room_timeline: Mutex::new(HashMap::new()),
@@ -3038,6 +3054,7 @@ impl AppState {
             alias_provisional: Mutex::new(HashSet::new()),
             stream_pos: Arc::new(AtomicU64::new(0)),
             stream: Default::default(),
+            account_journal: Default::default(),
             hlc: Arc::new(AtomicU64::new(0)),
             notify: Arc::new(tokio::sync::Notify::new()),
             room_timeline: Mutex::new(HashMap::new()),
@@ -3125,6 +3142,7 @@ impl AppState {
             alias_provisional: Mutex::new(HashSet::new()),
             stream_pos: Arc::new(AtomicU64::new(0)),
             stream: Default::default(),
+            account_journal: Default::default(),
             hlc: Arc::new(AtomicU64::new(0)),
             notify: Arc::new(tokio::sync::Notify::new()),
             room_timeline: Mutex::new(HashMap::new()),
@@ -3982,11 +4000,11 @@ impl AppState {
         if device_id.is_empty() {
             return;
         }
-        if let Ok(mut devices) = self.devices.lock() {
-            devices
-                .entry(user_id.to_string())
-                .or_default()
-                .insert(device_id.to_string());
+        let new = self.devices.lock().is_ok_and(|devices| {
+            devices.get(user_id).is_none_or(|set| !set.contains(device_id))
+        });
+        if new {
+            self.remember_device(user_id, device_id, json!(true));
         }
         let was_revoked = self
             .revoked_devices
@@ -4049,11 +4067,7 @@ impl AppState {
     //                records to the key journals; bumps device_list_changes
     // AppState::remove_device:end
     pub fn remove_device(&self, user_id: &str, device_id: &str) {
-        if let Ok(mut devices) = self.devices.lock() {
-            if let Some(set) = devices.get_mut(user_id) {
-                set.remove(device_id);
-            }
-        }
+        self.remember_device(user_id, device_id, Value::Null);
         // A device that is gone is not notified any more.
         if let Err(e) = self.change_pushers(|map| {
             map.retain(|key, p| key.0 != user_id || p.device_id != device_id)
@@ -4765,17 +4779,22 @@ impl AppState {
         event_id: &str,
         ts_ms: u64,
     ) -> Result<bool, String> {
-        let mut guard = self.ephemeral.receipts.lock().map_err(|e| e.to_string())?;
-        let room_map = guard.entry(room_id.to_string()).or_default();
         let key = format!("{user_id}\u{0}{receipt_type}");
-        let should_apply = match room_map.get(&key) {
-            Some((_, _, existing_ts)) => ts_ms > *existing_ts,
-            None => true,
+        let newer = || {
+            self.ephemeral.receipts.lock().is_ok_and(|g| {
+                g.get(room_id).and_then(|room| room.get(&key)).is_none_or(|(_, _, ts)| ts_ms > *ts)
+            })
         };
-        if should_apply {
-            room_map.insert(key, (receipt_type.to_string(), event_id.to_string(), ts_ms));
-        }
-        Ok(should_apply)
+        let line = ("receipt", &[room_id, user_id, receipt_type][..], json!([event_id, ts_ms]));
+        self.remember(line, false, newer, || {
+            let should_apply = newer();
+            if should_apply {
+                let mut guard = self.ephemeral.receipts.lock().map_err(|e| e.to_string())?;
+                let room_map = guard.entry(room_id.to_string()).or_default();
+                room_map.insert(key.clone(), (receipt_type.to_string(), event_id.to_string(), ts_ms));
+            }
+            Ok(should_apply)
+        })
     }
 
     // AppState::receipt_event_content:start
@@ -4832,16 +4851,16 @@ impl AppState {
         user_id: &str,
         event_id: &str,
     ) -> Result<(), String> {
-        let mut guard = self
-            .ephemeral
-            .fully_read
-            .lock()
-            .map_err(|e| e.to_string())?;
-        guard.insert(
-            (room_id.to_string(), user_id.to_string()),
-            event_id.to_string(),
-        );
-        Ok(())
+        let key = (room_id.to_string(), user_id.to_string());
+        let changes = || {
+            self.ephemeral.fully_read.lock().is_ok_and(|g| g.get(&key).map(String::as_str) != Some(event_id))
+        };
+        let line = ("fully_read", &[room_id, user_id][..], json!([event_id]));
+        self.remember(line, false, changes, || {
+            let mut guard = self.ephemeral.fully_read.lock().map_err(|e| e.to_string())?;
+            guard.insert(key.clone(), event_id.to_string());
+            Ok(())
+        })
     }
 
     // ── E2EE device-list change tracking ──────────────────────────────────────
@@ -5563,20 +5582,11 @@ impl AppState {
         self_signing_key: Option<Value>,
         user_signing_key: Option<Value>,
     ) -> Result<(), String> {
-        let mut guard = self
-            .e2ee
-            .cross_signing_keys
-            .lock()
-            .map_err(|e| e.to_string())?;
-        let entry = guard.entry(user_id.to_string()).or_default();
-        if let Some(mk) = master_key {
-            entry.master_key = Some(mk);
-        }
-        if let Some(ssk) = self_signing_key {
-            entry.self_signing_key = Some(ssk);
-        }
-        if let Some(usk) = user_signing_key {
-            entry.user_signing_key = Some(usk);
+        let given = [("master", master_key), ("self_signing", self_signing_key), ("user_signing", user_signing_key)];
+        for (which, key) in given {
+            if let Some(key) = key {
+                self.set_cross_signing_key(user_id, which, key)?;
+            }
         }
         Ok(())
     }
@@ -5615,13 +5625,14 @@ impl AppState {
         target_id: &str,
         blob: Value,
     ) -> Result<(), String> {
-        let mut guard = self
-            .e2ee
-            .cross_signatures
-            .lock()
-            .map_err(|e| e.to_string())?;
-        guard.insert((user_id.to_string(), target_id.to_string()), blob);
-        Ok(())
+        let key = (user_id.to_string(), target_id.to_string());
+        let changes = || self.e2ee.cross_signatures.lock().is_ok_and(|g| g.get(&key) != Some(&blob));
+        let line = ("signature", &[user_id, target_id][..], blob.clone());
+        self.remember(line, true, changes, || {
+            let mut guard = self.e2ee.cross_signatures.lock().map_err(|e| e.to_string())?;
+            guard.insert(key.clone(), blob.clone());
+            Ok(())
+        })
     }
 
     // AppState::merge_signature:start
@@ -5698,29 +5709,20 @@ impl AppState {
             }
         }
         // 2. cross_signing_keys: match target_id against master/self/user pubkeys.
-        {
-            let mut guard = self
-                .e2ee
-                .cross_signing_keys
-                .lock()
-                .map_err(|e| e.to_string())?;
-            if let Some(csk) = guard.get_mut(user_id) {
-                for obj in [
-                    &mut csk.master_key,
-                    &mut csk.self_signing_key,
-                    &mut csk.user_signing_key,
-                ]
-                .into_iter()
-                .flatten()
-                {
-                    if key_matches(obj, target_id) {
-                        fold_sigs(obj, sigs);
-                        return Ok(());
-                    }
-                }
-            }
+        let signed = {
+            let guard = self.e2ee.cross_signing_keys.lock().map_err(|e| e.to_string())?;
+            guard.get(user_id).and_then(|csk| {
+                ["master", "self_signing", "user_signing"].into_iter().find_map(|which| {
+                    let obj = csk.named(which).filter(|obj| key_matches(obj, target_id))?;
+                    let mut signed = obj.clone();
+                    fold_sigs(&mut signed, sigs);
+                    Some((which, signed))
+                })
+            })
+        };
+        if let Some((which, signed)) = signed {
+            self.set_cross_signing_key(user_id, which, signed)?;
         }
-        // 3. No match — spec says silently succeed (blob already kept opaquely).
         Ok(())
     }
 
@@ -5741,16 +5743,16 @@ impl AppState {
         event_type: &str,
         content: Value,
     ) -> Result<(), String> {
-        let mut guard = self
-            .account_data
-            .account_data_global
-            .lock()
-            .map_err(|e| e.to_string())?;
-        guard
-            .entry(user_id.to_string())
-            .or_insert_with(HashMap::new)
-            .insert(event_type.to_string(), content);
-        drop(guard);
+        let changes = || self.get_account_data_global(user_id, event_type) != Ok(Some(content.clone()));
+        let line = ("account_data", &[user_id, "", event_type][..], content.clone());
+        self.remember(line, true, changes, || {
+            let mut guard = self.account_data.account_data_global.lock().map_err(|e| e.to_string())?;
+            guard
+                .entry(user_id.to_string())
+                .or_default()
+                .insert(event_type.to_string(), content.clone());
+            Ok(())
+        })?;
         // account_data.events is level-triggered (always the current full snapshot,
         // see account_data_global_events) so no stream_pos bump is needed for
         // correctness — but a client long-polling /sync must still be woken
@@ -5802,6 +5804,78 @@ impl AppState {
             .collect()
     }
 
+    // CONTRACT: One of a user's three cross-signing keys, by its name.
+    fn set_cross_signing_key(&self, user_id: &str, which: &str, key: Value) -> Result<(), String> {
+        let changes = || {
+            let held = self.e2ee.cross_signing_keys.lock().ok();
+            held.and_then(|g| g.get(user_id).and_then(|k| k.named(which).cloned())) != Some(key.clone())
+        };
+        let line = ("cross_keys", &[user_id, which][..], key.clone());
+        self.remember(line, true, changes, || {
+            let mut guard = self.e2ee.cross_signing_keys.lock().map_err(|e| e.to_string())?;
+            let entry = guard.entry(user_id.to_string()).or_default();
+            match which {
+                "master" => entry.master_key = Some(key.clone()),
+                "self_signing" => entry.self_signing_key = Some(key.clone()),
+                _ => entry.user_signing_key = Some(key.clone()),
+            }
+            Ok(())
+        })
+    }
+
+    // CONTRACT: A device whose token works is in the device list, so that it can
+    // be signed out: also one that logged in before the list was kept. Never
+    // lifts a revocation.
+    pub fn note_device_in_use(&self, user_id: &str, device_id: &str) {
+        let listed = self.devices.lock().map_or(true, |devices| {
+            devices.get(user_id).is_some_and(|set| set.contains(device_id))
+        });
+        if !listed && !device_id.is_empty() && !self.device_revoked(user_id, device_id) {
+            self.remember_device(user_id, device_id, json!(true));
+        }
+    }
+
+    // CONTRACT: A device is listed or, with a null value, no longer is.
+    fn remember_device(&self, user_id: &str, device_id: &str, value: Value) {
+        let listed = !value.is_null();
+        let line = ("device", &[user_id, device_id][..], value);
+        let apply = || {
+            let mut devices = self.devices.lock().map_err(|e| e.to_string())?;
+            let set = devices.entry(user_id.to_string()).or_default();
+            if listed {
+                set.insert(device_id.to_string());
+            } else {
+                set.remove(device_id);
+            }
+            Ok(())
+        };
+        if let Err(e) = self.remember(line, true, || true, apply) {
+            mrgd_core::wall_eprintln!("[matrix-hs] device list of {user_id}: {e}");
+        }
+    }
+
+    // CONTRACT: A report joins the room's queue and the moderator's inbox
+    // (account data m.room_reports).
+    pub fn add_room_report(&self, room_id: &str, moderator: &str, report: Value) -> Result<(), String> {
+        let id = format!("{} {} {}", report["reporter"], report["event_id"], report["ts"]);
+        let line = ("report", &[room_id, moderator, &id][..], report.clone());
+        self.remember(line, true, || true, || {
+            let mut queue = self.account_data.room_reports.lock().map_err(|e| e.to_string())?;
+            queue.entry(room_id.to_string()).or_default().push(report.clone());
+            drop(queue);
+            let mut global = self.account_data.account_data_global.lock().map_err(|e| e.to_string())?;
+            let inbox = global
+                .entry(moderator.to_string())
+                .or_default()
+                .entry(ROOM_REPORTS_TYPE.to_string())
+                .or_insert_with(|| json!([]));
+            if let Some(list) = inbox.as_array_mut() {
+                list.push(report.clone());
+            }
+            Ok(())
+        })
+    }
+
     // AppState::set_account_data_room:start
     //   purpose: Upsert one per-room account_data entry for a user.
     //            PUT /user/{userId}/rooms/{roomId}/account_data/{type}.
@@ -5817,18 +5891,19 @@ impl AppState {
         event_type: &str,
         content: Value,
     ) -> Result<(), String> {
-        let mut guard = self
-            .account_data
-            .account_data_room
-            .lock()
-            .map_err(|e| e.to_string())?;
-        guard
-            .entry(user_id.to_string())
-            .or_insert_with(HashMap::new)
-            .entry(room_id.to_string())
-            .or_insert_with(HashMap::new)
-            .insert(event_type.to_string(), content);
-        drop(guard);
+        let changes =
+            || self.get_account_data_room(user_id, room_id, event_type) != Ok(Some(content.clone()));
+        let line = ("account_data", &[user_id, room_id, event_type][..], content.clone());
+        self.remember(line, true, changes, || {
+            let mut guard = self.account_data.account_data_room.lock().map_err(|e| e.to_string())?;
+            guard
+                .entry(user_id.to_string())
+                .or_default()
+                .entry(room_id.to_string())
+                .or_default()
+                .insert(event_type.to_string(), content.clone());
+            Ok(())
+        })?;
         // See set_account_data_global: wake /sync long-poll waiters immediately.
         self.notify.notify_waiters();
         Ok(())
@@ -5910,18 +5985,19 @@ impl AppState {
         tag: &str,
         content: Value,
     ) -> Result<(), String> {
-        let mut guard = self
-            .account_data
-            .room_tags
-            .lock()
-            .map_err(|e| e.to_string())?;
-        guard
-            .entry(user_id.to_string())
-            .or_insert_with(HashMap::new)
-            .entry(room_id.to_string())
-            .or_insert_with(HashMap::new)
-            .insert(tag.to_string(), content);
-        Ok(())
+        let held = || self.room_tags_for(user_id, room_id).unwrap_or_default();
+        let changes = || held().get(tag) != Some(&content);
+        let line = ("tag", &[user_id, room_id, tag][..], content.clone());
+        self.remember(line, true, changes, || {
+            let mut guard = self.account_data.room_tags.lock().map_err(|e| e.to_string())?;
+            guard
+                .entry(user_id.to_string())
+                .or_default()
+                .entry(room_id.to_string())
+                .or_default()
+                .insert(tag.to_string(), content.clone());
+            Ok(())
+        })
     }
 
     // AppState::delete_room_tag:start
@@ -5934,17 +6010,16 @@ impl AppState {
     //   sideEffects: removes self.account_data.room_tags[user_id][room_id][tag] if present
     // AppState::delete_room_tag:end
     pub fn delete_room_tag(&self, user_id: &str, room_id: &str, tag: &str) -> Result<bool, String> {
-        let mut guard = self
-            .account_data
-            .room_tags
-            .lock()
-            .map_err(|e| e.to_string())?;
-        let removed = guard
-            .get_mut(user_id)
-            .and_then(|rooms| rooms.get_mut(room_id))
-            .map(|tags| tags.remove(tag).is_some())
-            .unwrap_or(false);
-        Ok(removed)
+        let held = || self.room_tags_for(user_id, room_id).is_some_and(|tags| tags.contains_key(tag));
+        let line = ("tag", &[user_id, room_id, tag][..], Value::Null);
+        self.remember(line, true, held, || {
+            let mut guard = self.account_data.room_tags.lock().map_err(|e| e.to_string())?;
+            let removed = guard
+                .get_mut(user_id)
+                .and_then(|rooms| rooms.get_mut(room_id))
+                .is_some_and(|tags| tags.remove(tag).is_some());
+            Ok(removed)
+        })
     }
 
     // AppState::room_tags_for:start

@@ -225,6 +225,7 @@ pub fn authenticate(headers: &HeaderMap, state: &AppState) -> Result<(String, St
         return Err(HsError::UnknownToken("device has been deleted".to_string()));
     }
 
+    state.note_device_in_use(&user_id, &device_id);
     state.touch_device_seen(&user_id, &device_id);
 
     Ok((user_id, device_id))

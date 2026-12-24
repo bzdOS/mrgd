@@ -141,10 +141,12 @@ async fn deactivation_asks_for_the_password() {
 #[tokio::test]
 async fn a_deactivation_that_cannot_be_written_is_an_error() {
     let dir = data_dir("disk");
+    // Blocked before the first line: a journal that is already open would go
+    // on taking them.
+    std::fs::create_dir(dir.join("account_state.jsonl")).expect("block the journal");
     let (_state, server) = start(&dir);
     assert_eq!(register(&server, "kept").await, 200);
     let token = login(&server, "kept").await.expect("session");
-    std::fs::create_dir(dir.join("account_state.jsonl")).expect("block the journal");
     assert_eq!(deactivate(&server, &token, "pw").await, 500);
     assert_eq!(status(&server, WHOAMI, &token).await, 200);
     assert!(login(&server, "kept").await.is_some());

@@ -7,6 +7,13 @@
 - An event stored without signing data no longer leaves the events after it
   unsigned on the next start (past 1 MiB of records), which other nodes
   refused.
+- A restart no longer loses what a client was told is saved: account data
+  (including the encryption recovery key and direct-chat list), room tags, read
+  receipts and markers, cross-signing keys and signatures, room reports, and
+  devices that logged in without encryption keys (their tokens kept working but
+  they could not be listed or signed out). Devices lost that way before appear
+  again as soon as they are used. State saved by 0.1.0 in memory only is not
+  recovered: clients set it again.
 - After a server restart a client that keeps its sync token gets what it has not
   had yet; before, it got nothing new until it logged in again. A to-device
   message (end-to-end keys travel in them) stays until the client's next request

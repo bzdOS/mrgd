@@ -25,6 +25,7 @@ pub mod relay;
 #[cfg(feature = "cluster")]
 pub mod room_gap;
 pub mod state;
+pub mod account_journal;
 pub mod stream_log;
 pub use mrgd_core::substrate;
 pub use mrgd_core::startup_gate;

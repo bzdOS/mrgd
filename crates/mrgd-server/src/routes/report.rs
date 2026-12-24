@@ -27,7 +27,7 @@ use crate::routes::room_state::require_joined_room;
 use crate::state::AppState;
 
 /// account_data_global event type that holds the moderator inbox copy of the queue.
-pub const ROOM_REPORTS_TYPE: &str = "m.room_reports";
+pub use crate::state::ROOM_REPORTS_TYPE;
 
 // post_room_report:start
 //   purpose: Accept a Matrix event report. Authenticate, require a joined member of the
@@ -93,37 +93,12 @@ pub async fn post_room_report(
     });
 
     // Canonical room-keyed moderation queue. Reason/score land here only, never in a log.
-    {
-        let mut queue = state
-            .account_data
-            .room_reports
-            .lock()
-            .map_err(|e| HsError::Internal(e.to_string()))?;
-        queue
-            .entry(room_id.clone())
-            .or_insert_with(Vec::new)
-            .push(report.clone());
-    }
-
-    // Mirror the report into the moderator's own account_data_global inbox so the operator
-    // reads the queue with the stock GET /user/{moderator}/account_data/m.room_reports
-    // route; the own-data authorization passes because the moderator reads with that
-    // account's token.
-    let moderator = moderator_user(&state);
-    {
-        let mut global = state
-            .account_data
-            .account_data_global
-            .lock()
-            .map_err(|e| HsError::Internal(e.to_string()))?;
-        let user_map = global.entry(moderator).or_default();
-        let inbox = user_map
-            .entry(ROOM_REPORTS_TYPE.to_string())
-            .or_insert_with(|| json!([]));
-        if let Some(arr) = inbox.as_array_mut() {
-            arr.push(report);
-        }
-    }
+    // The room's moderation queue, mirrored into the moderator's own account data
+    // so that the operator reads it with GET .../account_data/m.room_reports.
+    // Reason and score go there only, never into a log.
+    state
+        .add_room_report(&room_id, &moderator_user(&state), report)
+        .map_err(HsError::Internal)?;
 
     Ok(Json(json!({})))
 }
