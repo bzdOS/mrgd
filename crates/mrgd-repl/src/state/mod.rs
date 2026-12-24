@@ -112,9 +112,11 @@ pub mod sent_txns;
 mod pushers;
 mod replication;
 mod roomlog;
+mod timeline;
 
 use node_keys::build_signer;
 pub use pushers::PusherRecord;
+pub use timeline::RoomTimeline;
 use roomlog::{redactions_max_entries_from_env, roomlog_max_events_from_env, roomlog_ram_window_from_env};
 use crate::persist::PersistCtx;
 use crate::substrate::barrier::ClaimStore;
@@ -2487,7 +2489,7 @@ pub struct AppState {
     /// Message events and state events both land here so since-based sync works.
     /// Bounded by `timeline_max_events` (0 = unlimited); trimmed oldest-first
     /// via AppState::append_room_timeline so steady-state memory is capped.
-    pub room_timeline: Mutex<HashMap<String, Vec<TimelineEntry>>>,
+    pub room_timeline: Mutex<HashMap<String, RoomTimeline>>,
 
     /// Retention cap for each room's timeline (Phase 1 GC). 0 = unlimited
     /// (preserves the original append-only behaviour and all existing tests).
@@ -5269,7 +5271,7 @@ impl AppState {
         // Dedup by event id: a replayed or merged event must not take a second
         // position, or a client would be handed the same event twice.
         if let Some(id) = ev.get("event_id").and_then(Value::as_str) {
-            if !id.is_empty() && v.iter().any(|e| &*e.event_id == id) {
+            if !id.is_empty() && v.contains(id) {
                 return 0;
             }
         }
@@ -5281,10 +5283,7 @@ impl AppState {
         let mut entry = TimelineEntry::from_json(ev);
         entry.pos = pos;
         v.push(entry);
-        let cap = self.timeline_max_events;
-        if cap > 0 && v.len() > cap {
-            v.drain(0..v.len() - cap);
-        }
+        v.trim_to(self.timeline_max_events);
         pos
     }
 

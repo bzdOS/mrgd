@@ -34,6 +34,7 @@ use axum::{
     http::HeaderMap,
     Json,
 };
+use mrgd_repl::state::TimelineEntry;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -411,6 +412,32 @@ fn lazy_room_state(state_events: &[StateEvent], caller: &str, senders: &HashSet<
 }
 // END_LAZY_ROOM_STATE
 
+// newest_messages:start
+//   purpose: The newest `limit` message events of a timeline as served, without
+//            rendering the older ones.
+//   input:  state for redactions, room id, the room's entries, limit
+//   output: Vec<Value>, oldest first
+//   sideEffects: none
+// newest_messages:end
+// START_NEWEST_MESSAGES
+pub(crate) fn newest_messages(
+    state: &AppState,
+    room_id: &str,
+    entries: &[TimelineEntry],
+    limit: usize,
+) -> Vec<Value> {
+    let mut newest: Vec<Value> = entries
+        .iter()
+        .rev()
+        .filter(|e| e.state_key.is_none())
+        .take(limit)
+        .map(|e| state.apply_redaction(&e.to_json(room_id)))
+        .collect();
+    newest.reverse();
+    newest
+}
+// END_NEWEST_MESSAGES
+
 // event_senders:start
 //   purpose: The distinct senders of a list of client events.
 //   input:  events — client event Values
@@ -521,7 +548,7 @@ fn build_join_rooms(
 
         let timeline_entries = rt_guard
             .get(room_id.as_str())
-            .map(|v| v.as_slice())
+            .map(|v| &v[..])
             .unwrap_or(&[]);
 
         let (timeline_events, state_json_events): (Vec<Value>, Vec<Value>) = match since_pos {
@@ -531,23 +558,8 @@ fn build_join_rooms(
                 // NOTE: with lazy_load_members the snapshot carries the whole
                 // room state except the members nobody needs, and no timeline
                 // at all (timeline.limited=true).
-                let msgs: Vec<Value> = {
-                    let candidates: Vec<Value> = timeline_entries
-                        .iter()
-                        .filter(|e| e.state_key.is_none())
-                        .map(|e| {
-                            let j = e.to_json(room_id.as_str());
-                            state.apply_redaction(&j)
-                        })
-                        .collect();
-                    // Respect room.timeline.limit — do not return more than the client asked for.
-                    let limit = sync_filter.room_timeline_limit;
-                    if candidates.len() > limit {
-                        candidates.into_iter().rev().take(limit).rev().collect()
-                    } else {
-                        candidates
-                    }
-                };
+                let msgs =
+                    newest_messages(&state, room_id, timeline_entries, sync_filter.room_timeline_limit);
 
                 if sync_filter.lazy_load_members {
                     // Members kept: the caller and the senders of the timeline
@@ -564,10 +576,8 @@ fn build_join_rooms(
             Some(n) => {
                 // Incremental sync: events with pos > n.
                 // Split into state events (have state_key) and message events (no state_key).
-                let new_entries = timeline_entries
-                    .iter()
-                    .filter(|e| e.pos >= n)
-                    .collect::<Vec<_>>();
+                // Positions are minted under the timeline lock, so they ascend.
+                let new_entries = &timeline_entries[timeline_entries.partition_point(|e| e.pos < n)..];
 
                 let mut msgs: Vec<Value> = Vec::new();
                 let mut state_evs: Vec<Value> = Vec::new();
@@ -927,20 +937,6 @@ pub(crate) async fn drain_cluster_deltas(state: &Arc<AppState>) -> Result<(), Hs
         }
 
         // Collect known event_ids in room_timeline.
-        let known_ids: std::collections::HashSet<String> = {
-            let rt = state
-                .room_timeline
-                .lock()
-                .map_err(|e| HsError::Internal(e.to_string()))?;
-            rt.get(room_id.as_str())
-                .map(|v| {
-                    v.iter()
-                        .map(|e| e.event_id.to_string())
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
-
         // Apply deltas to local RoomLog — verified (P1.1 internal-task): every incoming PDU must
         // carry a valid signature from a known signer_node with sender domain ==
         // signer_node, or it is rejected and never enters the log.
@@ -1033,9 +1029,16 @@ pub(crate) async fn drain_cluster_deltas(state: &Arc<AppState>) -> Result<(), Hs
             }
 
             let after = log.ordered();
+            let timeline = state
+                .room_timeline
+                .lock()
+                .map_err(|e| HsError::Internal(e.to_string()))?;
+            let known = timeline.get(room_id.as_str());
             new_pdus = after
                 .iter()
-                .filter(|p| !before.contains(&p.event_id) && !known_ids.contains(&p.event_id))
+                .filter(|p| {
+                    !before.contains(&p.event_id) && !known.is_some_and(|t| t.contains(&p.event_id))
+                })
                 .map(|p| ClusterPdu {
                     event_id: p.event_id.clone(),
                     kind: p.kind.clone(),
@@ -1103,9 +1106,7 @@ pub(crate) async fn drain_cluster_deltas(state: &Arc<AppState>) -> Result<(), Hs
             }
             // Phase 1 GC: apply retention cap to the batch just appended.
             let cap = state.timeline_max_events;
-            if cap > 0 && timeline_vec.len() > cap {
-                timeline_vec.drain(0..timeline_vec.len() - cap);
-            }
+            timeline_vec.trim_to(cap);
         }
         // Phase 1 GC: cap the RoomLog for the room we just merged into.
         state.collect_room_log(&room_id[..]);

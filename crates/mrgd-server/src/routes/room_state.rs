@@ -63,6 +63,7 @@ use axum::{
     http::HeaderMap,
     Json,
 };
+use mrgd_repl::state::TimelineEntry;
 use serde_json::{json, Value};
 use crate::state::selective_secret;
 #[cfg(feature = "cluster")]
@@ -1302,67 +1303,51 @@ pub async fn get_room_messages(
         }
     }
 
+    let backwards = params.dir.as_deref() != Some("f");
+    let limit = params.limit.unwrap_or(10).max(1);
+    let from = parse_messages_token(&params.from);
+    // The page's place among `total` messages, oldest first.
+    let range = |total: usize| {
+        if backwards {
+            let end = from.unwrap_or(total).min(total);
+            (end.saturating_sub(limit), end)
+        } else {
+            let start = from.unwrap_or(0).min(total);
+            (start, (start + limit).min(total))
+        }
+    };
+
     let rt = state
         .room_timeline
         .lock()
         .map_err(|e| HsError::Internal(e.to_string()))?;
+    let entries = rt.get(&room_id).map(|v| &v[..]).unwrap_or(&[]);
+    let messages = entries.iter().filter(|e| e.state_key.is_none());
+    let render = |e: &TimelineEntry| state.apply_redaction(&e.to_json(room_id.as_str()));
 
-    let entries = rt.get(&room_id).map(|v| v.as_slice()).unwrap_or(&[]);
-    let projected: Vec<Value> = entries
-        .iter()
-        .filter(|e| e.state_key.is_none())
-        .map(|e| {
-            let j = e.to_json(room_id.as_str());
-            state.apply_redaction(&j)
-        })
-        .collect();
-    drop(rt);
-
-    // When the timeline cap has drained this room, the projection is only the TAIL
-    // of the history. Pagination tokens are positions in the room's chronological
-    // message list, and sync's prev_batch is a position in that same list — so the
-    // dropped head has to be part of the list, or the token points past the events
-    // the client is trying to reach and the backfill silently yields nothing.
-    //
-    // The RoomLog still holds them (only roomlog_max_events deletes, and that is
-    // irreversible by design), so they are rebuilt here rather than lost.
-    let dropped_head = if state.timeline_max_events > 0 {
-        let projection_first = projected
-            .first()
-            .and_then(|ev| ev.get("event_id"))
-            .and_then(|v| v.as_str());
-        state.dropped_head_events(&room_id, projection_first)
+    let (mut chunk, low, high, total) = if state.timeline_max_events == 0 {
+        // Only the events of the page are rendered.
+        let messages: Vec<&TimelineEntry> = messages.collect();
+        let (low, high) = range(messages.len());
+        let chunk: Vec<Value> = messages[low..high].iter().map(|&e| render(e)).collect();
+        (chunk, low, high, messages.len())
     } else {
-        Vec::new()
+        // The cap has drained the older entries, which the RoomLog still holds
+        // (see AppState::dropped_head_events). Its lock is taken before this one
+        // elsewhere, so the bounded tail is rendered and this one let go first.
+        let tail: Vec<Value> = messages.map(render).collect();
+        drop(rt);
+        let first = tail.first().and_then(|ev| ev.get("event_id")).and_then(Value::as_str);
+        let mut all = state.dropped_head_events(&room_id, first);
+        all.extend(tail);
+        let (low, high) = range(all.len());
+        (all[low..high].to_vec(), low, high, all.len())
     };
-    let messages: Vec<Value> = if dropped_head.is_empty() {
-        projected
+    let (start_pos, end_pos) = if backwards {
+        chunk.reverse(); // dir=b: newest-first within the chunk, per spec.
+        (high, low)
     } else {
-        dropped_head.into_iter().chain(projected.into_iter()).collect()
-    };
-
-    let total = messages.len();
-    let backwards = params.dir.as_deref() != Some("f");
-    let limit = params.limit.unwrap_or(10).max(1);
-
-    let (chunk, start_pos, end_pos): (Vec<Value>, usize, usize) = if backwards {
-        let from_pos = parse_messages_token(&params.from)
-            .unwrap_or(total)
-            .min(total);
-        let end_index = from_pos;
-        let start_index = end_index.saturating_sub(limit);
-        let mut page = messages[start_index..end_index].to_vec();
-        page.reverse(); // dir=b: newest-first within the chunk, per spec.
-        (page, end_index, start_index)
-    } else {
-        let from_pos = parse_messages_token(&params.from).unwrap_or(0).min(total);
-        let start_index = from_pos;
-        let end_index = (start_index + limit).min(total);
-        (
-            messages[start_index..end_index].to_vec(),
-            start_index,
-            end_index,
-        )
+        (low, high)
     };
 
     let mut body = json!({

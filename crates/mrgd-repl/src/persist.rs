@@ -2636,7 +2636,9 @@ struct PduMetaStream {
     line_no: usize,
     // Records read ahead of the journal that did not match yet, oldest first, and
     // their total content bytes. Bounded by PDU_META_PENDING_MAX_BYTES.
-    pending: std::collections::VecDeque<(String, PduMeta)>,
+    /// Records read past, waiting for their journal line, and their ids oldest first.
+    pending: HashMap<String, PduMeta>,
+    order: std::collections::VecDeque<String>,
     pending_bytes: usize,
     eof: bool,
 }
@@ -2662,7 +2664,8 @@ impl PduMetaStream {
             lines: BufReader::new(file).lines(),
             path: meta_path,
             line_no: 0,
-            pending: std::collections::VecDeque::new(),
+            pending: HashMap::new(),
+            order: std::collections::VecDeque::new(),
             pending_bytes: 0,
             eof: false,
         })
@@ -2767,8 +2770,7 @@ impl PduMetaStream {
     //   sideEffects: consumes sidecar lines; window evicts oldest past its byte cap
     // pdu_meta_stream_take:end
     fn take(&mut self, event_id: &str) -> Option<PduMeta> {
-        if let Some(pos) = self.pending.iter().position(|(id, _)| id == event_id) {
-            let (_, meta) = self.pending.remove(pos)?;
+        if let Some(meta) = self.pending.remove(event_id) {
             self.pending_bytes = self.pending_bytes.saturating_sub(meta.content.len());
             return Some(meta);
         }
@@ -2777,13 +2779,16 @@ impl PduMetaStream {
                 return Some(meta);
             }
             self.pending_bytes = self.pending_bytes.saturating_add(meta.content.len());
-            self.pending.push_back((id, meta));
+            self.order.push_back(id.clone());
+            if let Some(old) = self.pending.insert(id, meta) {
+                self.pending_bytes = self.pending_bytes.saturating_sub(old.content.len());
+            }
             while self.pending_bytes > PDU_META_PENDING_MAX_BYTES {
-                match self.pending.pop_front() {
-                    Some((_, old)) => {
-                        self.pending_bytes = self.pending_bytes.saturating_sub(old.content.len())
-                    }
-                    None => break,
+                let Some(oldest) = self.order.pop_front() else {
+                    break;
+                };
+                if let Some(old) = self.pending.remove(&oldest) {
+                    self.pending_bytes = self.pending_bytes.saturating_sub(old.content.len());
                 }
             }
         }
@@ -3054,7 +3059,7 @@ impl BoundedIdSet {
     }
 
     fn seeded_from_timeline(
-        timeline: &std::sync::Mutex<HashMap<String, Vec<crate::state::TimelineEntry>>>,
+        timeline: &std::sync::Mutex<HashMap<String, crate::state::RoomTimeline>>,
         room_id: &str,
         cap: usize,
     ) -> Self {
@@ -3084,6 +3089,55 @@ impl BoundedIdSet {
     }
 }
 // bounded_id_set:end
+
+// StateLoad:start
+//   purpose: One room's state while its journal is read: the events found by
+//            (type, state_key) without a search, in the order a live apply
+//            leaves them (a replaced event goes, its successor joins the end).
+//   input:  the state the room already has
+//   output: written back by put_back
+//   sideEffects: take_over empties the room's state until put_back
+// StateLoad:end
+#[derive(Default)]
+struct StateLoad {
+    events: Vec<Option<StateEvent>>,
+    at: HashMap<(String, String), usize>,
+}
+
+impl StateLoad {
+    fn take_over(state: &AppState, room_id: &str) -> Self {
+        let held = state
+            .room_state
+            .lock()
+            .ok()
+            .and_then(|mut rs| rs.get_mut(room_id).map(std::mem::take))
+            .unwrap_or_default();
+        let mut load = Self::default();
+        for event in held {
+            load.apply(event);
+        }
+        load
+    }
+
+    fn apply(&mut self, event: StateEvent) {
+        let key = (event.event_type.clone(), event.state_key.clone());
+        let held = self.at.get(&key).copied();
+        if !state_event_beats(held.and_then(|i| self.events[i].as_ref()), &event) {
+            return;
+        }
+        if let Some(i) = held {
+            self.events[i] = None;
+        }
+        self.at.insert(key, self.events.len());
+        self.events.push(Some(event));
+    }
+
+    fn put_back(self, state: &AppState, room_id: String) {
+        if let Ok(mut rs) = state.room_state.lock() {
+            rs.insert(room_id, self.events.into_iter().flatten().collect());
+        }
+    }
+}
 
 // replay_room_journal:start
 //   purpose: Read one room journal file and merge its events into AppState.
@@ -3126,6 +3180,7 @@ fn replay_room_journal(state: &std::sync::Arc<AppState>, path: &Path) {
     // the ids of ALL rooms' timelines into a new HashSet for EVERY room journal).
     // It is filled lazily on the first journal line, when the room id is known.
     let mut seen_ids: Option<BoundedIdSet> = None;
+    let mut state_loads: HashMap<String, StateLoad> = HashMap::new();
     let ram_window = state.roomlog_ram_window;
     let mut buffered: Option<BoundedRoomBuffer> =
         if ram_window > 0 { Some(BoundedRoomBuffer::new(ram_window)) } else { None };
@@ -3218,25 +3273,10 @@ fn replay_room_journal(state: &std::sync::Arc<AppState>, path: &Path) {
                 origin_server_ts: ts,
             };
 
-            if let Ok(mut rs) = state.room_state.lock() {
-                let room_vec = rs.entry(room_id.clone()).or_default();
-                // The same LWW rule the live merge uses, not file order: the journal
-                // also receives catch-up merges, so an older join (or an invite) can
-                // be appended after a newer one and a plain last-wins replay would
-                // regress the projection on every restart.
-                let existing = room_vec
-                    .iter()
-                    .filter(|e| e.event_type == new_ev.event_type && e.state_key == new_ev.state_key)
-                    .max_by(|a, b| {
-                        (a.origin_server_ts, &a.event_id).cmp(&(b.origin_server_ts, &b.event_id))
-                    });
-                if state_event_beats(existing, &new_ev) {
-                    room_vec.retain(|e| {
-                        !(e.event_type == new_ev.event_type && e.state_key == new_ev.state_key)
-                    });
-                    room_vec.push(new_ev);
-                }
-            }
+            state_loads
+                .entry(room_id.clone())
+                .or_insert_with(|| StateLoad::take_over(state, &room_id))
+                .apply(new_ev);
         } else {
             // Message event → RoomLog, as a Pdu.
             let sender = ev
@@ -3329,6 +3369,9 @@ fn replay_room_journal(state: &std::sync::Arc<AppState>, path: &Path) {
     // neither must outlive the loop, so the allocator can reuse their extents.
     drop(pdu_meta);
     drop(seen_ids);
+    for (room_id, load) in state_loads {
+        load.put_back(state, room_id);
+    }
 
     // RAM window: только новейшие N PDU комнаты остаются в RAM; старые
     // события остаются в on-disk журнале (без вотермарки, без удаления —
