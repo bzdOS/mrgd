@@ -7,9 +7,9 @@
 
 Машинная форма этой спеки — `docs/cards-matrix.schema.json` (JSON Schema
 2020-12). Схема — единственный источник: Rust-типы в
-`crates/hub-rooms/src/cards_matrix.rs` сгенерированы из неё
+`crates/hub-contract/src/cards_matrix.rs` сгенерированы из неё
 (`scripts/gen-cards-matrix.py`), и сборка проверяет «сгенерированное = схема»
-(`crates/hub-rooms/build.rs`): хеш схемы в сгенерированном файле обязан
+(`crates/hub-contract/build.rs`): хеш схемы в сгенерированном файле обязан
 совпадать с текущим файлом схемы, а при наличии `python3` прогоняется полная
 сверка регенерацией. Правка схемы без регенерации — красная сборка.
 
