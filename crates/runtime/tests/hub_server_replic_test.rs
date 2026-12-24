@@ -11,7 +11,12 @@
 // END_AI_HEADER
 
 #[cfg(feature = "cluster")]
+#[path = "common/warm_up.rs"]
+mod warm_up;
+
+#[cfg(feature = "cluster")]
 mod tests {
+    use super::warm_up;
     use mrgd::state::{AppServiceConfig, ClusterConfig};
     use mrgd::{hub_host::HubState, AppState};
     use runtime::hub::{
@@ -396,6 +401,7 @@ mod tests {
         );
 
         // warm-up: a task event written on A must reach B's disk.
+        let since = std::time::Instant::now();
         let mut warm = false;
         for i in 0..30 {
             {
@@ -407,9 +413,10 @@ mod tests {
                     .unwrap();
                 writeln!(f, "{}", serde_json::json!({"ev":"add","id":"warm","text":format!("warm {i}")})).unwrap();
             }
+            // Any warm line proves the link: one that took longer than a try still counts.
             if wait_for(|| {
                 std::fs::read_to_string(dir_b.join("tasks.poola.events.jsonl"))
-                    .map(|s| s.contains(&format!("warm {i}")))
+                    .map(|s| s.contains("warm "))
                     .unwrap_or(false)
             })
             .await
@@ -418,7 +425,11 @@ mod tests {
                 break;
             }
         }
-        assert!(warm, "warm-up task event must reach node-b");
+        if !warm {
+            let a = warm_up::End { state: &state_a, peer: "beta", file: &dir_a.join("tasks.poola.events.jsonl") };
+            let b = warm_up::End { state: &state_b, peer: "poola", file: &dir_b.join("tasks.poola.events.jsonl") };
+            panic!("warm-up task event must reach node-b: {}", warm_up::report(30, since, a, b).await);
+        }
 
         // Helper: combined, sorted task-event lines across all tasks.*.events.jsonl.
         fn combined(dir: &std::path::Path) -> Vec<String> {
@@ -731,6 +742,7 @@ mod tests {
         // task files stay free of fixture noise): a write issued in the same
         // millisecond as spawn can race the peer's still-declaring subscriber,
         // so retry the write until the first line lands.
+        let since = std::time::Instant::now();
         let mut warm = false;
         for i in 0..30 {
             {
@@ -747,9 +759,10 @@ mod tests {
                 )
                 .unwrap();
             }
+            // Any warm line proves the link: one that took longer than a try still counts.
             if wait_for(|| {
                 std::fs::read_to_string(dir_b.join("journal.statea.jsonl"))
-                    .map(|s| s.contains(&format!("warm {i}")))
+                    .map(|s| s.contains("warm "))
                     .unwrap_or(false)
             })
             .await
@@ -758,7 +771,11 @@ mod tests {
                 break;
             }
         }
-        assert!(warm, "warm-up journal line must reach node-b");
+        if !warm {
+            let a = warm_up::End { state: &state_a, peer: "stateb", file: &dir_a.join("journal.statea.jsonl") };
+            let b = warm_up::End { state: &state_b, peer: "statea", file: &dir_b.join("journal.statea.jsonl") };
+            panic!("warm-up journal line must reach node-b: {}", warm_up::report(30, since, a, b).await);
+        }
 
         // Lines each node wrote, in write order; the expected mirror is
         // A's file then B's file because "tasks.statea..." < "tasks.stateb...".
