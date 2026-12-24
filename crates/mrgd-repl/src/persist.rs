@@ -172,6 +172,9 @@ impl PersistCtx {
 
 // ── low-level append helpers ───────────────────────────────────────────────────
 
+/// The journal of deactivations and revocation epochs, in the data directory.
+pub const ACCOUNT_STATE_JOURNAL: &str = "account_state.jsonl";
+
 // append_line:start
 //   purpose: Append a JSON-lines record to a file with O_APPEND + fsync semantics.
 //            O_APPEND makes the seek-then-write atomic at the OS level; fsync
@@ -238,7 +241,21 @@ fn append_line_blocking(path: &Path, value: &Value) {
             return;
         }
     };
-    let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+    if let Err(e) = write_line(path, &line, false) {
+        eprintln!("matrix-hs persist: {e}");
+    }
+}
+// append_line_blocking:end
+
+// write_line:start
+//   purpose: Append one encoded line through the append cache and report a
+//            failure to the caller; force_sync syncs it whatever the fsync
+//            interval says.
+//   input:  path — the journal; line — with its newline; force_sync
+//   output: Ok(()) once written (and synced when a sync was due or forced)
+//   sideEffects: appends to the file
+fn write_line(path: &Path, line: &str, force_sync: bool) -> Result<(), String> {
+    (|| -> Result<(), Box<dyn std::error::Error>> {
         let mut files = append_files().lock().map_err(|_| "append cache poisoned")?;
         use std::collections::hash_map::Entry;
         let file = match files.entry(path.to_path_buf()) {
@@ -259,7 +276,7 @@ fn append_line_blocking(path: &Path, value: &Value) {
         // writes per ~250 B event on ext4 (journal commits) — the dominant
         // ingest cost on a weak disk.
         let interval = fsync_interval_ms();
-        let sync_now = if interval == 0 {
+        let sync_now = if force_sync || interval == 0 {
             true
         } else {
             fsync_due(interval)
@@ -268,12 +285,11 @@ fn append_line_blocking(path: &Path, value: &Value) {
             file.sync_data()?;
         }
         Ok(())
-    })();
-    if let Err(e) = result {
-        eprintln!("matrix-hs persist: append_line {}: {e}", path.display());
-    }
+    })()
+    .map_err(|e| format!("append {}: {e}", path.display()))
 }
-// append_line_blocking:end
+// write_line:end
+
 
 // fsync_interval_ms:start
 //   purpose: Read MATRIX_HS_PERSIST_FSYNC_INTERVAL_MS once per process.
@@ -1183,6 +1199,23 @@ impl AppState {
     }
     // AppState::persist_user:end
 
+    // AppState::persist_account_state:start
+    //   purpose: Put a deactivation or a revocation epoch on disk, synced, before
+    //            the request that asked for it is answered. It goes to
+    //            account_state.jsonl, which replay applies on top of
+    //            accounts.jsonl, so no account line, however late, undoes it.
+    //   input:  record — {"localpart", "deactivated": true} or {"localpart", "epoch"}
+    //   output: Err when the record did not reach the disk; Ok without a data dir
+    //   sideEffects: appends one line to account_state.jsonl
+    // AppState::persist_account_state:end
+    pub fn persist_account_state(&self, record: &Value) -> Result<(), String> {
+        let Some(dir) = &self.persist.data_dir else {
+            return Ok(());
+        };
+        let line = format!("{record}\n");
+        off_executor(|| write_line(&dir.join(ACCOUNT_STATE_JOURNAL), &line, true))
+    }
+
     // AppState::persist_alias:start
     //   purpose: Append an alias → room_id mapping to aliases.jsonl.
     //            Format: {"alias":"#name:srv","room_id":"!id:srv"}.
@@ -1863,6 +1896,7 @@ pub fn replay_non_rooms_from_dir(
     if accounts_path.exists() {
         replay_accounts(state, &accounts_path);
     }
+    replay_account_state(state, &data_dir.join(ACCOUNT_STATE_JOURNAL));
 
     // ── 3. Aliases journal ───────────────────────────────────────────────────
     let aliases_path = data_dir.join("aliases.jsonl");
@@ -3421,6 +3455,35 @@ fn replay_accounts(state: &std::sync::Arc<AppState>, path: &Path) {
     }
 }
 // replay_accounts:end
+
+// replay_account_state:start
+//   purpose: Apply account_state.jsonl over the accounts just read: a
+//            deactivated name loses its record and stays taken; a revocation
+//            epoch is restored, on a passwordless placeholder when the account
+//            is one the hub makes and accounts.jsonl has no line for it.
+//   input:  state; path — account_state.jsonl, absent when nothing was recorded
+//   output: none (unreadable lines logged to stderr)
+//   sideEffects: mutates state.users and state.deactivated
+// replay_account_state:end
+fn replay_account_state(state: &std::sync::Arc<AppState>, path: &Path) {
+    let Ok(file) = File::open(path) else {
+        return;
+    };
+    for line in journal_lines(BufReader::new(file)).map_while(Result::ok) {
+        let Ok(rec) = serde_json::from_str::<Value>(line.trim()) else {
+            eprintln!("matrix-hs replay: {}: unreadable line", path.display());
+            continue;
+        };
+        let Some(localpart) = rec.get("localpart").and_then(Value::as_str) else {
+            continue;
+        };
+        if rec.get("deactivated").and_then(Value::as_bool) == Some(true) {
+            state.deactivate_account(localpart);
+        } else if let Some(epoch) = rec.get("epoch").and_then(Value::as_u64) {
+            state.restore_epoch(localpart, u32::try_from(epoch).unwrap_or(u32::MAX));
+        }
+    }
+}
 
 // replay_aliases:start
 //   purpose: Read aliases.jsonl and populate state.aliases.

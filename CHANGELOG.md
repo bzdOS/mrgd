@@ -2,6 +2,11 @@
 
 ## 0.1.1
 
+- Security: one one-time registration token could open several accounts when
+  registrations arrived at the same time; it now opens one.
+- Deactivating an account now lasts: it survives a restart, ends every session,
+  keeps the name taken and asks for the password.
+- Tokens revoked by logging out everywhere stay revoked after a restart.
 - Plugins can read the hub's resource cards with `hub_resources`: names, kinds
   and the links between them.
 

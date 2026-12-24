@@ -180,6 +180,12 @@ pub fn authenticate(headers: &HeaderMap, state: &AppState) -> Result<(String, St
         .and_then(|s| s.split(':').next())
         .unwrap_or(&user_id);
 
+    // A deactivated account has no record left, and a missing record is not
+    // checked below, so its tokens are refused here.
+    if state.is_deactivated(localpart) {
+        return Err(HsError::UnknownToken("invalid or revoked token".to_string()));
+    }
+
     // Check token epoch for revocation if user is registered locally.
     // (Federation-compatible: remote/unregistered users have no epoch to check —
     // a remote operator's logout won't affect this server's locally-minted tokens anyway).

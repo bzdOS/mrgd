@@ -3618,7 +3618,7 @@ impl AppState {
         provisional: bool,
     ) -> Result<(), ()> {
         let mut users = self.users.lock().map_err(|_| ())?;
-        if users.contains_key(username) {
+        if users.contains_key(username) || self.is_deactivated(username) {
             return Err(());
         }
         users.insert(
@@ -3635,6 +3635,61 @@ impl AppState {
             },
         );
         Ok(())
+    }
+
+    // AppState::is_deactivated:start
+    //   purpose: Whether a localpart was deactivated. A lock that cannot be read
+    //            counts as yes: nothing is allowed on an unknown answer.
+    //   sideEffects: none
+    // AppState::is_deactivated:end
+    pub fn is_deactivated(&self, localpart: &str) -> bool {
+        self.deactivated
+            .lock()
+            .map(|d| d.contains(localpart))
+            .unwrap_or(true)
+    }
+
+    // AppState::deactivate_account:start
+    //   purpose: Take a name out of use for good: mark it deactivated and drop
+    //            its record. Never holds both locks at once (register_user takes
+    //            users, then deactivated).
+    //   output: false when a lock could not be taken
+    //   sideEffects: mutates deactivated and users
+    // AppState::deactivate_account:end
+    pub fn deactivate_account(&self, localpart: &str) -> bool {
+        let marked = self
+            .deactivated
+            .lock()
+            .map(|mut d| d.insert(localpart.to_string()))
+            .is_ok();
+        let removed = self.users.lock().map(|mut u| u.remove(localpart)).is_ok();
+        marked && removed
+    }
+
+    // AppState::restore_epoch:start
+    //   purpose: Bring back a recorded revocation epoch at replay.
+    //   sideEffects: raises the record's epoch; makes a passwordless placeholder
+    //                (device_id "") when there is no record
+    // AppState::restore_epoch:end
+    pub fn restore_epoch(&self, localpart: &str, epoch: u32) {
+        if self.is_deactivated(localpart) {
+            return;
+        }
+        if let Ok(mut users) = self.users.lock() {
+            let record = users
+                .entry(localpart.to_string())
+                .or_insert_with(|| UserRecord {
+                    password_hash: String::new(),
+                    device_id: String::new(),
+                    provisional: false,
+                    rename_required: false,
+                    epoch: 0,
+                    observer: false,
+                    displayname: None,
+                    avatar_url: None,
+                });
+            record.epoch = record.epoch.max(epoch);
+        }
     }
 
     // AppState::claim_synthetic_account:start

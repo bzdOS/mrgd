@@ -758,7 +758,7 @@ pub async fn get_register_available(
     }
 
     let taken = match state.users.lock() {
-        Ok(guard) => guard.contains_key(username),
+        Ok(guard) => guard.contains_key(username) || state.is_deactivated(username),
         Err(e) => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,

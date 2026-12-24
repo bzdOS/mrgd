@@ -712,14 +712,20 @@ mod tests {
             "login must return mxt_ token; got {token}"
         );
 
-        // Step 3: POST /account/deactivate — must succeed.
+        // Step 3: POST /account/deactivate, confirmed with the password.
+        let challenge: Value = server
+            .post("/_matrix/client/v3/account/deactivate")
+            .authorization_bearer(&token)
+            .await
+            .json();
         let deact_resp = server
             .post("/_matrix/client/v3/account/deactivate")
-            .add_header(
-                axum::http::HeaderName::from_static("authorization"),
-                axum::http::HeaderValue::from_str(&format!("Bearer {token}")).expect("hv"),
-            )
-            .json(&json!({}))
+            .authorization_bearer(&token)
+            .json(&json!({ "auth": {
+                "type": "m.login.password",
+                "password": "pw",
+                "session": challenge["session"],
+            } }))
             .await;
         deact_resp.assert_status_ok();
         let deact_body: Value = deact_resp.json();
