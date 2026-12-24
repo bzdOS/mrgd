@@ -6,7 +6,7 @@
 #          the listening sockets of the service process, the panic count in its log.
 # DEPENDENCIES: sh, curl, sed, grep, awk, od, tr, sort, date; sockstat; sudo only if STAND_SUDO is set
 # PUBLIC_API: script [--help] (env: STAND_URL, STAND_WORK, STAND_LOGIN_USER, STAND_LOGIN_PASSWORD,
-#             STAND_REG_PREFIX, STAND_PID_FILE, STAND_LOG_FILE, STAND_LISTEN_EXPECT, STAND_SOCKSTAT,
+#             STAND_REG_PREFIX, STAND_PID_FILE, STAND_LOG_FILE, STAND_LISTEN_EXPECT, STAND_SOCKSTAT, MRGD_REG_TOKEN_FILE, MRGD_REG_AS,
 #             STAND_SUDO); last line  CHECKS login=.. history=.. reg=.. ... panics=..
 # END_AI_HEADER
 
@@ -20,6 +20,8 @@ Environment:
   STAND_LOGIN_USER      existing account used for login + history (default existing_user)
   STAND_LOGIN_PASSWORD  its password (default pw)
   STAND_REG_PREFIX      prefix of the throwaway account that is registered and deactivated
+  MRGD_REG_TOKEN_FILE   the server's MATRIX_HS_REGISTRATION_TOKEN_FILE; without it reg=fail
+  MRGD_REG_AS           command prefix that may write that file, e.g. "sudo -u <user>"
                         (default chk_; suffix is the UTC time)
   STAND_PID_FILE        pid file of the service process (default /var/run/service.pid)
   STAND_LOG_FILE        service log in which "panicked" lines are counted (default /var/log/service.log)
@@ -34,6 +36,7 @@ Output: last line
 USG
 }
 case "${1:-}" in -h|--help) usage; exit 0;; esac
+. "$(dirname "$0")/register-lib.sh"
 EP=${STAND_URL:-http://127.0.0.1:8448}; W=${STAND_WORK:-${TMPDIR:-/tmp}/stand-work}/chk; mkdir -p "$W"; R=$W/resp
 LU=${STAND_LOGIN_USER:-existing_user}; LP=${STAND_LOGIN_PASSWORD:-pw}
 SU=${STAND_SUDO-sudo}
@@ -48,8 +51,7 @@ RE=$(printf %s "$RM" | sed "s/!/%21/; s/:/%3A/g")
 c=$(api GET "" "$T" "/_matrix/client/v3/rooms/$RE/messages?dir=b&limit=20"); grep -q "\"chunk\":\[{" $R && [ "$c" = 200 ] && H=ok || H=fail:$c
 U=${STAND_REG_PREFIX:-chk_}$(date -u +%H%M%S); PW=$(od -An -N12 -tx1 /dev/urandom | tr -d " \n"); t0=$(date +%s); G=fail
 while :; do
-  c=$(api POST "{\"username\":\"$U\",\"password\":\"$PW\"}" "" /_matrix/client/v3/register)
-  [ "$c" = 401 ] && { s=$(jget session); c=$(api POST "{\"username\":\"$U\",\"password\":\"$PW\",\"auth\":{\"type\":\"m.login.dummy\",\"session\":\"$s\"}}" "" /_matrix/client/v3/register); }
+  c=$(mrgd_register "$EP" "${MRGD_REG_TOKEN_FILE:-}" "$U" "$PW" "$R")
   [ "$c" = 200 ] && { UT=$(jget access_token); G=ok; break; }
   case $c in 503|429) ;; *) break;; esac
   ms=$(sed -n "s/.*\"retry_after_ms\":\([0-9]*\).*/\1/p" $R); w=$(( ${ms:-1000}/1000 )); [ $w -ge 1 ] || w=1

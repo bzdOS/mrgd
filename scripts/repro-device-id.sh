@@ -18,6 +18,7 @@
 set -u
 umask 077
 HERE=$(cd "$(dirname "$0")" && pwd)
+. "$HERE/register-lib.sh"
 REPO=$(cd "$HERE/.." && pwd)
 BIN=${REPRO_BIN:-${CARGO_TARGET_DIR:-$REPO/target}/debug/matrix-hs}
 WORK=${REPRO_WORK:-${TMPDIR:-/tmp}/repro-deviceid}
@@ -75,16 +76,13 @@ one_run() {
 		PAIR_SERVER_NAME="repro-$tag.test" PAIR_LISTEN="127.0.0.1:$HP" \
 		PAIR_PSK_FILE=$pskf sh "$HERE/pair-up.sh" >/dev/null 2>&1 || { rm -f "$pskf"; echo "run=$tag setup=fail"; return 1; }
 	rm -f "$pskf"
-	# register:start — two-step UIA: 401 challenge session, then m.login.dummy
-	#   input: base url, localpart, password; output: "token user_id" or empty
+	# register:start — the node's one-time token, written by pair-up's env
+	#   input: base url, localpart, password; output: the answer in $dir/register.json
 	# register:end
 	_lp="repro_$tag"
 	_pw=$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')
-	call POST "$U/_matrix/client/v3/register" "{\"username\":\"$_lp\",\"password\":\"$_pw\"}" "" || true
-	_s=$(printf '%s' "$BODY" | jq -r '.session // empty' 2>/dev/null)
-	[ -n "$_s" ] || { down "$dir"; echo "run=$tag setup=register-challenge CODE=$CODE"; return 1; }
-	call POST "$U/_matrix/client/v3/register" "{\"username\":\"$_lp\",\"password\":\"$_pw\",\"auth\":{\"type\":\"m.login.dummy\",\"session\":\"$_s\"}}" "" || true
-	_uid=$(printf '%s' "$BODY" | jq -r '.user_id // empty' 2>/dev/null)
+	CODE=$(mrgd_register "$U" "$dir/reg.token" "$_lp" "$_pw" "$dir/register.json")
+	_uid=$(jq -r '.user_id // empty' "$dir/register.json" 2>/dev/null)
 	[ -n "$_uid" ] || { down "$dir"; echo "run=$tag setup=register CODE=$CODE"; return 1; }
 	# login twice WITHOUT device_id — each must mint a fresh device
 	call POST "$U/_matrix/client/v3/login" "{\"type\":\"m.login.password\",\"identifier\":{\"type\":\"m.id.user\",\"user\":\"$_lp\"},\"password\":\"$_pw\"}" "" || true

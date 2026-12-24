@@ -110,6 +110,7 @@ mkdir -p "$RUN_DIR" || { echo "soak-gen: cannot create $RUN_DIR" >&2; exit 2; }
 [ -n "$LOG" ] || LOG="$RUN_DIR/gen-barechat.log"
 STATE="$RUN_DIR/gen-state"
 HDR="$RUN_DIR/.gen-hdr"
+. "$(dirname "$0")/register-lib.sh"
 TOKEN_FILE="$RUN_DIR/token"
 [ -e "$STATE" ] || : > "$STATE"
 chmod 600 "$STATE"
@@ -205,12 +206,8 @@ login() { # idx -> sets token in state; uses stored password of the same user
 # CONTRACT: Register user idx; appended to the state file only once a token is in hand.
 register_user() { # idx; appends the user to state only once a token is in hand
 	_n="soakgen_${TAG}_$1"; _pw=$(mkpass)
-	req POST /_matrix/client/v3/register "" "{\"username\":\"$_n\",\"password\":\"$_pw\"}"
-	_sess=$(jget session)
-	if [ -n "$_sess" ]; then
-		req POST /_matrix/client/v3/register "" \
-			"{\"username\":\"$_n\",\"password\":\"$_pw\",\"auth\":{\"type\":\"m.login.dummy\",\"session\":\"$_sess\"}}" || :
-	fi
+	CODE=$(mrgd_register "$ENDPOINT" "${MRGD_REG_TOKEN_FILE:-}" "$_n" "$_pw" "$HDR.register")
+	BODY=$(cat "$HDR.register" 2>/dev/null); rm -f "$HDR.register"
 	_tk=$(jget access_token)
 	if [ -z "$_tk" ]; then return 1; fi
 	echo "u $1 $_n $_pw $_tk" >> "$STATE"

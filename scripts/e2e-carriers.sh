@@ -17,6 +17,7 @@
 set -u
 umask 077
 HERE=$(cd "$(dirname "$0")" && pwd)
+. "$HERE/register-lib.sh"
 REPO=$(cd "$HERE/.." && pwd)
 N=${MESH_N:-3}
 STEP=${MESH_STEP_S:-90}
@@ -116,18 +117,14 @@ call() {
 }
 
 # register:start
-#   purpose: register a user (UIA two-step: 401 challenge session, then m.login.dummy)
-#   input:   $1 base url, $2 localpart; output: "token user_id" on stdout, empty on failure
+#   purpose: register a user with the node's one-time registration token
+#   input:   $1 base url, $2 localpart, $3 node label; output: "token user_id" on stdout, empty on failure
 # register:end
 register() {
 	_pw=$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')
-	call POST "$1" /_matrix/client/v3/register "" "{\"username\":\"$2\",\"password\":\"$_pw\"}" || true
-	_s=$(printf '%s' "$BODY" | jq -r '.session // empty' 2>/dev/null)
-	[ -n "$_s" ] || { echo ""; return 1; }
-	call POST "$1" /_matrix/client/v3/register "" \
-		"{\"username\":\"$2\",\"password\":\"$_pw\",\"auth\":{\"type\":\"m.login.dummy\",\"session\":\"$_s\"}}" || true
-	_tk=$(printf '%s' "$BODY" | jq -r '.access_token // empty' 2>/dev/null)
-	_uid=$(printf '%s' "$BODY" | jq -r '.user_id // empty' 2>/dev/null)
+	mrgd_register "$1" "$ROOT/$3/reg.token" "$2" "$_pw" "$ROOT/$3/register.json" >/dev/null || { echo ""; return 1; }
+	_tk=$(jq -r '.access_token // empty' "$ROOT/$3/register.json" 2>/dev/null)
+	_uid=$(jq -r '.user_id // empty' "$ROOT/$3/register.json" 2>/dev/null)
 	[ -n "$_tk" ] && [ -n "$_uid" ] && printf '%s %s\n' "$_tk" "$_uid" || echo ""
 }
 
@@ -153,11 +150,11 @@ until_ok() {
 #   sideEffects: three accounts created
 # users:end
 TAG=$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')
-AA=$(register "$U_A" "alice_$TAG"); [ -n "$AA" ] || verdict FAIL "register-alice-on-a"
+AA=$(register "$U_A" "alice_$TAG" a); [ -n "$AA" ] || verdict FAIL "register-alice-on-a"
 T_A=${AA% *}; UID_A=${AA#* }
-CC=$(register "$U_B" "carol_$TAG"); [ -n "$CC" ] || verdict FAIL "register-carol-on-b"
+CC=$(register "$U_B" "carol_$TAG" b); [ -n "$CC" ] || verdict FAIL "register-carol-on-b"
 T_B=${CC% *}; UID_B=${CC#* }
-BB=$(register "$U_C" "bob_$TAG"); [ -n "$BB" ] || verdict FAIL "register-bob-on-c"
+BB=$(register "$U_C" "bob_$TAG" c); [ -n "$BB" ] || verdict FAIL "register-bob-on-c"
 T_C=${BB% *}; UID_C=${BB#* }
 log "alice=$UID_A carol=$UID_B bob=$UID_C"
 

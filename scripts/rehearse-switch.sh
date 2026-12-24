@@ -83,6 +83,7 @@ mkdir -p "$WORK" || die "cannot create REHEARSE_WORK"
 ENV_FILE=$REHEARSE_ENV_FILE; DATA_SRC=$REHEARSE_DATA_SRC; PASSWORD=$REHEARSE_USER_PASSWORD
 ROOMLOG_CAP=""; ROOM_OVERRIDE=${REHEARSE_ROOM:-}; ROOM2=""
 . "$(dirname "$0")/stall-lib.sh"
+. "$(dirname "$0")/register-lib.sh"
 
 # node_alive:start
 #   purpose: tell whether the node process of this run still runs (a zombie counts as gone)
@@ -108,6 +109,8 @@ start_node() {
 	(
 		set -a; . "$ENV_FILE"; set +a
 		loopback_env "$DDIR"
+		# accounts of the run go into the copy, through a token file of its own
+		export MATRIX_HS_REGISTRATION_TOKEN_FILE="$WORK/reg.token"
 		exec "$1"
 	) >"$WORK/node-$2.log" 2>&1 &
 	SRV_PID=$!
@@ -248,12 +251,7 @@ tester_login() {
 tester_setup() {
 	TUSER="rhtest$(date +%s)"
 	TPASS=$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')
-	_c=$(api POST /_matrix/client/v3/register "{\"username\":\"$TUSER\",\"password\":\"$TPASS\"}")
-	if [ "$_c" = 401 ]; then
-		_s=$(jget session)
-		_c=$(api POST /_matrix/client/v3/register \
-			"{\"username\":\"$TUSER\",\"password\":\"$TPASS\",\"auth\":{\"type\":\"m.login.dummy\",\"session\":\"$_s\"}}")
-	fi
+	_c=$(mrgd_register "$B" "$WORK/reg.token" "$TUSER" "$TPASS" "$WORK/resp")
 	TSTEP=register:$_c
 	[ "$_c" = 200 ] || return 1
 	tester_login || { TSTEP=login:$_c; return 1; }
@@ -294,7 +292,7 @@ check_account() {
 }
 
 # reg_probe:start
-#   purpose: register a brand-new account the way tester_setup does (200, or 401 session then m.login.dummy)
+#   purpose: register a brand-new account the way tester_setup does (the one-time token of the run)
 #            and require a 200 with an access_token; a 503/429 M_LIMIT_EXCEEDED (the cluster gate closing
 #            registration while the peer is unreachable) is waited out for retry_after_ms (1 s if absent)
 #            and retried, 45 s in total from the first attempt; any other code fails at once
@@ -308,12 +306,7 @@ reg_probe() {
 	_pw=$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')
 	_t0=$(date +%s); _r=fail
 	while :; do
-		_c=$(api POST /_matrix/client/v3/register "{\"username\":\"$_u\",\"password\":\"$_pw\"}")
-		if [ "$_c" = 401 ]; then
-			_s=$(jget session)
-			_c=$(api POST /_matrix/client/v3/register \
-				"{\"username\":\"$_u\",\"password\":\"$_pw\",\"auth\":{\"type\":\"m.login.dummy\",\"session\":\"$_s\"}}")
-		fi
+		_c=$(mrgd_register "$B" "$WORK/reg.token" "$_u" "$_pw" "$WORK/resp")
 		if [ "$_c" = 200 ] && [ -n "$(jget access_token)" ]; then _r=ok; break; fi
 		case $_c in 503|429) grep -q '"errcode":"M_LIMIT_EXCEEDED"' "$WORK/resp" || break ;; *) break ;; esac
 		_ms=$(sed -n 's/.*"retry_after_ms":\([0-9][0-9]*\).*/\1/p' "$WORK/resp" | head -1)

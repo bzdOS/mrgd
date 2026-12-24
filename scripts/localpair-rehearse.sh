@@ -35,6 +35,10 @@
 set -u
 umask 077
 HERE=$(cd "$(dirname "$0")" && pwd)
+. "$HERE/register-lib.sh"
+# the nodes run as PAIR_USER and own their token files
+MRGD_REG_AS=${MRGD_REG_AS-sudo -u ${PAIR_USER:-}}
+export MRGD_REG_AS
 for _v in PAIR_DIR PAIR_STAND_PID PAIR_STAND_SHA_PREFIX PAIR_USER PAIR_STAND_ZENOH_PORT; do
 	eval "_x=\${$_v:-}"; [ -n "$_x" ] || { echo "LOCALPAIR-REHEARSAL FAIL usage: $_v is required"; exit 2; }
 done
@@ -110,9 +114,9 @@ call() {
 }
 
 # register:start
-#   purpose: register a user (two-step dummy auth) and return its token; retries while the node holds
+#   purpose: register a user with the node's one-time token and return its access token; retries while the node holds
 #            grow-set writes after its start (HTTP 503), for up to JOIN_S seconds
-#   input:   $1 base url, $2 user name
+#   input:   $1 base url, $2 user name, $3 node label
 #   output:  token on stdout, empty on failure; the last HTTP code is left in $W/.regcode
 #   sideEffects: creates an account on that node
 # register:end
@@ -121,13 +125,8 @@ register() {
 	while [ -z "$_tk" ] && [ "$_w" -le "$JOIN_S" ]; do
 		# a fresh name per attempt: a timed-out attempt may still have created its account
 		_k=$((_k + 1)); _un="$2$_k"
-		call POST "$1" /_matrix/client/v3/register "" "{\"username\":\"$_un\",\"password\":\"$_pw\"}"
-		_s=$(printf '%s' "$BODY" | jq -r '.session // empty' 2>/dev/null)
-		if [ -n "$_s" ]; then
-			call POST "$1" /_matrix/client/v3/register "" \
-				"{\"username\":\"$_un\",\"password\":\"$_pw\",\"auth\":{\"type\":\"m.login.dummy\",\"session\":\"$_s\"}}"
-		fi
-		_tk=$(printf '%s' "$BODY" | jq -r '.access_token // empty' 2>/dev/null)
+		CODE=$(mrgd_register "$1" "$PAIR_DIR/$3/reg.token" "$_un" "$_pw" "$W/register.json")
+		_tk=$(jq -r '.access_token // empty' "$W/register.json" 2>/dev/null)
 		[ -n "$_tk" ] || { sleep 5; _w=$((_w + 5)); }
 	done
 	echo "$CODE" > "$W/.regcode"
@@ -172,7 +171,7 @@ sees_msg() {
 stage_servername() {
 	_tag=$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')
 	_d="stage=register-a"
-	TA=$(register "$URL_A" "reh_a_$_tag")
+	TA=$(register "$URL_A" "reh_a_$_tag" a)
 	if [ -n "$TA" ]; then
 		_d="stage=create-room"
 		call POST "$URL_A" /_matrix/client/v3/createRoom "$TA" "{\"name\":\"reh-$_tag\",\"preset\":\"public_chat\"}"
@@ -180,7 +179,7 @@ stage_servername() {
 	fi
 	if [ -n "${RID:-}" ]; then
 		_d="stage=register-b"
-		TB=$(register "$URL_B" "reh_b_$_tag")
+		TB=$(register "$URL_B" "reh_b_$_tag" b)
 	fi
 	if [ -n "${TB:-}" ]; then
 		_d="stage=join-b room_id=$RID"
@@ -248,6 +247,7 @@ stage_soak() {
 	done
 	printf '#!/bin/sh\nprintf "%%s\\n" "$*" >> "%s/alerts.txt"\n' "$W" > "$W/send.sh"; chmod 700 "$W/send.sh"
 	rm -rf "$W/soak"
+	MRGD_REG_TOKEN_FILE="$PAIR_DIR/a/reg.token" \
 	SOAK_PID_FILE="$PAIR_DIR/a/pid" SOAK_URL="$URL_A" SOAK_JOURNAL="$PAIR_DIR/a/log" SOAK_WORK="$W/soak" \
 	SOAK_PEER_PID_FILE="$PAIR_DIR/b/pid" SOAK_PEER_URL="$URL_B" SOAK_PEER_JOURNAL="$PAIR_DIR/b/log" \
 	SOAK_PEER_LISTEN_EXPECT="127.0.0.1:$HB 127.0.0.1:$ZB" SOAK_LISTEN_EXPECT="127.0.0.1:$HA 127.0.0.1:$ZA" \
