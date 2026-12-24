@@ -91,12 +91,12 @@ mod tests {
             sess_a,
             prefix.to_string(),
             "node-a".to_string(),
-        ));
+        ).with_registration_gate(mrgd::state::RegistrationGate::Open));
         let state_b = AppState::with_cluster(ClusterConfig::new(
             sess_b,
             prefix.to_string(),
             "node-b".to_string(),
-        ));
+        ).with_registration_gate(mrgd::state::RegistrationGate::Open));
 
         // Ephemeral EDUs carry no PDU signature, so no TOFU key exchange is
         // needed here (unlike cluster_test.rs's PDU convergence test).

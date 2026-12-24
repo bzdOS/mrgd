@@ -1,5 +1,5 @@
 // START_AI_HEADER
-// MODULE: plugins/hub/hub-rooms/src/plugin_projection.rs
+// MODULE: crates/hub-rooms/src/plugin_projection.rs
 // PURPOSE: The hub plugin's implementation of the projection contract the
 //          runtime calls by name (hub_contract::HubProjection): the room
 //          dressing drivers and the deterministic seed bursts, all decided

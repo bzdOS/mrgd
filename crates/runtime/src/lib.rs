@@ -42,6 +42,8 @@ mod cpu_time;
 #[cfg(feature = "scripting")]
 mod hub_plugin;
 #[cfg(feature = "scripting")]
+mod hub_resources;
+#[cfg(feature = "scripting")]
 mod hub_scan;
 #[cfg(feature = "scripting")]
 mod hub_view;

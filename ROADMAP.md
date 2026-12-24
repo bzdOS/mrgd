@@ -1,4 +1,4 @@
-# Roadmap — the path to v1.0
+# Roadmap
 
 Status: normative intent, not a schedule. The schedule is
 the v1.0 plan record (kept private) — step-by-step execution of the items below
@@ -8,6 +8,26 @@ not state. Companion to
 [`docs/DESIGN.md`](docs/DESIGN.md),
 the deployment topology record (kept private), and
 [`docs/AGENT-USE-CASES.md`](docs/AGENT-USE-CASES.md).
+
+## 0.1.0, the first public release (2026-12-24)
+
+This is the current state; the sections below are dated history and the plan
+they were written against. "v1.0" in them names a milestone of that plan, not a
+released version: the first tagged release is 0.1.0, see
+[`CHANGELOG.md`](CHANGELOG.md).
+
+Since the 2026-12-21 review the hub moved into applications: it is kept in a git
+repository and synced over ssh in process, its view comes from a plugin the hub
+itself can carry, a device can take it from a node with a one-time invite, and
+git itself runs in process.
+
+Open:
+
+1. The two-node soak has no published verdict.
+2. No Matrix federation and no state resolution v2 (see "Non-goals").
+3. No prebuilt binaries.
+
+---
 
 ## What this is for
 
@@ -144,7 +164,7 @@ verdict above):
    so the former caveat ("a reboot on either side ends the mesh") is withdrawn.
    Separately, the homeserver the owner actually uses daily remains the
    **gamma** node (the deployment topology record (kept private) §3a) and is deliberately *not* in the
-   mesh: it is a single non-cluster build carrying real household traffic, and
+   mesh: it is a single non-cluster build carrying real everyday traffic, and
    joining it is the owner's call, not a deployment step. Measurements: the deployment topology record (kept private) §3b and §3c.
 
 ### Definition of v1.0
@@ -789,7 +809,7 @@ and it is the release that would matter to anyone outside this operator.
 ## VoIP (hubd task `matrix-hs#gamma-5`) — server+relay proven end-to-end on LAN
 
 Reclassified from non-goal to on-the-path once a concrete consumer appeared:
-the EchoEar-2ST nursery-monitor speaker/mic (a companion project, not in this
+the EchoEar-2ST speaker/mic (a companion project, not in this
 repository). That
 reclassification is the "devices" half of §"What this is for" doing its job —
 a real machine on the bus asked for something, and that is the only thing that

@@ -69,7 +69,7 @@ runtime = { path = ".", features = ["hub-git"] }
 # The seam tests live with the runtime (the owner of the hub rules); the server
 # crate is only their harness, so the moved tests can still drive AppState.
 mrgd = { path = "../..", features = ["cluster"] }
-hub-rooms = { path = "../../plugins/hub/hub-rooms" }
+hub-rooms = { path = "../hub-rooms" }
 axum-test = "21"
 axum = "0.8"
 zenoh = { version = "1", default-features = false, features = ["transport_tcp", "unstable"] }

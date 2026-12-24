@@ -8,6 +8,9 @@
 // END_AI_HEADER
 #![cfg(feature = "scripting")]
 
+#[path = "fixtures/hub_plugin/package.rs"]
+mod fixture;
+
 use runtime::embed::HubNode;
 use serde_json::{json, Value};
 
@@ -50,7 +53,7 @@ fn titles(column: &Value) -> Vec<&str> {
 fn an_empty_directory_becomes_a_working_hub() {
     let dir = std::env::temp_dir().join(format!("mhs_embed_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let hub = HubNode::open(&dir, "phone").expect("open");
+    let hub = HubNode::open(&dir, "phone", fixture::package()).expect("open");
     let rooms = parsed(hub.rooms());
     assert_eq!(
         rooms,
@@ -91,7 +94,7 @@ fn an_empty_directory_becomes_a_working_hub() {
 
     let view = hub.view(room).unwrap();
     drop(hub);
-    let again = HubNode::open(&dir, "phone").expect("reopen");
+    let again = HubNode::open(&dir, "phone", fixture::package()).expect("reopen");
     assert_eq!(again.view(room).unwrap(), view);
     let listed = parsed(again.call("task_list", r#"{"status":"closed"}"#));
     assert_eq!(listed["items"][0]["id"], id.as_str());

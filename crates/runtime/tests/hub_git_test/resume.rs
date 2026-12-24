@@ -51,7 +51,7 @@ fn child_that_joins() {
     let (Ok(dir), Ok(record)) = (std::env::var(CHILD_DIR), std::env::var(CHILD_RECORD)) else {
         return;
     };
-    let hub = HubNode::open(Path::new(&dir), "phone").expect("open");
+    let hub = HubNode::open(Path::new(&dir), "phone", crate::fixture::package()).expect("open");
     match hub.join(&record) {
         Ok(status) => println!("joined {status}"),
         Err(why) => println!("not joined: {why}"),
@@ -139,7 +139,7 @@ fn a_cut_checkout_goes_on_without_downloading_again() {
 
     // Nothing more comes from the server.
     limit.store(0, Ordering::SeqCst);
-    let a = HubNode::open(&dir, "phone").expect("open again");
+    let a = HubNode::open(&dir, "phone", crate::fixture::package()).expect("open again");
     let joined = wait_for(&a, "unpacked", |s| {
         s["joined"] == true && s["state"] == "offline"
     });
@@ -221,7 +221,7 @@ fn a_join_killed_mid_transfer_goes_on_after_a_restart() {
     joining.wait().expect("wait");
 
     // Closing a node whose load hangs does not wait for the silent server.
-    let a = HubNode::open(&dir, "phone").expect("open again");
+    let a = HubNode::open(&dir, "phone", crate::fixture::package()).expect("open again");
     wait_for(&a, "downloading", |s| s["received"].as_u64() > Some(0));
     let closing = Instant::now();
     drop(a);
@@ -232,7 +232,7 @@ fn a_join_killed_mid_transfer_goes_on_after_a_restart() {
     );
 
     stall.store(false, Ordering::SeqCst);
-    let a = HubNode::open(&dir, "phone").expect("open once more");
+    let a = HubNode::open(&dir, "phone", crate::fixture::package()).expect("open once more");
     wait_for(&a, "joined", |s| {
         s["joined"] == true && s["state"] == "synced"
     });
@@ -257,7 +257,7 @@ fn a_key_revoked_between_attempts_stops_them() {
     without_key(&stopped.to_string(), &server.device_key);
     // Nor after a restart.
     drop(a);
-    let a = HubNode::open(&dir, "phone").expect("open again");
+    let a = HubNode::open(&dir, "phone", crate::fixture::package()).expect("open again");
     std::thread::sleep(Duration::from_secs(1));
     assert_eq!(status(&a)["state"], "offline");
     assert_eq!(status(&a)["joined"], false);

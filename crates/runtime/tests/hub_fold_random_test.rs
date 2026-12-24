@@ -11,6 +11,9 @@
 
 #![cfg(feature = "scripting")]
 
+#[path = "fixtures/hub_plugin/package.rs"]
+mod fixture;
+
 use runtime::embed::HubNode;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
@@ -156,7 +159,7 @@ fn fold_follows_random_edits() {
         let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
         let dir = root.join(format!("live{seed}"));
         hub(&dir);
-        let node = HubNode::open(&dir, "reader").expect("open");
+        let node = HubNode::open(&dir, "reader", fixture::package()).expect("open");
         let mut model = Model::new();
         let mut lines: Vec<Vec<String>> = vec![Vec::new(); NODES.len()];
         let mut made = [0u32; NODES.len()];
@@ -235,7 +238,7 @@ fn fold_follows_random_edits() {
                 std::fs::write(log_of(&copy, name), bytes).expect("copy");
             }
         }
-        let fresh = HubNode::open(&copy, "reader").expect("open");
+        let fresh = HubNode::open(&copy, "reader", fixture::package()).expect("open");
         assert_eq!(view(&node), view(&fresh), "hub {seed}: followed and first reading differ");
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&copy);

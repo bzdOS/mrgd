@@ -93,12 +93,12 @@ mod tests {
             sess_a,
             prefix.to_string(),
             "node-a".to_string(),
-        ));
+        ).with_registration_gate(mrgd::state::RegistrationGate::Open));
         let state_b = AppState::with_cluster(ClusterConfig::new(
             sess_b,
             prefix.to_string(),
             "node-b".to_string(),
-        ));
+        ).with_registration_gate(mrgd::state::RegistrationGate::Open));
 
         let server_a = TestServer::new(router(state_a.clone()));
         let server_b = TestServer::new(router(state_b.clone()));

@@ -211,7 +211,7 @@ fn a_hub_the_node_has_served(name: &str) -> PathBuf {
 // CONTRACT: A writable run makes the account and the rooms.
 fn make_the_rooms(root: &Path) {
     {
-        let (_node, port) = start(root, &[]);
+        let (_node, port) = start(root, &[("MATRIX_HS_REGISTRATION", "open")]);
         let register = "/_matrix/client/v3/register";
         let account = json!({"username": "alice", "password": "a-long-test-password"});
         let (status, answer) = http(port, "POST", register, "", &account.to_string()).unwrap();

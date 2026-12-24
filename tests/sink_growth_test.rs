@@ -80,12 +80,12 @@ mod tests {
             sess_a,
             prefix.to_string(),
             "node-a".to_string(),
-        ));
+        ).with_registration_gate(mrgd::state::RegistrationGate::Open));
         let state_b = AppState::with_cluster(ClusterConfig::new(
             sess_b,
             prefix.to_string(),
             "node-b".to_string(),
-        ));
+        ).with_registration_gate(mrgd::state::RegistrationGate::Open));
 
         // TOFU both ways: without it every discovered sample is rejected and the sink
         // count would measure the wrong thing.

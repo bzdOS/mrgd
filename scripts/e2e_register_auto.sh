@@ -1,6 +1,6 @@
 #!/bin/bash
 # Automated E2E registration test for the patched native FluffyChat binary.
-# Drives the full signUp flow against matrix-hs (m.hubd.net) and exits 0 only
+# Drives the full signUp flow against matrix-hs (matrix.example.org) and exits 0 only
 # if POST /_matrix/client/v3/register returned 200 (user actually created).
 #
 # Run:  ./e2e_register_auto.sh

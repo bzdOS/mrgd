@@ -7,6 +7,9 @@
 // END_AI_HEADER
 #![cfg(feature = "scripting")]
 
+#[path = "fixtures/hub_plugin/package.rs"]
+mod fixture;
+
 use runtime::embed::HubNode;
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
@@ -33,7 +36,7 @@ fn write_logs(dir: &Path, logs: &Value) {
 
 // CONTRACT: The tasks a node opening `dir` sees, in the fixture's form.
 fn tasks(dir: &Path) -> Value {
-    let hub = HubNode::open(dir, "reader").expect("open");
+    let hub = HubNode::open(dir, "reader", fixture::package()).expect("open");
     let answer: Value = serde_json::from_str(&hub.call("task_list", "{}").expect("list")).unwrap();
     let mut out = Map::new();
     // An empty Lua list may come as an object.
@@ -80,7 +83,7 @@ fn a_change_made_after_reading_another_wins_whatever_the_names_and_clocks() {
             {"ts": far, "node": "zz", "ev": "set", "id": "zz-1", "patch": {"status": "done"}},
         ]}),
     );
-    let hub = HubNode::open(&dir, "bc").expect("open");
+    let hub = HubNode::open(&dir, "bc", fixture::package()).expect("open");
     hub.call("task_set", r#"{"id":"zz-1","status":"open"}"#)
         .expect("task_set");
     assert_eq!(tasks(&dir)["zz-1"]["status"], "open");

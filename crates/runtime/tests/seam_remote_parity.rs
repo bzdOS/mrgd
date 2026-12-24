@@ -3,7 +3,7 @@
 // PURPOSE: Seam acceptance: one and the same Lua plugin produces the same named
 //          hook results on an in-process carrier and on a remote carrier reached
 //          through a client trait over the client-server API. Both carriers load
-//          the same package from plugins/hub and the same fixture hub data; the
+//          the same teaching plugin and the same fixture hub data; the
 //          results are compared key by key and a divergence lists every key.
 // DEPENDENCIES: runtime::scripting::Scripting, runtime::manifest::Pointer,
 //          serde_json, std. No live hub, no network, no writes outside temp dirs.
@@ -121,8 +121,8 @@ end
     }
 
     // scripts_dir:start
-    //   purpose: A flat scripts directory holding the real hub package module
-    //            from plugins/hub plus the hook fixture, so both carriers load
+    //   purpose: A flat scripts directory holding the teaching hub plugin
+    //            plus the hook fixture, so both carriers load
     //            byte-identical Lua.
     //   input:  base directory.
     //   output: the scripts directory path.
@@ -131,7 +131,7 @@ end
     fn scripts_dir(base: &Path) -> PathBuf {
         let dir = base.join("scripts");
         std::fs::create_dir_all(&dir).expect("create scripts dir");
-        let package = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/hub/hub.lua");
+        let package = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hub_plugin/hub.lua");
         let module = std::fs::read_to_string(&package).expect("read the hub package module");
         std::fs::write(dir.join("hub.lua"), module).expect("write the hub package module");
         // Scripts load in name order and the last definition of a hook wins.
@@ -328,7 +328,7 @@ end
             // Without the package's vocabulary the view is one fallback widget
             // that carries no hub data at all.
             s.set_widgets_vocab(
-                &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/hub/widgets.md"),
+                &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hub_plugin/widgets.md"),
             );
             s.load_dir(self.scripts_dir.to_str().expect("scripts path is utf8"))
                 .expect("the plugin loads on both carriers");

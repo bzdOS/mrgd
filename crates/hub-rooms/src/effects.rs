@@ -1,5 +1,5 @@
 // START_AI_HEADER
-// MODULE: plugins/hub/hub-rooms/src/effects.rs
+// MODULE: crates/hub-rooms/src/effects.rs
 // PURPOSE: The room-dressing decisions as drivers over a tiny sink trait. The
 //          crate decides WHAT each hub room must look like and in what order
 //          (seed, name/topic, avatar, operators, aliases, canonical alias,

@@ -120,12 +120,12 @@ mod tests {
             sess_a,
             prefix.to_string(),
             "node-a".to_string(),
-        ));
+        ).with_registration_gate(mrgd::state::RegistrationGate::Open));
         let state_b = AppState::with_cluster(ClusterConfig::new(
             sess_b,
             prefix.to_string(),
             "node-b".to_string(),
-        ));
+        ).with_registration_gate(mrgd::state::RegistrationGate::Open));
 
         // ── Step 3: simulate completed TOFU key distribution ──────────────────
         // See the module doc comment above for why this is manual here rather than
@@ -370,7 +370,7 @@ mod tests {
             sess_a,
             prefix.to_string(),
             "node-incr".to_string(),
-        ));
+        ).with_registration_gate(mrgd::state::RegistrationGate::Open));
         let server_a = TestServer::new(router(state_a.clone()));
 
         let (auth_name, auth_val) = register_and_bearer(&server_a, "carol").await;
@@ -479,7 +479,7 @@ mod tests {
             sess_a,
             prefix.to_string(),
             "catchup-node-a".to_string(),
-        ));
+        ).with_registration_gate(mrgd::state::RegistrationGate::Open));
 
         // Ensure the room exists on A and add two synthetic PDUs directly.
         {
@@ -555,7 +555,7 @@ mod tests {
             sess_b,
             prefix.to_string(),
             "catchup-node-b".to_string(),
-        ));
+        ).with_registration_gate(mrgd::state::RegistrationGate::Open));
 
         // Ensure the room structure exists on B (a restarted node that knew about
         // this room from a previous run but lost its in-memory state).
@@ -782,12 +782,12 @@ mod tests {
             sess_a,
             prefix.to_string(),
             "td-node-a".to_string(),
-        ));
+        ).with_registration_gate(mrgd::state::RegistrationGate::Open));
         let state_b = AppState::with_cluster(ClusterConfig::new(
             sess_b,
             prefix.to_string(),
             "td-node-b".to_string(),
-        ));
+        ).with_registration_gate(mrgd::state::RegistrationGate::Open));
 
         let server_a = TestServer::new(router(state_a.clone()));
         let server_b = TestServer::new(router(state_b.clone()));
@@ -1059,7 +1059,7 @@ mod tests {
 
         // ── Node A: the real catch-up queryables, small reply cap ─────────────
         let a = AppState::with_cluster(
-            ClusterConfig::new(sa.clone(), prefix.clone(), "node-a".to_string())
+            ClusterConfig::new(sa.clone(), prefix.clone(), "node-a".to_string()).with_registration_gate(mrgd::state::RegistrationGate::Open)
                 .with_catchup(paged_cfg()),
         );
         assert!(a.cluster_serve().await.is_none());
@@ -1091,7 +1091,7 @@ mod tests {
 
         // ── Node B: same cap, holds the room (so it is in its set), no secret ──
         let b = AppState::with_cluster(
-            ClusterConfig::new(sb.clone(), prefix.clone(), "node-b".to_string())
+            ClusterConfig::new(sb.clone(), prefix.clone(), "node-b".to_string()).with_registration_gate(mrgd::state::RegistrationGate::Open)
                 .with_catchup(paged_cfg()),
         );
         assert!(b.cluster_serve().await.is_none());
@@ -1476,7 +1476,7 @@ mod tests {
         // (declared in phase 1) is up before the invite is sent.
         let psk = Some("mrgd-test-psk-discovery-0".to_string());
         let state_a = AppState::with_cluster(
-            ClusterConfig::new(sess_a, prefix.to_string(), "node-a".to_string())
+            ClusterConfig::new(sess_a, prefix.to_string(), "node-a".to_string()).with_registration_gate(mrgd::state::RegistrationGate::Open)
                 .with_cluster_psk(psk.clone()),
         );
         assert!(
@@ -1484,7 +1484,7 @@ mod tests {
             "node-a must serve its queryables for node-b's targeted catch-up"
         );
         let state_b = AppState::with_cluster_started(
-            ClusterConfig::new(sess_b, prefix.to_string(), "node-b".to_string())
+            ClusterConfig::new(sess_b, prefix.to_string(), "node-b".to_string()).with_registration_gate(mrgd::state::RegistrationGate::Open)
                 .with_cluster_psk(psk.clone()),
         )
         .await;
@@ -1631,7 +1631,7 @@ mod tests {
         // fully started so its per-node invite subscriber is up before the invite.
         let psk = Some("mrgd-test-psk-invite-pre-register-0".to_string());
         let state_a = AppState::with_cluster(
-            ClusterConfig::new(sess_a, prefix.to_string(), "node-a".to_string())
+            ClusterConfig::new(sess_a, prefix.to_string(), "node-a".to_string()).with_registration_gate(mrgd::state::RegistrationGate::Open)
                 .with_cluster_psk(psk.clone()),
         );
         assert!(
@@ -1639,7 +1639,7 @@ mod tests {
             "node-a must serve its queryables for node-b's targeted catch-up"
         );
         let state_b = AppState::with_cluster_started(
-            ClusterConfig::new(sess_b, prefix.to_string(), "node-b".to_string())
+            ClusterConfig::new(sess_b, prefix.to_string(), "node-b".to_string()).with_registration_gate(mrgd::state::RegistrationGate::Open)
                 .with_cluster_psk(psk.clone()),
         )
         .await;
@@ -1768,7 +1768,7 @@ mod tests {
         let psk = Some("mrgd-test-psk-invite-carriers-0".to_string());
 
         let state_a = AppState::with_cluster(
-            ClusterConfig::new(sess_a, prefix.to_string(), "node-a".to_string())
+            ClusterConfig::new(sess_a, prefix.to_string(), "node-a".to_string()).with_registration_gate(mrgd::state::RegistrationGate::Open)
                 .with_node_id("node-a".to_string())
                 .with_cluster_psk(psk.clone()),
         );
@@ -1777,7 +1777,7 @@ mod tests {
             "node-a must serve the catch-up queryable the invite receipt asks"
         );
         let state_b = AppState::with_cluster(
-            ClusterConfig::new(sess_b, prefix.to_string(), "node-b".to_string())
+            ClusterConfig::new(sess_b, prefix.to_string(), "node-b".to_string()).with_registration_gate(mrgd::state::RegistrationGate::Open)
                 .with_node_id("node-b".to_string())
                 .with_cluster_psk(psk.clone()),
         );
@@ -1900,7 +1900,7 @@ mod tests {
         let psk = Some("mrgd-test-psk-catchup-rereg-0".to_string());
 
         let state_a = AppState::with_cluster(
-            ClusterConfig::new(sess_a, prefix.to_string(), "node-a".to_string())
+            ClusterConfig::new(sess_a, prefix.to_string(), "node-a".to_string()).with_registration_gate(mrgd::state::RegistrationGate::Open)
                 .with_cluster_psk(psk.clone()),
         );
         assert!(
@@ -1908,7 +1908,7 @@ mod tests {
             "node-a must serve its catch-up queryables"
         );
         let state_b = AppState::with_cluster_started(
-            ClusterConfig::new(sess_b, prefix.to_string(), "node-b".to_string())
+            ClusterConfig::new(sess_b, prefix.to_string(), "node-b".to_string()).with_registration_gate(mrgd::state::RegistrationGate::Open)
                 .with_cluster_psk(psk),
         )
         .await;
@@ -2079,7 +2079,7 @@ mod tests {
         // fully started so its invite subscriber is up before the invite is sent.
         let psk = Some("mrgd-test-psk-discovery-1".to_string());
         let state_a = AppState::with_cluster(
-            ClusterConfig::new(sess_a, prefix.to_string(), "node-a".to_string())
+            ClusterConfig::new(sess_a, prefix.to_string(), "node-a".to_string()).with_registration_gate(mrgd::state::RegistrationGate::Open)
                 .with_cluster_psk(psk.clone()),
         );
         assert!(
@@ -2087,7 +2087,7 @@ mod tests {
             "node-a must serve its queryables for node-b's targeted catch-up"
         );
         let state_b = AppState::with_cluster_started(
-            ClusterConfig::new(sess_b, prefix.to_string(), "node-b".to_string())
+            ClusterConfig::new(sess_b, prefix.to_string(), "node-b".to_string()).with_registration_gate(mrgd::state::RegistrationGate::Open)
                 .with_cluster_psk(psk.clone()),
         )
         .await;
@@ -2769,12 +2769,12 @@ mod tests {
             sess_a,
             prefix.to_string(),
             "node-a".to_string(),
-        ));
+        ).with_registration_gate(mrgd::state::RegistrationGate::Open));
         let state_b = AppState::with_cluster(ClusterConfig::new(
             sess_b,
             prefix.to_string(),
             "node-b".to_string(),
-        ));
+        ).with_registration_gate(mrgd::state::RegistrationGate::Open));
         state_a
             .key_store
             .insert("node-b", state_b.signer.verifying_key_bytes());
@@ -2922,7 +2922,7 @@ mod tests {
             sess_a,
             prefix.to_string(),
             "node-a".to_string(),
-        ));
+        ).with_registration_gate(mrgd::state::RegistrationGate::Open));
         // Serve node-a's queryables: without them node-b has nothing to pull from, and
         // acquisition below rides the live-sample race alone — a sample published before
         // node-b entered the set is dropped (selective drop) and join_rules is then
@@ -2935,7 +2935,7 @@ mod tests {
             sess_b,
             prefix.to_string(),
             "node-b".to_string(),
-        ));
+        ).with_registration_gate(mrgd::state::RegistrationGate::Open));
         state_a
             .key_store
             .insert("node-b", state_b.signer.verifying_key_bytes());
@@ -3231,7 +3231,7 @@ mod tests {
             sess_a,
             prefix.to_string(),
             "node-a".to_string(),
-        ));
+        ).with_registration_gate(mrgd::state::RegistrationGate::Open));
         assert!(
             state_a.cluster_serve().await.is_none(),
             "node-a must serve its queryables for node-b's targeted catch-up"
@@ -3246,7 +3246,7 @@ mod tests {
         cc.interval = std::time::Duration::from_secs(1);
         cc.poll = std::time::Duration::from_millis(200);
         let state_b = AppState::with_cluster_started(
-            ClusterConfig::new(sess_b, prefix.to_string(), "node-b".to_string()).with_catchup(cc),
+            ClusterConfig::new(sess_b, prefix.to_string(), "node-b".to_string()).with_registration_gate(mrgd::state::RegistrationGate::Open).with_catchup(cc),
         )
         .await;
 
@@ -3366,7 +3366,7 @@ mod tests {
     }
 
     fn started_cfg(sess: zenoh::Session, prefix: &str, name: &str) -> ClusterConfig {
-        ClusterConfig::new(sess, prefix.to_string(), name.to_string()).with_catchup(fast_catchup())
+        ClusterConfig::new(sess, prefix.to_string(), name.to_string()).with_registration_gate(mrgd::state::RegistrationGate::Open).with_catchup(fast_catchup())
     }
 
     // test:record_invite:start
@@ -3662,7 +3662,7 @@ mod tests {
         cc.interval = Duration::from_secs(1);
         cc.poll = Duration::from_millis(200);
         let n = AppState::with_cluster_started(
-            ClusterConfig::new(sn.clone(), prefix.clone(), "node-n".to_string())
+            ClusterConfig::new(sn.clone(), prefix.clone(), "node-n".to_string()).with_registration_gate(mrgd::state::RegistrationGate::Open)
                 .with_catchup(cc)
                 .with_discovery_delay_ms(1500),
         )
@@ -3854,7 +3854,7 @@ mod tests {
         // A: up first, no peer, no clock. It listens and dials nobody.
         let sa = mrgd::test_util::open_at(&addr_a, &[]).await;
         let a = AppState::with_cluster_started(
-            ClusterConfig::new(sa.clone(), prefix.clone(), "node-a".to_string())
+            ClusterConfig::new(sa.clone(), prefix.clone(), "node-a".to_string()).with_registration_gate(mrgd::state::RegistrationGate::Open)
                 .with_catchup(cc)
                 .with_skip_presence_token(true),
         )
@@ -3883,7 +3883,7 @@ mod tests {
         // nothing it writes can reach A. The event goes to B's journal and B shuts down.
         let sb1 = mrgd::test_util::open_at(&addr_b1, &[]).await;
         let b1 = AppState::with_cluster(
-            ClusterConfig::new(sb1.clone(), prefix.clone(), "node-b".to_string())
+            ClusterConfig::new(sb1.clone(), prefix.clone(), "node-b".to_string()).with_registration_gate(mrgd::state::RegistrationGate::Open)
                 .with_catchup(cc)
                 .with_data_dir(Some(dir_b.clone())),
         );
@@ -3921,7 +3921,7 @@ mod tests {
         // event comes back from disk, not from a send, so nothing is published to A.
         let sb = mrgd::test_util::open_at(&addr_b, &[addr_a.clone()]).await;
         let b = AppState::with_cluster(
-            ClusterConfig::new(sb.clone(), prefix.clone(), "node-b".to_string())
+            ClusterConfig::new(sb.clone(), prefix.clone(), "node-b".to_string()).with_registration_gate(mrgd::state::RegistrationGate::Open)
                 .with_catchup(cc)
                 .with_data_dir(Some(dir_b.clone())),
         );
@@ -4008,7 +4008,7 @@ mod tests {
         cc.poll = Duration::from_secs(3600);
 
         let a = AppState::with_cluster(
-            ClusterConfig::new(sa.clone(), prefix.clone(), "node-a".to_string())
+            ClusterConfig::new(sa.clone(), prefix.clone(), "node-a".to_string()).with_registration_gate(mrgd::state::RegistrationGate::Open)
                 .with_catchup(cc)
                 .with_discovery_delay_ms(5000),
         );

@@ -11,6 +11,9 @@
 // END_AI_HEADER
 #![cfg(feature = "carrier")]
 
+#[path = "fixtures/hub_plugin/package.rs"]
+mod fixture;
+
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -238,7 +241,7 @@ fn exchange_over(kind: &str) {
     let _server = peer::serve(&state, "node1", &hub, &mailbox, kind, &addr).unwrap();
 
     // Opening the hub before joining leaves nothing that reaches the fleet.
-    let app = HubNode::open(&device, "bc-test0001").unwrap();
+    let app = HubNode::open(&device, "bc-test0001", fixture::package()).unwrap();
     app.sync().unwrap();
     let joined = app.join(&invite).unwrap();
     assert!(joined.contains(r#""state":"synced""#), "{joined}");
