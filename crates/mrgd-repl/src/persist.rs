@@ -2636,9 +2636,11 @@ struct PduMetaStream {
     line_no: usize,
     // Records read ahead of the journal that did not match yet, oldest first, and
     // their total content bytes. Bounded by PDU_META_PENDING_MAX_BYTES.
-    /// Records read past, waiting for their journal line, and their ids oldest first.
-    pending: HashMap<String, PduMeta>,
-    order: std::collections::VecDeque<String>,
+    /// Records read past, waiting for their journal line: by id, a repeated id
+    /// in file order, and the read number of each, oldest first, for eviction.
+    pending: HashMap<String, std::collections::VecDeque<(u64, PduMeta)>>,
+    order: std::collections::BTreeMap<u64, String>,
+    read: u64,
     pending_bytes: usize,
     eof: bool,
 }
@@ -2665,7 +2667,8 @@ impl PduMetaStream {
             path: meta_path,
             line_no: 0,
             pending: HashMap::new(),
-            order: std::collections::VecDeque::new(),
+            order: std::collections::BTreeMap::new(),
+            read: 0,
             pending_bytes: 0,
             eof: false,
         })
@@ -2762,6 +2765,18 @@ impl PduMetaStream {
         }
     }
 
+    // CONTRACT: Remove and return the oldest pending record of `event_id`.
+    fn unpend(&mut self, event_id: &str) -> Option<PduMeta> {
+        let records = self.pending.get_mut(event_id)?;
+        let (read, meta) = records.pop_front()?;
+        if records.is_empty() {
+            self.pending.remove(event_id);
+        }
+        self.order.remove(&read);
+        self.pending_bytes = self.pending_bytes.saturating_sub(meta.content.len());
+        Some(meta)
+    }
+
     // pdu_meta_stream_take:start
     //   purpose: Return the meta of `event_id`, advancing the sidecar reader past
     //            every record before it and parking those in the bounded window.
@@ -2770,8 +2785,7 @@ impl PduMetaStream {
     //   sideEffects: consumes sidecar lines; window evicts oldest past its byte cap
     // pdu_meta_stream_take:end
     fn take(&mut self, event_id: &str) -> Option<PduMeta> {
-        if let Some(meta) = self.pending.remove(event_id) {
-            self.pending_bytes = self.pending_bytes.saturating_sub(meta.content.len());
+        if let Some(meta) = self.unpend(event_id) {
             return Some(meta);
         }
         while let Some((id, meta)) = self.next_record() {
@@ -2779,17 +2793,15 @@ impl PduMetaStream {
                 return Some(meta);
             }
             self.pending_bytes = self.pending_bytes.saturating_add(meta.content.len());
-            self.order.push_back(id.clone());
-            if let Some(old) = self.pending.insert(id, meta) {
-                self.pending_bytes = self.pending_bytes.saturating_sub(old.content.len());
-            }
+            self.read += 1;
+            self.order.insert(self.read, id.clone());
+            self.pending.entry(id).or_default().push_back((self.read, meta));
             while self.pending_bytes > PDU_META_PENDING_MAX_BYTES {
-                let Some(oldest) = self.order.pop_front() else {
+                let Some((_, oldest)) = self.order.first_key_value() else {
                     break;
                 };
-                if let Some(old) = self.pending.remove(&oldest) {
-                    self.pending_bytes = self.pending_bytes.saturating_sub(old.content.len());
-                }
+                let oldest = oldest.clone();
+                self.unpend(&oldest);
             }
         }
         None
@@ -3094,14 +3106,18 @@ impl BoundedIdSet {
 //   purpose: One room's state while its journal is read: the events found by
 //            (type, state_key) without a search, in the order a live apply
 //            leaves them (a replaced event goes, its successor joins the end).
+//            The room keeps its state meanwhile, and what is applied to it
+//            during the load (catch-up, gap healing) is kept by the same rule.
 //   input:  the state the room already has
 //   output: written back by put_back
-//   sideEffects: take_over empties the room's state until put_back
+//   sideEffects: put_back replaces the room's state
 // StateLoad:end
 #[derive(Default)]
 struct StateLoad {
     events: Vec<Option<StateEvent>>,
     at: HashMap<(String, String), usize>,
+    /// Ids the room held when the load began.
+    held: HashSet<String>,
 }
 
 impl StateLoad {
@@ -3110,10 +3126,11 @@ impl StateLoad {
             .room_state
             .lock()
             .ok()
-            .and_then(|mut rs| rs.get_mut(room_id).map(std::mem::take))
+            .and_then(|rs| rs.get(room_id).cloned())
             .unwrap_or_default();
         let mut load = Self::default();
         for event in held {
+            load.held.insert(event.event_id.clone());
             load.apply(event);
         }
         load
@@ -3121,37 +3138,32 @@ impl StateLoad {
 
     fn apply(&mut self, event: StateEvent) {
         let key = (event.event_type.clone(), event.state_key.clone());
-        let held = self.at.get(&key).copied();
-        if !state_event_beats(held.and_then(|i| self.events[i].as_ref()), &event) {
+        let found = self.at.get(&key).copied();
+        if !state_event_beats(found.and_then(|i| self.events[i].as_ref()), &event) {
             return;
         }
-        if let Some(i) = held {
+        if let Some(i) = found {
             self.events[i] = None;
         }
         self.at.insert(key, self.events.len());
         self.events.push(Some(event));
     }
 
-    fn put_back(self, state: &AppState, room_id: String) {
+    // CONTRACT: Under one lock, apply what arrived in the room since take_over
+    // and write the result. What was held then is in already: applying it again
+    // would let an old join beat a later invite of the journal.
+    fn put_back(mut self, state: &AppState, room_id: String) {
         if let Ok(mut rs) = state.room_state.lock() {
+            for event in rs.remove(&room_id).unwrap_or_default() {
+                if !self.held.contains(&event.event_id) {
+                    self.apply(event);
+                }
+            }
             rs.insert(room_id, self.events.into_iter().flatten().collect());
         }
     }
 }
 
-// replay_room_journal:start
-//   purpose: Read one room journal file and merge its events into AppState.
-//            Events are client-event JSON objects as written by persist_room_event.
-//            Message events (no state_key) → RoomLog, as a Pdu reconstructed from the
-//            room's pdumeta.jsonl sidecar when available (internal-task: real sig/signer_node/
-//            prev_events/depth, so a fresh peer's apply_delta_verified accepts it after
-//            this node restarts), else the unsigned synthetic fallback (pre-internal-task
-//            journals, or events that were never signed) — both go to room_timeline too.
-//            State events (has state_key) → room_state + room_timeline.
-//            Dedup by event_id: room_timeline tracks seen ids to avoid double-appending.
-//   input:  state — Arc<AppState>; path — path to the .jsonl file
-//   output: none (errors logged to stderr)
-//   sideEffects: mutates state.rooms, room_state, room_timeline; increments stream_pos
 fn replay_room_journal(state: &std::sync::Arc<AppState>, path: &Path) {
     if crate::journal_repair::set_aside_if_damaged(path) {
         return;
@@ -3821,5 +3833,90 @@ mod window_pagination_tests {
         let want: Vec<String> = full[full.len() - 64..].to_vec();
         assert_eq!(got64, want, "bounded replay must match the old last-N path");
         let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod replay_load_tests {
+    use super::*;
+
+    const ROOM: &str = "!load:s";
+
+    fn state_event(id: &str, kind: &str, key: &str, ts: u64, content: Value) -> StateEvent {
+        StateEvent {
+            event_type: kind.to_string(),
+            state_key: key.to_string(),
+            sender: "@u:s".to_string(),
+            content,
+            event_id: id.to_string(),
+            room_id: ROOM.to_string(),
+            origin_server_ts: ts,
+        }
+    }
+
+    fn name(id: &str, ts: u64) -> StateEvent {
+        state_event(id, "m.room.name", "", ts, json!({"name": id}))
+    }
+
+    fn member(id: &str, ts: u64, membership: &str) -> StateEvent {
+        state_event(id, "m.room.member", "@v:s", ts, json!({"membership": membership}))
+    }
+
+    fn ids(state: &AppState) -> Vec<String> {
+        let rs = state.room_state.lock().unwrap();
+        rs[ROOM].iter().map(|e| e.event_id.clone()).collect()
+    }
+
+    // What is applied to a room while its journal is read survives the load,
+    // and the newer of the two wins.
+    #[test]
+    fn state_applied_during_the_load_is_kept_by_the_live_rule() {
+        for (arrives, journal, kept) in [(20, 10, "$live"), (10, 20, "$journal")] {
+            let state = AppState::new();
+            state.ensure_room_state(ROOM);
+            let mut load = StateLoad::take_over(&state, ROOM);
+            load.apply(name("$journal", journal));
+            state.apply_remote_state_event(name("$live", arrives)).unwrap();
+            load.put_back(&state, ROOM.to_string());
+            assert_eq!(ids(&state), [kept]);
+        }
+    }
+
+    // The room keeps its state during the load, and what it held then does not
+    // come back over what the journal says happened later.
+    #[test]
+    fn state_held_before_the_load_does_not_undo_the_journal() {
+        let state = AppState::new();
+        state.apply_remote_state_event(member("$join", 1, "join")).unwrap();
+        let mut load = StateLoad::take_over(&state, ROOM);
+        assert_eq!(ids(&state), ["$join"]);
+        load.apply(member("$leave", 2, "leave"));
+        load.apply(member("$invite", 3, "invite"));
+        load.put_back(&state, ROOM.to_string());
+        assert_eq!(ids(&state), ["$invite"]);
+    }
+
+    // A record taken out of order leaves nothing behind that would evict a
+    // later record with the same id before its turn; a repeated id is kept.
+    #[test]
+    fn metadata_read_ahead_is_evicted_oldest_first() {
+        let dir = std::env::temp_dir().join(format!("mrgd-pdumeta-order-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let big = URL_SAFE_NO_PAD.encode(vec![0u8; PDU_META_PENDING_MAX_BYTES * 3 / 5]);
+        let lines: String = [
+            ("$x", ""), ("$a", ""), ("$big1", &*big), ("$x", ""), ("$x", ""),
+            ("$big2", &*big), ("$b", ""),
+        ]
+        .iter()
+        .map(|(id, content)| format!("{}\n", json!({"event_id": id, "content": content})))
+        .collect();
+        fs::write(dir.join("r.pdumeta.jsonl"), lines).unwrap();
+        let mut meta = PduMetaStream::open(&dir.join("r.jsonl")).unwrap();
+        assert!(meta.take("$a").is_some());
+        assert!(meta.take("$x").is_some());
+        assert!(meta.take("$b").is_some());
+        assert!(meta.take("$x").is_some(), "the second record of $x");
+        assert!(meta.take("$x").is_some(), "the third record of $x");
+        let _ = fs::remove_dir_all(dir);
     }
 }
