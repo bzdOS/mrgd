@@ -50,6 +50,7 @@
 // PUBLIC_API: put_redact_event
 // END_AI_HEADER
 
+use crate::state::sent_txns::{journal_txn, TxnKey, TXN_KEY};
 use crate::{
     auth,
     error::HsError,
@@ -82,13 +83,25 @@ use std::sync::Arc;
 // put_redact_event:end
 pub async fn put_redact_event(
     State(state): State<Arc<AppState>>,
-    Path((room_id, event_id, _txn_id)): Path<(String, String, String)>,
+    Path((room_id, event_id, txn_id)): Path<(String, String, String)>,
     headers: HeaderMap,
     body: Option<Json<Value>>,
 ) -> Result<Json<Value>, HsError> {
     let room_id = state.resolve_room_id(&room_id);
 
-    let (sender, _device_id) = auth::authenticate(&headers, &state)?;
+    let (sender, device_id) = auth::authenticate(&headers, &state)?;
+    // A repeated request is answered with the event it already made.
+    let key = TxnKey {
+        user_id: sender.clone(),
+        device_id,
+        room_id: room_id.clone(),
+        scope: format!("redact/{event_id}"),
+        txn_id,
+    };
+    let _turn = state.sent.turn(&key).await;
+    if let Some(redaction) = state.sent.find(&key) {
+        return Ok(Json(json!({ "event_id": redaction })));
+    }
 
     // The one gate for every client write that appends to a room: known room + joined
     // sender. This replaces the membership-only test that used to live here — redact could
@@ -114,7 +127,7 @@ pub async fn put_redact_event(
     let content_bytes = serde_json::to_vec(&Value::Object(content))
         .map_err(|e| HsError::Internal(e.to_string()))?;
 
-    let extra_fields = json!({ "redacts": event_id.clone() });
+    let extra_fields = json!({ "redacts": event_id.clone(), TXN_KEY: journal_txn(&key) });
 
     let (redaction_event_id, redaction_client_event) = insert_pdu(
         &state,

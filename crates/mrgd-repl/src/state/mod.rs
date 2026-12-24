@@ -108,6 +108,7 @@
 // END_AI_HEADER
 
 mod node_keys;
+pub mod sent_txns;
 mod pushers;
 mod replication;
 mod roomlog;
@@ -2592,6 +2593,9 @@ pub struct AppState {
     /// sendToDevice relay queue + gossip dedup — see the ToDevice struct doc comment.
     pub to_device: ToDevice,
 
+    /// Client transaction ids of sent events (state/sent_txns.rs).
+    pub sent: sent_txns::SentTxns,
+
     /// HMAC-SHA256 signing key for access tokens.
     /// Injected at construction from MATRIX_HS_TOKEN_SECRET env or via
     /// AppState::with_token_secret() (for tests).  Falls back to the process-global
@@ -2883,6 +2887,7 @@ impl Default for AppState {
             renamed: Mutex::new(HashMap::new()),
             e2ee: E2ee::default(),
             to_device: ToDevice::default(),
+            sent: Default::default(),
             token_secret,
             registration_shared_secret,
             registration_gate: RegistrationGate::from_env(),
@@ -2994,6 +2999,7 @@ impl AppState {
             renamed: Mutex::new(HashMap::new()),
             e2ee: E2ee::default(),
             to_device: ToDevice::default(),
+            sent: Default::default(),
             token_secret,
             registration_shared_secret: None,
             registration_gate: RegistrationGate::from_env(),
@@ -3058,6 +3064,7 @@ impl AppState {
             renamed: Mutex::new(HashMap::new()),
             e2ee: E2ee::default(),
             to_device: ToDevice::default(),
+            sent: Default::default(),
             token_secret,
             registration_shared_secret,
             registration_gate: RegistrationGate::from_env(),
@@ -3143,6 +3150,7 @@ impl AppState {
             renamed: Mutex::new(HashMap::new()),
             e2ee: E2ee::default(),
             to_device: ToDevice::default(),
+            sent: Default::default(),
             token_secret,
             registration_shared_secret,
             registration_gate,
@@ -5239,6 +5247,10 @@ impl AppState {
     pub fn append_room_timeline(&self, room_id: &str, ev: Value) -> u64 {
         use std::sync::atomic::Ordering;
         let mut ev = ev;
+        // The journal line's private field goes to the table and no further.
+        if let Some(txn) = ev.as_object_mut().and_then(|m| m.remove(sent_txns::TXN_KEY)) {
+            self.sent.note(&ev, &txn);
+        }
         // Recording happens here, before the timeline lock, so that a redaction takes
         // effect on every path that reaches this chokepoint — including journal replay,
         // which is what makes a redaction survive a restart. The redactions lock is

@@ -357,10 +357,14 @@ mod tests {
         let redaction_event_id;
         let pre_events;
         let pre_messages;
+        // The reader after the restart is the same session: the same device is
+        // served the same events, transaction ids included.
+        let session;
         {
             let state = AppState::with_data_dir(dir.clone());
             let server = TestServer::new(router(state));
             let alice = register_and_bearer(&server, "alice").await;
+            session = alice.clone();
             let bob = register_and_bearer(&server, "bob").await;
             room_id = create_room(&server, &alice, "phase-c-room").await;
 
@@ -477,7 +481,7 @@ mod tests {
         let state2 = AppState::with_data_dir(dir.clone());
         replay_from_dir(&state2, &dir).expect("replay");
         let server2 = TestServer::new(router(state2));
-        let alice2 = login_bearer(&server2, "alice").await;
+        let alice2 = session;
 
         let post_events = sync_timeline_events(&server2, &alice2, &room_id).await;
         let post_messages = room_messages(&server2, &alice2, &room_id).await;

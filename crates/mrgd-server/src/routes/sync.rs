@@ -305,6 +305,13 @@ pub async fn get_sync(
     if let Some(new_user_id) = renamed_field {
         body["org.mrgd.renamed"] = json!({ "user_id": new_user_id });
     }
+    if let Some(rooms) = body["rooms"]["join"].as_object_mut() {
+        for room in rooms.values_mut() {
+            if let Some(events) = room["timeline"]["events"].as_array_mut() {
+                state.echo_txn(events, &caller.0, &caller.1);
+            }
+        }
+    }
 
     Ok(Json(body))
 }

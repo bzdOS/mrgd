@@ -1379,6 +1379,11 @@ pub async fn get_room_messages(
     if !reached_boundary {
         body["end"] = json!(format!("t{end_pos}"));
     }
+    if let (Ok((user_id, device_id)), Some(events)) =
+        (authenticate(&headers, &state), body["chunk"].as_array_mut())
+    {
+        state.echo_txn(events, &user_id, &device_id);
+    }
 
     Ok(Json(body))
 }
