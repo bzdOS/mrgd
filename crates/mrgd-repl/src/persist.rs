@@ -1642,7 +1642,7 @@ impl AppState {
 //
 //            Algorithm:
 //              1. Scan rooms/<file>.jsonl for each file, SKIPPING <file>.pdumeta.jsonl
-//                 sidecars (internal-task — they are streamed per-room by PduMetaStream from inside
+//                 sidecars (internal-task — they are read per room by PduMetaIndex from inside
 //                 replay_room_journal, not iterated as their own room journal here; their
 //                 lines have no "room_id"/"event_id" in the client-event shape).  Each
 //                 remaining line is a client-event JSON.
@@ -1673,7 +1673,7 @@ pub fn replay_from_dir(state: &std::sync::Arc<AppState>, data_dir: &Path) -> Res
 //   purpose: Collect the room journal files under data_dir/rooms: every file
 //            with a .jsonl extension except the <sanitized>.pdumeta.jsonl
 //            sidecars (internal-task — they are loaded per-room by
-//            PduMetaStream from inside replay_room_journal, not iterated
+//            PduMetaIndex from inside replay_room_journal, not iterated
 //            as their own room journal here; their lines have no
 //            "room_id"/"event_id" in the client-event shape).
 //   input:  data_dir — data directory
@@ -1701,7 +1701,7 @@ fn room_journal_paths(data_dir: &Path) -> Result<Vec<PathBuf>, String> {
             continue;
         }
         // internal-task: <sanitized>.pdumeta.jsonl also ends in ".jsonl" (extension() only sees
-        // the LAST component) — it is a sidecar streamed by PduMetaStream from inside
+        // the LAST component) — it is a sidecar read by PduMetaIndex from inside
         // replay_room_journal for its matching <sanitized>.jsonl file, never a room
         // journal in its own right.  Skip it here or its meta lines (no "room_id"/
         // "event_id" in the client-event shape) would be mis-parsed as malformed events.
@@ -2597,7 +2597,7 @@ fn replay_media(state: &std::sync::Arc<AppState>, media_dir: &Path) {
 //            re-derived by re-serializing the client-event JSON, which would silently
 //            reorder keys (serde_json::Value's Map has no preserve_order here) and break
 //            the signature's byte-exact match.
-//   input:  constructed field-by-field by PduMetaStream::next_record while parsing one JSON line
+//   input:  built by PduMeta::from_record from one JSON line
 //   output: PduMeta value
 //   sideEffects: none
 struct PduMeta {
@@ -2609,135 +2609,142 @@ struct PduMeta {
 }
 // PduMeta:end
 
-// pdu_meta_stream:start
-//   purpose: Forward-only, bounded reader over a room's <sanitized>.pdumeta.jsonl
-//            sidecar (internal-task). Replay consumes the room journal in file order and the
-//            sidecar is written in that same order: a pdumeta line is appended next to
-//            its journal line (send.rs: meta then journal; sync/catchup: journal then
-//            meta) and compaction only filters lines, keeping the order. The sidecar
-//            is therefore a SUBSEQUENCE of the journal, so replay can merge it by
-//            advancing one record at a time instead of loading the whole sidecar into
-//            a HashMap first (which held every sig/prev_events/content of the room in
-//            RAM at the start of replay).
-//            A small byte-bounded read-ahead window covers the one case the order is
-//            not strict: two writers interleaving journal and meta appends. A record
-//            that had to be skipped is kept there, so an event whose meta landed a
-//            few lines late still gets reconstructed as a verifiable Pdu; beyond the
-//            window it falls back to the unsigned synthetic Pdu exactly as an event
-//            with no sidecar entry always did.
+// pdu_meta_index:start
+//   purpose: A room's <sanitized>.pdumeta.jsonl sidecar (internal-task) as replay
+//            reads it: one pass at open notes where each record stands, take()
+//            reads the record itself when its journal line comes. In memory there
+//            are 16 bytes a record, never a signature or a content, and a
+//            journal line without a record costs no other line its own.
+//            Records appended after open are not seen; whoever appends them has
+//            put the signed event into the RoomLog already.
 //   input:  journal_path — the room's <sanitized>.jsonl path (the meta path is derived
 //           as its sibling "<sanitized>.pdumeta.jsonl")
 //   output: take(event_id) -> Option<PduMeta>; None when the sidecar is absent or the
 //           event has no record (caller uses the unsigned fallback)
 //   sideEffects: reads the file; malformed lines are logged to stderr and skipped
-struct PduMetaStream {
-    lines: std::io::Lines<BufReader<File>>,
+struct PduMetaIndex {
+    file: BufReader<File>,
+    /// Where `file` stands.
+    pos: u64,
     path: PathBuf,
-    line_no: usize,
-    // Records read ahead of the journal that did not match yet, oldest first, and
-    // their total content bytes. Bounded by PDU_META_PENDING_MAX_BYTES.
-    /// Records read past, waiting for their journal line: by id, a repeated id
-    /// in file order, and the read number of each, oldest first, for eviction.
-    pending: HashMap<String, std::collections::VecDeque<(u64, PduMeta)>>,
-    order: std::collections::BTreeMap<u64, String>,
-    read: u64,
-    pending_bytes: usize,
-    eof: bool,
+    /// (hash of the event id, where its line begins), sorted: records of one id
+    /// stay in file order. TAKEN replaces the offset of a record already served.
+    records: Vec<(u64, u64)>,
 }
 
-// pdu_meta_pending_max_bytes:start
-//   purpose: Byte cap of PduMetaStream's read-ahead window. Normal replay never
-//            fills it (the sidecar is a subsequence); it exists only so the window
-//            stays bounded when journal and meta appends interleave.
-//   input:  none
-//   output: usize constant
-//   sideEffects: none
-const PDU_META_PENDING_MAX_BYTES: usize = 1 << 20;
-// pdu_meta_pending_max_bytes:end
+const TAKEN: u64 = u64::MAX;
 
-impl PduMetaStream {
+fn id_hash(event_id: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    event_id.hash(&mut hasher);
+    hasher.finish()
+}
+
+impl PduMetaIndex {
     fn open(journal_path: &Path) -> Option<Self> {
+        #[derive(serde::Deserialize)]
+        struct Id {
+            event_id: Option<String>,
+        }
         let stem = journal_path.file_stem().and_then(|s| s.to_str())?;
         let dir = journal_path.parent()?;
-        let meta_path = dir.join(format!("{stem}.pdumeta.jsonl"));
+        let path = dir.join(format!("{stem}.pdumeta.jsonl"));
         // Back-compat: a pre-internal-task journal has no sidecar at all.
-        let file = File::open(&meta_path).ok()?;
-        Some(Self {
-            lines: BufReader::new(file).lines(),
-            path: meta_path,
-            line_no: 0,
-            pending: HashMap::new(),
-            order: std::collections::BTreeMap::new(),
-            read: 0,
-            pending_bytes: 0,
-            eof: false,
-        })
+        let mut file = BufReader::new(File::open(&path).ok()?);
+        let mut records = Vec::new();
+        let (mut pos, mut line_no, mut line) = (0u64, 0usize, Vec::new());
+        loop {
+            line.clear();
+            let n = match file.read_until(b'\n', &mut line) {
+                Ok(0) => break,
+                Ok(n) => n as u64,
+                Err(e) => {
+                    eprintln!("matrix-hs replay: read pdumeta {}: {e}", path.display());
+                    break;
+                }
+            };
+            line_no += 1;
+            if !line.trim_ascii().is_empty() {
+                match serde_json::from_slice::<Id>(&line) {
+                    Ok(Id { event_id: Some(id) }) => records.push((id_hash(&id), pos)),
+                    Ok(Id { event_id: None }) => {}
+                    Err(e) => eprintln!(
+                        "matrix-hs replay: parse pdumeta line {line_no} of {}: {e}",
+                        path.display()
+                    ),
+                }
+            }
+            pos += n;
+        }
+        records.sort_unstable();
+        Some(Self { file, pos, path, records })
     }
 
-    fn next_record(&mut self) -> Option<(String, PduMeta)> {
-        if self.eof {
-            return None;
-        }
-        loop {
-            let line_result = match self.lines.next() {
-                Some(l) => l,
-                None => {
-                    self.eof = true;
-                    return None;
-                }
-            };
-            self.line_no += 1;
-            let line = match line_result {
-                Ok(l) => l,
-                Err(e) => {
-                    eprintln!(
-                        "matrix-hs replay: read pdumeta line {} of {}: {e}",
-                        self.line_no,
-                        self.path.display()
-                    );
-                    if e.kind() != std::io::ErrorKind::InvalidData {
-                        self.eof = true;
-                        return None;
-                    }
-                    continue;
-                }
-            };
-            let line = line.trim().to_string();
-            if line.is_empty() {
-                continue;
+    fn read_at(&mut self, offset: u64) -> std::io::Result<Value> {
+        // Kept within the buffer while the journal and the sidecar go in step.
+        self.file.seek_relative(offset as i64 - self.pos as i64)?;
+        let mut line = Vec::new();
+        let n = self.file.read_until(b'\n', &mut line)?;
+        self.pos = offset + n as u64;
+        serde_json::from_slice(&line).map_err(std::io::Error::other)
+    }
+
+    // pdu_meta_index_take:start
+    //   purpose: The first record of `event_id` not served yet.
+    //   input:  event_id
+    //   output: Option<PduMeta>
+    //   sideEffects: reads that line of the sidecar; marks the record served
+    // pdu_meta_index_take:end
+    fn take(&mut self, event_id: &str) -> Option<PduMeta> {
+        let hash = id_hash(event_id);
+        let mut i = self.records.partition_point(|&(h, _)| h < hash);
+        while let Some(&(h, offset)) = self.records.get(i) {
+            if h != hash {
+                break;
             }
-            let rec: Value = match serde_json::from_str(&line) {
-                Ok(v) => v,
-                Err(e) => {
-                    eprintln!(
-                        "matrix-hs replay: parse pdumeta line {} of {}: {e}",
-                        self.line_no,
-                        self.path.display()
-                    );
-                    continue;
+            if offset != TAKEN {
+                match self.read_at(offset) {
+                    Ok(rec) if rec["event_id"] == event_id => {
+                        self.records[i].1 = TAKEN;
+                        return Some(PduMeta::from_record(&rec, &self.path));
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        eprintln!("matrix-hs replay: read pdumeta {}: {e}", self.path.display())
+                    }
                 }
-            };
-            let event_id = match rec.get("event_id").and_then(|v| v.as_str()) {
-                Some(id) => id.to_string(),
-                None => continue,
-            };
-            let sig_b64 = rec.get("sig").and_then(|v| v.as_str()).unwrap_or("");
-            let sig = match URL_SAFE_NO_PAD.decode(sig_b64) {
-                Ok(b) => b,
-                Err(e) => {
-                    eprintln!(
-                        "matrix-hs replay: pdumeta line {} of {} ({event_id}): bad base64 sig: {e} — treating as unsigned",
-                        self.line_no, self.path.display()
-                    );
-                    Vec::new()
-                }
-            };
-            let signer_node = rec
+            }
+            i += 1;
+        }
+        None
+    }
+}
+// pdu_meta_index:end
+
+impl PduMeta {
+    // CONTRACT: The fields of one sidecar line; what is missing or unreadable is
+    // left empty, and the signature check of the event then fails.
+    fn from_record(rec: &Value, path: &Path) -> Self {
+        let bytes = |key: &str| {
+            let text = rec.get(key).and_then(|v| v.as_str()).unwrap_or("");
+            URL_SAFE_NO_PAD.decode(text).unwrap_or_else(|e| {
+                eprintln!(
+                    "matrix-hs replay: pdumeta {} ({}): bad base64 {key}: {e}",
+                    path.display(),
+                    rec["event_id"]
+                );
+                Vec::new()
+            })
+        };
+        PduMeta {
+            sig: bytes("sig"),
+            signer_node: rec
                 .get("signer_node")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
-                .to_string();
-            let prev_events: Vec<String> = rec
+                .to_string(),
+            prev_events: rec
                 .get("prev_events")
                 .and_then(|v| v.as_array())
                 .map(|arr| {
@@ -2745,69 +2752,14 @@ impl PduMetaStream {
                         .filter_map(|e| e.as_str().map(|s| s.to_string()))
                         .collect()
                 })
-                .unwrap_or_default();
-            let depth = rec.get("depth").and_then(|v| v.as_u64()).unwrap_or(0);
-            // internal-task RETURN: raw content bytes, exactly as signed. Absent on journals written by
-            // the pre-fix internal-task code (no "content" key) or bad base64 — falls back to an empty
-            // Vec, which simply fails verify_sig same as any other content mismatch (not a panic).
-            let content_b64 = rec.get("content").and_then(|v| v.as_str()).unwrap_or("");
-            let content = URL_SAFE_NO_PAD.decode(content_b64).unwrap_or_default();
-            return Some((
-                event_id,
-                PduMeta {
-                    sig,
-                    signer_node,
-                    prev_events,
-                    depth,
-                    content,
-                },
-            ));
+                .unwrap_or_default(),
+            depth: rec.get("depth").and_then(|v| v.as_u64()).unwrap_or(0),
+            // internal-task RETURN: raw content bytes, exactly as signed. Absent on
+            // journals written by the pre-fix internal-task code.
+            content: bytes("content"),
         }
-    }
-
-    // CONTRACT: Remove and return the oldest pending record of `event_id`.
-    fn unpend(&mut self, event_id: &str) -> Option<PduMeta> {
-        let records = self.pending.get_mut(event_id)?;
-        let (read, meta) = records.pop_front()?;
-        if records.is_empty() {
-            self.pending.remove(event_id);
-        }
-        self.order.remove(&read);
-        self.pending_bytes = self.pending_bytes.saturating_sub(meta.content.len());
-        Some(meta)
-    }
-
-    // pdu_meta_stream_take:start
-    //   purpose: Return the meta of `event_id`, advancing the sidecar reader past
-    //            every record before it and parking those in the bounded window.
-    //   input:  event_id
-    //   output: Option<PduMeta>
-    //   sideEffects: consumes sidecar lines; window evicts oldest past its byte cap
-    // pdu_meta_stream_take:end
-    fn take(&mut self, event_id: &str) -> Option<PduMeta> {
-        if let Some(meta) = self.unpend(event_id) {
-            return Some(meta);
-        }
-        while let Some((id, meta)) = self.next_record() {
-            if id == event_id {
-                return Some(meta);
-            }
-            self.pending_bytes = self.pending_bytes.saturating_add(meta.content.len());
-            self.read += 1;
-            self.order.insert(self.read, id.clone());
-            self.pending.entry(id).or_default().push_back((self.read, meta));
-            while self.pending_bytes > PDU_META_PENDING_MAX_BYTES {
-                let Some((_, oldest)) = self.order.first_key_value() else {
-                    break;
-                };
-                let oldest = oldest.clone();
-                self.unpend(&oldest);
-            }
-        }
-        None
     }
 }
-// pdu_meta_stream:end
 
 // read_room_journal_messages_before:start
 //   purpose: Read a room's on-disk journal and return the client-event JSON values
@@ -2940,7 +2892,7 @@ pub(crate) fn read_room_journal_delta(
         Err(_) => return RoomLogDelta::default(),
     };
     let reader = BufReader::new(file);
-    let mut pdu_meta = PduMetaStream::open(&journal_path);
+    let mut pdu_meta = PduMetaIndex::open(&journal_path);
     let collected_depth = read_room_gc(dir, room_id);
     let mut pdus = Vec::new();
     for line_result in journal_lines(reader) {
@@ -3191,7 +3143,7 @@ fn replay_room_journal(state: &std::sync::Arc<AppState>, path: &Path) {
     // internal-task: load this room's signed-PDU metadata sidecar (event_id → sig/signer_node/
     // prev_events/depth), if present, so message Pdus below can be reconstructed as
     // VERIFIABLE instead of the unsigned synthetic fallback.
-    let mut pdu_meta = PduMetaStream::open(path);
+    let mut pdu_meta = PduMetaIndex::open(path);
     // Which room this journal belongs to — needed after the loop to re-apply the GC
     // watermark. A journal file holds exactly one room, so the last line's room_id is
     // the file's room_id.
@@ -3908,27 +3860,29 @@ mod replay_load_tests {
         assert_eq!(ids(&state), ["$invite"]);
     }
 
-    // A record taken out of order leaves nothing behind that would evict a
-    // later record with the same id before its turn; a repeated id is kept.
+    // Records are found wherever they stand, a repeated id gives each of its
+    // records once, and a line without a record costs no other line its own,
+    // however much the records hold.
     #[test]
-    fn metadata_read_ahead_is_evicted_oldest_first() {
-        let dir = test_dir::TestDir::new(format!("mrgd-pdumeta-order-{}", std::process::id()));
+    fn every_record_is_found_however_far_it_stands() {
+        let dir = test_dir::TestDir::new("pdumeta");
         fs::create_dir_all(&dir).unwrap();
-        let big = URL_SAFE_NO_PAD.encode(vec![0u8; PDU_META_PENDING_MAX_BYTES * 3 / 5]);
-        let lines: String = [
-            ("$x", ""), ("$a", ""), ("$big1", &*big), ("$x", ""), ("$x", ""),
-            ("$big2", &*big), ("$b", ""),
-        ]
-        .iter()
-        .map(|(id, content)| format!("{}\n", json!({"event_id": id, "content": content})))
-        .collect();
+        let big = URL_SAFE_NO_PAD.encode(vec![7u8; 700 * 1024]);
+        let record = |id: &str, depth: u64, content: &str| {
+            format!("{}\n", json!({"event_id": id, "depth": depth, "content": content}))
+        };
+        let lines = record("$a", 1, &big)
+            + &record("$x", 2, "")
+            + "not a record\n"
+            + &record("$b", 3, &big)
+            + &record("$x", 4, &big)
+            + &record("$c", 5, "");
         fs::write(dir.join("r.pdumeta.jsonl"), lines).unwrap();
-        let mut meta = PduMetaStream::open(&dir.join("r.jsonl")).unwrap();
-        assert!(meta.take("$a").is_some());
-        assert!(meta.take("$x").is_some());
-        assert!(meta.take("$b").is_some());
-        assert!(meta.take("$x").is_some(), "the second record of $x");
-        assert!(meta.take("$x").is_some(), "the third record of $x");
-        let _ = fs::remove_dir_all(dir);
+        let mut meta = PduMetaIndex::open(&dir.join("r.jsonl")).unwrap();
+        assert!(meta.take("$none").is_none());
+        for (id, depth) in [("$c", 5), ("$a", 1), ("$x", 2), ("$b", 3), ("$x", 4)] {
+            assert_eq!(meta.take(id).map(|m| m.depth), Some(depth), "{id}");
+        }
+        assert!(meta.take("$x").is_none() && meta.take("$a").is_none());
     }
 }
