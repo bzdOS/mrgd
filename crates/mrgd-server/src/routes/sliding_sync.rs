@@ -34,12 +34,6 @@ pub struct SsQuery {
     pub conn_id: Option<String>,
 }
 
-fn parse_pos(pos: &Option<String>) -> Option<u64> {
-    pos.as_deref()
-        .and_then(|s| s.strip_prefix('s'))
-        .and_then(|n| n.parse::<u64>().ok())
-}
-
 // required_state spec matcher: each entry is [event_type, state_key]; "*" is wildcard.
 fn state_matches(specs: &[Value], ev_type: &str, ev_key: &str) -> bool {
     specs.iter().any(|pair| {
@@ -72,7 +66,7 @@ pub async fn post_sliding_sync(
     crate::routes::sync::drain_all_cluster(&state).await?;
 
     // As in /sync: a position that says nothing starts the connection anew.
-    let since_pos = parse_pos(&q.pos).filter(|&n| state.token_is_exact(n));
+    let since_pos = q.pos.as_deref().and_then(|p| state.read_token(p));
     let timeout_ms = q.timeout.unwrap_or(0);
 
     if since_pos.is_some() && timeout_ms > 0 {
@@ -157,11 +151,8 @@ pub async fn post_sliding_sync(
 
     // The extension has its own token; only it acknowledges to-device messages,
     // for a client may run a connection that does not read them.
-    let to_device_since = req
-        .pointer("/extensions/to_device/since")
-        .and_then(Value::as_str)
-        .and_then(|s| parse_pos(&Some(s.to_string())))
-        .filter(|&n| state.token_is_exact(n));
+    let to_device_token = req.pointer("/extensions/to_device/since").and_then(Value::as_str);
+    let to_device_since = to_device_token.and_then(|s| state.read_token(s));
     let to_device_events = state
         .drain_to_device(&caller.0, &caller.1, to_device_since, current_pos)
         .map_err(HsError::Internal)?;
@@ -179,11 +170,11 @@ pub async fn post_sliding_sync(
         .unwrap_or_else(|| json!({}));
 
     let mut body = json!({
-        "pos": format!("s{current_pos}"),
+        "pos": state.next_token(current_pos, q.pos.as_deref()),
         "lists": lists_resp,
         "rooms": rooms_map,
         "extensions": {
-            "to_device":    { "events": to_device_events, "next_batch": format!("s{current_pos}") },
+            "to_device":    { "events": to_device_events, "next_batch": state.next_token(current_pos, to_device_token) },
             "e2ee":         { "device_one_time_keys_count": device_one_time_keys_count, "device_unused_fallback_key_types": [] },
             "account_data": { "global": global_account_data, "rooms": rooms_account_data },
             "receipts":     { "rooms": receipts_rooms },

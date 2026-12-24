@@ -111,20 +111,6 @@ impl SyncFilter {
     }
 }
 
-// parse_since:start
-//   purpose: Parse a since token of the form "s<N>" into u64.
-//            Returns None if absent or malformed.
-//   input:  since — optional string from query param
-//   output: Option<u64>
-//   sideEffects: none
-// parse_since:end
-fn parse_since(since: &Option<String>) -> Option<u64> {
-    since
-        .as_deref()
-        .and_then(|s| s.strip_prefix('s'))
-        .and_then(|n| n.parse::<u64>().ok())
-}
-
 // compute_longpoll_wait_ms:start
 //   purpose: Compute the long-poll wait timeout respecting the nginx 60s budget.
 //            nginx proxy_read_timeout is 60s; we leave 5s margin for response
@@ -168,8 +154,11 @@ pub async fn get_sync(
 
     // A token this server cannot tell anything from (another run without stored
     // positions) is answered like a first sync, marked limited where it omits.
-    let asked = parse_since(&params.since);
-    let since_pos = asked.filter(|&n| state.token_is_exact(n));
+    // A sync token, whether or not it says anything about this node's stream.
+    let asked = params.since.as_deref().filter(|s| {
+        s.strip_prefix('s').is_some_and(|n| n.starts_with(|c: char| c.is_ascii_digit()))
+    });
+    let since_pos = asked.and_then(|s| state.read_token(s));
     let resumed = asked.is_some() && since_pos.is_none();
     let timeout_ms = params.timeout.unwrap_or(0);
 
@@ -205,7 +194,7 @@ pub async fn get_sync(
     }
 
     let current_pos = state.stream_pos.load(Ordering::SeqCst);
-    let next_batch = format!("s{current_pos}");
+    let next_batch = state.next_token(current_pos, asked);
 
     // SECURITY: /sync requires authentication per Matrix CS spec — unauthenticated requests
     // must receive 401 M_MISSING_TOKEN; a bad token gets 401 M_UNKNOWN_TOKEN.

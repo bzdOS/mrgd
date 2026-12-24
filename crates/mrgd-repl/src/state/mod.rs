@@ -4233,7 +4233,7 @@ impl AppState {
         // Mint the position INSIDE the queue lock. The queue is handed out in vec
         // order, so a position minted before the lock lets a later writer push first
         // and a device receive a lower-pos message after a higher one.
-        let pos = self.stream_pos.fetch_add(1, Ordering::SeqCst);
+        let pos = self.take_pos();
         pending.push((pos, msg_id.to_string(), ev));
 
         // Persist UNDER the queue lock: fetch_add gave each message a distinct
@@ -5168,7 +5168,7 @@ impl AppState {
         let Ok(mut rt) = self.room_timeline.lock() else {
             // Best-effort as before: a poisoned timeline still keeps the shared
             // counter monotonic, it just drops the entry.
-            return self.stream_pos.fetch_add(1, Ordering::SeqCst);
+            return self.take_pos();
         };
         let v = rt.entry(room_id.to_string()).or_default();
         // Dedup by event id: a replayed or merged event must not take a second

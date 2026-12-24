@@ -2051,9 +2051,7 @@ fn replay_to_device(state: &std::sync::Arc<AppState>, path: &Path) {
                 None => continue,
             };
             // The position it had: a token taken after it acknowledged it.
-            let pos = rec.get("pos").and_then(|v| v.as_u64()).unwrap_or_else(|| {
-                state.stream_pos.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-            });
+            let pos = rec.get("pos").and_then(|v| v.as_u64()).unwrap_or_else(|| state.take_pos());
             let ev = json!({
                 "sender":  rec.get("sender").and_then(|v| v.as_str()).unwrap_or(""),
                 "type":    rec.get("event_type").and_then(|v| v.as_str()).unwrap_or(""),

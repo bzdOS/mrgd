@@ -3,7 +3,8 @@
 // PURPOSE: A client that follows its sync token gets every message and every
 //          to-device message exactly once, whatever happens to the server or to
 //          the answers on the way: random scenarios over a real server, stopped
-//          and killed, with answers thrown away. The seed is printed;
+//          and killed, with answers thrown away, the client moving between two
+//          nodes that do not hear each other. The seed is printed;
 //          MRGD_SYNC_SEED repeats a run, MRGD_SYNC_SCENARIOS sets their number,
 //          MATRIX_HS_BIN names another server. Also: what a token from before
 //          positions were stored gets, and the sliding sync of the same.
@@ -185,56 +186,71 @@ fn say(server: &Server, user: &User, room: &str, text: &str) {
     server.ok("PUT", &path, Some(&user.token), Some(&json!({"msgtype": "m.text", "body": text})));
 }
 
-// CONTRACT: One scenario; returns what was not delivered exactly once.
-fn scenario(server: &mut Server, number: u64, seed: u64) -> Vec<String> {
+// CONTRACT: One scenario on two nodes with no link between them: each has its
+// own room, and a client takes its one sync token from node to node. Returns
+// what was not delivered exactly once.
+fn scenario(nodes: &mut [Server; 2], number: u64, seed: u64) -> Vec<String> {
     let mut random = Random(seed);
-    let users = [server.register(&format!("a{number}")), server.register(&format!("b{number}"))];
-    let room = room_of(server, &users[0], &users[1]);
+    let names = [format!("a{number}"), format!("b{number}")];
+    let users: Vec<[User; 2]> = nodes.iter().map(|n| [n.register(&names[0]), n.register(&names[1])]).collect();
+    let rooms: Vec<String> = (0..2).map(|n| room_of(&nodes[n], &users[n][0], &users[n][1])).collect();
     let mut clients = [Client::default(), Client::default()];
+    let mut on = [0usize, 0];
     for i in 0..2 {
-        clients[i].sync(server, &users[i], &room, false);
+        clients[i].sync(&nodes[0], &users[0][i], &rooms[0], false);
         clients[i].got.clear();
     }
     let mut sent: [Vec<String>; 2] = [Vec::new(), Vec::new()];
     let mut story = String::new();
-    for step in 0..6 + random.below(10) {
+    for step in 0..8 + random.below(12) {
         let who = random.below(2) as usize;
-        match random.below(10) {
+        let node = random.below(2) as usize;
+        let at = ['1', '2'][node];
+        match random.below(12) {
             0..=2 => {
                 let text = format!("s{number}x{step}");
-                say(server, &users[who], &room, &text);
+                say(&nodes[node], &users[node][who], &rooms[node], &text);
                 sent[0].push(text.clone());
                 sent[1].push(text);
-                story.push_str(" say");
+                story.push_str(&format!(" say{at}"));
             }
             3 => {
                 let text = format!("t{number}x{step}");
-                let message = json!({"messages": {users[1].id.clone(): {users[1].device.clone(): {"body": text}}}});
+                let to = &users[node][1];
+                let message = json!({"messages": {to.id.clone(): {to.device.clone(): {"body": text}}}});
                 let path = format!("{C}/sendToDevice/m.test/{text}");
-                server.ok("PUT", &path, Some(&users[0].token), Some(&message));
+                nodes[node].ok("PUT", &path, Some(&users[node][0].token), Some(&message));
                 sent[1].push(text);
-                story.push_str(" to-device");
+                story.push_str(&format!(" to-device{at}"));
             }
             4..=7 => {
                 let lost = random.below(3) == 0;
-                clients[who].sync(server, &users[who], &room, lost);
+                let n = on[who];
+                clients[who].sync(&nodes[n], &users[n][who], &rooms[n], lost);
                 story.push_str(if lost { " lost-sync" } else { " sync" });
                 story.push(['A', 'B'][who]);
             }
+            8..=9 => {
+                on[who] = 1 - on[who];
+                story.push_str(&format!(" move{}", ['A', 'B'][who]));
+            }
             _ => {
                 let hard = random.below(2) == 0;
-                server.restart(hard);
-                story.push_str(if hard { " kill" } else { " restart" });
+                nodes[node].restart(hard);
+                story.push_str(&format!(" {}{at}", if hard { "kill" } else { "restart" }));
             }
         }
     }
     if random.below(2) == 0 {
-        server.restart(random.below(2) == 0);
+        nodes[random.below(2) as usize].restart(random.below(2) == 0);
         story.push_str(" restart-at-end");
     }
     let mut wrong = Vec::new();
     for i in 0..2 {
-        while clients[i].sync(server, &users[i], &room, false) > 0 && clients[i].got.values().all(|&n| n < 3) {}
+        // Where the client is, the other node, and back.
+        for n in [on[i], 1 - on[i], on[i]] {
+            while clients[i].sync(&nodes[n], &users[n][i], &rooms[n], false) > 0 && clients[i].got.values().all(|&n| n < 3) {}
+        }
         let never: Vec<&String> = sent[i].iter().filter(|t| !clients[i].got.contains_key(*t)).collect();
         let twice: Vec<&String> = clients[i].got.iter().filter(|(_, &n)| n > 1).map(|(t, _)| t).collect();
         if !never.is_empty() || !twice.is_empty() {
@@ -261,9 +277,9 @@ fn every_client_gets_everything_exactly_once() {
                     let numbers: Vec<u64> = (w..scenarios).step_by(WORKERS as usize).collect();
                     // A new server now and then keeps the journals short.
                     for batch in numbers.chunks(10) {
-                        let mut server = Server::new(&format!("sync-exact-{w}"));
+                        let mut nodes = [0, 1].map(|n| Server::new(&format!("sync-exact-{w}-{n}")));
                         for &n in batch {
-                            wrong.extend(scenario(&mut server, n, seed.wrapping_add(n.wrapping_mul(0x1000_0000_01b3))));
+                            wrong.extend(scenario(&mut nodes, n, seed.wrapping_add(n.wrapping_mul(0x1000_0000_01b3))));
                         }
                     }
                     wrong
@@ -328,6 +344,81 @@ async fn what_arrives_while_a_sync_is_answered_comes_once() {
     assert_eq!((seen(&during), seen(&after)), (vec![], vec!["late".to_string()]));
 }
 
+// Two nodes with the link between them down: what arrived on one comes to a client
+// that has been on the other, whose token says nothing about this one.
+#[test]
+fn a_token_of_another_node_hides_and_acknowledges_nothing() {
+    let mut nodes = [Server::new("sync-node-a"), Server::new("sync-node-b")];
+    let users: Vec<[User; 2]> = nodes.iter().map(|n| [n.register("a"), n.register("b")]).collect();
+    let rooms: Vec<String> = (0..2).map(|i| room_of(&nodes[i], &users[i][0], &users[i][1])).collect();
+    let mut client = Client::default();
+    client.sync(&nodes[0], &users[0][1], &rooms[0], false);
+    client.got.clear();
+
+    say(&nodes[0], &users[0][0], &rooms[0], "message");
+    let message = json!({"messages": {users[0][1].id.clone(): {users[0][1].device.clone(): {"body": "key"}}}});
+    nodes[0].ok("PUT", &format!("{C}/sendToDevice/m.test/k1"), Some(&users[0][0].token), Some(&message));
+
+    client.sync(&nodes[1], &users[1][1], &rooms[1], false);
+    // A restart takes this node's positions past the other's: by numbers alone
+    // the other's token now reads as one that has had everything here.
+    nodes[0].restart(false);
+    client.sync(&nodes[0], &users[0][1], &rooms[0], false);
+    let got: Vec<_> = client.got.clone().into_iter().collect();
+    assert_eq!(got, [("key".to_string(), 1), ("message".to_string(), 1)]);
+
+    // Back and forth, each node goes on from what the client has had of it.
+    client.sync(&nodes[1], &users[1][1], &rooms[1], false);
+    let carried = client.sync(&nodes[0], &users[0][1], &rooms[0], false);
+    assert_eq!(carried, 0, "{:?}", client.got);
+
+    // The same for the sliding sync: its token from the other node is no
+    // acknowledgement here.
+    nodes[0].ok("PUT", &format!("{C}/sendToDevice/m.test/k2"), Some(&users[0][0].token), Some(&message));
+    let sliding = "/_matrix/client/unstable/org.matrix.simplified_msc3575/sync";
+    let ask = |node: usize, since: Option<&Value>| {
+        let mut body = json!({"extensions": {"to_device": {"enabled": true}}});
+        if let Some(since) = since {
+            body["extensions"]["to_device"]["since"] = since.clone();
+        }
+        nodes[node].ok("POST", sliding, Some(&users[node][1].token), Some(&body))
+    };
+    let other = ask(1, None)["extensions"]["to_device"]["next_batch"].clone();
+    let got = ask(0, Some(&other));
+    assert_eq!(texts(&got["extensions"]["to_device"]["events"]), ["key"], "{got}");
+}
+
+// The stored side of a token, without a server: whose stream it speaks of, and
+// that positions are not taken twice.
+#[test]
+fn a_copied_directory_is_another_stream_and_a_clock_set_back_reuses_nothing() {
+    let open = |dir: &std::path::Path| {
+        let state = mrgd::AppState::new();
+        state.open_stream(dir);
+        state
+    };
+    let dir = test_dir::TestDir::new("stream-own");
+    let copy = test_dir::TestDir::new("stream-copy");
+    for d in [&dir, &copy] {
+        std::fs::create_dir_all(d).expect("dir");
+    }
+    let first = open(&dir);
+    let token = first.next_token(first.take_pos() + 1, None);
+    assert!(open(&dir).read_token(&token).is_some(), "the same directory goes on: {token}");
+    std::fs::copy(dir.join("stream.jsonl"), copy.join("stream.jsonl")).expect("copy");
+    assert_eq!(open(&copy).read_token(&token), None, "a copy is not the node that issued it");
+
+    // Positions of a run whose clock was far ahead, with no event left to
+    // show for them.
+    let ahead = 1u64 << 60;
+    let mut file = std::fs::OpenOptions::new().append(true).open(dir.join("stream.jsonl")).expect("open");
+    std::io::Write::write_all(&mut file, format!("{{\"h\":{ahead}}}\n").as_bytes()).expect("write");
+    let later = open(&dir);
+    assert!(later.take_pos() > ahead, "positions go on above the high water");
+    later.finish_stream();
+    assert!(open(&dir).take_pos() > ahead, "also after the file was compacted");
+}
+
 // A directory written before positions were stored: the token says nothing about
 // what its holder has, so the answer says it is partial and where to read on.
 #[test]
@@ -345,7 +436,8 @@ fn a_token_from_before_positions_were_stored_is_told_to_read_on() {
     server.start();
     say(&server, &users[0], &room, "after");
 
-    let since = client.since.as_deref().expect("token");
+    // The shape of a token written by 0.1.0: a small number, no stream.
+    let since = "s73";
     let answer = server.ok("GET", &format!("{C}/sync?timeout=0&since={since}"), Some(&users[1].token), None);
     let timeline = &answer["rooms"]["join"][&room]["timeline"];
     let mut seen = texts(&timeline["events"]);
