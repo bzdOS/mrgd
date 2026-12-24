@@ -15,14 +15,14 @@
 // END_AI_HEADER
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use serde_json::{json, Value};
 
-use crate::persist::{forget_append_handle, off_executor, ACCOUNT_STATE_JOURNAL};
+use crate::persist::{forget_append_handle, off_executor, read_journal, ACCOUNT_STATE_JOURNAL};
 use crate::state::AppState;
 
 #[derive(Default)]
@@ -69,20 +69,25 @@ impl AppState {
     //   purpose: After the other journals: apply the account state, and rewrite
     //            the file without what later lines replaced.
     //   input:  data_dir
-    //   output: none (unreadable lines are kept and reported)
+    //   output: Err when the file cannot be read to its end; it is then left as it
+    //           is (lines that are not records are kept and reported)
     //   sideEffects: the account state maps; rewrites account_state.jsonl, 0600
     // AppState::load_account_journal:end
-    pub fn load_account_journal(&self, data_dir: &Path) {
+    pub fn load_account_journal(&self, data_dir: &Path) -> Result<(), String> {
         let path = data_dir.join(ACCOUNT_STATE_JOURNAL);
-        let mut lines: Vec<Option<(String, Value)>> = Vec::new();
+        self.load_account_lines(std::fs::File::open(&path), &path)
+    }
+
+    fn load_account_lines(&self, source: std::io::Result<impl Read>, path: &Path) -> Result<(), String> {
+        let bytes = read_journal(source, path)?;
+        let mut lines: Vec<Option<(Vec<u8>, Value)>> = Vec::new();
         let mut last: HashMap<String, usize> = HashMap::new();
-        if let Ok(file) = std::fs::File::open(&path) {
-            for line in BufReader::new(file).split(b'\n').map_while(Result::ok) {
-                let line = String::from_utf8_lossy(&line).into_owned();
-                if line.trim().is_empty() {
+        {
+            for line in bytes.split(|&b| b == b'\n') {
+                if line.trim_ascii().is_empty() {
                     continue;
                 }
-                let rec: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
+                let rec: Value = serde_json::from_slice(line).unwrap_or(Value::Null);
                 let key = if rec["set"].is_string() {
                     Some(format!("{} {}", rec["set"], rec["k"]))
                 } else if let Some(who) = rec["localpart"].as_str() {
@@ -95,12 +100,20 @@ impl AppState {
                 if let Some(earlier) = key.and_then(|key| last.insert(key, lines.len())) {
                     lines[earlier] = None;
                 }
-                lines.push(Some((line, rec)));
+                lines.push(Some((line.to_vec(), rec)));
             }
         }
         let mut kept = Vec::new();
         for (line, rec) in lines.into_iter().flatten() {
             if rec["set"].is_string() {
+                // A closed account takes its settings with it; its keys and
+                // devices stay, old messages are checked against them.
+                let owner = rec["k"][0].as_str().and_then(|id| id.strip_prefix('@')?.split(':').next());
+                if matches!(rec["set"].as_str(), Some("account_data" | "tag"))
+                    && owner.is_some_and(|name| self.is_deactivated(name))
+                {
+                    continue;
+                }
                 self.apply_account_line(&rec);
                 // A null device stays: the account's own line names the device.
                 if rec["v"].is_null() && rec["set"] != "device" {
@@ -109,9 +122,10 @@ impl AppState {
             }
             kept.push(line);
         }
-        if let Err(e) = rewrite(&path, &kept) {
+        if let Err(e) = rewrite(path, &kept) {
             mrgd_core::wall_eprintln!("[matrix-hs] compacting {}: {e}", path.display());
         }
+        Ok(())
     }
 
     fn apply_account_line(&self, rec: &Value) {
@@ -153,7 +167,7 @@ impl AppState {
     }
 }
 
-fn rewrite(path: &Path, lines: &[String]) -> std::io::Result<()> {
+fn rewrite(path: &Path, lines: &[Vec<u8>]) -> std::io::Result<()> {
     let tmp = path.with_extension("jsonl.tmp");
     let _ = std::fs::remove_file(&tmp);
     let mut options = std::fs::OpenOptions::new();
@@ -162,10 +176,45 @@ fn rewrite(path: &Path, lines: &[String]) -> std::io::Result<()> {
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let mut file = options.open(&tmp)?;
     for line in lines {
-        writeln!(file, "{line}")?;
+        file.write_all(line)?;
+        file.write_all(b"\n")?;
     }
     file.sync_all()?;
     std::fs::rename(&tmp, path)?;
     forget_append_handle(path);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Gives some of the journal, then fails as a bad disk does.
+    struct Breaks(Option<&'static [u8]>);
+
+    impl Read for Breaks {
+        fn read(&mut self, into: &mut [u8]) -> std::io::Result<usize> {
+            let Some(first) = self.0.filter(|first| !first.is_empty()) else {
+                return Err(std::io::Error::other("bad sector"));
+            };
+            let n = first.len().min(into.len());
+            into[..n].copy_from_slice(&first[..n]);
+            self.0 = Some(&first[n..]);
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn an_error_in_the_middle_of_a_read_rewrites_nothing() {
+        let dir = test_dir::TestDir::new("account-journal-half");
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join(ACCOUNT_STATE_JOURNAL);
+        let held = "{\"localpart\":\"a\",\"deactivated\":true}\n{\"localpart\":\"b\",\"epoch\":2}\n";
+        std::fs::write(&path, held).expect("journal");
+        let state = AppState::new();
+        let half = Breaks(Some(b"{\"localpart\":\"a\",\"deactivated\":true}\n"));
+        let said = state.load_account_lines(Ok(half), &path).expect_err("refused");
+        assert!(said.contains(ACCOUNT_STATE_JOURNAL) && said.contains("bad sector"), "{said}");
+        assert_eq!(std::fs::read_to_string(&path).expect("journal"), held);
+    }
 }

@@ -128,28 +128,20 @@ impl AppState {
             .collect()
     }
 
-    // CONTRACT: Read pushers.json at startup; absent means none were set.
-    pub fn load_pushers(&self, dir: &Path) {
+    // CONTRACT: Read pushers.json at startup; absent means none were set. One
+    // that cannot be read or parsed is an error: the next change rewrites it.
+    pub fn load_pushers(&self, dir: &Path) -> Result<(), String> {
         let path = dir.join(PUSHERS_FILE);
-        let bytes = match std::fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
-            Err(e) => {
-                mrgd_core::wall_eprintln!("[matrix-hs] pushers: read {}: {e}", path.display());
-                return;
-            }
-        };
-        let stored: Vec<Stored> = match serde_json::from_slice(&bytes) {
-            Ok(stored) => stored,
-            Err(e) => {
-                mrgd_core::wall_eprintln!("[matrix-hs] pushers: parse {}: {e}", path.display());
-                return;
-            }
-        };
-        if let Ok(mut guard) = self.push.pushers.lock() {
-            for s in stored {
-                guard.insert(key(&s.user_id, &s.record), s.record);
-            }
+        let bytes = crate::persist::read_journal_file(&path)?;
+        if bytes.is_empty() {
+            return Ok(());
         }
+        let stored: Vec<Stored> =
+            serde_json::from_slice(&bytes).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let mut guard = self.push.pushers.lock().map_err(|e| e.to_string())?;
+        for s in stored {
+            guard.insert(key(&s.user_id, &s.record), s.record);
+        }
+        Ok(())
     }
 }

@@ -20,7 +20,7 @@
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -113,21 +113,22 @@ impl AppState {
     //   purpose: Before anything takes a position: read the stored ones, so that
     //            the replay gives every event its own again, and continue above.
     //   input:  data_dir
-    //   output: none; a second call does nothing
+    //   output: Err when the file cannot be read; a second call does nothing
     //   sideEffects: reads and appends to <data_dir>/stream.jsonl; fills
     //                device_list_changes
     // AppState::open_stream:end
-    pub fn open_stream(&self, data_dir: &Path) {
+    pub fn open_stream(&self, data_dir: &Path) -> Result<(), String> {
         let mut inner = self.stream.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.file.is_some() {
-            return;
+            return Ok(());
         }
         inner.path = data_dir.join(FILE);
         let (mut owner, mut last) = (None, 0);
         let mut devices = HashMap::new();
-        if let Ok(file) = File::open(&inner.path) {
-            for line in BufReader::new(file).lines().map_while(Result::ok) {
-                let Ok(rec) = serde_json::from_str::<Value>(&line) else {
+        {
+            let bytes = crate::persist::read_journal_file(&inner.path)?;
+            for line in bytes.split(|&b| b == b'\n') {
+                let Ok(rec) = serde_json::from_slice::<Value>(line) else {
                     continue;
                 };
                 if let (Some(stream), Some(file), Some(node)) =
@@ -171,6 +172,7 @@ impl AppState {
         if let Ok(mut changes) = self.e2ee.device_list_changes.lock() {
             changes.extend(devices);
         }
+        Ok(())
     }
 
     // AppState::finish_stream:start

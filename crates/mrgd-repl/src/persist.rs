@@ -385,6 +385,26 @@ fn append_files(
 }
 // append_files:end
 
+// CONTRACT: The whole of what was opened, or nothing: a journal that is not
+// there is empty, one that cannot be read to its end is an error naming it.
+// What is read back is rewritten or decides what stays revoked, so a part of
+// it must never pass for all of it.
+pub(crate) fn read_journal(source: std::io::Result<impl std::io::Read>, path: &Path) -> Result<Vec<u8>, String> {
+    let all = source.and_then(|mut file| {
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    });
+    match all {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        all => all.map_err(|e| format!("cannot read {}: {e}", path.display())),
+    }
+}
+
+pub(crate) fn read_journal_file(path: &Path) -> Result<Vec<u8>, String> {
+    read_journal(File::open(path), path)
+}
+
 // CONTRACT: Call after replacing a journal by another file: the next line must
 // not go to the old one.
 pub(crate) fn forget_append_handle(path: &Path) {
@@ -690,7 +710,7 @@ pub fn compact_room_pdumeta_above(dir: &Path, room_id: &str, event_ids_kept: &Ha
         let journal_ids: Option<HashSet<String>> = if recs.iter().any(|(_, _, k)| !*k) {
             let jpath = dir.join("rooms").join(format!("{}.jsonl", sanitize_filename(room_id)));
             Some(
-                read_room_journal_events(&jpath)
+                whole_room_journal(&jpath)?
                     .iter()
                     .filter_map(|ev| ev.get("event_id").and_then(|v| v.as_str()).map(str::to_string))
                     .collect(),
@@ -832,9 +852,9 @@ pub fn prune_room_journal(dir: &Path, room_id: &str, event_ids_kept: &HashSet<St
             consumed += n as u64;
             read.push(std::mem::take(&mut buf));
         }
-        let above: HashSet<String> = read_room_journal_events(
+        let above: HashSet<String> = whole_room_journal(
             &dir.join("rooms").join(format!("{}.pdumeta.jsonl", sanitize_filename(room_id))),
-        )
+        )?
         .iter()
         .filter(|m| m.get("depth").and_then(Value::as_u64).is_some_and(|d| d > cut))
         .filter_map(|m| m.get("event_id").and_then(Value::as_str).map(str::to_string))
@@ -1008,6 +1028,14 @@ pub fn compact_to_device_journal(dir: &Path, keep_msg_ids: &HashSet<String>) {
 }
 
 // CONTRACT: Test-only wrapper exposing read_room_journal_events.
+// CONTRACT: As read_room_journal_events, for a caller that drops what it does
+// not find: an unreadable journal is an error, not an empty one.
+fn whole_room_journal(path: &Path) -> Result<Vec<Value>, String> {
+    let bytes = read_journal_file(path)?;
+    let lines = bytes.split(|&b| b == b'\n').filter_map(|l| serde_json::from_slice(l).ok());
+    Ok(lines.collect())
+}
+
 pub fn read_room_journal_events_for_test(path: &Path) -> Vec<Value> {
     read_room_journal_events(path)
 }
@@ -1681,7 +1709,7 @@ impl AppState {
 //                updates stream_pos
 pub fn replay_from_dir(state: &std::sync::Arc<AppState>, data_dir: &Path) -> Result<(), String> {
     crate::journal_repair::mend_tails(data_dir);
-    state.open_stream(data_dir);
+    state.open_stream(data_dir)?;
     replay_rooms_from_dir_sync(state, data_dir)?;
     replay_non_rooms_from_dir(state, data_dir)?;
     state.finish_stream();
@@ -1924,16 +1952,14 @@ pub fn replay_non_rooms_from_dir(
     data_dir: &Path,
 ) -> Result<(), String> {
     crate::journal_repair::mend_tails(data_dir);
-    state.open_stream(data_dir);
+    state.open_stream(data_dir)?;
     state.account_journal.replaying.store(true, std::sync::atomic::Ordering::SeqCst);
 
     // ── 2. Accounts journal ──────────────────────────────────────────────────
     let accounts_path = data_dir.join("accounts.jsonl");
-    if accounts_path.exists() {
-        replay_accounts(state, &accounts_path);
-    }
-    replay_account_state(state, &data_dir.join(ACCOUNT_STATE_JOURNAL));
-    state.load_pushers(data_dir);
+    replay_accounts(state, &accounts_path)?;
+    replay_account_state(state, &data_dir.join(ACCOUNT_STATE_JOURNAL))?;
+    state.load_pushers(data_dir)?;
 
     // ── 3. Aliases journal ───────────────────────────────────────────────────
     let aliases_path = data_dir.join("aliases.jsonl");
@@ -1968,9 +1994,7 @@ pub fn replay_non_rooms_from_dir(
     // counter in file order — stream_pos is node-local and resets to 0 on restart,
     // so the persisted "pos" field is NOT trusted for ordering, only for debugging.
     let td_path = data_dir.join("to_device.jsonl");
-    if td_path.exists() {
-        replay_to_device(state, &td_path);
-    }
+    replay_to_device(state, &td_path)?;
 
     // ── 7. E2EE device keys / OTKs ───────────────────────────────────────────
     // Before the listener opens (replay_from_dir runs in build_state), so a
@@ -1989,10 +2013,8 @@ pub fn replay_non_rooms_from_dir(
     // after each release. Replay while the listener is still closed, so the
     // very first authenticate already rejects the old token.
     let revoked_path = data_dir.join("revoked_devices.jsonl");
-    if revoked_path.exists() {
-        replay_revoked_devices(state, &revoked_path);
-    }
-    state.load_account_journal(data_dir);
+    replay_revoked_devices(state, &revoked_path)?;
+    state.load_account_journal(data_dir)?;
     state.account_journal.replaying.store(false, std::sync::atomic::Ordering::SeqCst);
 
     Ok(())
@@ -2000,35 +2022,26 @@ pub fn replay_non_rooms_from_dir(
 // replay_from_dir:end
 
 // replay_to_device:start
-//   purpose: Replay data_dir/to_device.jsonl to reconstruct the in-memory
-//            to_device_queue with UNDELIVERED messages. Messages delivered on the
-//            previous run were evicted from the in-memory queue on drain (the
-//            on-disk journal is append-only); at-least-once re-delivery after
-//            restart is Matrix-spec acceptable — the to_device_recent dedup deque
-//            (reset on restart) covers within-run redelivery only.
-//            Each persisted record is replayed in file order with a fresh stream_pos
-//            drawn from the live counter — stream_pos is node-local and resets to 0
-//            on restart, so the persisted "pos" field is NOT trusted for ordering.
+//   purpose: Replay data_dir/to_device.jsonl into the queue of messages the
+//            devices have not acknowledged. The journal loses a message once a
+//            sync token covers it.
+//            Records are replayed in file order; each keeps the position it was
+//            stored with ("pos"), so that a token taken after it still covers it.
+//            A record of an earlier version has none and takes the next one.
 //   input:  state — Arc<AppState> (freshly constructed, data_dir set);
 //           path — path to to_device.jsonl
-//   output: none (errors printed to stderr, never fatal)
+//   output: Err when the journal cannot be read
 //   sideEffects: populates state.to_device.to_device_queue
 // replay_to_device:end
-fn replay_to_device(state: &std::sync::Arc<AppState>, path: &Path) {
-    let file = match File::open(path) {
-        Ok(f) => f,
-        Err(e) => {
-            eprintln!("matrix-hs replay: open {}: {e}", path.display());
-            return;
-        }
-    };
-    let reader = BufReader::new(file);
+fn replay_to_device(state: &std::sync::Arc<AppState>, path: &Path) -> Result<(), String> {
+    let bytes = read_journal_file(path)?;
+    let reader = BufReader::new(bytes.as_slice());
     {
         let mut queue = match state.to_device.to_device_queue.lock() {
             Ok(g) => g,
             Err(_) => {
                 eprintln!("matrix-hs replay: to_device_queue poisoned");
-                return;
+                return Err("to_device queue poisoned".to_string());
             }
         };
         for (line_no, line_result) in journal_lines(reader).enumerate() {
@@ -2082,6 +2095,7 @@ fn replay_to_device(state: &std::sync::Arc<AppState>, path: &Path) {
                 .push((pos, msg_id, ev));
         }
     }
+    Ok(())
 }
 
 // replay_room_key_versions:start
@@ -2486,14 +2500,9 @@ fn replay_device_otks(state: &std::sync::Arc<AppState>, path: &Path) {
 //   output: none
 //   sideEffects: populates state.revoked_devices
 // replay_revoked_devices:end
-fn replay_revoked_devices(state: &std::sync::Arc<AppState>, path: &Path) {
-    let text = match fs::read_to_string(path) {
-        Ok(t) => t,
-        Err(e) => {
-            eprintln!("matrix-hs replay: read {}: {e}", path.display());
-            return;
-        }
-    };
+fn replay_revoked_devices(state: &std::sync::Arc<AppState>, path: &Path) -> Result<(), String> {
+    let bytes = read_journal_file(path)?;
+    let text = String::from_utf8_lossy(&bytes);
     for (line_no, line) in text.lines().enumerate() {
         let line = line.trim();
         if line.is_empty() {
@@ -2529,6 +2538,7 @@ fn replay_revoked_devices(state: &std::sync::Arc<AppState>, path: &Path) {
             }
         }
     }
+    Ok(())
 }
 
 // bump_etag_replay:start
@@ -3444,28 +3454,14 @@ fn replay_room_journal(state: &std::sync::Arc<AppState>, path: &Path) {
 //   input:  state — Arc<AppState>; path — accounts.jsonl path
 //   output: none (errors logged to stderr)
 //   sideEffects: mutates state.users
-fn replay_accounts(state: &std::sync::Arc<AppState>, path: &Path) {
-    let file = match File::open(path) {
-        Ok(f) => f,
-        Err(e) => {
-            eprintln!("matrix-hs replay: open accounts {}: {e}", path.display());
-            return;
-        }
-    };
-    let reader = BufReader::new(file);
-    for (line_no, line_result) in journal_lines(reader).enumerate() {
-        let line = match line_result {
-            Ok(l) => l,
-            Err(e) => {
-                eprintln!("matrix-hs replay: accounts line {}: {e}", line_no + 1);
-                continue;
-            }
-        };
-        let line = line.trim();
+fn replay_accounts(state: &std::sync::Arc<AppState>, path: &Path) -> Result<(), String> {
+    let bytes = read_journal_file(path)?;
+    for (line_no, line) in bytes.split(|&b| b == b'\n').enumerate() {
+        let line = line.trim_ascii();
         if line.is_empty() {
             continue;
         }
-        let rec: Value = match serde_json::from_str(line) {
+        let rec: Value = match serde_json::from_slice(line) {
             Ok(v) => v,
             Err(e) => {
                 eprintln!("matrix-hs replay: accounts parse line {}: {e}", line_no + 1);
@@ -3513,6 +3509,7 @@ fn replay_accounts(state: &std::sync::Arc<AppState>, path: &Path) {
             );
         }
     }
+    Ok(())
 }
 // replay_accounts:end
 
@@ -3525,12 +3522,10 @@ fn replay_accounts(state: &std::sync::Arc<AppState>, path: &Path) {
 //   output: none (unreadable lines logged to stderr)
 //   sideEffects: mutates state.users and state.deactivated
 // replay_account_state:end
-fn replay_account_state(state: &std::sync::Arc<AppState>, path: &Path) {
-    let Ok(file) = File::open(path) else {
-        return;
-    };
-    for line in journal_lines(BufReader::new(file)).map_while(Result::ok) {
-        let Ok(rec) = serde_json::from_str::<Value>(line.trim()) else {
+fn replay_account_state(state: &std::sync::Arc<AppState>, path: &Path) -> Result<(), String> {
+    let bytes = read_journal_file(path)?;
+    for line in bytes.split(|&b| b == b'\n').filter(|l| !l.trim_ascii().is_empty()) {
+        let Ok(rec) = serde_json::from_slice::<Value>(line.trim_ascii()) else {
             eprintln!("matrix-hs replay: {}: unreadable line", path.display());
             continue;
         };
@@ -3544,6 +3539,7 @@ fn replay_account_state(state: &std::sync::Arc<AppState>, path: &Path) {
             state.restore_epoch(localpart, u32::try_from(epoch).unwrap_or(u32::MAX), keep);
         }
     }
+    Ok(())
 }
 
 // replay_aliases:start

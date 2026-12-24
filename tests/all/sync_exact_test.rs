@@ -280,7 +280,7 @@ fn a_token_of_another_node_hides_and_acknowledges_nothing() {
 fn a_copied_directory_is_another_stream_and_a_clock_set_back_reuses_nothing() {
     let open = |dir: &std::path::Path| {
         let state = mrgd::AppState::new();
-        state.open_stream(dir);
+        state.open_stream(dir).expect("stream");
         state
     };
     let dir = test_dir::TestDir::new("stream-own");

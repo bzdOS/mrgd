@@ -8,6 +8,7 @@
 // DEPENDENCIES: tests/all/real_server.rs, the route table's source
 // END_AI_HEADER
 
+use crate::common;
 use crate::real_server::{http, Server, User, C};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -349,4 +350,88 @@ fn the_account_journal_survives_a_torn_line_and_lists_older_logins() {
     assert!(devices["devices"].as_array().expect("list").iter().any(|d| d["device_id"] == "OLD"), "{devices}");
     assert_eq!(server.ok("GET", &data("m.one"), Some(&a.token), None), json!({"n": 1}));
     assert_eq!(server.ok("GET", &data("m.two"), Some(&a.token), None), json!({"n": 2}));
+}
+
+// A journal that is there and cannot be read stops the start and is left as it
+// is: starting without it would open revoked sessions, and rewriting it from
+// what was read would erase them for good.
+#[cfg(unix)]
+#[test]
+fn a_journal_that_cannot_be_read_stops_the_start_and_is_not_rewritten() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut server = Server::new("restart-unreadable");
+    let a = server.register("a");
+    let b = server.register("b");
+    let out = login(&server, "a", "OUT").1["access_token"].as_str().expect("token").to_string();
+    server.ok("POST", &format!("{C}/logout"), Some(&out), Some(&json!({})));
+    server.ok("PUT", &format!("{C}/user/{}/account_data/m.one", a.id), Some(&a.token), Some(&json!({"n": 1})));
+    let message = json!({"messages": {b.id.clone(): {b.device.clone(): {"body": "key"}}}});
+    server.ok("PUT", &format!("{C}/sendToDevice/m.test/1"), Some(&a.token), Some(&message));
+    let pusher = json!({"pushkey": "k", "app_id": "a", "kind": "http", "app_display_name": "A",
+                        "device_display_name": "D", "lang": "en", "data": {"url": "http://127.0.0.1:1/_matrix/push/v1/notify"}});
+    server.ok("POST", &format!("{C}/pushers/set"), Some(&a.token), Some(&pusher));
+    server.stop(false);
+
+    for name in ["account_state.jsonl", "accounts.jsonl", "revoked_devices.jsonl", "to_device.jsonl", "stream.jsonl", "pushers.json"] {
+        let path = server.dir.join(name);
+        let before = std::fs::read(&path).expect(name);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+        // Root reads it all the same: the server is then started without that right.
+        let mut command = if std::fs::File::open(&path).is_ok() {
+            let mut c = std::process::Command::new("setpriv");
+            c.arg("--bounding-set=-dac_override,-dac_read_search").arg(common::matrix_hs_bin());
+            c
+        } else {
+            std::process::Command::new(common::matrix_hs_bin())
+        };
+        let mut child = command
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("MATRIX_HS_LISTEN", format!("127.0.0.1:{}", server.port))
+            .env("MATRIX_HS_DATA_DIR", &*server.dir)
+            .env("MATRIX_HS_TOKEN_SECRET", "sync-exact-test-secret-0123456789")
+            .env("MATRIX_HS_CATCHUP_PEER_WAIT_MS", "0")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn");
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("wait") {
+                break Some(status);
+            }
+            if std::time::Instant::now() > end {
+                break None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        let _ = child.kill();
+        let said = std::io::read_to_string(child.stderr.take().expect("stderr")).expect("read");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+        assert!(status.is_some_and(|s| !s.success()), "{name}: the server started without it: {said}");
+        assert!(said.contains(name), "{name} is not named: {said}");
+        assert_eq!(std::fs::read(&path).expect(name), before, "{name} was changed");
+    }
+    server.start();
+    let (status, got) = http(server.port, "GET", &format!("{C}/account/whoami"), Some(&out), None).expect("answer");
+    assert_eq!(status, 401, "the signed-out session stays out: {got}");
+}
+
+// A closed account's settings leave the journal at the next start; its keys stay.
+#[test]
+fn a_closed_account_takes_its_settings_with_it() {
+    let mut server = Server::new("restart-closed");
+    let a = server.register("a");
+    server.ok("PUT", &format!("{C}/user/{}/account_data/m.private", a.id), Some(&a.token), Some(&json!({"n": "secret"})));
+    server.ok("PUT", &format!("{C}/user/{}/rooms/!r:x/tags/u.private", a.id), Some(&a.token), Some(&json!({})));
+    let path = format!("{C}/account/deactivate");
+    let (_, asked) = http(server.port, "POST", &path, Some(&a.token), Some(&json!({}))).expect("answer");
+    let auth = json!({"type": "m.login.password", "session": asked["session"],
+                      "identifier": {"type": "m.id.user", "user": a.id}, "password": "sync-exact"});
+    server.ok("POST", &path, Some(&a.token), Some(&json!({"auth": auth})));
+    server.restart(false);
+    let journal = std::fs::read_to_string(server.dir.join("account_state.jsonl")).expect("journal");
+    assert!(!journal.contains("m.private") && !journal.contains("u.private"), "{journal}");
+    assert!(journal.contains("deactivated"), "{journal}");
 }
