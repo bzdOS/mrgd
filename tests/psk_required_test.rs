@@ -144,6 +144,8 @@ fn wait_exit_or_dump(child: &mut crate::common::test_child::ChildGuard, dir: &st
     }
 }
 
+// The single-node build has no cluster mode: it does not read the zenoh variables.
+#[cfg(feature = "cluster")]
 #[test]
 fn cluster_without_psk_is_refused() {
     let port = free_port();

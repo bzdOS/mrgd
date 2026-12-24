@@ -53,7 +53,7 @@ PORT=$(cat "$W/port")
 echo "$SRV" > "$W/pid"; echo "thread ok" > "$W/svc.log"
 # stand-in for sockstat: the "process" listens on the expected pair
 printf '#!/bin/sh\necho "u cmd %s tcp4 *:1 127.0.0.1:7447 x"\necho "u cmd %s tcp4 *:1 127.0.0.1:8448 x"\n' "$SRV" "$SRV" > "$W/ss.sh"; chmod +x "$W/ss.sh"
-export STAND_WORK="$W/work"
+export STAND_WORK="$W/work" MRGD_REG_TOKEN_FILE="$W/reg.token"
 OK=1
 STAND_URL="http://127.0.0.1:$PORT" STAND_SUDO= STAND_PID_FILE="$W/pid" STAND_LOG_FILE="$W/svc.log" STAND_SOCKSTAT="sh $W/ss.sh" \
 	sh "$HERE/stand-checks.sh" > "$W/chk.txt" 2>&1; RC=$?

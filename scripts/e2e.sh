@@ -47,6 +47,7 @@ export CARGO_TARGET_DIR
 BIN="${CARGO_TARGET_DIR}/debug/matrix-hs"
 # Guard source: the launcher refuses root / missing / foreign-owned data dir.
 . "$(dirname "$0")/harness-guard.sh"
+. "$(dirname "$0")/register-lib.sh"
 
 # All requests target loopback — never route them through an ambient HTTP proxy.
 # `--noproxy '*'` is more reliable than exporting no_proxy for every curl.
@@ -68,6 +69,7 @@ DATA_DIR="$(mktemp -d "${TMPDIR:-/tmp}/e2e-data.XXXXXX")" || { echo "e2e.sh: FAI
 # `--features cluster` build; harmless (ignored) in the default single-node build.
 MATRIX_HS_LISTEN="127.0.0.1:${PORT}" \
 MATRIX_HS_DATA_DIR="$DATA_DIR" \
+MATRIX_HS_REGISTRATION_TOKEN_FILE="$DATA_DIR/reg.token" \
 MATRIX_HS_ZENOH_PREFIX="mrgd/e2e/room" \
 MATRIX_HS_BARRIER_KEY="mrgd/e2e/barrier" \
   sh -c '. "$1" && shift && mrgd_harness_guard && exec "$0"' "$BIN" "$(dirname "$0")/harness-guard.sh" &
@@ -88,21 +90,10 @@ echo "=== versions ==="
 "${CURL[@]}" "$BASE/../../../_matrix/client/versions" | (command -v jq >/dev/null && jq . || cat)
 
 echo ""
-echo "=== register (Matrix UIA: 401 challenge, then m.login.dummy) ==="
-# Step 1: initial POST with no auth → HTTP 401 + a UIA session id.
-# curl -f fails on 401, so drop -f for this one call and read the body directly.
-CHALLENGE=$(curl --noproxy '*' -s -X POST "$BASE/register" \
-  -H "Content-Type: application/json" \
-  -d '{"username":"testuser","password":"s3cr3t"}')
-SESSION=$(printf '%s' "$CHALLENGE" \
-  | (command -v jq >/dev/null && jq -r '.session' || grep -o '"session":"[^"]*"' | cut -d'"' -f4))
-echo "uia session: $SESSION"
-
-# Step 2: resubmit with the dummy auth stage + session → HTTP 200 + access_token.
-TOKEN=$("${CURL[@]}" -X POST "$BASE/register" \
-  -H "Content-Type: application/json" \
-  -d "{\"username\":\"testuser\",\"password\":\"s3cr3t\",\"auth\":{\"type\":\"m.login.dummy\",\"session\":\"$SESSION\"}}" \
-  | (command -v jq >/dev/null && jq -r '.access_token' || grep -o '"access_token":"[^"]*"' | cut -d'"' -f4))
+echo "=== register (one-time registration token) ==="
+CODE=$(mrgd_register "http://127.0.0.1:${PORT}" "$DATA_DIR/reg.token" testuser s3cr3t "$DATA_DIR/register.json") \
+  || { echo "e2e.sh: FAIL: register $CODE" >&2; exit 1; }
+TOKEN=$(grep -o '"access_token":"[^"]*"' "$DATA_DIR/register.json" | cut -d'"' -f4)
 echo "access_token: $TOKEN"
 
 echo ""

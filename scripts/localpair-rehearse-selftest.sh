@@ -80,7 +80,9 @@ run_case() {
 	python3 "$W/fake.py" "$1" "$W/ports" &
 	SRV=$!
 	_i=0; while [ ! -s "$W/ports" ] && [ $_i -lt 50 ]; do sleep 0.2; _i=$((_i + 1)); done
-	PAIR_DIR="$W/pair" PAIR_STAND_PID=1 PAIR_STAND_SHA_PREFIX=x PAIR_USER=x PAIR_STAND_ZENOH_PORT=1 \
+	# the stubbed pair has no other user: its token files are ours
+	mkdir -p "$W/pair/a" "$W/pair/b"
+	MRGD_REG_AS= PAIR_DIR="$W/pair" PAIR_STAND_PID=1 PAIR_STAND_SHA_PREFIX=x PAIR_USER=x PAIR_STAND_ZENOH_PORT=1 \
 	REH_WORK="$W/run" REH_LOAD_S=1 REH_QUIET_S=0 REH_CONV_WAIT_S=1 REH_SOAK_S=1 REH_SEE_S=3 REH_JOIN_S=5 \
 	REH_UP_CMD="sh $W/up.sh" REH_DOWN_CMD="sh $W/down.sh" REH_GEN_CMD="sh $W/gen.sh" \
 	REH_CONVERGE_CMD="sh $W/conv.sh" REH_WATCH_CMD="sh $W/watch.sh" \

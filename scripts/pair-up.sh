@@ -142,6 +142,8 @@ clean_up() {
 		echo "export MATRIX_HS_ZENOH_SCOUTING='off'"
 		echo "export MATRIX_HS_KEYS_PSK='$KPSK'"
 		echo "export MATRIX_HS_TOKEN_SECRET='$TSEC'"
+		# nobody registers until a one-time token is written here (register-lib.sh)
+		echo "export MATRIX_HS_REGISTRATION_TOKEN_FILE='$PAIR_DIR/reg.token'"
 		[ -z "${PAIR_ZENOH_PREFIX:-}" ] || echo "export MATRIX_HS_ZENOH_PREFIX='$PAIR_ZENOH_PREFIX'"
 		[ -z "${PAIR_KEYS_PREFIX:-}" ] || echo "export MATRIX_HS_KEYS_PREFIX='$PAIR_KEYS_PREFIX'"
 		[ -z "${PAIR_BARRIER_KEY:-}" ] || echo "export MATRIX_HS_BARRIER_KEY='$PAIR_BARRIER_KEY'"
@@ -225,6 +227,7 @@ local_up() {
 			echo "export MATRIX_HS_KEYS_PSK='$KPSK'"
 			echo "export MATRIX_HS_TOKEN_SECRET='$TSEC'"
 			[ -z "${PAIR_CATCHUP_S:-}" ] || echo "export MATRIX_HS_CATCHUP_INTERVAL_SECS='$PAIR_CATCHUP_S'"
+			echo "export MATRIX_HS_REGISTRATION_TOKEN_FILE='$PAIR_DIR/$1/reg.token'"
 		} | sudo tee "$PAIR_DIR/$1/node.env" >/dev/null
 		sudo chown "$PAIR_USER" "$PAIR_DIR/$1/node.env"; sudo chmod 600 "$PAIR_DIR/$1/node.env"
 	}
