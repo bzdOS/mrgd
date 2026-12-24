@@ -9,6 +9,9 @@
 // END_AI_HEADER
 #![cfg(all(unix, feature = "scripting", feature = "hub-git"))]
 
+#[path = "fixtures/hub_plugin/package.rs"]
+mod fixture;
+
 use runtime::embed::{HubError, HubNode};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
@@ -249,7 +252,7 @@ impl Server {
 
     fn device(&self, name: &str) -> (HubNode, PathBuf) {
         let dir = self.dir.join(name);
-        (HubNode::open(&dir, "phone").expect("open"), dir)
+        (HubNode::open(&dir, "phone", fixture::package()).expect("open"), dir)
     }
 }
 
@@ -352,7 +355,7 @@ fn two_devices_converge_and_write_only_their_own_refs() {
 
     // The hub opened again knows its node name and its repository.
     drop(a);
-    let again = HubNode::open(&a_dir, "phone").expect("open again");
+    let again = HubNode::open(&a_dir, "phone", fixture::package()).expect("open again");
     add(&again, "later");
     let status = parsed(again.sync());
     assert!(status.get("unsent").is_none(), "{status}");
@@ -665,7 +668,7 @@ fn child_that_syncs() {
     let Ok(dir) = std::env::var("HUBGIT_CHILD") else {
         return;
     };
-    let _ = HubNode::open(Path::new(&dir), "phone")
+    let _ = HubNode::open(Path::new(&dir), "phone", fixture::package())
         .expect("open")
         .sync();
 }
@@ -700,7 +703,7 @@ fn a_hub_killed_mid_write_syncs_on_the_next_start() {
     child.kill().expect("kill");
     child.wait().expect("wait");
     assert!(lock.exists(), "the kill came after the write");
-    let status = parsed(HubNode::open(&a_dir, "phone").expect("open").sync());
+    let status = parsed(HubNode::open(&a_dir, "phone", fixture::package()).expect("open").sync());
     assert!(status.get("unsent").is_none(), "{status}");
 }
 
@@ -716,7 +719,7 @@ fn a_cut_checkout_is_not_sent_as_the_devices_change() {
     std::fs::write(a_dir.join("zz.jsonl"), &lines[..lines.len() - 5]).expect("cut file");
     std::fs::write(a_dir.join(".git/mrgd-checkout"), tree).expect("marker");
     std::fs::write(a_dir.join(".git/objects/pack/pack_git2_cut"), "half").expect("pack");
-    parsed(HubNode::open(&a_dir, "phone").expect("open").sync());
+    parsed(HubNode::open(&a_dir, "phone", fixture::package()).expect("open").sync());
     assert_eq!(
         std::fs::read_to_string(a_dir.join("zz.jsonl")).expect("file"),
         lines
@@ -729,16 +732,16 @@ fn locks_of_a_live_writer_and_of_a_foreign_repository_stay() {
     let server = Server::start("locks", 1000);
     let a_dir = joined_by_path(&server);
     let lock = a_dir.join(".git/index.lock");
-    let held = HubNode::open(&a_dir, "phone").expect("open");
+    let held = HubNode::open(&a_dir, "phone", fixture::package()).expect("open");
     std::fs::write(&lock, "").expect("lock");
-    let _second = HubNode::open(&a_dir, "phone").expect("second");
+    let _second = HubNode::open(&a_dir, "phone", fixture::package()).expect("second");
     assert!(lock.exists(), "a live writer lost its lock");
     drop((held, _second));
 
     let foreign = server.dir.join("work");
     let lock = foreign.join(".git/index.lock");
     std::fs::write(&lock, "").expect("lock");
-    HubNode::open(&foreign, "phone").expect("open");
+    HubNode::open(&foreign, "phone", fixture::package()).expect("open");
     assert!(lock.exists(), "a repository of its own was touched");
 }
 
@@ -786,7 +789,7 @@ fn a_torn_line_is_not_sent_to_the_other_devices() {
 fn a_checkout_the_disk_cuts_off_is_not_sent_as_the_devices_change() {
     const CHILD: &str = "MRGD_TEST_FULL_CHECKOUT";
     if let Ok(dir) = std::env::var(CHILD) {
-        let b = HubNode::open(Path::new(&dir), "phone").expect("open");
+        let b = HubNode::open(Path::new(&dir), "phone", fixture::package()).expect("open");
         let why = b.sync().expect_err("a checkout past the limit");
         assert!(why.message.contains("File too large"), "{why}");
         return;
@@ -833,7 +836,7 @@ fn a_checkout_the_disk_cuts_off_is_not_sent_as_the_devices_change() {
     assert!(!b_dir.join("new.md").exists());
 
     // With room again the same exchange finishes and nothing cut goes back.
-    let b = HubNode::open(&b_dir, "phone").expect("open again");
+    let b = HubNode::open(&b_dir, "phone", fixture::package()).expect("open again");
     parsed(b.sync());
     server.merge_devices();
     parsed(a.sync());
@@ -865,7 +868,7 @@ fn join_says_why_its_first_sync_failed() {
     assert_eq!(status["verdict"]["kind"], "offline", "{status}");
     // The next start of the application does not call it synced either.
     drop(a);
-    let a = HubNode::open(&dir, "phone").expect("open again");
+    let a = HubNode::open(&dir, "phone", fixture::package()).expect("open again");
     let status = parsed::<()>(Ok(a.status()));
     assert_eq!(status["state"], "offline", "{status}");
     assert_eq!(status["verdict"]["kind"], "offline", "{status}");
@@ -894,7 +897,7 @@ fn the_device_key_is_sealed_under_the_applications_storage_key() {
     let server = Server::start("keyseal", 1000);
     let dir = server.dir.join("a");
     let open =
-        |key: Option<[u8; 32]>| HubNode::open_with_store_key(&dir, "phone", key).expect("open");
+        |key: Option<[u8; 32]>| HubNode::open_with_store_key(&dir, "phone", key, fixture::package()).expect("open");
 
     // Joined without a storage key: kept as given, and the status says so.
     let status = join(&open(None), &server.record(A));
@@ -930,7 +933,7 @@ fn the_device_key_is_sealed_under_the_applications_storage_key() {
 fn a_join_with_a_storage_key_never_writes_the_key_in_the_open() {
     let server = Server::start("keyjoin", 1000);
     let dir = server.dir.join("a");
-    let hub = HubNode::open_with_store_key(&dir, "phone", Some([7; 32])).expect("open");
+    let hub = HubNode::open_with_store_key(&dir, "phone", Some([7; 32]), fixture::package()).expect("open");
     let status = join(&hub, &server.record(A));
     assert_eq!(status["key_storage"], "sealed", "{status}");
     no_open_key(&dir);
@@ -982,7 +985,7 @@ fn a_file_changed_on_both_sides_is_a_conflict() {
 fn the_last_exchange_says_joined_and_verdict_but_not_unsent() {
     let server = Server::start("lastx", 1000);
     let a_dir = joined_by_path(&server);
-    let a = HubNode::open(&a_dir, "phone").expect("open");
+    let a = HubNode::open(&a_dir, "phone", fixture::package()).expect("open");
     parsed(a.sync());
     add(&a, "not sent yet");
     let sync = runtime::hub_sync::HubSync::new(&a_dir);

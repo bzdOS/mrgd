@@ -1,5 +1,5 @@
 // START_AI_HEADER
-// MODULE: plugins/hub/hub-rooms/src/lib.rs
+// MODULE: crates/hub-rooms/src/lib.rs
 // PURPOSE: The hub plugin's projection policy. The shared contract (card data
 //          format, room identity, fixed face, seed values, throttle,
 //          timestamps, the RoomSink/HubProjection traits) lives in

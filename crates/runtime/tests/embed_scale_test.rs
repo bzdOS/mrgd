@@ -15,6 +15,9 @@
 // END_AI_HEADER
 #![cfg(feature = "scripting")]
 
+#[path = "fixtures/hub_plugin/package.rs"]
+mod fixture;
+
 use runtime::embed::HubNode;
 use serde_json::Value;
 use std::io::Write;
@@ -101,7 +104,7 @@ fn send(writer: &str) {
 fn measure() {
     let dir = std::env::var("HUB_MEASURE_DIR").expect("HUB_MEASURE_DIR");
     let dir = std::path::Path::new(&dir);
-    let node = step("open", || HubNode::open(dir, "measure").expect("open"));
+    let node = step("open", || HubNode::open(dir, "measure", fixture::package()).expect("open"));
     let record = std::env::var("HUB_MEASURE_RECORD").ok();
     let joined = node.status().contains("\"joined\":true") || dir.join("measured").is_file();
     if let Some(record) = record.as_ref().filter(|_| !joined) {

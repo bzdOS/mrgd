@@ -182,7 +182,7 @@ pub fn take_hub_writes_for(_hub_dir: &std::path::Path) -> Vec<HubWrite> {
 /// re-arms that time budget before each top-level Lua entry point. `outbox` collects
 /// sends made from Lua through the host API, never through a network global.
 // CONTRACT: Where the widget vocabulary comes from: a file the server names, or
-// the text compiled in with the embedded plugin.
+// the text of the plugin the application handed over.
 #[cfg(feature = "scripting")]
 #[derive(Clone)]
 enum Vocab {
@@ -461,6 +461,12 @@ impl Scripting {
         }
         *guard = keep;
         writes
+    }
+
+    // CONTRACT: Whether a loaded script draws the hub view.
+    #[cfg(feature = "scripting")]
+    pub fn has_hub_view(&self) -> bool {
+        self.with_hook("hub_widget_view", |_| ()).is_some()
     }
 
     // hub_view_package:start
@@ -1197,6 +1203,10 @@ impl Scripting {
     }
 
     /// No package builder without the `scripting` feature (no Lua view).
+    pub fn has_hub_view(&self) -> bool {
+        false
+    }
+
     pub fn hub_view_package(
         &self,
         _room_id: &str,
@@ -1209,13 +1219,13 @@ impl Scripting {
 
 // test:hub_plugin_package_reads_fixture_hub:start
 //   purpose: RED->GREEN for the hub data slice: the manifest-driven package
-//            plugins/hub loads through load_dir, its module executes, and the
+//            tests/fixtures/hub_plugin loads through load_dir, its module executes, and the
 //            hub_* natives read a TEST hub directory the test itself creates —
 //            project rooms (id/name), the room's task events and the room's
 //            journal tail — with no writes anywhere.
 //   input:  fixture hub dir (projects/*.md, journal.*.jsonl,
 //           tasks.*.events.jsonl) built in the test; package dir resolved from
-//           CARGO_MANIFEST_DIR/../../plugins/hub.
+//           CARGO_MANIFEST_DIR/tests/fixtures/hub_plugin.
 //   output: Lua asserts pass and the chunk returns "ok".
 //   sideEffects: creates and removes the fixture temp dir; reads the package
 //                and the fixture; no hub, no network, no env changes.
@@ -1332,7 +1342,7 @@ mod tests {
         )
         .unwrap();
 
-        let pkg = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/hub");
+        let pkg = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hub_plugin");
         let s = Scripting::default();
         s.load_dir(pkg.to_str().expect("utf-8 package path"))
             .expect("test package must load under the sandbox");
@@ -1379,130 +1389,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&hub);
     }
 
-    // test:hub_plugin_view_uses_vocab_and_falls_back:start
-    //   purpose: The view slice: hub.lua builds the "HubWhole" rfw description
-    //            as { data = { view, by_role }, widgets } from the fixture hub
-    //            data, takes every widget name from the SYNTHETIC vocabulary
-    //            by role, serves HubFallback for a role the vocabulary lacks
-    //            and for a role with no data source, and degrades the whole
-    //            view to HubFallback when the vocabulary is unreadable.
-    //   input:  fixture hub dir and synthetic vocab file written by the test;
-    //           package dir resolved from CARGO_MANIFEST_DIR/../../plugins/hub.
-    //   output: Lua asserts pass and the chunks return "ok".
-    //   sideEffects: creates and removes the fixture temp dir; no env changes,
-    //                no hub, no network.
-    // test:hub_plugin_view_uses_vocab_and_falls_back:end
-    #[test]
-    fn hub_plugin_view_uses_vocab_and_falls_back() {
-        let dir = std::env::temp_dir().join(format!("mhs_hubview_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let hub = dir.join("hub");
-        std::fs::create_dir_all(hub.join("projects")).unwrap();
-        std::fs::write(hub.join("projects").join("alpha.md"), "# Alpha Project\n").unwrap();
-        std::fs::write(
-            hub.join("tasks.nodeone.events.jsonl"),
-            [
-                r#"{"ev":"add","id":"t1","project":"alpha"}"#,
-                r#"{"ev":"add","id":"t2","project":"alpha"}"#,
-                r#"{"ev":"close","id":"t1","project":"alpha"}"#,
-                r#"{"ev":"add","id":"t3","project":"alpha","depends_on":["t1"]}"#,
-            ]
-            .join("\n")
-                + "\n",
-        )
-        .unwrap();
-        std::fs::write(
-            hub.join("journal.nodeone.jsonl"),
-            [
-                r#"{"ts":100,"project":"alpha","kind":"note","text":"a1"}"#,
-                r#"{"ts":101,"project":"alpha","kind":"attempt","text":"a2"}"#,
-                r#"{"ts":102,"project":"alpha","kind":"done","text":"a3"}"#,
-            ]
-            .join("\n")
-                + "\n",
-        )
-        .unwrap();
-        let vocab = dir.join("VOCAB.md");
-        std::fs::write(
-            &vocab,
-            "# Synthetic widget vocabulary (hub view test)\n\
-             Board: `FakeBoard` and `FakeBoardCard` — kanban\n\
-             Mesh: `FakeMesh` and `FakeMeshEdge` — graph\n\
-             Log: `FakeLog` — journal\n\
-             Tries: `FakeAttempts` — attempts\n\
-             Chip: `FakePresenceChip` — presence\n\
-             Fallback: `HubFallback`\n",
-        )
-        .unwrap();
-
-        let pkg = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/hub");
-        let s = Scripting::default();
-        s.load_dir(pkg.to_str().expect("utf-8 package path"))
-            .expect("test package must load under the sandbox");
-        s.set_hub_dir(&hub);
-        s.set_widgets_vocab(&vocab);
-        let summary = eval::<String>(
-            &s,
-            r#"
-            local view = hub_widget_view("!hub-alpha:hubd")
-            assert(view.data.view == "HubWhole", "view name")
-            assert(#view.widgets == 8, "one widget per filled part: " .. #view.widgets)
-            local vocab = hub_widgets_vocab()
-            local allowed = { HubFallback = true }
-            for _, n in ipairs(vocab.names) do allowed[n] = true end
-            for _, w in ipairs(view.widgets) do
-                assert(allowed[w.type],
-                    "widget name not in the vocabulary: " .. tostring(w.type))
-            end
-            assert(view.data.by_role.kanban == "FakeBoard", "kanban role")
-            assert(view.data.by_role.graph == "FakeMesh", "graph role")
-            assert(view.data.by_role.journal == "FakeLog", "journal role")
-            assert(view.data.by_role.attempts == "FakeAttempts", "attempts role")
-            assert(view.data.by_role.presence == nil, "nobody is here: no presence part")
-            assert(view.data.by_role.laws == nil, "no laws: no laws part")
-            assert(view.data.by_role.thread == "HubFallback", "thread falls back")
-            local by = {}
-            -- the kanban role is two parts, one per column
-            local columns = {}
-            for _, w in ipairs(view.widgets) do
-                by[w.role] = w.data
-                if w.role == "kanban" then
-                    for name, cards in pairs(w.data.columns) do columns[name] = cards end
-                end
-            end
-            assert(by.kanban.tasks == 3, "kanban tasks: " .. tostring(by.kanban.tasks))
-            assert(columns.open[1].id == "t3" and columns.open[2].id == "t2",
-                "kanban open cards")
-            assert(columns.closed[1].id == "t1", "kanban closed cards")
-            assert(#by.graph.nodes == 3, "graph nodes: " .. #by.graph.nodes)
-            assert(#by.graph.edges == 1 and by.graph.critical_path == 2,
-                "graph edges/critical: " .. #by.graph.edges .. "/" ..
-                tostring(by.graph.critical_path))
-            assert(by.journal.lines == 3, "journal lines: " .. tostring(by.journal.lines))
-            assert(by.attempts.n == 1, "attempts: " .. tostring(by.attempts.n))
-            return "ok"
-            "#,
-        )
-        .expect("hub view assertions must pass");
-        assert_eq!(summary, "ok");
-
-        s.set_widgets_vocab(&dir.join("MISSING.md"));
-        let summary = eval::<String>(
-            &s,
-            r#"
-            local view = hub_widget_view("!hub-alpha:hubd")
-            assert(view.data.view == "HubWhole", "view name in fallback")
-            assert(view.data.by_role.whole == "HubFallback", "by_role falls back")
-            assert(#view.widgets == 1, "whole view must be one widget")
-            assert(view.widgets[1].type == "HubFallback", "whole view falls back")
-            return "ok"
-            "#,
-        )
-        .expect("missing vocabulary must degrade the whole view");
-        assert_eq!(summary, "ok");
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 
     // test:hub_view_package_builds_pointer:start
     //   purpose: Variant A package+pointer: the Rust builder runs hub_widget_view
@@ -1511,7 +1397,7 @@ mod tests {
     //            widget-set version and a non-empty fallback text. Round-trip:
     //            bytes parse back to a widgets array carrying type/data, and the
     //            pointer sha256 equals sha256_hex of the exact bytes.
-    //   input:  fixture hub dir + synthetic vocab; real plugins/hub/manifest.toml
+    //   input:  fixture hub dir + synthetic vocab; the fixture manifest.toml
     //           for the expected widget-set version.
     //   output: assertions pass; builder returns bytes and a Pointer.
     //   sideEffects: creates/removes a temp dir; reads the package + manifest;
@@ -1553,7 +1439,7 @@ mod tests {
         )
         .unwrap();
 
-        let pkg = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/hub");
+        let pkg = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hub_plugin");
         let s = Scripting::default();
         s.load_dir(pkg.to_str().expect("utf-8 package path"))
             .expect("test package must load under the sandbox");
@@ -1587,7 +1473,7 @@ mod tests {
             .get("widgets")
             .and_then(|w| w.as_array())
             .expect("package has a widgets array");
-        assert_eq!(widgets.len(), 7, "one widget per part with content");
+        assert_eq!(widgets.len(), 5, "one widget per part with content");
         for w in widgets {
             let ty = w.get("type").and_then(|t| t.as_str()).unwrap_or("");
             assert!(!ty.is_empty(), "every widget has a type: {w}");
@@ -1618,358 +1504,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // test:hub_view_package_vocab_roles:start
-    //   purpose: The package path emits an rfw view whose widget names for every
-    //            listed role come only from the vocabulary: hub_view_package on
-    //            a fixture hub dir with a synthetic per-role dictionary returns
-    //            bytes whose widgets carry the role's vocabulary name and its
-    //            full composition when a data source exists, HubFallback when
-    //            not. No widget name is invented by the view.
-    //   input:  fixture hub dir + synthetic per-role vocab written by the test;
-    //           real plugin manifest for the widget-set version.
-    //   output: assertions pass; the named test finishes green.
-    //   sideEffects: creates/removes a temp dir; reads the package + manifest;
-    //                no hub, no network, no env changes.
-    // test:hub_view_package_vocab_roles:end
-    #[test]
-    fn hub_view_package_vocab_roles() {
-        let dir = std::env::temp_dir().join(format!("mhs_vocabroles_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let hub = dir.join("hub");
-        std::fs::create_dir_all(hub.join("projects")).unwrap();
-        std::fs::write(
-            hub.join("projects").join("alpha.md"),
-            "# Alpha Project\n\n## Laws\n- keep it small\n",
-        )
-        .unwrap();
-        std::fs::write(
-            hub.join("presence.nodeone.json"),
-            r#"{"agents":[{"agent":"dev","last_seen":"2999-01-01T12:00:00Z"}]}"#,
-        )
-        .unwrap();
-        std::fs::write(
-            hub.join("tasks.nodeone.events.jsonl"),
-            [
-                r#"{"ev":"add","id":"t1","project":"alpha"}"#,
-                r#"{"ev":"close","id":"t1","project":"alpha"}"#,
-                r#"{"ev":"add","id":"t2","project":"alpha"}"#,
-            ]
-            .join("\n")
-                + "\n",
-        )
-        .unwrap();
-        std::fs::write(
-            hub.join("journal.nodeone.jsonl"),
-            [
-                r#"{"ts":100,"project":"alpha","kind":"note","text":"a1"}"#,
-                r#"{"ts":101,"project":"alpha","kind":"done","text":"a2"}"#,
-                r#"{"ts":102,"project":"alpha","kind":"attempt","text":"a3"}"#,
-            ]
-            .join("\n")
-                + "\n",
-        )
-        .unwrap();
-        let vocab = dir.join("VOCAB.md");
-        std::fs::write(
-            &vocab,
-            "# Synthetic per-role widget vocabulary\n\
-             Board: `FakeKanbanCol` — kanban\n\
-             Mesh: `FakeGraphView` — graph\n\
-             Strip: `FakePresenceStrip` and `FakePresencePill` — presence\n\
-             Code: `FakeLawsCard` — laws\n\
-             Lines: `FakeJournalRow` — journal\n\
-             Tries: `FakeStatusChip` and `FakeTaskStepper` — attempts\n\
-             Digest: `FakeDigestRow` and `FakeMetricSpark` — morning\n\
-             Fresh: `FakeFreshRow` and `FakeFreshSpark` — whatsnew\n\
-             Fallback: `HubFallback`\n",
-        )
-        .unwrap();
 
-        let pkg = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/hub");
-        let s = Scripting::default();
-        s.load_dir(pkg.to_str().expect("utf-8 package path"))
-            .expect("test package must load under the sandbox");
-        s.set_hub_dir(&hub);
-        s.set_widgets_vocab(&vocab);
 
-        let manifest_text =
-            std::fs::read_to_string(pkg.join("manifest.toml")).expect("read hub manifest");
-        let manifest =
-            crate::manifest::parse_manifest(&manifest_text).expect("hub manifest parses");
-        let version = manifest.min_widget_set.version.clone();
-
-        let (bytes, _pointer) = s
-            .hub_view_package("!hub-alpha:hubd", &version, "HubFallback")
-            .expect("hub_widget_view hook exists")
-            .expect("package builds");
-
-        let pkg_json: serde_json::Value =
-            serde_json::from_slice(&bytes).expect("package bytes are JSON");
-        let widgets = pkg_json
-            .get("widgets")
-            .and_then(|w| w.as_array())
-            .expect("package has a widgets array");
-
-        let mut allowed: std::collections::HashSet<String> = std::collections::HashSet::new();
-        allowed.insert("HubFallback".to_string());
-        let mut by_role: std::collections::HashMap<String, Vec<String>> =
-            std::collections::HashMap::new();
-        for (name, role) in read_widgets_vocab(&vocab) {
-            allowed.insert(name.clone());
-            by_role.entry(role).or_default().push(name);
-        }
-        for w in widgets {
-            let ty = w.get("type").and_then(|t| t.as_str()).unwrap_or("");
-            assert!(
-                allowed.contains(ty),
-                "widget name not in the vocabulary: {ty}"
-            );
-            if let Some(comp) = w.get("composition").and_then(|c| c.as_array()) {
-                for n in comp {
-                    let n = n.as_str().unwrap_or("");
-                    assert!(
-                        allowed.contains(n),
-                        "composition name not in the vocabulary: {n}"
-                    );
-                }
-            }
-        }
-
-        let listed = [
-            "kanban", "graph", "presence", "laws", "journal", "attempts", "morning", "whatsnew",
-        ];
-        for role in listed {
-            let names = by_role.get(role).expect("listed role is in the vocabulary");
-            let w = widgets
-                .iter()
-                .find(|w| w.get("role").and_then(|r| r.as_str()) == Some(role))
-                .unwrap_or_else(|| panic!("{role} widget present"));
-            let ty = w.get("type").and_then(|t| t.as_str()).unwrap_or("");
-            assert_eq!(
-                ty,
-                names[0].as_str(),
-                "{role} uses its first vocabulary name"
-            );
-            assert_ne!(ty, "HubFallback", "{role} has vocabulary + data");
-            assert!(w.get("data").is_some(), "{role} widget carries data");
-            let comp = w
-                .get("composition")
-                .and_then(|c| c.as_array())
-                .unwrap_or_else(|| panic!("{role} composition present"));
-            let got: Vec<&str> = comp.iter().map(|n| n.as_str().unwrap_or("")).collect();
-            let want: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
-            assert_eq!(
-                got, want,
-                "{role} composition is the role's vocabulary names"
-            );
-        }
-
-        let fallback = widgets
-            .iter()
-            .find(|w| w.get("role").and_then(|r| r.as_str()) == Some("thread"))
-            .expect("thread widget present");
-        assert_eq!(
-            fallback.get("type").and_then(|t| t.as_str()),
-            Some("HubFallback"),
-            "role without vocabulary names falls back"
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    // test:hub_view_package_kanban_screen:start
-    //   purpose: The acceptance screen of the view slice through the package
-    //            path: hub_view_package on a fixture hub dir returns the rfw
-    //            description; its kanban screen carries the vocabulary's
-    //            kanban widget name and the project's kanban columns. Every
-    //            widget name is a vocabulary name or HubFallback, and each role
-    //            the vocabulary lacks is HubFallback, named one by one.
-    //   input:  fixture hub dir + synthetic vocabulary (only kanban and
-    //           presence named) written by the test; the real package and its
-    //           manifest widget-set version.
-    //   output: JSON assertions pass; the pointer sha256 is the hash of the
-    //           exact bytes and the fallback text is HubFallback.
-    //   sideEffects: creates/removes a temp dir; reads the package + manifest;
-    //                no hub, no network, no env changes.
-    // test:hub_view_package_kanban_screen:end
-    #[test]
-    fn hub_view_package_kanban_screen() {
-        let dir = std::env::temp_dir().join(format!("mhs_kanscreen_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let hub = dir.join("hub");
-        std::fs::create_dir_all(hub.join("projects")).unwrap();
-        std::fs::write(hub.join("projects").join("alpha.md"), "# Alpha Project\n").unwrap();
-        std::fs::write(
-            hub.join("tasks.nodeone.events.jsonl"),
-            [
-                r#"{"ev":"add","id":"t1","project":"alpha"}"#,
-                r#"{"ev":"add","id":"t2","project":"alpha"}"#,
-                r#"{"ev":"close","id":"t1","project":"alpha"}"#,
-                r#"{"ev":"add","id":"t3","project":"alpha","depends_on":["t1"]}"#,
-            ]
-            .join("\n")
-                + "\n",
-        )
-        .unwrap();
-        std::fs::write(
-            hub.join("journal.nodeone.jsonl"),
-            r#"{"ts":100,"project":"alpha","kind":"note","text":"a1"}"#.to_string() + "\n",
-        )
-        .unwrap();
-        let vocab = dir.join("VOCAB.md");
-        std::fs::write(
-            &vocab,
-            "# Synthetic widget vocabulary (kanban screen test)\n\
-             Board: `FakeKanbanBoard` and `FakeKanbanLane` — kanban\n\
-             Chip: `FakePresenceChip` — presence\n\
-             Fallback: `HubFallback`\n",
-        )
-        .unwrap();
-
-        let pkg = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/hub");
-        let s = Scripting::default();
-        s.load_dir(pkg.to_str().expect("utf-8 package path"))
-            .expect("test package must load under the sandbox");
-        s.set_hub_dir(&hub);
-        s.set_widgets_vocab(&vocab);
-
-        let manifest_text =
-            std::fs::read_to_string(pkg.join("manifest.toml")).expect("read hub manifest");
-        let manifest =
-            crate::manifest::parse_manifest(&manifest_text).expect("hub manifest parses");
-        let version = manifest.min_widget_set.version.clone();
-
-        let (bytes, pointer) = s
-            .hub_view_package("!hub-alpha:hubd", &version, "HubFallback")
-            .expect("hub_widget_view hook exists")
-            .expect("package builds");
-
-        let pkg_json: serde_json::Value =
-            serde_json::from_slice(&bytes).expect("package bytes are JSON");
-        assert_eq!(
-            pkg_json
-                .get("data")
-                .and_then(|d| d.get("view"))
-                .and_then(|v| v.as_str()),
-            Some("HubWhole"),
-            "view name"
-        );
-        let widgets = pkg_json
-            .get("widgets")
-            .and_then(|w| w.as_array())
-            .expect("package has a widgets array");
-
-        let mut allowed: std::collections::HashSet<String> = std::collections::HashSet::new();
-        allowed.insert("HubFallback".to_string());
-        for (name, _role) in read_widgets_vocab(&vocab) {
-            allowed.insert(name);
-        }
-
-        let kanban = widgets
-            .iter()
-            .find(|w| w.get("role").and_then(|r| r.as_str()) == Some("kanban"))
-            .expect("kanban screen present");
-        assert_eq!(
-            kanban.get("type").and_then(|t| t.as_str()),
-            Some("FakeKanbanBoard"),
-            "kanban screen uses the vocabulary's kanban name"
-        );
-        let data = kanban.get("data").expect("kanban screen carries data");
-        assert_eq!(data.get("tasks").and_then(|t| t.as_i64()), Some(3));
-        // Each column is its own part of the kanban role.
-        let column = |name: &str| -> Vec<String> {
-            widgets
-                .iter()
-                .filter(|w| w["role"] == "kanban")
-                .find_map(|w| w["data"]["columns"][name].as_array())
-                .map(|a| {
-                    a.iter()
-                        .map(|v| v["id"].as_str().unwrap_or("").to_string())
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
-        assert_eq!(column("open"), ["t3", "t2"], "open column, newest first");
-        assert_eq!(column("closed"), ["t1"], "closed column");
-
-        for w in widgets {
-            let ty = w.get("type").and_then(|t| t.as_str()).unwrap_or("");
-            assert!(
-                allowed.contains(ty),
-                "widget name not in the vocabulary: {ty}"
-            );
-        }
-        let mut fallback_roles: Vec<&str> = widgets
-            .iter()
-            .filter(|w| w.get("type").and_then(|t| t.as_str()) == Some("HubFallback"))
-            .filter_map(|w| w.get("role").and_then(|r| r.as_str()))
-            .collect();
-        fallback_roles.sort();
-        assert_eq!(
-            fallback_roles,
-            ["graph", "journal", "morning", "thread", "whatsnew"],
-            "roles with content and no vocabulary are HubFallback, one by one"
-        );
-
-        for role in ["agenda", "attempts", "laws", "presence"] {
-            assert!(
-                widgets.iter().all(|w| w["role"] != role),
-                "{role} has nothing to show"
-            );
-        }
-
-        assert_eq!(pointer.sha256, crate::hub::sha256_hex(&bytes));
-        assert_eq!(pointer.widget_set_version, version);
-        assert_eq!(pointer.fallback_text, "HubFallback");
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    // test:hub_plugin_view_conformance_real_vocab:start
-    //   purpose: Conformance against the REAL vocabulary file, run only when
-    //            MATRIX_HS_WIDGETS_VOCAB points at it (acceptance checklist):
-    //            every widget name the view emits is a name of that vocabulary.
-    //            Never runs in the plain test pass; no real widget name is
-    //            hardcoded here.
-    //   input:  the env-bound real vocabulary file; fixture hub dir
-    //   output: panic when the env is unset; asserts otherwise
-    //   sideEffects: reads the real file; creates and removes the fixture dir
-    // test:hub_plugin_view_conformance_real_vocab:end
-    #[test]
-    #[ignore = "needs the real vocabulary file: set MATRIX_HS_WIDGETS_VOCAB"]
-    fn hub_plugin_view_conformance_real_vocab() {
-        let Some(path) = std::env::var_os("MATRIX_HS_WIDGETS_VOCAB") else {
-            panic!("set MATRIX_HS_WIDGETS_VOCAB to the real vocab file to run conformance");
-        };
-        let path = PathBuf::from(path);
-        let dir = std::env::temp_dir().join(format!("mhs_hubviewconf_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("projects")).unwrap();
-        std::fs::write(dir.join("projects").join("alpha.md"), "# Alpha\n").unwrap();
-        let pkg = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/hub");
-        let s = Scripting::default();
-        s.load_dir(pkg.to_str().expect("utf-8 package path"))
-            .expect("test package must load under the sandbox");
-        s.set_hub_dir(&dir);
-        s.set_widgets_vocab(&path);
-        eval::<String>(
-            &s,
-            r#"
-            local vocab = hub_widgets_vocab()
-            assert(#vocab.names > 0, "the real vocabulary must parse non-empty")
-            local allowed = {}
-            for _, n in ipairs(vocab.names) do allowed[n] = true end
-            local view = hub_widget_view("!hub-alpha:hubd")
-            for _, w in ipairs(view.widgets) do
-                assert(allowed[w.type] or w.type == "HubFallback",
-                    "view widget not in the real vocabulary: " .. tostring(w.type))
-            end
-            return "ok"
-            "#,
-        )
-        .expect("view names must conform to the real vocabulary");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 
     // test:hub_widgets_vocab_synthetic:start
     //   purpose: The vocab surface on a SYNTHETIC dictionary (fictional names
@@ -2126,166 +1662,6 @@ mod tests {
         }
     }
 
-    // test:hub_view_package_card_root_answers_signature:start
-    //   purpose: The task-card slice: hub_view_package on a fixture hub
-    //            returns, under the thread widget, one card per task root
-    //            with the root event, at least one answer, and a sender
-    //            signature on the root and on every answer. The widget name
-    //            comes from the synthetic vocabulary's thread role (not a
-    //            hardcoded name); the measured fields are printed by name.
-    //   input:  fixture hub dir (projects/alpha.md, tasks.*.events.jsonl with a
-    //           root add plus report/attempt answers and a second root),
-    //           synthetic vocab binding a thread widget; real plugins/hub.
-    //   output: package JSON thread widget data.cards carries t1 root + answers;
-    //           assertions pass; eprintln names root, answer count, senders.
-    //   sideEffects: creates/removes the fixture temp dir; no env changes, no
-    //                hub, no network, no writes outside the temp dir.
-    // test:hub_view_package_card_root_answers_signature:end
-    #[test]
-    fn hub_view_package_card_root_answers_signature() {
-        let dir = std::env::temp_dir().join(format!("mhs_card_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let hub = dir.join("hub");
-        std::fs::create_dir_all(hub.join("projects")).unwrap();
-        std::fs::write(hub.join("projects").join("alpha.md"), "# Alpha Project\n").unwrap();
-        std::fs::write(
-            hub.join("tasks.nodeone.events.jsonl"),
-            [
-                r#"{"ev":"add","id":"t1","project":"alpha","agent":"head","ts":100,"text":"ship the card"}"#,
-                r#"{"ev":"report","id":"t1","project":"alpha","agent":"dev","ts":101,"kind":"report","text":"first answer"}"#,
-                r#"{"ev":"attempt","id":"t1","project":"alpha","agent":"dev","ts":102,"kind":"attempt","text":"second answer"}"#,
-                r#"{"ev":"add","id":"t2","project":"alpha","agent":"head","ts":104,"text":"other root"}"#,
-            ]
-            .join("\n")
-                + "\n",
-        )
-        .unwrap();
-        let vocab = dir.join("VOCAB.md");
-        std::fs::write(
-            &vocab,
-            "# Synthetic widget vocabulary (card test)\n\
-             Thread: `FakeThreadCard` and `FakeThreadReply` — thread\n\
-             Board: `FakeBoard` — kanban\n\
-             Fallback: `HubFallback`\n",
-        )
-        .unwrap();
-
-        let pkg = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/hub");
-        let s = Scripting::default();
-        s.load_dir(pkg.to_str().expect("utf-8 package path"))
-            .expect("test package must load under the sandbox");
-        s.set_hub_dir(&hub);
-        s.set_widgets_vocab(&vocab);
-
-        let manifest_text =
-            std::fs::read_to_string(pkg.join("manifest.toml")).expect("read hub manifest");
-        let manifest =
-            crate::manifest::parse_manifest(&manifest_text).expect("hub manifest parses");
-        let version = manifest.min_widget_set.version.clone();
-
-        let (bytes, _pointer) = s
-            .hub_view_package("!hub-alpha:hubd", &version, "HubFallback")
-            .expect("hub_widget_view hook exists")
-            .expect("package builds");
-        let pkg_json: serde_json::Value =
-            serde_json::from_slice(&bytes).expect("package bytes are JSON");
-        let widgets = pkg_json
-            .get("widgets")
-            .and_then(|w| w.as_array())
-            .expect("package has a widgets array");
-
-        let thread = widgets
-            .iter()
-            .find(|w| w.get("role").and_then(|r| r.as_str()) == Some("thread"))
-            .expect("a thread role widget is present");
-        assert_eq!(
-            thread.get("type").and_then(|t| t.as_str()),
-            Some("FakeThreadCard"),
-            "thread widget name must come from the vocabulary"
-        );
-        let data = thread
-            .get("data")
-            .expect("a vocab-bound thread role carries card data, not fallback");
-        let cards = data
-            .get("cards")
-            .and_then(|c| c.as_array())
-            .expect("card data has a cards array");
-        assert_eq!(data.get("n").and_then(|n| n.as_i64()), Some(2), "two task roots");
-
-        let t1 = cards
-            .iter()
-            .find(|c| c.get("id").and_then(|i| i.as_str()) == Some("t1"))
-            .expect("t1 card present");
-        let root = t1.get("root").expect("card has a root event");
-        assert_eq!(root.get("id").and_then(|i| i.as_str()), Some("t1"));
-        assert_eq!(root.get("ev").and_then(|e| e.as_str()), Some("add"));
-        assert_eq!(root.get("agent").and_then(|a| a.as_str()), Some("head"));
-        let root_sender = root
-            .get("sender")
-            .and_then(|s| s.as_str())
-            .filter(|s| !s.is_empty())
-            .expect("root carries a non-empty sender signature");
-        assert_eq!(root_sender, "head");
-
-        let answers = t1
-            .get("answers")
-            .and_then(|a| a.as_array())
-            .expect("card has an answers array");
-        assert!(
-            answers.len() >= 1,
-            "task root must have at least one answer, got {}",
-            answers.len()
-        );
-        for (i, a) in answers.iter().enumerate() {
-            let sig = a
-                .get("sender")
-                .and_then(|s| s.as_str())
-                .filter(|s| !s.is_empty());
-            assert!(sig.is_some(), "answer {i} must carry a sender signature: {a}");
-        }
-        assert_eq!(answers[0].get("ev").and_then(|e| e.as_str()), Some("report"));
-        assert_eq!(answers[0].get("agent").and_then(|a| a.as_str()), Some("dev"));
-        assert_eq!(
-            answers[0].get("sender").and_then(|s| s.as_str()),
-            Some("dev"),
-            "sender signature normalises from the agent field"
-        );
-
-        let senders: Vec<&str> = answers
-            .iter()
-            .map(|a| a.get("sender").and_then(|s| s.as_str()).unwrap_or("?"))
-            .collect();
-        assert_eq!(answers.len(), 2, "t1 carries exactly the report and the attempt");
-        assert_eq!(senders, vec!["dev", "dev"], "every answer keeps its writer's signature");
-        let t2 = cards
-            .iter()
-            .find(|c| c.get("id").and_then(|i| i.as_str()) == Some("t2"))
-            .expect("t2 card present");
-        assert_eq!(
-            t2.get("root").and_then(|r| r.get("sender")).and_then(|s| s.as_str()),
-            Some("head"),
-            "t2 root keeps its writer's signature"
-        );
-        assert_eq!(
-            t2.get("n_answers").and_then(|n| n.as_i64()),
-            Some(0),
-            "t2 has no answers"
-        );
-        let sha = crate::hub::sha256_hex(&bytes);
-        eprintln!(
-            "CARD_OK widget={} cards={} root=t1 root_sender={} answers={} answer_senders={:?} \
-             t2_root_sender=head t2_answers=0 package_bytes={} package_sha256={}",
-            thread.get("type").and_then(|t| t.as_str()).unwrap_or("?"),
-            cards.len(),
-            root_sender,
-            answers.len(),
-            senders,
-            bytes.len(),
-            sha
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 
     // test:script_callbacks_run_under_sandbox:start
     //   purpose: Guard the D7 callback seam: os.time() and a busy loop used from

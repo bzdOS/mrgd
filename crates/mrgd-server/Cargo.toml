@@ -7,7 +7,7 @@ edition = "2021"
 mrgd-core     = { path = "../mrgd-core" }
 mrgd-repl     = { path = "../mrgd-repl" }
 runtime       = { path = "../runtime" }
-hub-rooms     = { path = "../../plugins/hub/hub-rooms" }
+hub-rooms     = { path = "../hub-rooms" }
 thiserror     = "1"
 serde         = { version = "1", features = ["derive"] }
 serde_json    = "1"

@@ -22,7 +22,10 @@ machines, and a small Matrix homeserver through which you look at it.
   application can embed the hub, keep it in a git repository and sync it over
   ssh without any external program. A device can also take the hub from a node
   with a one-time invite.
-- **Plugins in a sandbox.** Lua with limits on memory and processor time.
+- **Plugins in a sandbox.** Lua with limits on memory and processor time. The
+  hub plugin lives in [hubd](https://github.com/bzdOS/hubd), directory
+  `plugin/`, and is attached at run time: an application passes it when it opens
+  the hub, the server loads it from `MATRIX_HS_SCRIPTS_DIR`.
 
 ### Changed since the last public sync
 

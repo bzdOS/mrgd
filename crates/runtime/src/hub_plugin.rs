@@ -1,8 +1,8 @@
 // START_AI_HEADER
 // MODULE: crates/runtime/src/hub_plugin.rs
-// PURPOSE: Which hub plugin runs inside an application: the one compiled in, or
-//          a newer one the hub itself carries in plugins/hub/ and replication
-//          brings. A package from the hub is foreign code: the sandbox, size
+// PURPOSE: Which hub plugin runs inside an application: the one the application
+//          hands over ("built-in" below), or a newer one the hub itself carries
+//          in plugins/hub/ and replication brings. A package from the hub is foreign code: the sandbox, size
 //          limits, no links, rights not wider than the built-in's, writes only
 //          inside an action it declares as writing, and a deadline on a thread
 //          of its own. A package that overran is remembered on this device and

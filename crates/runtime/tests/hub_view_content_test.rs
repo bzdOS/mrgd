@@ -7,6 +7,9 @@
 // END_AI_HEADER
 #![cfg(feature = "scripting")]
 
+#[path = "fixtures/hub_plugin/package.rs"]
+mod fixture;
+
 use runtime::scripting::Scripting;
 use serde_json::{json, Value};
 use std::path::Path;
@@ -65,7 +68,7 @@ fn view(tag: &str, room: &str) -> Value {
     )
     .unwrap();
     let s = Scripting::default();
-    let pkg = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/hub");
+    let pkg = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hub_plugin");
     s.load_dir(pkg.to_str().unwrap())
         .expect("hub package loads");
     s.set_hub_dir(&hub);
@@ -158,7 +161,7 @@ fn an_old_high_task_is_not_cut_off_by_newer_ones() {
         log += &add(&format!("new-{n}"), "2026-01-01 10:00", "open", "med");
     }
     std::fs::write(dir.join("tasks.a.events.jsonl"), log).unwrap();
-    let node = runtime::embed::HubNode::open(&dir, "view").unwrap();
+    let node = runtime::embed::HubNode::open(&dir, "view", fixture::package()).unwrap();
     let list: Value = serde_json::from_str(&node.call("task_list", "{}").unwrap()).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
     let items = list["items"].as_array().unwrap();
@@ -188,7 +191,7 @@ fn blocked_and_running_tasks_stand_first_the_freshest_on_top() {
     ]
     .concat();
     std::fs::write(dir.join("tasks.a.events.jsonl"), log).unwrap();
-    let node = runtime::embed::HubNode::open(&dir, "view").unwrap();
+    let node = runtime::embed::HubNode::open(&dir, "view", fixture::package()).unwrap();
     let list: Value = serde_json::from_str(&node.call("task_list", "{}").unwrap()).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
     let order: Vec<(&str, &str)> = list["items"]
@@ -266,7 +269,7 @@ fn two_nodes_one_id_and_an_alias() {
     };
     std::fs::write(dir.join("tasks.a.events.jsonl"), add("a", "alpha")).unwrap();
     std::fs::write(dir.join("tasks.b.events.jsonl"), add("b", "old")).unwrap();
-    let node = runtime::embed::HubNode::open(&dir, "view").unwrap();
+    let node = runtime::embed::HubNode::open(&dir, "view", fixture::package()).unwrap();
     let open = || {
         let list = node
             .call("task_list", r#"{"project":"alpha","status":"open"}"#)
@@ -303,7 +306,7 @@ fn a_part_with_nothing_to_show_is_not_in_the_view() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("projects")).unwrap();
     std::fs::write(dir.join("projects/alpha.md"), "# Alpha\n").unwrap();
-    let node = runtime::embed::HubNode::open(&dir, "view").unwrap();
+    let node = runtime::embed::HubNode::open(&dir, "view", fixture::package()).unwrap();
     let view = || serde_json::from_str::<Value>(&node.view("!hub-alpha:hubd").unwrap()).unwrap();
     let empty = view();
     assert_eq!(roles(&empty), Vec::<&str>::new(), "{empty}");
@@ -343,7 +346,7 @@ fn projects_come_freshest_first_with_open_tasks_and_the_last_write() {
         "{\"ts\":\"2026-01-02 00:00\",\"project\":\"old\",\"text\":\"x\"}\n",
     )
     .unwrap();
-    let node = runtime::embed::HubNode::open(&dir, "view").unwrap();
+    let node = runtime::embed::HubNode::open(&dir, "view", fixture::package()).unwrap();
     let rooms: Value = serde_json::from_str(&node.rooms().unwrap()).unwrap();
     let got: Vec<(&str, u64, Option<u64>)> = rooms
         .as_array()

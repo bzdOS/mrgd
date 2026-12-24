@@ -1,5 +1,5 @@
 // START_AI_HEADER
-// MODULE: plugins/hub/hub-rooms/src/seeds.rs
+// MODULE: crates/hub-rooms/src/seeds.rs
 // PURPOSE: The deterministic seed bursts the projection applies when a hub
 //          room is first materialised: project, owner and fleet-space rooms.
 //          Byte-identical on every node for the same key (fixed sender, ts 0,

@@ -1,5 +1,5 @@
 // START_AI_HEADER
-// MODULE: plugins/hub/hub-rooms/src/dressing.rs
+// MODULE: crates/hub-rooms/src/dressing.rs
 // PURPOSE: The human face of a hub room — display name, topic and which avatar
 //          kind/letter to draw — and the fixed face of the fleet space and owner
 //          rooms. Dressing is a pure decision: the caller stores the events and

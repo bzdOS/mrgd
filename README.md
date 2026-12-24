@@ -44,7 +44,12 @@ that carrier diversity. The full argument is in [`ROADMAP.md`](ROADMAP.md)
   process (`crates/runtime`, feature `hub-git`); a node-to-node hub transfer
   admitted by one-time invites (`matrix-hs hub-invite`, `matrix-hs hub-serve`,
   cluster build).
-- **Plugins**: sandboxed Lua with memory and processor-time limits.
+- **Plugins**: sandboxed Lua with memory and processor-time limits. The hub
+  plugin is not part of this repository: it lives in
+  [hubd](https://github.com/bzdOS/hubd), directory `plugin/`, and is attached at
+  run time. An embedding application passes it to `HubNode::open`; the server
+  loads it from the directory named by `MATRIX_HS_SCRIPTS_DIR`. A newer package
+  in the hub's own `plugins/hub/` is picked up while running.
 
 ## Build
 

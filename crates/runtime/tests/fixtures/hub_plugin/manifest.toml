@@ -1,0 +1,23 @@
+# A small teaching plugin for the tests; the real hub plugin ships with hubd.
+name = "hub"
+version = "1"
+matrix_identity = "@hubd:hubd"
+
+data = ["m.hub.project", "m.hub.task", "m.hub.journal"]
+
+[[rooms]]
+room = "!hubd-hub:hubd"
+rights = ["subscribe"]
+
+[min_widget_set]
+name = "hub-widgets"
+version = "1.0.1"
+
+[design]
+mxc = "mxc://hubd/fixture.rfwtxt"
+state_event_type = "m.hub.design_version"
+state_key = ""
+
+[entry]
+type = "lua_module"
+module = "hub"

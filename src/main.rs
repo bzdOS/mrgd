@@ -388,6 +388,9 @@ async fn node() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if let Err(e) = state.scripting.load_dir(&scripts_dir) {
         mrgd_core::wall_eprintln!("[matrix-hs] scripting: load_dir: {e}");
     }
+    if !state.scripting.has_hub_view() {
+        mrgd_core::wall_eprintln!("[matrix-hs] scripting: no hub plugin in {scripts_dir}, no hub view");
+    }
 
     // Until its journal is read a room looks absent: a request would answer 404 for
     // it, and a driver would seed it again over the saved one. So with the replay in

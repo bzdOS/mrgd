@@ -1033,24 +1033,19 @@ module = "demo"
     }
 
     // test:catalog_hub_record_reads_manifest:start
-    //   purpose: The first catalog package is the shipped hub plugin. Its
-    //            catalog record version comes from that plugin's manifest;
-    //            this read-only test parses the real manifest so the version
-    //            is never copied into the catalog module (no duplicate source
-    //            of truth). No signature is produced here: the live signing
-    //            key is a separate rollout step and is never committed.
-    //   input:  plugins/hub/manifest.toml resolved from CARGO_MANIFEST_DIR.
-    //   output: parse_manifest accepts it and the name/version are read from
-    //            the file; the test only reads the plugin tree.
+    //   purpose: A catalog record's version comes from the package's own
+    //            manifest, never copied into the catalog module.
+    //   input:  tests/fixtures/hub_plugin/manifest.toml.
+    //   output: parse_manifest accepts it; name and version are read from it.
     //   sideEffects: none beyond reading one file.
     // test:catalog_hub_record_reads_manifest:end
     #[test]
     fn catalog_hub_record_reads_manifest() {
         let manifest_path =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/hub/manifest.toml");
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hub_plugin/manifest.toml");
         let text = std::fs::read_to_string(&manifest_path)
-            .expect("shipped plugins/hub/manifest.toml is readable");
-        let manifest = parse_manifest(&text).expect("the shipped hub manifest is valid");
+            .expect("the fixture manifest is readable");
+        let manifest = parse_manifest(&text).expect("the hub manifest is valid");
         assert_eq!(manifest.name, "hub");
         assert!(
             !manifest.version.is_empty(),

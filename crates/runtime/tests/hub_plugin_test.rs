@@ -7,15 +7,16 @@
 // END_AI_HEADER
 #![cfg(all(unix, feature = "scripting", feature = "hub-git"))]
 
+#[path = "fixtures/hub_plugin/package.rs"]
+mod fixture;
+use fixture::{MANIFEST, MODULE, WIDGETS};
+
 use runtime::embed::HubNode;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-const MANIFEST: &str = include_str!("../../../plugins/hub/manifest.toml");
-const MODULE: &str = include_str!("../../../plugins/hub/hub.lua");
-const WIDGETS: &str = include_str!("../../../plugins/hub/widgets.md");
 const NODE: &str = "bc-aaaaaaaa";
 const ROOM: &str = "!hub-alpha:hubd";
 
@@ -116,7 +117,7 @@ impl Repository {
 
     fn device(&self) -> (HubNode, PathBuf) {
         let dir = self.dir.join("device");
-        let hub = HubNode::open(&dir, "phone").expect("open");
+        let hub = HubNode::open(&dir, "phone", fixture::package()).expect("open");
         let record = json!({"url": self.dir.join("repo.git"), "node": NODE});
         hub.join(&record.to_string()).expect("join");
         (hub, dir)
@@ -202,7 +203,7 @@ fn the_view_and_the_actions_change_when_the_hub_brings_a_newer_plugin() {
     assert!(reason(&plugin).contains("9.0.0"), "{plugin}");
 
     drop(hub);
-    let again = HubNode::open(&dir, "phone").expect("open again");
+    let again = HubNode::open(&dir, "phone", fixture::package()).expect("open again");
     // The hub's package is read after `open` answers; `sync` waits its turn.
     let plugin = sync(&again);
     assert_eq!(plugin["from"], "app", "{plugin}");
@@ -328,7 +329,7 @@ fn a_loop_in_a_package_does_not_hang_the_view() {
     // Nor after a restart: the device remembers it.
     let dir = repo.dir.join("device");
     drop(hub);
-    let again = HubNode::open(&dir, "phone").expect("open again");
+    let again = HubNode::open(&dir, "phone", fixture::package()).expect("open again");
     // The whole life of this node: it loads the hub's package on its own too.
     let plugin = sync(&again);
     let used = again.package_time();

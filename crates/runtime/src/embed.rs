@@ -1,7 +1,7 @@
 // START_AI_HEADER
 // MODULE: crates/runtime/src/embed.rs
 // PURPOSE: The hub inside a client application: one handle on a hub directory in
-//          the application's own data, the hub plugin (compiled into the crate,
+//          the application's own data, the hub plugin (handed over by the application,
 //          or a newer one the hub carries), its view and actions, and the
 //          replication call beside them. No
 //          server, no login and no external program.
@@ -9,7 +9,7 @@
 //          (hub.lua); this module only gives it the primitives that write the
 //          hub's files in their usual format, so replication carries them as is.
 // DEPENDENCIES: crate::hub_plugin, crate::hub, crate::hub_sync, hub_view, mlua
-// PUBLIC_API: HubNode
+// PUBLIC_API: HubNode, PluginPackage
 // END_AI_HEADER
 
 #[cfg(not(feature = "carrier"))]
@@ -27,12 +27,32 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const PLUGIN_MANIFEST: &str = include_str!("../../../plugins/hub/manifest.toml");
-const PLUGIN_MODULE: &str = include_str!("../../../plugins/hub/hub.lua");
-const PLUGIN_WIDGETS: &str = include_str!("../../../plugins/hub/widgets.md");
-
 /// The project a new hub starts with, so its view is not empty.
 const FIRST_PROJECT: &str = "home";
+
+// CONTRACT: The hub plugin an application hands over at open: the texts of its
+// manifest.toml, hub.lua and widgets.md. This crate ships none of its own.
+#[derive(Clone, Debug)]
+pub struct PluginPackage {
+    pub manifest: String,
+    pub module: String,
+    pub vocab: String,
+}
+
+impl PluginPackage {
+    // CONTRACT: An empty part is refused by name before anything is created.
+    fn check(&self) -> Result<(), HubError> {
+        let parts = [
+            ("manifest.toml", &self.manifest),
+            ("hub.lua", &self.module),
+            ("widgets.md", &self.vocab),
+        ];
+        match parts.iter().find(|(_, text)| text.trim().is_empty()) {
+            Some((name, _)) => Err(format!("hub: plugin: {name} is empty").into()),
+            None => Ok(()),
+        }
+    }
+}
 
 // CONTRACT: One open hub. `call` is serialised: two actions never allocate the
 // same task id or interleave a line.
@@ -54,14 +74,14 @@ pub struct HubNode {
 impl HubNode {
     // HubNode::open:start
     //   purpose: Open the hub in `dir`, creating it (with one project) when there
-    //            is none, with the built-in plugin; the hub's newer one is loaded on a
+    //            is none, with the application's plugin; the hub's newer one is loaded on a
     //            thread of its own and serves once it has drawn its view.
-    //   input:  directory in the application's data, this node's name
+    //   input:  directory in the application's data, this node's name, plugin
     //   output: HubNode, or why it could not be opened
     //   sideEffects: may create dir, dir/projects and the first project card
     // HubNode::open:end
-    pub fn open(dir: &Path, node: &str) -> Result<HubNode, HubError> {
-        Self::open_with_store_key(dir, node, None)
+    pub fn open(dir: &Path, node: &str, package: PluginPackage) -> Result<HubNode, HubError> {
+        Self::open_with_store_key(dir, node, None, package)
     }
 
     // HubNode::open_with_store_key:start
@@ -69,7 +89,7 @@ impl HubNode {
     //            connection is sealed with. None keeps the key as given, and the
     //            status says "key_storage": "plain". A wrong one opens the hub;
     //            sync says the key cannot be read and keeps the connection.
-    //   input:  hub directory, node name, storage key from secure storage
+    //   input:  hub directory, node name, storage key from secure storage, plugin
     //   output: the node
     //   sideEffects: as `open`; seals a key kept in the open
     // HubNode::open_with_store_key:end
@@ -77,7 +97,9 @@ impl HubNode {
         dir: &Path,
         node: &str,
         store_key: Option<[u8; 32]>,
+        package: PluginPackage,
     ) -> Result<HubNode, HubError> {
+        package.check()?;
         if node.is_empty()
             || !node
                 .chars()
@@ -101,7 +123,13 @@ impl HubNode {
             let (dir, node) = (dir.to_path_buf(), node.clone());
             Arc::new(move |lua, gate| register_writes(lua, &dir, &node, &gate))
         };
-        let plugin = Plugin::new(PLUGIN_MANIFEST, PLUGIN_MODULE, PLUGIN_WIDGETS, dir, natives)
+        let plugin = Plugin::new(
+            &package.manifest,
+            &package.module,
+            &package.vocab,
+            dir,
+            natives,
+        )
             .map_err(|e| format!("hub: plugin: {e}"))?;
         #[cfg_attr(not(feature = "hub-git"), allow(unused_mut))]
         let mut sync = HubSync::new(dir);
