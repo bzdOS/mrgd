@@ -28,7 +28,9 @@ machines, and a small Matrix homeserver through which you look at it.
 
 - In the `cluster` build, registration was open when no token file was set. It
   is now closed; whoever relied on it sets
-  `MATRIX_HS_REGISTRATION_TOKEN_FILE`.
+  `MATRIX_HS_REGISTRATION_TOKEN_FILE`, or, for tests on a loopback listener,
+  `MATRIX_HS_REGISTRATION=open`. The embedded C entry point follows the same
+  rule.
 
 ### Limits
 

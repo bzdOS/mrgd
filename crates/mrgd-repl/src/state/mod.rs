@@ -2627,7 +2627,7 @@ pub struct AppState {
     //            A cluster node (`with_cluster`) is closed without a token file unless its
     //            ClusterConfig says otherwise. The single-node constructors are Open
     //            without one (library and test use); the server binary closes them via
-    //            `AppState::apply_server_registration_default`.
+    //            `RegistrationGate::for_server`.
     //   input:   none (data)
     //   output:  none (data)
     //   sideEffects: none
@@ -2804,7 +2804,7 @@ pub enum RegistrationGate {
 //   purpose: Read MATRIX_HS_REGISTRATION_TOKEN_FILE (absolute path of a 0600 file
 //            holding the one-time registration token). Set → TokenFile; unset → Open.
 //            The closed-by-default server policy is applied separately by the binary
-//            (AppState::apply_server_registration_default) so library constructors
+//            (RegistrationGate::for_server) so library constructors
 //            stay test-friendly without env races across parallel cargo-test threads.
 //   input:   process env
 //   output:  RegistrationGate
@@ -2818,6 +2818,32 @@ impl RegistrationGate {
             RegistrationGate::Open => RegistrationGate::Closed,
             gate => gate,
         }
+    }
+
+    // CONTRACT: The policy of a server binary listening for clients on `listen`.
+    // MATRIX_HS_REGISTRATION=open lets anyone register, and only there: every
+    // address must be loopback and no token file may be set. Unset leaves
+    // server_default. Anything else is an error the server does not start on.
+    pub fn for_server(listen: &[std::net::IpAddr]) -> Result<Self, String> {
+        let Some(mode) = std::env::var_os("MATRIX_HS_REGISTRATION") else {
+            return Ok(Self::server_default());
+        };
+        if mode != "open" {
+            return Err(format!(
+                "MATRIX_HS_REGISTRATION={mode:?} is not understood: the only value is \"open\""
+            ));
+        }
+        if std::env::var_os("MATRIX_HS_REGISTRATION_TOKEN_FILE").is_some() {
+            return Err("MATRIX_HS_REGISTRATION=open contradicts \
+                        MATRIX_HS_REGISTRATION_TOKEN_FILE: unset one of them"
+                .to_string());
+        }
+        if let Some(addr) = listen.iter().find(|a| !a.is_loopback()) {
+            return Err(format!(
+                "MATRIX_HS_REGISTRATION=open is for loopback listeners only, not {addr}"
+            ));
+        }
+        Ok(RegistrationGate::Open)
     }
 
     pub fn from_env() -> Self {
@@ -3438,24 +3464,6 @@ impl AppState {
             .expect("with_registration_gate: Arc refcount > 1")
             .registration_gate = gate;
         state
-    }
-
-    // AppState::apply_server_registration_default:start
-    //   purpose: Server-binary registration policy, applied ONCE in main.rs to the
-    //            state build_state produced. MATRIX_HS_REGISTRATION_TOKEN_FILE set →
-    //            token-gated registration; unset → Closed: with the one-time token not
-    //            configured, self-registration is disabled outright (owner decision
-    //            2026-11-26: public node, registration closed, the owner account is
-    //            created through the one-time token). Library constructors stay
-    //            Open-on-absent so tests keep today's behaviour without env races.
-    //            Callers must hold refcount 1 (before any task takes a clone of the
-    //            Arc) — same contract as with_registration_gate.
-    //   input:  state — Arc<AppState> freshly built by the binary (refcount == 1)
-    //   output: Arc<AppState> with the production registration gate
-    //   sideEffects: mutates registration_gate via Arc::get_mut (panics if refcount > 1)
-    // AppState::apply_server_registration_default:end
-    pub fn apply_server_registration_default(state: Arc<Self>) -> Arc<Self> {
-        Self::with_registration_gate(state, RegistrationGate::server_default())
     }
 
     // AppState::verify_registration_token:start

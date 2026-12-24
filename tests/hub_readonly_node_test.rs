@@ -211,16 +211,13 @@ fn a_hub_the_node_has_served(name: &str) -> PathBuf {
 // CONTRACT: A writable run makes the account and the rooms.
 fn make_the_rooms(root: &Path) {
     {
-        let token_file = root.join("registration.tok");
-        std::fs::write(&token_file, "readonly-test-token").unwrap();
-        let envs = [("MATRIX_HS_REGISTRATION_TOKEN_FILE", token_file.to_str().unwrap())];
-        let (_node, port) = start(root, &envs);
+        let (_node, port) = start(root, &[("MATRIX_HS_REGISTRATION", "open")]);
         let register = "/_matrix/client/v3/register";
         let account = json!({"username": "alice", "password": "a-long-test-password"});
         let (status, answer) = http(port, "POST", register, "", &account.to_string()).unwrap();
         assert_eq!(status, 401, "{answer}");
         let mut proven = account.clone();
-        proven["auth"] = json!({"type": "m.login.registration_token", "token": "readonly-test-token",
+        proven["auth"] = json!({"type": "m.login.dummy",
             "session": serde_json::from_str::<Value>(&answer).unwrap()["session"]});
         ok(port, "POST", register, "", proven);
         wait_for_operator(root, "hubd-queue-sec");

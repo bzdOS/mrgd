@@ -81,6 +81,8 @@ Things to know before exposing it:
 - Registration is closed unless `MATRIX_HS_REGISTRATION_TOKEN_FILE` is set. The
   token in that file creates one account and is then erased; write a new one for
   the next. A client asks for it as the "registration token".
+- `MATRIX_HS_REGISTRATION=open` is for tests: anyone registers. It works on a
+  loopback listener only; do not use it behind a reverse proxy.
 - Set `MATRIX_HS_SERVER_NAME` before creating users; changing it later
   invalidates them. The API is plain HTTP, so put a TLS reverse proxy in front.
 - A room keeps 10000 events by default (`MATRIX_HS_ROOMLOG_MAX_EVENTS`, `0`

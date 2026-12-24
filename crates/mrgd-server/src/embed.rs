@@ -73,6 +73,14 @@ pub unsafe extern "C" fn mrgd_embed_start(
         Ok(a) => a,
         Err(_) => return 0,
     };
+    // The same registration policy as the server binary: closed unless configured.
+    let gate = match crate::state::RegistrationGate::for_server(&[addr.ip()]) {
+        Ok(gate) => gate,
+        Err(e) => {
+            eprintln!("[embed] {e}");
+            return 0;
+        }
+    };
     // Bind synchronously so start can report bind failure as a return code.
     let std_listener = match TcpListener::bind(addr) {
         Ok(l) => l,
@@ -97,7 +105,7 @@ pub unsafe extern "C" fn mrgd_embed_start(
         Some(dir) => crate::AppState::with_data_dir(dir.clone()),
         None => crate::AppState::new(),
     };
-    let app = crate::router(state);
+    let app = crate::router(crate::AppState::with_registration_gate(state, gate));
     let stopped = Arc::new(AtomicBool::new(false));
     let stopped_fut = stopped.clone();
     let stopped_thread = stopped.clone();

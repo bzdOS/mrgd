@@ -64,6 +64,7 @@
 use mrgd::persist::{compact_all, replay_from_dir, replay_non_rooms_from_dir, replay_rooms_from_dir};
 #[cfg(feature = "cluster")]
 use mrgd::state::{ClusterConfig, ClusterState};
+use mrgd::state::RegistrationGate;
 use mrgd::{lifecycle, router, AppState};
 #[cfg(feature = "cluster")]
 use mrgd::substrate::barrier_growset::{GrowSetClaimStore, ReconcileDriver};
@@ -329,6 +330,21 @@ async fn node() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let listen: SocketAddr = std::env::var("MATRIX_HS_LISTEN")
         .unwrap_or_else(|_| "127.0.0.1:8448".to_string())
         .parse()?;
+    // Who may register is settled before anything is opened: a setting the node
+    // cannot honour stops it here.
+    let registration = match RegistrationGate::for_server(&[listen.ip()]) {
+        Ok(gate) => gate,
+        Err(e) => {
+            eprintln!("matrix-hs: {e}");
+            std::process::exit(2);
+        }
+    };
+    if matches!(registration, RegistrationGate::Open) {
+        eprintln!(
+            "matrix-hs: WARNING registration is open to anyone who reaches {listen} \
+             (MATRIX_HS_REGISTRATION=open): for tests only, never behind a reverse proxy"
+        );
+    }
 
     // Relay mode (docs/relay-mailbox.md §3, DECIDE): MATRIX_HS_RELAY=1 — no CS-API (axum not
     // started, no /_matrix/client, no accounts/tokens), no wildcard discovery, no proactive
@@ -352,7 +368,7 @@ async fn node() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
     }
 
-    let state = build_state().await?;
+    let state = build_state(registration).await?;
 
     // Register the server with memprobe so its three blind structures
     // (to_device_seen, typing outer rooms, uia_sessions) are sampled into the
@@ -667,8 +683,9 @@ async fn async_loop_report_rss() {
 //                (cluster) waits for a peer + its signing key, then runs a catch-up
 //                pass, then spawns the mid-life re-query task (handle stored in ClusterState)
 // build_state:end
-async fn build_state() -> Result<std::sync::Arc<AppState>, Box<dyn std::error::Error + Send + Sync>>
-{
+async fn build_state(
+    registration: RegistrationGate,
+) -> Result<std::sync::Arc<AppState>, Box<dyn std::error::Error + Send + Sync>> {
     let data_dir: Option<PathBuf> = std::env::var("MATRIX_HS_DATA_DIR").ok().map(PathBuf::from);
 
     #[cfg(feature = "cluster")]
@@ -964,6 +981,7 @@ async fn build_state() -> Result<std::sync::Arc<AppState>, Box<dyn std::error::E
         let state = AppState::with_cluster(
             ClusterConfig::new(session, prefix.clone(), server_name.clone())
                 .with_node_id(node_id)
+                .with_registration_gate(registration)
                 .with_carriers(carrier_entries.unwrap_or_default())
                 .with_data_dir(data_dir.clone())
                 .with_catchup(mrgd::catchup::CatchupConfig::from_env())
@@ -1381,12 +1399,12 @@ async fn build_state() -> Result<std::sync::Arc<AppState>, Box<dyn std::error::E
             // Room replay streams in the background once the listener is up, so a
             // restart serves /versions instead of holding the whole journal set in
             // one blocking pass (the stand incident: ~2.9 GiB RSS against the cap).
-            let state = AppState::apply_server_registration_default(state);
+            let state = AppState::with_registration_gate(state, registration);
             // Room replay is deferred to main() after the listener binds.
             return Ok(state);
         }
         println!("single-node mode (build with --features cluster for multi-master)");
-        let state = AppState::apply_server_registration_default(AppState::new());
+        let state = AppState::with_registration_gate(AppState::new(), registration);
         Ok(state)
     }
 }
