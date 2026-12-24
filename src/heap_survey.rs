@@ -17,6 +17,9 @@
 //          (+ optional RoomLog collection) but BEFORE the per-room `RoomLog::delta()`
 //          clone the byte walk needs, so the tool's own measurement allocations do not
 //          inflate the RSS figure it is reporting.
+//          The per-map walks live in src/map_gauges.rs, shared with the SIGUSR2
+//          memprobe line: the profile and the probe sum the same rows, so they cannot
+//          report two different numbers for one memory.
 // DEPENDENCIES: mrgd lib (state::AppState, persist::replay_from_dir), serde_json, libc, std
 // PUBLIC_API: run() subcommand of matrix-hs (probe heap-survey)
 // END_AI_HEADER
@@ -35,40 +38,9 @@
 
 use std::path::PathBuf;
 
+use crate::map_gauges::{self, value_bytes};
 use mrgd::persist::replay_from_dir;
 use mrgd::state::AppState;
-use serde_json::Value;
-
-// value_bytes:start
-//   purpose: Estimate the heap a `serde_json::Value` retains, walking it recursively.
-//            Numbers (u64/f64) and bools are inline in the enum (0 heap). A string is a
-//            `Box<str>` (heap = len). An array is a `Vec<Value>` (heap = capacity *
-//            size_of::<Value> for the inline slots, plus each element's own heap). An
-//            object is a `BTreeMap<String, Value>` (heap per entry = key String bytes +
-//            inline Value slot + a per-entry node-overhead estimate + the value's heap).
-//            An ESTIMATE by design: it counts the bytes the data holds, not the allocator
-//            rounding or the BTreeMap's internal spare; the measured RSS line beside it is
-//            the real bound, and their difference is reported as alloc-overhead.
-//   input:  v — the value to size
-//   output: usize — estimated retained bytes
-//   sideEffects: none
-// value_bytes:end
-fn value_bytes(v: &Value) -> usize {
-    // Per-entry BTreeMap node overhead. BTreeMap batches entries in nodes, so this is a
-    // deliberately conservative per-key constant, not a byte-exact figure.
-    const NODE: usize = 32;
-    match v {
-        Value::Null | Value::Bool(_) | Value::Number(_) => 0,
-        Value::String(s) => s.len(),
-        Value::Array(a) => {
-            a.capacity() * std::mem::size_of::<Value>() + a.iter().map(value_bytes).sum::<usize>()
-        }
-        Value::Object(m) => m
-            .iter()
-            .map(|(k, val)| k.capacity() + std::mem::size_of::<Value>() + NODE + value_bytes(val))
-            .sum(),
-    }
-}
 
 // rss_bytes:start
 //   purpose: Peak resident set size of this process in bytes, from getrusage(RUSAGE_SELF).
@@ -150,81 +122,22 @@ pub fn run(args: &[String]) {
     let peak_rss = rss_bytes();
 
     // ── byte walk (after RSS) ────────────────────────────────────────────────
-    let mut top_rooms: Vec<(String, usize)> = Vec::new();
+    // The per-map walks live in src/map_gauges.rs, shared with the SIGUSR2
+    // memprobe line: the probe and this profile must print the same number for
+    // the same memory, so neither keeps its own formula.
+    let tl_rows = map_gauges::timeline_rows(&state);
+    let (tl_count, tl_bytes) = map_gauges::totals(&tl_rows);
+    let mut top_rooms: Vec<(String, usize)> =
+        tl_rows.into_iter().map(|r| (r.key, r.bytes)).collect();
 
-    // room_timeline: HashMap<String, Vec<(u64, Value)>>
-    let mut tl_count = 0usize;
-    let mut tl_bytes = 0usize;
-    if let Ok(rt) = state.room_timeline.lock() {
-        for (room, vec) in rt.iter() {
-            tl_count += vec.len();
-            let mut rb = vec.capacity() * std::mem::size_of::<(u64, Value)>();
-            for (_pos, ev) in vec.iter() {
-                rb += value_bytes(ev);
-            }
-            tl_bytes += rb;
-            top_rooms.push((room.clone(), rb));
-        }
-    }
+    let (st_count, st_bytes) = map_gauges::totals(&map_gauges::room_state_rows(&state));
 
-    // room_state: HashMap<String, Vec<StateEvent>>
-    let mut st_count = 0usize;
-    let mut st_bytes = 0usize;
-    if let Ok(rs) = state.room_state.lock() {
-        for (_room, vec) in rs.iter() {
-            st_count += vec.len();
-            st_bytes += vec.capacity() * std::mem::size_of::<mrgd::state::StateEvent>();
-            for e in vec.iter() {
-                st_bytes += e.event_type.capacity()
-                    + e.state_key.capacity()
-                    + e.sender.capacity()
-                    + e.event_id.capacity()
-                    + e.room_id.capacity()
-                    + value_bytes(&e.content);
-            }
-        }
-    }
+    // RoomLog (the rooms map): RoomLog.events is private; the shared walk sizes the
+    // PDUs a delta materialises, per room, so the transient clone stays bounded.
+    let (log_count, log_bytes) = map_gauges::totals(&map_gauges::roomlog_rows(&state));
 
-    // RoomLog (the rooms map): HashMap<String, RoomLog>. RoomLog.events is private;
-    // delta() materialises the held PDUs, which is what we must size. Read per-room so
-    // the transient clone is bounded to one room and dropped before the next.
-    let mut log_count = 0usize;
-    let mut log_bytes = 0usize;
-    {
-        let rooms = state.lock_rooms();
-        let room_ids: Vec<String> = rooms.keys().cloned().collect();
-        drop(rooms);
-        for id in room_ids {
-            let rooms = state.lock_rooms();
-            if let Some(log) = rooms.get(&id) {
-                let d = log.delta();
-                log_count += d.pdus.len();
-                let mut rb =
-                    d.pdus.len() * std::mem::size_of::<mrgd::substrate::matrix_events::Pdu>();
-                for p in d.pdus.iter() {
-                    rb += p.event_id.capacity()
-                        + p.room_id.capacity()
-                        + p.sender.capacity()
-                        + p.kind.capacity()
-                        + p.content.len()
-                        + p.sig.len()
-                        + p.signer_node.capacity()
-                        + p.prev_events.iter().map(|s| s.capacity()).sum::<usize>();
-                }
-                log_bytes += rb;
-            }
-        }
-    }
-
-    // redactions: HashMap<String, Value> — keyed by target event_id.
-    let mut red_count = 0usize;
-    let mut red_bytes = 0usize;
-    if let Ok(rd) = state.redactions.lock() {
-        red_count = rd.len();
-        for (k, v) in rd.iter() {
-            red_bytes += k.capacity() + value_bytes(v) + 32;
-        }
-    }
+    // redactions: keyed by target event_id.
+    let (red_count, red_bytes) = map_gauges::totals(&map_gauges::redaction_rows(&state));
 
     // device / OTK keys + cross-signing: node-local, only populated by keys/upload and
     // the replayed key-backup journals (absent in this copy → expected 0).
@@ -261,17 +174,17 @@ pub fn run(args: &[String]) {
     };
 
     // to_device queue (undelivered), accounts, aliases, room_secrets, pending_invites.
-    let td_count: usize = state
-        .to_device
-        .to_device_queue
-        .lock()
-        .map(|g| g.values().map(|v| v.len()).sum())
-        .unwrap_or(0);
+    let td_count = map_gauges::to_device_queue_len(&state);
     let acc_count = state.users.lock().map(|g| g.len()).unwrap_or(0);
     let alias_count = state.aliases.lock().map(|g| g.len()).unwrap_or(0);
     let secret_count = state.room_secrets.lock().map(|g| g.len()).unwrap_or(0);
 
-    let struct_total = tl_bytes + st_bytes + log_bytes + red_bytes + dk_bytes + otk_bytes;
+    // intern cache: the Arc<str> intern cache is NOT part of the per-entry
+    // byte walk above; report its total retained bytes explicitly.
+    let intern_total = mrgd::state::intern_cache_total_bytes();
+
+    let struct_total =
+        tl_bytes + st_bytes + log_bytes + red_bytes + dk_bytes + otk_bytes + intern_total;
 
     let peak = peak_rss.unwrap_or(0);
     let overhead = if peak > struct_total as u64 {
@@ -282,7 +195,7 @@ pub fn run(args: &[String]) {
 
     top_rooms.sort_by(|a, b| b.1.cmp(&a.1));
 
-    println!(
+    mrgd_core::wall_println!(
         "[matrix-hs] heap-survey profile=\"{label}\" dir={}",
         data_dir.display()
     );
@@ -303,6 +216,10 @@ pub fn run(args: &[String]) {
     println!(
         "  redactions              {red_count:>10}   {}",
         fmt_mb(red_bytes as u64)
+    );
+    println!(
+        "  intern-cache:           n/a          {} total bytes",
+        intern_total
     );
     println!(
         "  device_keys             {dk_count:>10}   {}",

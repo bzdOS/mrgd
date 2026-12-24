@@ -31,6 +31,7 @@
 #   sysrc mrgd_stand_enable=YES
 #   sysrc mrgd_stand_home=<state dir>    # holds mrgd.env, bin/matrix-hs, soak/
 #   sysrc mrgd_stand_user=<node user>    # unprivileged; the lift must not need root
+#   sysrc mrgd_stand_timeline_max_events=500  # optional; timeline cap fuse (0 = no cap)
 #
 # Manual test BEFORE the sysrc values are applied: use `onestart`, not `start`.
 # rc.subr refuses `start` while mrgd_stand_enable is unset — and still exits 0,
@@ -50,6 +51,9 @@ rcvar="mrgd_stand_enable"
 : ${mrgd_stand_home:=""}
 : ${mrgd_stand_user:=""}
 : ${mrgd_stand_lifter:="/usr/local/libexec/fleet/stand-lift.sh"}
+# Timeline cap fuse: the binary reads MATRIX_HS_TIMELINE_MAX_EVENTS (src/state/mod.rs);
+# the lifter lets this value win over the stand env file. 0 = no cap.
+: ${mrgd_stand_timeline_max_events:="500"}
 
 load_rc_config "$name"
 
@@ -68,9 +72,12 @@ mrgd_stand_start()
 	echo "Starting ${name} (home ${mrgd_stand_home})."
 	if [ -n "$mrgd_stand_user" ]; then
 		/usr/bin/env STAND_HOME="$mrgd_stand_home" \
+			STAND_TIMELINE_MAX_EVENTS="$mrgd_stand_timeline_max_events" \
 			/usr/bin/su -m "$mrgd_stand_user" -c "$mrgd_stand_lifter"
 	else
-		/usr/bin/env STAND_HOME="$mrgd_stand_home" /bin/sh "$mrgd_stand_lifter"
+		/usr/bin/env STAND_HOME="$mrgd_stand_home" \
+			STAND_TIMELINE_MAX_EVENTS="$mrgd_stand_timeline_max_events" \
+			/bin/sh "$mrgd_stand_lifter"
 	fi
 }
 

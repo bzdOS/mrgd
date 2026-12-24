@@ -1,7 +1,7 @@
 #!/bin/bash
 # E2E harness: drives the NATIVE Linux FluffyChat binary (/usr/local/fluffychat,
 # patched with password-registration) through a flow against matrix-hs
-# (m.hubd.net:8443), capturing a screenshot + the Caddy access-log slice after
+# (matrix.example.org:8443), capturing a screenshot + the Caddy access-log slice after
 # each step so a failure can be diagnosed from server-side evidence.
 #
 # Mirrors scripts/e2e_fluffychat.sh (which drives FluffyChat-on-Waydroid via
@@ -20,7 +20,7 @@
 # OCR-ing screenshots (tesseract) — verify/adjust if the layout shifts.
 #   welcome:    "Войти" (Sign in) button ......... (433, 577)
 #   hs picker:  homeserver input field ........... (290, 190)
-#   hs picker:  suggestion "m.hubd.net" ........... (327, 256)
+#   hs picker:  suggestion "matrix.example.org" ........... (327, 256)
 #   hs picker:  Continue (icon, bottom-center) .... (640, 660)  → triggers discovery
 # Discovery that lands on the login screen proves client→server E2E.
 # Registration path (signUp=true entry) still to be wired — needs the

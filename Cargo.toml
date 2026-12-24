@@ -2,7 +2,7 @@
 # hub-rooms is the one home for hub-room dressing policy; the server tree and a
 # client core both consume it. The sibling crates under crates/ keep their own
 # standalone workspaces and stay out of this one.
-members = ["crates/hub-rooms", "crates/bus", "crates/runtime"]
+members = ["plugins/hub/hub-rooms", "crates/bus", "crates/runtime", "crates/mrgd-core", "crates/mrgd-repl", "crates/mrgd-server"]
 exclude = ["crates/couplingd", "crates/hubd-queue-repl"]
 
 [package]
@@ -10,11 +10,13 @@ name = "mrgd"
 version = "0.1.0"
 edition = "2021"
 
-# ONE program (matrix-hs) instead of 21: no auto-discovered bins/tests/examples/benches.
+# ONE program (matrix-hs): no auto-discovered bins/examples/benches. The
+# integration tests in tests/ are the former src/*_test.rs modules and are
+# discovered as one target each.
 autobins = false
 autoexamples = false
 autobenches = false
-autotests = false
+autotests = true
 
 [[bin]]
 name = "matrix-hs"
@@ -26,15 +28,18 @@ path = "src/lib.rs"
 crate-type = ["lib", "cdylib", "staticlib"]
 
 [dependencies]
-hub-rooms     = { path = "crates/hub-rooms" }
+hub-rooms     = { path = "plugins/hub/hub-rooms" }
 runtime       = { path = "crates/runtime" }
+mrgd-core     = { path = "crates/mrgd-core" }
+mrgd-repl     = { path = "crates/mrgd-repl" }
+mrgd-server   = { path = "crates/mrgd-server" }
 thiserror     = "1"
 serde         = { version = "1", features = ["derive"] }
 serde_json    = "1"
 tokio         = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "signal"] }
 axum          = "0.8"
 tower         = "0.5"
-tower-http    = { version = "0.6", features = ["trace"] }
+tower-http    = { version = "0.6", features = ["trace", "compression-gzip"] }
 zenoh         = { version = "1", default-features = false, features = ["transport_tcp", "unstable"], optional = true }
 libc          = "0.2"
 sha2          = "0.10"
@@ -62,12 +67,13 @@ p256        = { version = "0.13", features = ["ecdsa", "pkcs8"] }
 axum-test   = "21"
 tokio       = { version = "1", features = ["test-util"] }
 walkdir     = "2"
+flate2      = "1"
 
 [features]
 default  = ["scripting", "http-client"]
-cluster  = ["dep:zenoh", "runtime/cluster"]
-scripting   = ["runtime/scripting"]
-http-client = ["dep:reqwest"]
+cluster  = ["dep:zenoh", "runtime/cluster", "runtime/carrier", "mrgd-core/cluster", "mrgd-repl/cluster", "mrgd-server/cluster"]
+scripting   = ["runtime/scripting", "mrgd-repl/scripting", "mrgd-server/scripting"]
+http-client = ["dep:reqwest", "mrgd-repl/http-client", "mrgd-server/http-client"]
 
 # ── DPI-resistant Zenoh transport (the scope-separation record (kept private) §5) ─────────────────────────
 # Zenoh 1.x has no runtime link-type registry: a new transport must be compiled

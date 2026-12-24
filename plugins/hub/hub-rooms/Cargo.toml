@@ -1,0 +1,14 @@
+[package]
+name = "hub-rooms"
+version = "0.1.0"
+edition = "2021"
+description = "Pure policy for hubd hub rooms: identity, dressing, join-rule seed, notice throttling and journal timestamps. No transport and no I/O."
+
+[lib]
+name = "hub_rooms"
+path = "src/lib.rs"
+
+[dependencies]
+hub-contract = { path = "../../../crates/hub-contract" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

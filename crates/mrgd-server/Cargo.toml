@@ -1,0 +1,42 @@
+[package]
+name = "mrgd-server"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+mrgd-core     = { path = "../mrgd-core" }
+mrgd-repl     = { path = "../mrgd-repl" }
+runtime       = { path = "../runtime" }
+hub-rooms     = { path = "../../plugins/hub/hub-rooms" }
+thiserror     = "1"
+serde         = { version = "1", features = ["derive"] }
+serde_json    = "1"
+tokio         = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "signal"] }
+axum          = "0.8"
+tower         = "0.5"
+tower-http    = { version = "0.6", features = ["trace", "compression-gzip"] }
+zenoh         = { version = "1", default-features = false, features = ["transport_tcp", "unstable"], optional = true }
+libc          = "0.2"
+sha2          = "0.10"
+base64        = "0.22"
+tracing       = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+rand          = "0.8"
+chacha20poly1305 = "0.10"
+argon2        = "0.5"
+hmac          = "0.12"
+sha1          = "0.10"
+image         = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
+reqwest       = { version = "0.12", default-features = false, features = ["json", "rustls-tls"], optional = true }
+p256          = { version = "0.13", features = ["ecdsa", "pkcs8"] }
+
+[dev-dependencies]
+axum-test   = "21"
+tokio       = { version = "1", features = ["test-util"] }
+walkdir     = "2"
+
+[features]
+cluster     = ["dep:zenoh", "mrgd-core/cluster", "mrgd-repl/cluster"]
+http-client = ["dep:reqwest", "mrgd-repl/http-client"]
+scripting   = ["runtime/scripting", "mrgd-repl/scripting"]

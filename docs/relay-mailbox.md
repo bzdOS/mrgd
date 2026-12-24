@@ -1,6 +1,16 @@
 # Relay mailbox
 
-Status: design only. Nothing here is implemented.
+Status: implemented behind MATRIX_HS_RELAY=1 (src/main.rs: relay mode starts
+without the CS-API; src/relay.rs). Built per this doc: sealed envelopes (§4),
+deposit/fetch with dedup and re-query announcements plus the store-and-forward
+catchup responder (§3), TTL purge loop (§5), per-room owner-signed ACL with
+bootstrap and re-deposit updates (§6), global and per-room growth caps, default
+on (§7). 14 unit tests in src/relay.rs cover sealing, plaintext refusal, ACL
+signature/caps/updates, TTL purge and dedup. The E0 loopback harness runs as the
+`matrix-hs relay-e0` subcommand (src/relay_e0.rs) and asserts RELAY, SEALED,
+ACL-GATE, TTL-REWRITE and TTL PASS; the §8 CAP PASS exists only as the
+acl_denied_caps unit test. Out of scope v1 (OPEN in §5/§6): per-recipient fetch
+cursors/ACK, ACL delegation.
 
 Legend: FACT (file) is read from the tree at the base commit. DECIDE = fixed for
 implementation. OPEN = open question for the implementer or the contract owner.

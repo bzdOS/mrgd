@@ -18,7 +18,8 @@
 //          the interim. This module is the second consumer of that intent
 //          after the queue bridge — same wire semantics (content-addressed
 //          events, signatures, catch-up after downtime) inherited for free.
-// DEPENDENCIES: bus (Bus seam), hub_rooms (room policy), serde_json, sha1,
+// DEPENDENCIES: bus (Bus seam), hub-contract (shared card/identity data
+//          and the projection/sink traits), serde_json, sha1,
 //          sha2, base64
 // PUBLIC_API: HubHost (trait), HubReplicConfig, HubEventView, spawn,
 //             hub_room_id, hub_state_events, HUB_CONTENT_KEY,
@@ -29,14 +30,21 @@
 use serde_json::{json, Value};
 use sha1::{Digest as Sha1Digest, Sha1};
 use sha2::Sha256;
+use crate::hub_write::resolve_lenient;
 use std::collections::{HashMap, HashSet};
-use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::{LazyLock, Mutex};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use hub_contract::cards_matrix::{
+    kind as card_kind, JournalEntry, ProjectSection, SectionPointer, TaskCard, TaskEdit,
+    JOURNAL_EVENT_TYPE, MAX_EVENT_BYTES as CARD_EVENT_MAX_BYTES,
+    STATE_EVENT_TYPE as CARD_STATE_EVENT_TYPE,
+};
+use hub_contract::{HubProjection, RoomSink};
+
+use crate::catalog::{CatalogError, WitnessLog, WITNESS_ROOM_ID};
 
 /// Wall clock in epoch milliseconds (the projection's fallback timestamp).
 fn now_ms() -> u64 {
@@ -82,112 +90,52 @@ pub struct HubCard {
     pub pairs: Vec<(String, String)>,
 }
 
-/// One event as a room log stores it: sender, kind, opaque content, the clock
-/// the log ordered it by, and the node that signed it. Enough for the
-/// projection to read a timeline back without knowing how the log persists it.
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct LogEvent {
-    pub event_id: String,
-    pub sender: String,
-    pub kind: String,
-    pub content: Vec<u8>,
-    pub ts: u64,
-    pub signer_node: String,
+// The single inward contract lives in the bus crate; the old name stays as an
+// alias so the projection's call sites keep their wording.
+pub use bus::{Bus as HubHost, LogEvent, StateEvent};
+
+static PROJECTION: std::sync::OnceLock<Box<dyn HubProjection>> = std::sync::OnceLock::new();
+
+/// Install the hub plugin's projection. Called once by the node host; a
+/// second call is ignored (the first implementation wins).
+pub fn install_projection(p: Box<dyn HubProjection>) {
+    let _ = PROJECTION.set(p);
 }
 
-/// The server-side services the hub projection needs, behind one trait so the
-/// rules live in this crate and the Matrix server supplies the effects.
-pub trait HubHost: Send + Sync {
-    /// This node's Matrix server name (the domain of every local event).
-    fn server_name(&self) -> &str;
-    /// The hubd node name (journal file prefix), normalised.
-    fn node_name(&self) -> String;
-    /// Next hybrid-logical-clock value: the LWW timestamp for a host write.
-    fn hlc_now(&self) -> u64;
-    /// Apply a remote room-host event by LWW; Err carries the reason.
-    fn apply_state_event(&self, event: StateEvent) -> Result<bool, String>;
-    /// The current host events of one room.
-    fn room_state(&self, room_id: &str) -> Vec<StateEvent>;
-    /// The hub room's timeline as client-event JSON, newest DAG order.
-    fn room_events(&self, room_id: &str) -> Vec<serde_json::Value>;
-    /// Mint the local event id the projection names an event by.
-    fn event_id(&self, room_id: &str, kind: &str, sender: &str) -> String;
-    /// Put an attachment; returns its mxc uri.
-    /// Store attachment bytes under `media_id`; returns the mxc uri the id
-    /// addresses ("" when the store refused).
-    fn store_media(&self, media_id: &str, data: Vec<u8>, content_type: &str) -> String;
-    /// Fetch an attachment by mxc uri.
-    fn get_media(&self, uri: &str) -> Option<(String, Vec<u8>)>;
-    /// Register a room's canonical alias.
-    fn register_alias(&self, alias: &str, room_id: &str);
-    /// Upsert the m.lowpriority tag on the hub account.
-    fn set_lowpriority_tag(&self, room_id: &str);
-    /// Create a room's host container if missing.
-    fn ensure_room(&self, room_id: &str);
-    /// Set the hub account's profile.
-    fn set_agent_profile(&self, localpart: &str, displayname: &str, avatar_url: &str);
-    /// Ensure a user account exists.
-    fn register_user(&self, localpart: &str, password: &str, display: &str);
-    /// Hash a password the way accounts store it.
-    fn hash_password(&self, password: &str) -> Option<String>;
-    /// A user's device id, None when the account does not exist (Some("") for a
-    /// synthetic placeholder, non-empty for a real registration).
-    fn user_device_id(&self, localpart: &str) -> Option<String>;
-    /// Every room id with a live log.
-    fn room_ids(&self) -> Vec<String>;
-    /// One room's log in DAG order, or None when the room has no log.
-    fn room_log(&self, room_id: &str) -> Option<Vec<LogEvent>>;
-    /// A member's current join state content in a room, if any.
-    fn member_state(&self, room_id: &str, user_id: &str) -> Option<Value>;
-    /// Senders seen in room timelines, as (room_id, sender) pairs.
-    fn timeline_senders(&self) -> Vec<(String, String)>;
-    /// Kick off any queued inbound cluster work (a no-op without a cluster).
-    fn drain_cluster(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
-        Box::pin(async {})
-    }
-    /// Subscribe the hub room before the first tick, so nothing published in the
-    /// first seconds is lost (a no-op without a cluster).
-    fn subscribe_hub(&self) {}
-    /// Insert one room event the way the server's send path does (persist,
-    /// timeline, replication); resolves to the minted event id.
-    fn insert_event<'a>(
-        &'a self,
-        room_id: &'a str,
-        sender: &'a str,
-        kind: &'a str,
-        content: Vec<u8>,
-        extra_fields: Value,
-        origin_server_ts: Option<u64>,
-    ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>>;
-// persist_room_secret:start
-//   purpose: Persist the room's selective-replication secret sidecar (32 bytes, 0600)
-//            beside the room journal so a restart resubscribes before the first catch-up.
-//   input:  room_id, secret (32 bytes)
-//   output: none (best-effort; failure only logged)
-//   sideEffects: writes <data_dir>/rooms/<sanitized>.secret (0600); updates room_secrets map;
-//                calls cluster.set_room_secret
-// persist_room_secret:end
-    fn persist_room_secret(&self, room_id: &str, secret: &[u8]);
+/// The installed projection. The host installs it at startup; calling a
+/// projection entry point without one is a host wiring bug, not a Lua error.
+fn projection() -> &'static dyn HubProjection {
+    PROJECTION
+        .get()
+        .expect("hub projection not installed: the node host must call install_projection")
+        .as_ref()
 }
 
-/// One room-host event as the projection builds it.
-#[derive(Clone, Debug)]
-pub struct StateEvent {
-    pub event_type: String,
-    pub state_key: String,
-    pub sender: String,
-    pub content: Value,
-    pub event_id: String,
-    pub room_id: String,
-    pub origin_server_ts: u64,
+// The bus carries opaque JSON bytes; the projection reads them as Values.
+fn json_bytes(value: &Value) -> Vec<u8> {
+    serde_json::to_vec(value).unwrap_or_default()
+}
+
+fn json_value(bytes: &[u8]) -> Value {
+    serde_json::from_slice(bytes).unwrap_or(Value::Null)
 }
 
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(test)]
+use std::future::Future;
+#[cfg(test)]
+use std::pin::Pin;
 
 /// Content key for hub-replication events. Mirrors hubd_bridge's
 /// net.hubd.queue — a vendor-namespaced bag inside m.room.message content.
 pub const HUB_CONTENT_KEY: &str = "net.hubd.hub";
+
+/// Content key of a conflict notice: a service message about a hub card in a
+/// project room. It carries no hub path, so no node applies it as hub file
+/// material, and it is not agent chat, so the journal ingest never files it
+/// back into the hub.
+pub const CONFLICT_CONTENT_KEY: &str = "net.hubd.conflict";
 
 /// The synthetic user hub events are sent by (same as the queue bridge).
 pub const HUB_USER: &str = "@hubd:hubd";
@@ -203,6 +151,10 @@ pub const HUB_ROOM_ID: &str = "!hubd-hub:hubd";
 /// Refuse to ship absurdly large payloads as one event (cards are KB-scale;
 /// append chunks are bounded by how much a poll interval can add).
 const MAX_EVENT_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+/// A service-batch notice body is capped at this many bytes: the head
+/// lines plus one overflow marker line.
+const NOTICE_BATCH_MAX_BYTES: usize = 2048;
 
 /// The journal kinds pushed into a project room as m.text (rooms law, the
 /// quiet half of it): task events, closures, decisions (hubd files a law as
@@ -225,7 +177,7 @@ const SERVICE_ROOT_PREFIX: &str = "Служебное";
 /// and flush later as ONE joined thread notice.
 /// MATRIX_HS_HUBD_NOTICE_MIN_INTERVAL_MS overrides the default (tests use a
 /// short gap so the flush path runs inside the poll budget).
-const NOTICE_GAP_MS_DEFAULT: u64 = hub_rooms::NOTICE_GAP_MS_DEFAULT;
+const NOTICE_GAP_MS_DEFAULT: u64 = hub_contract::throttle::NOTICE_GAP_MS_DEFAULT;
 
 // set_lowpriority_tag:start
 //   purpose: hubd sets the standard m.lowpriority room tag on its own account
@@ -276,25 +228,7 @@ pub(crate) fn sha1_hex(bytes: &[u8]) -> String {
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
-// hub_event_id:start
-//   purpose: Deterministic event_id for a seed host event (sha256 over the
-//            room + type + state_key) — identical on every node so
-//            concurrent seeding converges to a tie, same trick as the queue
-//            rooms' state_event_id.
-//   input:  event_type, state_key
-//   output: "$" + base64url(sha256)
-//   sideEffects: none
-// hub_event_id:end
-pub fn hub_event_id(room_id: &str, event_type: &str, state_key: &str) -> String {
-    let mut h = Sha256::new();
-    h.update(b"hubd-hub-host\0");
-    h.update(event_type.as_bytes());
-    h.update([0u8]);
-    h.update(room_id.as_bytes());
-    h.update([0u8]);
-    h.update(state_key.as_bytes());
-    format!("${}", URL_SAFE_NO_PAD.encode(h.finalize()))
-}
+pub use hub_contract::identity::hub_event_id;
 
 // hub_update_event_id:start
 //   purpose: Event id for a reconcile UPDATE to an existing state slot. The
@@ -344,7 +278,7 @@ pub fn hub_state_events() -> Vec<StateEvent> {
         event_type: event_type.to_string(),
         state_key: state_key.to_string(),
         sender: HUB_USER.to_string(),
-        content,
+        content: json_bytes(&content),
         event_id: hub_event_id(HUB_ROOM_ID, event_type, state_key),
         room_id: HUB_ROOM_ID.to_string(),
         // Fixed, not a clock — see queue_state_events.
@@ -383,7 +317,7 @@ pub fn hub_state_events() -> Vec<StateEvent> {
                 "ban": 50, "kick": 50, "redact": 50, "invite": 50
             }),
         ),
-        mk("m.room.join_rules", "", hub_rooms::join_rule_content()),
+        mk("m.room.join_rules", "", hub_contract::seed::join_rule_content()),
         mk("m.room.history_visibility", "", json!({ "history_visibility": "joined" })),
     ]
 }
@@ -408,7 +342,7 @@ pub fn ensure_hub_room(host: &dyn HubHost, operators: &[String]) -> String {
     if !already {
         for ev in hub_state_events() {
             if let Err(e) = host.apply_state_event(ev) {
-                eprintln!("[matrix-hs] hub-replic: seed host: {e}");
+                mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: seed host: {e}");
             }
         }
         // selective_secret_persist for hub room: generate and store room secret
@@ -421,12 +355,12 @@ pub fn ensure_hub_room(host: &dyn HubHost, operators: &[String]) -> String {
             format!("{:x}", h.finalize())[..16].to_string()
         };
         if std::env::var("MATRIX_HS_DBG").is_ok() {
-            eprintln!("[matrix-hs] DBG ensure_hub_room node={} room={} created=true secret_hash={}", host.node_name(), room_id, secret_hash);
+            mrgd_core::wall_eprintln!("[matrix-hs] DBG ensure_hub_room node={} room={} created=true secret_hash={}", host.node_name(), room_id, secret_hash);
         }
         host.persist_room_secret(&room_id, &room_secret);
-        eprintln!("[matrix-hs] hub-replic: seeded hub room {room_id}");
+        mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: seeded hub room {room_id}");
     } else if std::env::var("MATRIX_HS_DBG").is_ok() {
-        eprintln!("[matrix-hs] DBG ensure_hub_room node={} room={} created=false (already seeded)", host.node_name(), room_id);
+        mrgd_core::wall_eprintln!("[matrix-hs] DBG ensure_hub_room node={} room={} created=false (already seeded)", host.node_name(), room_id);
     }
     // Same upgrade path as the queue rooms: private, idempotent.
     upsert_room_state_event(
@@ -453,13 +387,13 @@ pub fn ensure_hub_room(host: &dyn HubHost, operators: &[String]) -> String {
             event_type: "m.room.member".to_string(),
             state_key: user.clone(),
             sender: HUB_USER.to_string(),
-            content: json!({ "membership": "invite" }),
+            content: json_bytes(&json!({ "membership": "invite" })),
             event_id: hub_event_id(&room_id, "m.room.member", user),
             room_id: room_id.clone(),
             origin_server_ts: host.hlc_now(),
         };
         if let Err(e) = host.apply_state_event(ev) {
-            eprintln!("[matrix-hs] hub-replic: invite {user} into {room_id}: {e}");
+            mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: invite {user} into {room_id}: {e}");
         }
     }
 
@@ -469,32 +403,6 @@ pub fn ensure_hub_room(host: &dyn HubHost, operators: &[String]) -> String {
 }
 
 // ───────────────────────── config ────────────────────────────────────────────
-
-// resolve_lenient:start
-//   purpose: Absolute-ish form of a path that may not exist yet: canonicalise the
-//            deepest existing ancestor (so symlinks into the hub are seen) and append
-//            the missing tail.
-// resolve_lenient:end
-fn resolve_lenient(p: &Path) -> PathBuf {
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    let mut cur = p.to_path_buf();
-    loop {
-        if let Ok(c) = std::fs::canonicalize(&cur) {
-            let mut out = c;
-            for t in tail.iter().rev() {
-                out.push(t);
-            }
-            return out;
-        }
-        match (cur.file_name().map(|f| f.to_os_string()), cur.parent()) {
-            (Some(f), Some(par)) => {
-                tail.push(f);
-                cur = par.to_path_buf();
-            }
-            _ => return p.to_path_buf(),
-        }
-    }
-}
 
 // readonly_state_dir:start
 //   purpose: Where a readonly bridge keeps its cursors: <MATRIX_HS_HUBD_STATE_DIR or
@@ -728,16 +636,16 @@ pub fn load_project_room_registry(state_dir: &Path) -> HashMap<String, String> {
 pub fn save_project_room_registry(state_dir: &Path, map: &HashMap<String, String>) {
     let path = project_room_registry_path(state_dir);
     if let Err(e) = std::fs::create_dir_all(state_dir) {
-        eprintln!("[matrix-hs] hub-replic: create {}: {e}", state_dir.display());
+        mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: create {}: {e}", state_dir.display());
         return;
     }
     match serde_json::to_string_pretty(map) {
         Ok(text) => {
             if let Err(e) = std::fs::write(&path, text) {
-                eprintln!("[matrix-hs] hub-replic: write {}: {e}", path.display());
+                mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: write {}: {e}", path.display());
             }
         }
-        Err(e) => eprintln!("[matrix-hs] hub-replic: encode registry: {e}"),
+        Err(e) => mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: encode registry: {e}"),
     }
 }
 
@@ -799,6 +707,8 @@ pub struct HubReplicConfig {
     /// `reply: from=… sig=… room=… text=…` line (see ingest_decisions /
     /// ingest_replies). It is NOT materialise and NOT behind
     /// MATRIX_HS_HUBD_READONLY; the fleet enables it only by the owner's word.
+    /// Those lines are the one write a read-only hub takes
+    /// (hub_write::append_owner_record).
     /// Resolved ONCE at driver start like `operators`.
     pub decisions: bool,
 }
@@ -837,7 +747,10 @@ impl HubReplicConfig {
         let poll_ms = get("MATRIX_HS_HUBD_POLL_MS")
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or(1000);
-        let readonly = get("MATRIX_HS_HUBD_READONLY").is_some_and(|v| v.trim() == "1");
+        let readonly = crate::hub_write::requested(get);
+        if readonly {
+            crate::hub_write::seal(&hub_dir);
+        }
         let state_dir = if readonly {
             let mut forbidden: Vec<PathBuf> = vec![hub_dir.clone()];
             if let Some(p) = hub_dir.parent() {
@@ -849,7 +762,7 @@ impl HubReplicConfig {
             match readonly_state_dir(get, "hub", &forbidden) {
                 Ok(d) => d,
                 Err(e) => {
-                    eprintln!("[matrix-hs] hub-replic: MATRIX_HS_HUBD_READONLY=1 but {e}; replicator disabled");
+                    mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: MATRIX_HS_HUBD_READONLY=1 but {e}; replicator disabled");
                     return None;
                 }
             }
@@ -885,6 +798,50 @@ impl HubReplicConfig {
     }
 }
 
+// git_transport_state_dir_from_lookup:start
+//   purpose: Node-owned directory that holds the git transport's catalog clone and
+//            bare peer. MATRIX_HS_GIT_STATE_DIR is its on-switch. Refuses (None) when
+//            unset or when it would sit inside the hub dir, its parent or the queues
+//            dir: writing there would make the node a second writer of a hub path.
+//            The same fail-closed shape as the readonly cursor dir above.
+//   input:  hub dir, env lookup
+//   output: Option<state dir path> (None = git transport off)
+//   sideEffects: none (does not create the directory)
+// git_transport_state_dir_from_lookup:end
+pub fn git_transport_state_dir_from_lookup(
+    hub_dir: &Path,
+    get: &dyn Fn(&str) -> Option<String>,
+) -> Option<PathBuf> {
+    let raw = get("MATRIX_HS_GIT_STATE_DIR").filter(|s| !s.trim().is_empty())?;
+    let dir = PathBuf::from(raw.trim());
+    let mut forbidden = vec![hub_dir.to_path_buf()];
+    if let Some(parent) = hub_dir.parent() {
+        forbidden.push(parent.to_path_buf());
+    }
+    if let Some(queues) = get("MATRIX_HS_HUBD_QUEUES_DIR").filter(|s| !s.trim().is_empty()) {
+        forbidden.push(PathBuf::from(queues));
+    }
+    let resolved = resolve_lenient(&dir);
+    if forbidden.iter().any(|f| resolved.starts_with(resolve_lenient(f))) {
+        mrgd_core::wall_eprintln!(
+            "[matrix-hs] hub-replic: git state dir {} lies inside a hub path; git transport disabled",
+            dir.display()
+        );
+        return None;
+    }
+    Some(dir)
+}
+
+// git_transport_state_dir_from_env:start
+//   purpose: Production wrapper of the lookup above over the process environment.
+//   input:  hub dir
+//   output: Option<state dir path>
+//   sideEffects: reads the environment
+// git_transport_state_dir_from_env:end
+pub fn git_transport_state_dir_from_env(hub_dir: &Path) -> Option<PathBuf> {
+    git_transport_state_dir_from_lookup(hub_dir, &|key| std::env::var(key).ok())
+}
+
 // decisions_from_lookup:start
 //   purpose: MATRIX_HS_HUB_DECISIONS — the operator-decision append switch.
 //            Unset, empty or "0" (the default) keeps the path inactive; any
@@ -901,23 +858,6 @@ fn decisions_from_lookup(get: &dyn Fn(&str) -> Option<String>) -> bool {
 }
 
 // ───────────────────────── ingest ────────────────────────────────────────────
-
-// append_files_for:start
-//   purpose: The per-host append-only files this node ingests — its own
-//            journal and its own task event log. Names follow hubd's
-//            core.mjs (journal.<JOURNAL_NODE>.jsonl,
-//            tasks.<JOURNAL_NODE>.events.jsonl), where JOURNAL_NODE is
-//            exactly our cfg.node by construction.
-//   input:  cfg
-//   output: relative path strings
-//   sideEffects: none
-// append_files_for:end
-fn append_files_for(cfg: &HubReplicConfig) -> Vec<String> {
-    vec![
-        format!("journal.{}.jsonl", cfg.node),
-        format!("tasks.{}.events.jsonl", cfg.node),
-    ]
-}
 
 // card_targets:start
 //   purpose: Enumerate the LWW snapshot files: projects/*.md,
@@ -1032,6 +972,11 @@ struct SectionReg {
     gone: bool,
     /// Event id of the last writer, compared by room order.
     event_id: String,
+    /// Version counter of the typed section state (0 = legacy event): a higher
+    /// version is newer whatever the arrival order, a tie falls back to room
+    /// order. Persisted files from before the counter load as 0.
+    #[serde(default)]
+    version: u64,
 }
 
 fn section_state_path(state_dir: &Path) -> PathBuf {
@@ -1051,6 +996,104 @@ fn save_section_mem(state_dir: &Path, mem: &SectionMem) {
     let _ = std::fs::create_dir_all(state_dir);
     if let Ok(s) = serde_json::to_string(&mem.cards) {
         let _ = std::fs::write(section_state_path(state_dir), s);
+    }
+}
+
+// task_mem:start
+//   purpose: Per-task last-writer registers for the typed task events. Ingest
+//            reads a register to number the next line of a task; materialise
+//            reads it to order a peer's state event against what is already
+//            known and to guard a local run that is not published yet. A
+//            higher version is newer whatever the arrival order; the root is
+//            the state event id of the task's first version.
+//   input:  state dir
+//   output: TaskMem { task id -> TaskReg }
+//   sideEffects: writes hubrep-tasks.json on update
+// task_mem:end
+#[derive(Default)]
+struct TaskMem {
+    tasks: HashMap<String, TaskReg>,
+    dirty: bool,
+}
+
+#[derive(serde::Deserialize, serde::Serialize, Clone, Default, PartialEq, Eq)]
+struct TaskReg {
+    /// Version counter of the typed task card (0 = nothing seen yet).
+    version: u64,
+    /// Last status word, normalised to the card's open/done.
+    status: String,
+    project: String,
+    /// State event id of version 1 (the edit timeline's root link).
+    root: String,
+    /// Event id of the last applied state event.
+    event_id: String,
+    /// Last raw task-log line applied or published for this task.
+    line: String,
+}
+
+fn task_state_path(state_dir: &Path) -> PathBuf {
+    state_dir.join("hubrep-tasks.json")
+}
+
+fn load_task_mem(state_dir: &Path) -> TaskMem {
+    match std::fs::read_to_string(task_state_path(state_dir)) {
+        Ok(s) => serde_json::from_str(&s)
+            .map(|tasks| TaskMem { tasks, dirty: false })
+            .unwrap_or_default(),
+        Err(_) => TaskMem::default(),
+    }
+}
+
+fn save_task_mem(state_dir: &Path, mem: &TaskMem) {
+    let _ = std::fs::create_dir_all(state_dir);
+    if let Ok(s) = serde_json::to_string(&mem.tasks) {
+        let _ = std::fs::write(task_state_path(state_dir), s);
+    }
+}
+
+// journal_mem:start
+//   purpose: Per-file registers for the typed journal events. Each register
+//            holds the highest version applied (the count of journal lines of
+//            that file the room carried), the event that carried it and its
+//            line, so the materialise half knows how far the published log
+//            reaches and never regresses it.
+//   input:  state dir
+//   output: JournalMem { journal file -> JournalReg }
+//   sideEffects: writes hubrep-journal.json on update
+// journal_mem:end
+#[derive(Default)]
+struct JournalMem {
+    files: HashMap<String, JournalReg>,
+    dirty: bool,
+}
+
+#[derive(serde::Deserialize, serde::Serialize, Clone, Default, PartialEq, Eq)]
+struct JournalReg {
+    /// Lines of this file applied from the room, in order (0 = nothing yet).
+    version: u64,
+    /// Event id of the last applied journal event.
+    event_id: String,
+    /// Last raw line applied (the tail the register vouches for).
+    line: String,
+}
+
+fn journal_state_path(state_dir: &Path) -> PathBuf {
+    state_dir.join("hubrep-journal.json")
+}
+
+fn load_journal_mem(state_dir: &Path) -> JournalMem {
+    match std::fs::read_to_string(journal_state_path(state_dir)) {
+        Ok(s) => serde_json::from_str(&s)
+            .map(|files| JournalMem { files, dirty: false })
+            .unwrap_or_default(),
+        Err(_) => JournalMem::default(),
+    }
+}
+
+fn save_journal_mem(state_dir: &Path, mem: &JournalMem) {
+    let _ = std::fs::create_dir_all(state_dir);
+    if let Ok(s) = serde_json::to_string(&mem.files) {
+        let _ = std::fs::write(journal_state_path(state_dir), s);
     }
 }
 
@@ -1109,6 +1152,26 @@ fn assemble_card(
     out
 }
 
+// section_state_is_newer:start
+//   purpose: Whether one typed section state event still has to be applied
+//            over a register: a higher version always wins, an equal version
+//            is a no-op only for the exact event already recorded (same id,
+//            text and tombstone) - anything else at the same version is a
+//            concurrent write the room state already decided.
+//   input:  register (None = unknown), state event id, decoded event
+//   output: bool
+//   sideEffects: none
+// section_state_is_newer:end
+fn section_state_is_newer(old: Option<&SectionReg>, id: &str, h: &HubEventView) -> bool {
+    match old {
+        None => true,
+        Some(r) => {
+            !(r.version > h.version
+                || (r.version == h.version && r.event_id == id && r.body == h.body && r.gone == h.gone))
+        }
+    }
+}
+
 // card_section_merge_guard:start
 //   purpose: In-process deterministic guard for the card-section fold the
 //            two-node reverse-order mesh smoke test drives over the cluster
@@ -1156,6 +1219,7 @@ mod card_section_merge_guard {
                         order: i as u64,
                         gone: false,
                         event_id: String::new(),
+                        version: 0,
                     },
                 )
             })
@@ -1168,6 +1232,7 @@ mod card_section_merge_guard {
                     order,
                     gone: false,
                     event_id: event_id.to_string(),
+                    version: 1,
                 },
             );
         }
@@ -1202,6 +1267,546 @@ mod card_section_merge_guard {
         assert!(!digest_first.contains("base facts"));
     }
 }
+
+// section_conflict_guard:start
+//   purpose: In-process guard for the conflict scan: concurrent same-section
+//            writes from two nodes are ONE conflict, the event later in room
+//            order being the winner; a write whose base already covers the
+//            previous event is a sequential edit, not a conflict; equal
+//            bodies and different headings drop nothing.
+//   input:  none (synthetic room events)
+//   output: assertions
+//   sideEffects: none
+// section_conflict_guard:end
+#[cfg(test)]
+mod section_conflict_guard {
+    use super::{section_conflicts, HUB_CONTENT_KEY};
+    use serde_json::json;
+
+    fn ev(id: &str, node: &str, heading: &str, body: &str, base: &str) -> serde_json::Value {
+        json!({
+            "event_id": id,
+            "body": body,
+            HUB_CONTENT_KEY: {
+                "kind": "section",
+                "path": "projects/demo.md",
+                "node": node,
+                "hash": "",
+                "section": heading,
+                "order": 0,
+                "gone": false,
+                "base": base,
+            }
+        })
+    }
+
+    #[test]
+    fn concurrent_same_section_is_one_conflict_with_the_later_winner() {
+        let events = vec![
+            ev("$a1", "alpha", "## Facts", "from A", ""),
+            ev("$b1", "beta", "## Facts", "from B", ""),
+        ];
+        let cs = section_conflicts(&events);
+        assert_eq!(cs.len(), 1, "one concurrent pair, one conflict");
+        assert_eq!(cs[0].winner, "$b1", "the later event in room order wins");
+        assert_eq!(cs[0].loser, "$a1");
+        assert_eq!(cs[0].loser_node, "alpha", "the loser's node is the notice sender");
+    }
+
+    #[test]
+    fn a_base_that_covers_the_previous_event_is_no_conflict() {
+        let events = vec![
+            ev("$a1", "alpha", "## Facts", "from A", ""),
+            ev("$b1", "beta", "## Facts", "from B", "$a1"),
+        ];
+        assert!(section_conflicts(&events).is_empty(), "B saw A: sequential edit");
+    }
+
+    #[test]
+    fn equal_bodies_and_other_headings_are_no_conflict() {
+        let events = vec![
+            ev("$a1", "alpha", "## Facts", "same", ""),
+            ev("$b1", "beta", "## Facts", "same", ""),
+            ev("$b2", "beta", "## Digest", "other", ""),
+        ];
+        assert!(section_conflicts(&events).is_empty(), "nothing was dropped");
+    }
+}
+
+// section_state_v3_guard:start
+//   purpose: In-process guard for the typed section state: the payload
+//            round-trips through the event decoder, the version counter is the
+//            first ordering key, and a section over the 64 KiB budget ships as
+//            an mxc pointer with the text's hash and byte count instead of the
+//            text.
+//   input:  none (payloads built in memory)
+//   output: assertions
+//   sideEffects: none
+// section_state_v3_guard:end
+#[cfg(test)]
+mod section_state_v3_guard {
+    use super::{
+        decode_hub_event, section_draft, section_state_is_newer, sha256_hex, HubEventView,
+        ProjectSection, SectionReg, CARD_EVENT_MAX_BYTES, HUB_CONTENT_KEY,
+    };
+    use serde_json::json;
+
+    fn event_of(payload: &ProjectSection) -> serde_json::Value {
+        json!({ HUB_CONTENT_KEY: payload, "event_id": "$typed" })
+    }
+
+    #[test]
+    fn typed_section_event_round_trips() {
+        let text = "## Digest\n\ndemo is green\n";
+        let d = section_draft("projects/demo.md", "## Digest", text, 1, false, "$prev", 4);
+        assert!(d.media.is_none());
+        assert_eq!(d.payload.body.as_deref(), Some(text));
+        assert_eq!(d.payload.hash, sha256_hex(text.as_bytes()));
+        let h = decode_hub_event(&event_of(&d.payload)).expect("typed event decodes");
+        assert_eq!(h.kind, "section");
+        assert_eq!(h.path, "projects/demo.md");
+        assert_eq!(h.section.as_deref(), Some("## Digest"));
+        assert_eq!(h.body, text);
+        assert_eq!(h.version, 4);
+        assert_eq!(h.order, 1);
+        assert!(!h.gone);
+        assert_eq!(h.base, "$prev");
+        assert!(h.pointer.is_none());
+        assert!(!h.fallback_text.is_empty());
+    }
+
+    #[test]
+    fn version_counter_orders_state() {
+        let h = |version: u64| HubEventView {
+            kind: "section".into(),
+            path: "projects/demo.md".into(),
+            node: String::new(),
+            hash: String::new(),
+            body: format!("v{version}"),
+            section: Some("## Digest".into()),
+            order: 0,
+            gone: false,
+            version,
+            base: String::new(),
+            fallback_text: String::new(),
+            pointer: None,
+            task: None,
+            appended: false,
+        };
+        let reg = |version: u64, body: &str| SectionReg {
+            body: body.into(),
+            order: 0,
+            gone: false,
+            event_id: "$e".into(),
+            version,
+        };
+        assert!(section_state_is_newer(None, "$e", &h(1)), "no register: apply");
+        assert!(!section_state_is_newer(Some(&reg(1, "v1")), "$e", &h(1)), "same event: no-op");
+        assert!(section_state_is_newer(Some(&reg(1, "v1")), "$e", &h(2)), "higher version wins");
+        assert!(!section_state_is_newer(Some(&reg(3, "v3")), "$e", &h(2)), "lower version loses");
+        assert!(
+            section_state_is_newer(Some(&reg(1, "v1")), "$other", &h(1)),
+            "same version, another event: the room state decides"
+        );
+    }
+
+    #[test]
+    fn oversized_section_becomes_pointer() {
+        let text = "x".repeat(70_000);
+        let d = section_draft("projects/demo.md", "## Facts", &text, 2, false, "$prev", 5);
+        assert!(d.payload.body.is_none(), "text over the budget is not inlined");
+        let content = json!({ HUB_CONTENT_KEY: &d.payload });
+        assert!(serde_json::to_vec(&content).unwrap().len() <= CARD_EVENT_MAX_BYTES);
+        let p = d.payload.pointer.as_ref().expect("pointer instead of body");
+        assert_eq!(p.bytes, text.len() as u64);
+        assert_eq!(p.sha256, sha256_hex(text.as_bytes()));
+        assert_eq!(p.content_type, "text/markdown");
+        assert!(p.mxc_uri.starts_with("mxc://"));
+        let (id, bytes, ct) = d.media.expect("attachment bytes to store");
+        assert!(p.mxc_uri.ends_with(&id));
+        assert_eq!(bytes.as_slice(), text.as_bytes());
+        assert_eq!(ct, "text/markdown");
+        let h = decode_hub_event(&event_of(&d.payload)).expect("pointer event decodes");
+        assert!(h.pointer.is_some());
+        assert!(!h.fallback_text.is_empty());
+        assert_eq!(h.version, 5);
+    }
+}
+
+// task_state_v3_guard:start
+//   purpose: In-process guard for the typed task events: the TaskCard state and
+//            the TaskEdit timeline of one version round-trip through the
+//            decoder, an oversized task-log line ships as an mxc pointer
+//            instead of the line, and a rebuild keeps a local task-log tail
+//            that is not published yet while the register takes the published
+//            version.
+//   input:  none (payloads and a temp hub dir)
+//   output: assertions
+//   sideEffects: temp dir only
+// task_state_v3_guard:end
+#[cfg(test)]
+mod task_state_v3_guard {
+    use super::{
+        decode_hub_event, hub_room_id, materialise_for_test, sha256_hex, task_card_content,
+        task_draft, task_edit_content, task_edit_of, task_raw_of, HubHost, HubReplicConfig,
+        TaskReg, TestHub, CARD_EVENT_MAX_BYTES, TASK_RAW_MEDIA_TYPE,
+    };
+    use serde_json::Value;
+    use std::path::{Path, PathBuf};
+
+    fn tmp(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("mhs_taskguard_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join(".mxstate")).unwrap();
+        d
+    }
+
+    fn cfg(dir: &Path) -> HubReplicConfig {
+        HubReplicConfig {
+            hub_dir: dir.to_path_buf(),
+            node: "hubtest".to_string(),
+            poll_ms: 10,
+            state_dir: dir.join(".mxstate"),
+            readonly: false,
+            per_project: false,
+            send_cmd: None,
+            owner_mxid: None,
+            owner_name: None,
+            notice_gap_ms: 60_000,
+            operators: Vec::new(),
+            decisions: false,
+            keep: Default::default(),
+        }
+    }
+
+    #[test]
+    fn task_state_roundtrip_and_edit_timeline() {
+        let path = "tasks.nodeone.events.jsonl";
+        let first = r#"{"ev":"add","id":"demo-7","project":"demo","text":"Card format"}"#;
+        let d = task_draft(path, first, &TaskReg::default()).expect("task line drafts");
+        assert_eq!(d.card.kind, "task");
+        assert_eq!(d.card.task, "demo-7");
+        assert_eq!(d.card.version, 1);
+        assert_eq!(d.card.status, "open");
+        assert!(d.card.root.is_none(), "version 1 is the root itself");
+        let state_ev = task_card_content(&d.card, &d.raw);
+        let h = decode_hub_event(&state_ev).expect("task state decodes");
+        assert_eq!(h.kind, "task");
+        assert_eq!(h.task.as_deref(), Some("demo-7"));
+        assert_eq!(h.path, path);
+        assert_eq!(h.body, first);
+        assert_eq!(h.version, 1);
+
+        let second = r#"{"ev":"close","id":"demo-7","project":"demo","note":"shipped"}"#;
+        let reg = TaskReg {
+            version: 1,
+            status: "open".into(),
+            project: "demo".into(),
+            root: "$root".into(),
+            event_id: "$state1".into(),
+            line: first.into(),
+        };
+        let e = task_draft(path, second, &reg).expect("edit drafts");
+        assert_eq!(e.card.version, 2);
+        assert_eq!(e.card.status, "done");
+        assert_eq!(e.card.root.as_deref(), Some("$root"));
+        let edit = task_edit_of(&e, "$root");
+        assert_eq!(edit.kind, "task-edit");
+        assert_eq!(edit.version, 2);
+        assert_eq!(edit.root, "$root");
+        assert_eq!(edit.status, "done");
+        assert!(edit.diff.contains("open -> done"), "diff names the change: {}", edit.diff);
+        let edit_ev = task_edit_content(&edit, &e.raw);
+        let he = decode_hub_event(&edit_ev).expect("task edit decodes");
+        assert_eq!(he.kind, "task-edit");
+        assert_eq!(he.version, 2);
+        assert_eq!(he.body, second);
+        assert_eq!(he.base, "$root");
+        assert_eq!(he.task.as_deref(), Some("demo-7"));
+    }
+
+    #[test]
+    fn task_over_budget_becomes_mxc_pointer() {
+        let path = "tasks.nodeone.events.jsonl";
+        let line = format!(
+            r#"{{"ev":"update","id":"demo-7","project":"demo","text":"{}"}}"#,
+            "x".repeat(70_000)
+        );
+        let d = task_draft(path, &line, &TaskReg::default()).expect("big task line drafts");
+        assert!(d.raw.line.is_none(), "a line over the budget is not inlined");
+        assert!(
+            serde_json::to_vec(&task_card_content(&d.card, &d.raw)).unwrap().len()
+                <= CARD_EVENT_MAX_BYTES
+        );
+        let edit = task_edit_of(&d, "$root");
+        assert!(
+            serde_json::to_vec(&task_edit_content(&edit, &d.raw)).unwrap().len()
+                <= CARD_EVENT_MAX_BYTES
+        );
+        let p = d.raw.pointer.as_ref().expect("pointer instead of the line");
+        assert_eq!(p.bytes, line.len() as u64);
+        assert_eq!(p.sha256, sha256_hex(line.as_bytes()));
+        assert_eq!(p.content_type, TASK_RAW_MEDIA_TYPE);
+        assert!(p.mxc_uri.starts_with("mxc://"));
+        let (id, bytes, ct) = d.media.expect("attachment bytes to store");
+        assert!(p.mxc_uri.ends_with(&id));
+        assert_eq!(bytes.as_slice(), line.as_bytes());
+        assert_eq!(ct, TASK_RAW_MEDIA_TYPE);
+        // Stub host: the stored attachment resolves back to the exact line.
+        let host = TestHub::new("hubtest");
+        host.store_media(&id, bytes, ct);
+        let h = decode_hub_event(&task_card_content(&d.card, &d.raw))
+            .expect("pointer event decodes");
+        assert!(h.pointer.is_some());
+        assert_eq!(task_raw_of(&host, &h).as_deref(), Some(line.as_str()));
+    }
+
+    #[tokio::test]
+    async fn rebuild_keeps_unpublished_task_edits() {
+        let dir = tmp("task_rebuild_guard");
+        let hub = TestHub::new("hubtest");
+        let c = cfg(&dir);
+        let rel = "tasks.nodeone.events.jsonl";
+        let l1 = r#"{"ev":"add","id":"demo-1","project":"demo","text":"one"}"#;
+        let l2 = r#"{"ev":"update","id":"demo-1","project":"demo","status":"blocked"}"#;
+        let local = r#"{"ev":"close","id":"demo-1","project":"demo"}"#;
+        std::fs::write(dir.join(rel), format!("{l1}\n{l2}\n{local}\n")).unwrap();
+        // The room carries the two published lines as typed edits; the third
+        // line is a local edit no peer has seen.
+        let mut reg = TaskReg::default();
+        for line in [l1, l2] {
+            let d = task_draft(rel, line, &reg).expect("draft");
+            let edit = task_edit_of(&d, "$root");
+            let content = task_edit_content(&edit, &d.raw);
+            hub.insert_event(
+                &hub_room_id(),
+                "@hubd:hubtest",
+                "m.room.message",
+                serde_json::to_vec(&content).unwrap(),
+                b"{}".to_vec(),
+                None,
+            )
+            .await
+            .expect("insert task edit");
+            reg.version = d.version;
+            reg.status = d.status;
+        }
+        materialise_for_test(&hub, &c).await;
+        let text = std::fs::read_to_string(dir.join(rel)).unwrap();
+        assert!(
+            text.starts_with(&format!("{l1}\n{l2}\n")),
+            "published lines stay in order: {text:?}"
+        );
+        assert!(text.contains(local), "unpublished edit must survive a rebuild: {text:?}");
+        let regs: Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.join(".mxstate/hubrep-tasks.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            regs["demo-1"]["version"].as_u64(),
+            Some(2),
+            "the register takes the published version so the local line ships as the next one"
+        );
+    }
+}
+
+// journal_state_v3_guard:start
+//   purpose: In-process guard for the typed journal events: the JournalEntry
+//            payload and the raw carrier of one line round-trip through the
+//            decoder, an oversized journal line ships as an mxc pointer
+//            instead of the line (with the fallback as the body), and a
+//            rebuild keeps a local journal tail that is not published yet
+//            while the per-file register takes the published version.
+//            A line that arrives as a typed event in one pass and as its append
+//            event in a later one is in the file once.
+//   input:  none (payloads and a temp hub dir)
+//   output: assertions
+//   sideEffects: temp dir only
+// journal_state_v3_guard:end
+#[cfg(test)]
+mod journal_state_v3_guard {
+    use super::{
+        decode_hub_event, hub_room_id, journal_draft, journal_entry_content, journal_raw_of,
+        materialise_for_test, publish_consumer_append, sha256_hex, task_draft, task_edit_content,
+        task_edit_of, HubHost, HubReplicConfig, JournalEntry, TaskReg, TestHub,
+        CARD_EVENT_MAX_BYTES, HUB_CONTENT_KEY, JOURNAL_EVENT_TYPE,
+    };
+    use serde_json::Value;
+    use std::path::{Path, PathBuf};
+
+    fn tmp(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("mhs_journalguard_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join(".mxstate")).unwrap();
+        d
+    }
+
+    fn cfg(dir: &Path) -> HubReplicConfig {
+        HubReplicConfig {
+            hub_dir: dir.to_path_buf(),
+            node: "hubtest".to_string(),
+            poll_ms: 10,
+            state_dir: dir.join(".mxstate"),
+            readonly: false,
+            per_project: true,
+            send_cmd: None,
+            owner_mxid: None,
+            owner_name: None,
+            notice_gap_ms: 60_000,
+            operators: Vec::new(),
+            decisions: false,
+            keep: Default::default(),
+        }
+    }
+
+    #[test]
+    fn journal_state_roundtrip_and_body_fallback() {
+        let path = "journal.hubtest.jsonl";
+        let line = r#"{"ts":1742000000000,"project":"demo","agent":"agent-lead","kind":"note","task":"demo-7","text":"schema checked"}"#;
+        let d = journal_draft(path, line, 0);
+        assert_eq!(d.entry.kind, "journal");
+        assert_eq!(d.entry.project, "demo");
+        assert_eq!(d.entry.entry_kind, "note");
+        assert_eq!(d.entry.ts, 1_742_000_000_000);
+        assert_eq!(d.entry.task.as_deref(), Some("demo-7"));
+        assert_eq!(d.entry.agent.as_deref(), Some("agent-lead"));
+        assert_eq!(d.entry.text, "schema checked");
+        assert!(!d.entry.fallback_text.is_empty(), "a client without rfw gets text");
+        let content = journal_entry_content(&d.entry, &d.raw);
+        let back: JournalEntry =
+            serde_json::from_value(content[HUB_CONTENT_KEY].clone()).expect("payload round-trips");
+        assert_eq!(back, d.entry);
+        let h = decode_hub_event(&content).expect("journal event decodes");
+        assert_eq!(h.kind, "journal");
+        assert_eq!(h.path, path);
+        assert_eq!(h.body, line, "the raw line rides the carrier");
+        assert_eq!(h.task.as_deref(), Some("demo-7"));
+        assert_eq!(h.fallback_text, d.entry.fallback_text);
+        assert!(h.pointer.is_none());
+        assert_eq!(h.version, 0, "the journal register lives in the file, not the event");
+    }
+
+    #[test]
+    fn journal_over_budget_becomes_mxc_pointer() {
+        let path = "journal.hubtest.jsonl";
+        let line = format!(
+            r#"{{"ts":1742000000000,"project":"demo","agent":"agent-lead","kind":"note","text":"{}"}}"#,
+            "x".repeat(70_000)
+        );
+        let d = journal_draft(path, &line, 128);
+        assert!(d.raw.line.is_none(), "a line over the budget is not inlined");
+        assert!(
+            serde_json::to_vec(&journal_entry_content(&d.entry, &d.raw)).unwrap().len()
+                <= CARD_EVENT_MAX_BYTES
+        );
+        let p = d.raw.pointer.as_ref().expect("pointer instead of the line");
+        assert_eq!(p.bytes, line.len() as u64);
+        assert_eq!(p.sha256, sha256_hex(line.as_bytes()));
+        let (id, bytes, ct) = d.media.expect("attachment bytes to store");
+        assert!(p.mxc_uri.ends_with(&id));
+        assert_eq!(bytes.as_slice(), line.as_bytes());
+        // Stub host: the stored attachment resolves back to the exact line.
+        let host = TestHub::new("hubtest");
+        host.store_media(&id, bytes, ct);
+        let h = decode_hub_event(&journal_entry_content(&d.entry, &d.raw))
+            .expect("pointer event decodes");
+        assert!(h.pointer.is_some());
+        assert_eq!(h.body, d.entry.fallback_text, "no attachment: the body is the fallback");
+        assert_eq!(journal_raw_of(&host, &h).as_deref(), Some(line.as_str()));
+    }
+
+    #[tokio::test]
+    async fn rebuild_keeps_unpublished_journal_tail() {
+        let dir = tmp("journal_rebuild_guard");
+        let hub = TestHub::new("hubtest");
+        let c = cfg(&dir);
+        let rel = "journal.hubtest.jsonl";
+        let l1 = r#"{"ts":1742000000000,"project":"demo","agent":"agent-lead","kind":"note","text":"one"}"#;
+        let l2 = r#"{"ts":1742000000001,"project":"demo","agent":"agent-lead","kind":"note","text":"two"}"#;
+        let local = r#"{"ts":1742000000002,"project":"demo","agent":"agent-lead","kind":"note","text":"local"}"#;
+        std::fs::write(dir.join(rel), format!("{l1}\n{l2}\n{local}\n")).unwrap();
+        // The room carries the first two lines as typed journal events; the
+        // third is a local line no peer has seen.
+        let mut off = 0u64;
+        for line in [l1, l2] {
+            let d = journal_draft(rel, line, off);
+            let bytes = serde_json::to_vec(&journal_entry_content(&d.entry, &d.raw)).unwrap();
+            hub.insert_event(
+                &hub_room_id(),
+                "@hubd:hubtest",
+                JOURNAL_EVENT_TYPE,
+                bytes,
+                b"{}".to_vec(),
+                None,
+            )
+            .await
+            .expect("insert journal event");
+            off += line.len() as u64 + 1;
+        }
+        materialise_for_test(&hub, &c).await;
+        let text = std::fs::read_to_string(dir.join(rel)).unwrap();
+        assert_eq!(
+            text,
+            format!("{l1}\n{l2}\n{local}\n"),
+            "the unpublished tail is never truncated"
+        );
+        let regs: Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.join(".mxstate/hubrep-journal.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            regs[rel]["version"].as_u64(),
+            Some(2),
+            "the register takes the published version so the local line ships as a new one"
+        );
+    }
+
+    // A peer's line arrives as two events; the pass between them must not leave
+    // the file with the line twice.
+    #[tokio::test]
+    async fn typed_event_and_its_append_in_separate_passes_write_one_line() {
+        let dir = tmp("journal_one_writer");
+        let hub = TestHub::new("hubtest");
+        let c = cfg(&dir);
+        let room = hub_room_id();
+        let task_rel = "tasks.other.events.jsonl";
+        let journal_rel = "journal.other.jsonl";
+        // A first pass, so the later ones apply incrementally.
+        assert!(publish_consumer_append(&hub, &room, "seed.other.jsonl", "seed\n", "other").await);
+        materialise_for_test(&hub, &c).await;
+
+        let task = r#"{"ev":"add","id":"demo-1","project":"demo","text":"one"}"#;
+        let note = r#"{"ts":1742000000000,"project":"demo","agent":"agent-lead","kind":"note","text":"one"}"#;
+        let t = task_draft(task_rel, task, &TaskReg::default()).expect("task draft");
+        let j = journal_draft(journal_rel, note, 0);
+        for (kind, content) in [
+            (
+                "m.room.message",
+                task_edit_content(&task_edit_of(&t, "$root"), &t.raw),
+            ),
+            (JOURNAL_EVENT_TYPE, journal_entry_content(&j.entry, &j.raw)),
+        ] {
+            let bytes = serde_json::to_vec(&content).unwrap();
+            hub.insert_event(&room, "@hubd:hubtest", kind, bytes, b"{}".to_vec(), None)
+                .await
+                .expect("insert typed event");
+        }
+        materialise_for_test(&hub, &c).await;
+        for (rel, line) in [(task_rel, task), (journal_rel, note)] {
+            assert!(publish_consumer_append(&hub, &room, rel, &format!("{line}\n"), "other").await);
+        }
+        materialise_for_test(&hub, &c).await;
+        materialise_for_test(&hub, &c).await;
+        for (rel, line) in [(task_rel, task), (journal_rel, note)] {
+            assert_eq!(
+                std::fs::read_to_string(dir.join(rel)).unwrap(),
+                format!("{line}\n"),
+                "{rel}"
+            );
+        }
+    }
+}
+
 
 // publish_event:start
 //   purpose: Insert one m.room.message carrying the hub payload — the same
@@ -1238,26 +1843,406 @@ async fn publish_event(
     // seed STATE burst, which never passes through PDU verification.
     let sender = format!("@hubd:{}", host.server_name());
     let Some(bytes) = serde_json::to_vec(&content).ok() else {
-        eprintln!("[matrix-hs] hub-replic: encode {path}");
+        mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: encode {path}");
         return false;
     };
-    match host.insert_event(room_id, &sender, "m.room.message", bytes, json!({}), None).await {
+    match host.insert_event(room_id, &sender, "m.room.message", bytes, json_bytes(&json!({})), None).await {
         Ok(_) => true,
         Err(e) => {
-            eprintln!("[matrix-hs] hub-replic: publish {path}: {e}");
+            mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: publish {path}: {e}");
             false
         }
     }
 }
 
-// publish_section_event:start
-//   purpose: Insert one section event for (card, heading): the section text,
-//            its assembly order and a tombstone flag, signed like any hub
-//            timeline event. Returns the event id, so the sender's register can
-//            compare by room order later.
-//   input:  host, room_id, card path, heading, section text, order, gone, node
+// publish_consumer_append:start
+//   purpose: The compatibility half of the typed task and journal events: the
+//            legacy append event a consumer folding hub files reads
+//            (m.room.message with net.hubd.hub {kind append, path, node,
+//            hash} and the payload in body). It rides ALONGSIDE the typed
+//            event, never instead of it, and goes away when the consumer
+//            reads the typed carrier. A peer writes the file from THIS event
+//            only: the typed carrier says `appended` and its apply updates the
+//            registers without writing the bytes a second time.
+//   input:  host, room_id, relative file path, payload text, node
+//   output: bool (true on success)
+//   sideEffects: inserts a PDU
+// publish_consumer_append:end
+async fn publish_consumer_append(
+    host: &dyn HubHost,
+    room_id: &str,
+    rel: &str,
+    payload: &str,
+    node: &str,
+) -> bool {
+    let payload = redact_secrets(payload);
+    let content = json!({
+        "msgtype": "m.room.message",
+        "body": payload,
+        HUB_CONTENT_KEY: {
+            "kind": "append",
+            "path": rel,
+            "node": node,
+            "hash": sha256_hex(payload.as_bytes()),
+        }
+    });
+    let sender = format!("@hubd:{}", host.server_name());
+    let Ok(bytes) = serde_json::to_vec(&content) else {
+        mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: encode consumer append {rel}");
+        return false;
+    };
+    match host.insert_event(room_id, &sender, "m.room.message", bytes, json_bytes(&json!({})), None).await {
+        Ok(_) => true,
+        Err(e) => {
+            mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: publish consumer append {rel}: {e}");
+            false
+        }
+    }
+}
+
+// section_fallback:start
+//   purpose: One-line text a client without rfw renders for a section state
+//            event: the heading plus the first non-empty line of the text,
+//            bounded; a tombstone says removed. Never empty.
+//   input:  heading, section text, gone
+//   output: one line
+//   sideEffects: none
+// section_fallback:end
+fn section_fallback(heading: &str, body: &str, gone: bool) -> String {
+    let head = heading.trim_start_matches('#').trim();
+    if gone {
+        return format!("{head}: removed");
+    }
+    let first = body.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+    let mut line = if first.is_empty() {
+        format!("{head}: (empty)")
+    } else {
+        format!("{head}: {first}")
+    };
+    if line.chars().count() > 160 {
+        line = line.chars().take(157).collect::<String>() + "...";
+    }
+    line
+}
+
+/// Media type of a section text attachment (the pointer's content_type).
+const SECTION_MEDIA_TYPE: &str = "text/markdown";
+
+// SectionDraft:start
+//   purpose: One section state payload plus the attachment bytes it needs when
+//            the text did not fit one event budget.
+//   input:  built by section_draft
+//   output: plain data
+//   sideEffects: none
+// SectionDraft:end
+struct SectionDraft {
+    payload: ProjectSection,
+    /// (media id, bytes, content type) to store before publishing.
+    media: Option<(String, Vec<u8>, &'static str)>,
+}
+
+// section_content_len:start
+//   purpose: Bytes of the event content the payload will be sent in (the bag
+//            under the hub content key) - the budget the 64 KiB rule is
+//            measured on.
+//   input:  payload
+//   output: byte length (usize::MAX when it cannot be encoded)
+//   sideEffects: none
+// section_content_len:end
+fn section_content_len(payload: &ProjectSection) -> usize {
+    serde_json::to_vec(&json!({ HUB_CONTENT_KEY: payload }))
+        .map(|v| v.len())
+        .unwrap_or(usize::MAX)
+}
+
+// section_draft:start
+//   purpose: Build the typed state payload of one section: hash of the full
+//            text, fallback line, version and order. When the content exceeds
+//            the 64 KiB event budget the text is not inlined: it goes to the
+//            media store under a content-addressed id and the payload carries
+//            a pointer with the hash and byte count instead (same shape as the
+//            room avatar mxc). A tombstone always stays inline.
+//   input:  path, heading, text, order, gone, base, version
+//   output: SectionDraft (payload + optional attachment)
+//   sideEffects: none (the caller stores the attachment)
+// section_draft:end
+fn section_draft(
+    path: &str,
+    heading: &str,
+    body: &str,
+    order: u64,
+    gone: bool,
+    base: &str,
+    version: u64,
+) -> SectionDraft {
+    let hash = sha256_hex(body.as_bytes());
+    let mut payload = ProjectSection {
+        kind: card_kind::SECTION.to_string(),
+        path: path.to_string(),
+        section: heading.to_string(),
+        version,
+        order,
+        gone,
+        base: base.to_string(),
+        hash: hash.clone(),
+        fallback_text: section_fallback(heading, body, gone),
+        body: Some(body.to_string()),
+        pointer: None,
+    };
+    if gone || section_content_len(&payload) <= CARD_EVENT_MAX_BYTES {
+        return SectionDraft { payload, media: None };
+    }
+    let media_id = format!("cardsec-{}", &hash[..16]);
+    payload.body = None;
+    payload.pointer = Some(SectionPointer {
+        mxc_uri: format!("mxc://{HUB_ROOM_DOMAIN}/{media_id}"),
+        sha256: hash,
+        bytes: body.len() as u64,
+        content_type: SECTION_MEDIA_TYPE.to_string(),
+    });
+    SectionDraft {
+        payload,
+        media: Some((media_id, body.as_bytes().to_vec(), SECTION_MEDIA_TYPE)),
+    }
+}
+
+// section_body_of:start
+//   purpose: The text of one section event: the inline body, or the attachment
+//            the pointer addresses, verified by byte count and sha256 before
+//            use. A missing or mismatching attachment falls back to the
+//            event's fallback text - never an empty screen.
+//   input:  host, decoded event
+//   output: section text (possibly the fallback)
+//   sideEffects: none (reads the media store)
+// section_body_of:end
+fn section_body_of(host: &dyn HubHost, h: &HubEventView) -> String {
+    let Some(p) = h.pointer.as_ref() else { return h.body.clone() };
+    match host.get_media(&p.mxc_uri) {
+        Some((_ct, bytes)) if bytes.len() as u64 == p.bytes && sha256_hex(&bytes) == p.sha256 => {
+            String::from_utf8_lossy(&bytes).into_owned()
+        }
+        _ => h.fallback_text.clone(),
+    }
+}
+
+// section_state_events:start
+//   purpose: The room's current typed section state, decoded: one (event id,
+//            view) per state key, the body already resolved from the inline
+//            text or the verified mxc attachment. The state is the authority
+//            for a section's latest version; the timeline is history.
+//   input:  host
+//   output: Vec<(event id, HubEventView)>
+//   sideEffects: none (reads room state and the media store)
+// section_state_events:end
+fn section_state_events(host: &dyn HubHost) -> Vec<(String, HubEventView)> {
+    let mut out = Vec::new();
+    for st in host.room_state(&hub_room_id()) {
+        if st.event_type != CARD_STATE_EVENT_TYPE {
+            continue;
+        }
+        let mut ev = json_value(&st.content);
+        if let Some(obj) = ev.as_object_mut() {
+            obj.insert("event_id".to_string(), Value::String(st.event_id.clone()));
+            obj.insert("sender".to_string(), Value::String(st.sender.clone()));
+        }
+        let Some(mut h) = decode_hub_event(&ev) else { continue };
+        if h.kind != "section" {
+            continue;
+        }
+        if h.section.as_deref() != Some(st.state_key.as_str()) {
+            continue; // state_key and payload disagree: not ours to apply
+        }
+        h.body = section_body_of(host, &h);
+        out.push((st.event_id, h));
+    }
+    out
+}
+
+// task_raw_of:start
+//   purpose: The raw task-log line of a decoded task event: the inline carrier,
+//            or the mxc attachment the pointer addresses, verified by byte
+//            count and sha256 before use. None when the attachment is missing
+//            or does not match - a task log line is never guessed from a
+//            fallback.
+//   input:  host, decoded event
+//   output: Option<String>
+//   sideEffects: none (reads the media store)
+// task_raw_of:end
+fn task_raw_of(host: &dyn HubHost, h: &HubEventView) -> Option<String> {
+    let Some(p) = h.pointer.as_ref() else { return Some(h.body.clone()) };
+    match host.get_media(&p.mxc_uri) {
+        Some((_ct, bytes)) if bytes.len() as u64 == p.bytes && sha256_hex(&bytes) == p.sha256 => {
+            Some(String::from_utf8_lossy(&bytes).into_owned())
+        }
+        _ => None,
+    }
+}
+
+// attachment_uris:start
+//   purpose: Every attachment uri a hub event's carrier addresses: one
+//            collector over the decoded carrier, so every carrier kind
+//            (section, task, task edit, journal, legacy) is covered and no
+//            consumer is missed when a new one is added.
+//   input:  event JSON (room timeline or state content), the output list
+//   output: uris appended to `out`
+//   sideEffects: none
+// attachment_uris:end
+fn attachment_uris(ev: &Value, out: &mut Vec<String>) {
+    if let Some(p) = decode_hub_event(ev).and_then(|h| h.pointer) {
+        out.push(p.mxc_uri);
+    }
+}
+
+/// Attachment uris whose peer pull already failed in this process: a blob no
+/// node holds must not cost the fetch timeout on every tick. A restart retries.
+static MEDIA_MISS: LazyLock<Mutex<HashSet<String>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+// pull_attachments:start
+//   purpose: Media is node-local: the node that published an oversized carrier
+//            stored its bytes in ITS media store only. Before the fold reads
+//            the carriers, pull every attachment the room addresses into this
+//            node's store through the host's fetch (a local hit is free, a
+//            peer reply is cached, a miss is remembered). Without it a peer
+//            silently drops every pointer-carried task/journal line and
+//            degrades sections to their fallback.
+//   input:  host, the room's timeline events, the hub room's state content
+//   output: none
+//   sideEffects: one fetch per locally missing uri; may cache media locally
+// pull_attachments:end
+async fn pull_attachments(host: &dyn HubHost, events: &[Value], state: &[Vec<u8>]) {
+    let mut wanted: Vec<String> = Vec::new();
+    for ev in events {
+        attachment_uris(ev, &mut wanted);
+    }
+    for content in state {
+        attachment_uris(&json_value(content), &mut wanted);
+    }
+    wanted.sort();
+    wanted.dedup();
+    for uri in wanted {
+        if host.get_media(&uri).is_some() {
+            continue;
+        }
+        if MEDIA_MISS.lock().map(|m| m.contains(&uri)).unwrap_or(false) {
+            continue;
+        }
+        match host.fetch_media(&uri).await {
+            Some(_) => {
+                if let Ok(mut m) = MEDIA_MISS.lock() {
+                    m.remove(&uri);
+                }
+            }
+            None => {
+                if let Ok(mut m) = MEDIA_MISS.lock() {
+                    m.insert(uri);
+                }
+            }
+        }
+    }
+}
+
+// task_state_events:start
+//   purpose: The room's current typed task state, decoded: one (event id, view)
+//            per task state key, the raw line resolved from the carrier. The
+//            state is the authority for a task's latest version; the timeline
+//            is the history.
+//   input:  host
+//   output: Vec<(event id, HubEventView)>
+//   sideEffects: none (reads room state and the media store)
+// task_state_events:end
+fn task_state_events(host: &dyn HubHost) -> Vec<(String, HubEventView)> {
+    let mut out = Vec::new();
+    for st in host.room_state(&hub_room_id()) {
+        if st.event_type != CARD_STATE_EVENT_TYPE {
+            continue;
+        }
+        let mut ev = json_value(&st.content);
+        if let Some(obj) = ev.as_object_mut() {
+            obj.insert("event_id".to_string(), Value::String(st.event_id.clone()));
+            obj.insert("sender".to_string(), Value::String(st.sender.clone()));
+        }
+        let Some(mut h) = decode_hub_event(&ev) else { continue };
+        if h.kind != card_kind::TASK {
+            continue;
+        }
+        if h.task.as_deref() != Some(st.state_key.as_str()) {
+            continue; // state_key and payload disagree: not ours to apply
+        }
+        let Some(body) = task_raw_of(host, &h) else { continue };
+        h.body = body;
+        out.push((st.event_id, h));
+    }
+    out
+}
+
+// publish_card_state:start
+//   purpose: Upsert ONE typed card state event under net.hubd.card for a
+//            state_key (section heading or task id). Byte-equal content is
+//            not re-inserted. Returns the event id, so the sender's register
+//            can compare by version and room order later.
+//   input:  host, room_id, state_key, content, sender
 //   output: Some(event id) on success
-//   sideEffects: inserts one PDU
+//   sideEffects: applies and publishes one state event
+// publish_card_state:end
+async fn publish_card_state(
+    host: &dyn HubHost,
+    room_id: &str,
+    state_key: &str,
+    content: &Value,
+    sender: &str,
+) -> Option<String> {
+    let ty = CARD_STATE_EVENT_TYPE;
+    let cur = host
+        .room_state(room_id)
+        .into_iter()
+        .find(|e| e.event_type == ty && e.state_key == state_key);
+    if let Some(e) = cur.as_ref() {
+        if e.content == json_bytes(content) {
+            return Some(e.event_id.clone());
+        }
+    }
+    // A card slot's id is ALWAYS bound to its content + ts, never the
+    // content-free seed id: two nodes writing different first contents to the
+    // same slot would mint one id, and the state merge then drops the peer's
+    // event as a duplicate (equal id = no-op) - both nodes keep their own
+    // content forever and the losing write is never reported.
+    let ts = host.hlc_now();
+    let event_id = hub_update_event_id(room_id, ty, state_key, content, ts);
+    let ev = StateEvent {
+        event_type: ty.to_string(),
+        state_key: state_key.to_string(),
+        sender: sender.to_string(),
+        content: json_bytes(content),
+        event_id: event_id.clone(),
+        room_id: room_id.to_string(),
+        origin_server_ts: ts,
+    };
+    match host.apply_state_event(ev.clone()) {
+        Ok(_) => {
+            // The state channel is how a peer learns this event: it never
+            // enters the PDU log, so a local-only apply would be invisible to
+            // every other node (and to their materialise).
+            host.publish_state(&ev).await;
+            Some(event_id)
+        }
+        Err(e) => {
+            mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: publish card state {state_key:?}: {e}");
+            None
+        }
+    }
+}
+
+// publish_section_event:start
+//   purpose: Upsert ONE section state event for (card, heading): the typed
+//            ProjectSection payload (version, order, tombstone, base, hash,
+//            fallback text, body or mxc pointer) under net.hubd.card with
+//            state_key = heading. The attachment of an oversized section is
+//            stored first (idempotent, content-addressed).
+//   input:  host, room_id, card path, heading, section text, order, gone,
+//           base event id (empty = no known previous section event), version
+//   output: Some(event id) on success
+//   sideEffects: may insert one media entry and one state event
 // publish_section_event:end
 #[allow(clippy::too_many_arguments)]
 async fn publish_section_event(
@@ -1268,95 +2253,665 @@ async fn publish_section_event(
     body: &str,
     order: u64,
     gone: bool,
-    node: &str,
+    base: &str,
+    version: u64,
 ) -> Option<String> {
     // Secrets never reach the room: a section passes the same cut as a card.
     let body = redact_secrets(body);
-    let content = json!({
-        "msgtype": "m.text",
-        "body": body,
-        HUB_CONTENT_KEY: {
-            "kind": "section",
-            "path": path,
-            "node": node,
-            "hash": sha256_hex(body.as_bytes()),
-            "section": heading,
-            "order": order,
-            "gone": gone,
+    let draft = section_draft(path, heading, &body, order, gone, base, version);
+    if let Some((id, bytes, content_type)) = draft.media {
+        if host.get_media(&format!("mxc://{HUB_ROOM_DOMAIN}/{id}")).is_none() {
+            host.store_media(&id, bytes, content_type);
         }
-    });
+    }
+    let content = json!({ HUB_CONTENT_KEY: draft.payload });
+    publish_card_state(host, room_id, heading, &content, HUB_USER).await
+}
+
+// ───────────────────────── task cards (typed) ───────────────────────────────
+
+/// Extension field of a task event: the lossless carrier of the source task-log
+/// line and of the file it belongs to. The typed payload beside it is the
+/// summary a view reads; the carrier is what rebuilds the append-only log byte
+/// for byte on a peer.
+const TASK_RAW_KEY: &str = "net.hubd.raw";
+
+/// Media type of a raw task line stored as an mxc attachment.
+const TASK_RAW_MEDIA_TYPE: &str = "application/json";
+
+// TaskRaw:start
+//   purpose: The carrier of one task-log line: its file, and either the line
+//            itself or - when the event budget does not fit it - an mxc pointer
+//            to the stored bytes with their sha256 and size. `appended` says the
+//            same bytes also travel as a legacy append event, which is then
+//            the one writer of the file (publish_consumer_append).
+//   input:  built by task_draft
+//   output: plain data (serde)
+//   sideEffects: none
+// TaskRaw:end
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct TaskRaw {
+    path: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    appended: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    line: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pointer: Option<SectionPointer>,
+}
+
+// TaskDraft:start
+//   purpose: One task line as both typed events (the latest TaskCard state and
+//            the TaskEdit timeline entry of the same version) plus the raw
+//            carrier and the attachment bytes the carrier needs when the line
+//            did not fit one event budget.
+//   input:  built by task_draft
+//   output: plain data
+//   sideEffects: none
+// TaskDraft:end
+struct TaskDraft {
+    version: u64,
+    project: String,
+    task: String,
+    status: String,
+    diff: String,
+    fallback_text: String,
+    card: TaskCard,
+    raw: TaskRaw,
+    /// (media id, bytes, content type) to store before publishing.
+    media: Option<(String, Vec<u8>, &'static str)>,
+}
+
+// clip:start
+//   purpose: Bound a one-line summary to at most `max` characters (ellipsis
+//            included) so a huge task text never inflates the typed payload.
+//   input:  text, max
+//   output: text of at most max chars
+//   sideEffects: none
+// clip:end
+fn clip(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    s.chars().take(max.saturating_sub(3)).collect::<String>() + "..."
+}
+
+// task_status_word:start
+//   purpose: The status one task event implies, same rule as the hub's task
+//            view (add/create/open/reopen open, close/done close, any other
+//            event with a status field carries it, else the previous one),
+//            normalised to the card's open/done.
+//   input:  event name, parsed event, previous status
+//   output: "open" | "done"
+//   sideEffects: none
+// task_status_word:end
+fn task_status_word(ev: &str, event: &Value, prev: &str) -> String {
+    let word = match ev {
+        "add" | "create" | "open" | "reopen" => "open",
+        "close" | "done" => "done",
+        _ => event
+            .get("status")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(if prev.is_empty() { "open" } else { prev }),
+    };
+    if word == "done" { "done".to_string() } else { "open".to_string() }
+}
+
+// task_title_of:start
+//   purpose: One-line title of a task event for the card: the explicit title,
+//            else its text or note, else the task id; bounded.
+//   input:  parsed event, task id
+//   output: non-empty title (at most 200 chars)
+//   sideEffects: none
+// task_title_of:end
+fn task_title_of(event: &Value, task: &str) -> String {
+    let raw = event
+        .get("title")
+        .or_else(|| event.get("text"))
+        .or_else(|| event.get("note"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if raw.is_empty() {
+        task.to_string()
+    } else {
+        clip(raw, 200)
+    }
+}
+
+// task_card_content / task_edit_content:start
+//   purpose: The event content of a task card state event and of a task edit
+//            timeline event: the typed payload in the hub bag plus the raw
+//            carrier. The edit's plain body is its fallback text, so a client
+//            without rfw renders one readable line.
+//   input:  typed payload, raw carrier
+//   output: JSON content
+//   sideEffects: none
+// task_card_content / task_edit_content:end
+fn task_card_content(card: &TaskCard, raw: &TaskRaw) -> Value {
+    json!({ HUB_CONTENT_KEY: card, TASK_RAW_KEY: raw })
+}
+
+fn task_edit_content(edit: &TaskEdit, raw: &TaskRaw) -> Value {
+    json!({
+        "msgtype": "m.text",
+        "body": edit.fallback_text,
+        HUB_CONTENT_KEY: edit,
+        TASK_RAW_KEY: raw,
+    })
+}
+
+fn task_card_content_len(card: &TaskCard, raw: &TaskRaw) -> usize {
+    serde_json::to_vec(&task_card_content(card, raw))
+        .map(|v| v.len())
+        .unwrap_or(usize::MAX)
+}
+
+fn task_edit_content_len(edit: &TaskEdit, raw: &TaskRaw) -> usize {
+    serde_json::to_vec(&task_edit_content(edit, raw))
+        .map(|v| v.len())
+        .unwrap_or(usize::MAX)
+}
+
+// task_draft:start
+//   purpose: Build the typed payloads of one task-log line. The version is the
+//            register's + 1; the status follows task_status_word; the card is
+//            the latest version of the task (root absent on version 1). The
+//            raw carrier holds the line, or an mxc pointer to it when the
+//            bigger of the two event contents would exceed the 64 KiB budget
+//            (the edit is measured with a worst-case root id, so any real
+//            root still fits).
+//   input:  carrier path, source line, previous register
+//   output: Some(TaskDraft), None when the line names no task
+//   sideEffects: none (the caller stores the attachment)
+// task_draft:end
+fn task_draft(path: &str, line: &str, reg: &TaskReg) -> Option<TaskDraft> {
+    let parsed: Value = serde_json::from_str(line.trim_end()).ok()?;
+    let task = parsed
+        .get("id")
+        .or_else(|| parsed.get("task"))
+        .and_then(Value::as_str)
+        .filter(|t| !t.is_empty())?
+        .to_string();
+    let ev = parsed.get("ev").and_then(Value::as_str).unwrap_or("");
+    let prev = if reg.status.is_empty() { "open" } else { reg.status.as_str() };
+    let status = task_status_word(ev, &parsed, prev);
+    let project = parsed
+        .get("project")
+        .and_then(Value::as_str)
+        .filter(|p| !p.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| reg.project.clone());
+    let title = task_title_of(&parsed, &task);
+    let version = reg.version + 1;
+    let fallback_text = clip(&format!("{task} v{version} {status}: {title}"), 160);
+    let diff = if prev == status {
+        ev.to_string()
+    } else {
+        format!("{ev}: {prev} -> {status}")
+    };
+    let card = TaskCard {
+        kind: card_kind::TASK.to_string(),
+        project: project.clone(),
+        task: task.clone(),
+        version,
+        status: status.clone(),
+        root: (!reg.root.is_empty()).then(|| reg.root.clone()),
+        title,
+        fallback_text: fallback_text.clone(),
+    };
+    let mut raw = TaskRaw {
+        path: path.to_string(),
+        appended: true,
+        line: Some(line.to_string()),
+        pointer: None,
+    };
+    // The edit content is the bigger one; a worst-case root id (a sha256-based
+    // event id) is no shorter than the real one, so a fit here is a fit there.
+    let probe = TaskEdit {
+        kind: card_kind::TASK_EDIT.to_string(),
+        project: project.clone(),
+        task: task.clone(),
+        version,
+        root: if reg.root.is_empty() {
+            format!("${}", "x".repeat(43))
+        } else {
+            reg.root.clone()
+        },
+        status: status.clone(),
+        diff: diff.clone(),
+        fallback_text: fallback_text.clone(),
+    };
+    let mut media = None;
+    if task_card_content_len(&card, &raw) > CARD_EVENT_MAX_BYTES
+        || task_edit_content_len(&probe, &raw) > CARD_EVENT_MAX_BYTES
+    {
+        let hash = sha256_hex(line.as_bytes());
+        let media_id = format!("taskraw-{}", &hash[..16]);
+        raw.line = None;
+        raw.pointer = Some(SectionPointer {
+            mxc_uri: format!("mxc://{HUB_ROOM_DOMAIN}/{media_id}"),
+            sha256: hash,
+            bytes: line.len() as u64,
+            content_type: TASK_RAW_MEDIA_TYPE.to_string(),
+        });
+        media = Some((media_id, line.as_bytes().to_vec(), TASK_RAW_MEDIA_TYPE));
+    }
+    Some(TaskDraft {
+        version,
+        project,
+        task,
+        status,
+        diff,
+        fallback_text,
+        card,
+        raw,
+        media,
+    })
+}
+
+// task_edit_of:start
+//   purpose: The TaskEdit timeline payload of a draft at the given root event
+//            id (the task's first state event).
+//   input:  draft, root event id
+//   output: TaskEdit
+//   sideEffects: none
+// task_edit_of:end
+fn task_edit_of(d: &TaskDraft, root: &str) -> TaskEdit {
+    TaskEdit {
+        kind: card_kind::TASK_EDIT.to_string(),
+        project: d.project.clone(),
+        task: d.task.clone(),
+        version: d.version,
+        root: root.to_string(),
+        status: d.status.clone(),
+        diff: d.diff.clone(),
+        fallback_text: d.fallback_text.clone(),
+    }
+}
+
+// publish_task_events:start
+//   purpose: Ship one task-log line as typed hub events: the TaskCard state
+//            event of its version (the room state holds the latest), then the
+//            TaskEdit timeline event of the same version (the history). Both
+//            carry the raw line so a peer can rebuild the append-only log
+//            exactly; the attachment of an oversized line is stored first
+//            (idempotent, content-addressed). The register advances only when
+//            both events are out. A consumer-compatible append event of the
+//            same line rides beside them (publish_consumer_append), so a
+//            reader folding the legacy form still rebuilds the file.
+//   input:  host, room_id, carrier path, source line, task register memory,
+//           node
+//   output: Ok(()) shipped; Err(()) not shipped (caller parks the cursor)
+//   sideEffects: may insert one media entry, one state event and two PDUs;
+//            updates the register
+// publish_task_events:end
+async fn publish_task_events(
+    host: &dyn HubHost,
+    room_id: &str,
+    rel: &str,
+    line: &str,
+    tmem: &mut TaskMem,
+    node: &str,
+) -> Result<(), ()> {
+    let parsed: Value = serde_json::from_str(line.trim_end()).map_err(|_| ())?;
+    let task = parsed
+        .get("id")
+        .or_else(|| parsed.get("task"))
+        .and_then(Value::as_str)
+        .filter(|t| !t.is_empty())
+        .ok_or(())?
+        .to_string();
+    let reg = tmem.tasks.get(&task).cloned().unwrap_or_default();
+    // Secrets never reach the room: a task line passes the same cut as a card.
+    let carrier = redact_secrets(line);
+    let mut draft = task_draft(rel, &carrier, &reg).ok_or(())?;
+    if let Some((id, bytes, content_type)) = draft.media.take() {
+        if host.get_media(&format!("mxc://{HUB_ROOM_DOMAIN}/{id}")).is_none() {
+            host.store_media(&id, bytes, content_type);
+        }
+    }
+    // The state event first: its id is the root the edit links to.
+    let card_content = task_card_content(&draft.card, &draft.raw);
+    let state_id = publish_card_state(host, room_id, &task, &card_content, HUB_USER)
+        .await
+        .ok_or(())?;
+    let root = if reg.root.is_empty() { state_id.clone() } else { reg.root.clone() };
+    let edit = task_edit_of(&draft, &root);
+    let edit_content = task_edit_content(&edit, &draft.raw);
+    publish_task_timeline(host, room_id, edit_content).await?;
+    if !publish_consumer_append(host, room_id, rel, &format!("{carrier}\n"), node).await {
+        return Err(());
+    }
+    tmem.tasks.insert(
+        task,
+        TaskReg {
+            version: draft.version,
+            status: draft.status,
+            project: draft.project,
+            root,
+            event_id: state_id,
+            line: carrier,
+        },
+    );
+    tmem.dirty = true;
+    Ok(())
+}
+
+// publish_task_timeline:start
+//   purpose: Insert one TaskEdit as a timeline PDU (m.room.message), signed by
+//            this node like every other hub timeline event.
+//   input:  host, room_id, content
+//   output: Ok(event id); Err(()) insert failed
+//   sideEffects: inserts one PDU
+// publish_task_timeline:end
+async fn publish_task_timeline(
+    host: &dyn HubHost,
+    room_id: &str,
+    content: Value,
+) -> Result<String, ()> {
+    let bytes = serde_json::to_vec(&content).map_err(|_| ())?;
     let sender = format!("@hubd:{}", host.server_name());
-    let bytes = serde_json::to_vec(&content).ok()?;
-    match host.insert_event(room_id, &sender, "m.room.message", bytes, json!({}), None).await {
-        Ok(id) => Some(id),
+    match host
+        .insert_event(room_id, &sender, "m.room.message", bytes, json_bytes(&json!({})), None)
+        .await
+    {
+        Ok(id) => Ok(id),
         Err(e) => {
-            eprintln!("[matrix-hs] hub-replic: publish section {path} {heading:?}: {e}");
-            None
+            mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: publish task edit: {e}");
+            Err(())
         }
     }
 }
 
-// ingest_append_files:start
-//   purpose: For each own append-only file: read past the persisted byte
-//            offset and publish the new tail as ONE append event (a poll's
-//            worth of journal lines is one event — fewer PDUs, and the lines
-//            inside stay ordered because a single origin's events form a
-//            causal chain). Truncation (offset > size) resets to 0 like
-//            hubd's own reader. Only complete trailing newline ships: a
-//            half-written line waits for the next tick.
-//   input:  host, room_id, cfg
+// ───────────────────────── journal entries (typed) ──────────────────────────
+
+/// Media type of a raw journal line stored as an mxc attachment.
+const JOURNAL_RAW_MEDIA_TYPE: &str = "application/json";
+
+/// Longest text kept in the structured journal payload. The full line always
+/// rides the raw carrier beside it (inline or as an mxc pointer), so this only
+/// bounds the summary a view reads.
+const JOURNAL_ENTRY_TEXT_MAX: usize = 2000;
+
+// JournalRaw:start
+//   purpose: The carrier of one journal line: its file, the byte offset the
+//            line starts at (so a peer reassembles the append-only log in file
+//            order whatever room order the lines arrived in), and either the
+//            line itself or - when the event budget does not fit it - an mxc
+//            pointer to the stored bytes with their sha256 and size. `appended`
+//            says the same bytes also travel as a legacy append event, which is
+//            then the one writer of the file (publish_consumer_append).
+//   input:  built by journal_draft
+//   output: plain data (serde)
+//   sideEffects: none
+// JournalRaw:end
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct JournalRaw {
+    path: String,
+    off: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    appended: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    line: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pointer: Option<SectionPointer>,
+}
+
+// JournalDraft:start
+//   purpose: One journal line as the typed timeline event the hub room carries
+//            (the JournalEntry payload) plus the raw carrier and the
+//            attachment bytes the carrier needs when the line did not fit one
+//            event budget.
+//   input:  built by journal_draft
+//   output: plain data
+//   sideEffects: none
+// JournalDraft:end
+struct JournalDraft {
+    entry: JournalEntry,
+    raw: JournalRaw,
+    /// (media id, bytes, content type) to store before publishing.
+    media: Option<(String, Vec<u8>, &'static str)>,
+}
+
+// journal_entry_content:start
+//   purpose: The event content of one journal entry: the structured payload in
+//            the hub bag plus the raw carrier, and the message text a client
+//            without rfw renders (msgtype m.text, body = fallback_text,
+//            duplicated in the payload's fallback_text per the format spec).
+//   input:  entry, raw carrier
+//   output: JSON content
+//   sideEffects: none
+// journal_entry_content:end
+fn journal_entry_content(entry: &JournalEntry, raw: &JournalRaw) -> Value {
+    json!({
+        "msgtype": "m.text",
+        "body": entry.fallback_text,
+        HUB_CONTENT_KEY: entry,
+        TASK_RAW_KEY: raw,
+    })
+}
+
+fn journal_content_len(entry: &JournalEntry, raw: &JournalRaw) -> usize {
+    serde_json::to_vec(&journal_entry_content(entry, raw))
+        .map(|v| v.len())
+        .unwrap_or(usize::MAX)
+}
+
+// journal_draft:start
+//   purpose: Build the typed payload of one journal line. The structured
+//            fields come from the line itself (project, kind, ts, task,
+//            agent, text); the text is the same REFLECT-stripped, redacted body
+//            the room view shows, bounded for the summary. The raw carrier
+//            holds the redacted line, or an mxc pointer to it when the event
+//            content would exceed the 64 KiB budget. A corrupt line still
+//            drafts: the log is append-only truth and nothing may be dropped
+//            from the rebuild.
+//   input:  carrier path, source line (with or without its newline), byte offset
+//   output: JournalDraft
+//   sideEffects: none (the caller stores the attachment)
+// journal_draft:end
+fn journal_draft(path: &str, line: &str, off: u64) -> JournalDraft {
+    let line = line.trim_end_matches('\n');
+    let parsed: Value = serde_json::from_str(line.trim()).unwrap_or(Value::Null);
+    let kind = parsed.get("kind").and_then(Value::as_str).unwrap_or("").trim();
+    let entry_kind = if kind.is_empty() { "raw".to_string() } else { kind.to_ascii_lowercase() };
+    let project = parsed
+        .get("project")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .unwrap_or("hub")
+        .to_string();
+    let agent = journal_agent_localpart(parsed.get("agent").and_then(Value::as_str));
+    let text = redact_secrets(&strip_reflect_tail(
+        parsed.get("text").and_then(Value::as_str).unwrap_or(line),
+    ));
+    let ts = hub_contract::timestamps::journal_line_ts(&parsed).unwrap_or_else(now_ms);
+    let task = journal_task_id(&parsed, &text);
+    let fallback_text = clip(&format!("{agent} {entry_kind}: {text}"), 160);
+    let entry = JournalEntry {
+        kind: card_kind::JOURNAL.to_string(),
+        project,
+        entry_kind,
+        ts,
+        task,
+        agent: Some(agent),
+        text: clip(&text, JOURNAL_ENTRY_TEXT_MAX),
+        fallback_text,
+    };
+    let mut raw = JournalRaw {
+        path: path.to_string(),
+        off,
+        appended: true,
+        line: Some(redact_secrets(line)),
+        pointer: None,
+    };
+    let mut media = None;
+    if journal_content_len(&entry, &raw) > CARD_EVENT_MAX_BYTES {
+        let inline = raw.line.take().unwrap_or_default();
+        let hash = sha256_hex(inline.as_bytes());
+        let media_id = format!("journalraw-{}", &hash[..16]);
+        raw.pointer = Some(SectionPointer {
+            mxc_uri: format!("mxc://{HUB_ROOM_DOMAIN}/{media_id}"),
+            sha256: hash,
+            bytes: inline.len() as u64,
+            content_type: JOURNAL_RAW_MEDIA_TYPE.to_string(),
+        });
+        media = Some((media_id, inline.into_bytes(), JOURNAL_RAW_MEDIA_TYPE));
+    }
+    JournalDraft { entry, raw, media }
+}
+
+// journal_raw_line:start
+//   purpose: The raw journal line a carrier holds: the inline line, or the mxc
+//            attachment the pointer addresses, verified by byte count and
+//            sha256 before use. None when the attachment is missing or does not
+//            match - a journal line is never guessed from a fallback.
+//   input:  host, raw carrier
+//   output: Option<String>
+//   sideEffects: none (reads the media store)
+// journal_raw_line:end
+fn journal_raw_line(host: &dyn HubHost, raw: &JournalRaw) -> Option<String> {
+    if let Some(line) = raw.line.as_ref() {
+        return Some(line.clone());
+    }
+    let p = raw.pointer.as_ref()?;
+    match host.get_media(&p.mxc_uri) {
+        Some((_ct, bytes)) if bytes.len() as u64 == p.bytes && sha256_hex(&bytes) == p.sha256 => {
+            Some(String::from_utf8_lossy(&bytes).into_owned())
+        }
+        _ => None,
+    }
+}
+
+// journal_raw_of:start
+//   purpose: The raw journal line of a decoded journal event: the same carrier
+//            resolution as a task event (inline line, or the verified mxc
+//            attachment). None when the attachment is missing or does not
+//            match.
+//   input:  host, decoded event
+//   output: Option<String>
+//   sideEffects: none (reads the media store)
+// journal_raw_of:end
+#[cfg(test)]
+fn journal_raw_of(host: &dyn HubHost, h: &HubEventView) -> Option<String> {
+    task_raw_of(host, h)
+}
+
+// publish_journal_data:start
+//   purpose: Ship one own journal line as the typed journal event into the hub
+//            room: the JournalEntry payload with its body fallback and the raw
+//            carrier (an oversized line goes to the media store first,
+//            idempotent and content-addressed). This is the data half of the
+//            per-project journal path - the project rooms keep the human view -
+//            and it is what lets a peer rebuild journal.<node>.jsonl byte for
+//            byte.
+//   input:  host, journal file name, source line, byte offset in the file
+//   output: Ok(()) shipped; Err(()) not shipped (caller parks the cursor)
+//   sideEffects: may insert one media entry and two PDUs
+// publish_journal_data:end
+async fn publish_journal_data(
+    host: &dyn HubHost,
+    file: &str,
+    line: &str,
+    off: u64,
+    node: &str,
+) -> Result<(), ()> {
+    let draft = journal_draft(file, line, off);
+    if let Some((id, bytes, content_type)) = draft.media {
+        if host.get_media(&format!("mxc://{HUB_ROOM_DOMAIN}/{id}")).is_none() {
+            host.store_media(&id, bytes, content_type);
+        }
+    }
+    let content = journal_entry_content(&draft.entry, &draft.raw);
+    let bytes = serde_json::to_vec(&content).map_err(|_| ())?;
+    let room_id = hub_room_id();
+    let sender = format!("@hubd:{}", host.server_name());
+    let ts = Some(draft.entry.ts);
+    match host
+        .insert_event(&room_id, &sender, JOURNAL_EVENT_TYPE, bytes, json_bytes(&json!({})), ts)
+        .await
+    {
+        Ok(_) => {
+            if publish_consumer_append(host, &room_id, file, line, node).await {
+                Ok(())
+            } else {
+                Err(())
+            }
+        }
+        Err(e) => {
+            mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: publish journal entry: {e}");
+            Err(())
+        }
+    }
+}
+
+// ingest_task_events:start
+//   purpose: Ship this node's task event log as typed events instead of one
+//            append blob: read past the persisted offset, and for every
+//            complete line publish the TaskCard state and TaskEdit timeline
+//            of its version (publish_task_events). A half-written tail waits
+//            for the next tick; truncation resets to 0 like the append path.
+//            A line that is not a parseable task event still ships as a
+//            legacy append event - the log is append-only truth and nothing
+//            may be dropped - but a line the typed path could not ship parks
+//            the offset at its start for a retry.
+//   input:  host, room_id, cfg, relative log path, task register memory
 //   output: none
-//   sideEffects: publishes events; advances offsets
-// ingest_append_files:end
-async fn ingest_append_files(host: &dyn HubHost, room_id: &str, cfg: &HubReplicConfig, files: &[String]) {
-    for rel in files {
-        let path = cfg.hub_dir.join(&rel);
-        let Ok(meta) = std::fs::metadata(&path) else { continue };
-        let size = meta.len();
-        let mut off = read_off(&cfg.state_dir, &rel);
-        if size < off {
-            off = 0;
-        }
-        if size == off {
-            continue;
-        }
-        let Ok(text) = std::fs::read_to_string(&path) else { continue };
-        let start = off as usize;
-        if start > text.len() || !text.is_char_boundary(start) {
-            write_off(&cfg.state_dir, &rel, 0);
-            continue;
-        }
-        let chunk = &text[start..];
+//   sideEffects: publishes events; advances the offset; persists registers
+// ingest_task_events:end
+async fn ingest_task_events(
+    host: &dyn HubHost,
+    room_id: &str,
+    cfg: &HubReplicConfig,
+    rel: &str,
+    tmem: &mut TaskMem,
+) {
+    let path = cfg.hub_dir.join(rel);
+    let Ok(meta) = std::fs::metadata(&path) else { return };
+    let size = meta.len();
+    let mut off = read_off(&cfg.state_dir, rel);
+    if size < off {
+        off = 0;
+    }
+    if size == off {
+        return;
+    }
+    let Ok(text) = std::fs::read_to_string(&path) else { return };
+    let start = off as usize;
+    if start > text.len() || !text.is_char_boundary(start) {
+        write_off(&cfg.state_dir, rel, 0);
+        return;
+    }
+    let mut consumed = 0usize;
+    for chunk in text[start..].split_inclusive('\n') {
         if !chunk.ends_with('\n') {
-            continue; // half-written tail — next tick
+            break; // half-written tail - next tick
         }
-        if chunk.len() > MAX_EVENT_BODY_BYTES {
-            // A tail this large (a bulk import, a backfill) ships as several
-            // line-aligned append events of at most MAX bytes each, order
-            // preserved; the offset only advances once every part is out.
-            let mut batch = String::new();
-            let mut ok = true;
-            for line in chunk.split_inclusive('\n') {
-                batch.push_str(line);
-                if batch.len() >= MAX_EVENT_BODY_BYTES {
-                    if !publish_event(host, room_id, "append", &rel, &batch, &cfg.node).await {
-                        ok = false;
-                        break;
-                    }
-                    batch.clear();
-                }
-            }
-            if ok && !batch.is_empty() {
-                ok = publish_event(host, room_id, "append", &rel, &batch, &cfg.node).await;
-            }
-            if ok {
-                write_off(&cfg.state_dir, &rel, size);
-            }
+        if chunk.trim().is_empty() {
+            consumed += chunk.len();
             continue;
         }
-        if publish_event(host, room_id, "append", &rel, chunk, &cfg.node).await {
-            write_off(&cfg.state_dir, &rel, size);
+        let line = chunk.strip_suffix('\n').unwrap_or(chunk);
+        let ok = match publish_task_events(host, room_id, rel, line, tmem, &cfg.node).await {
+            Ok(()) => true,
+            // Not a task event (bad JSON or no id): keep it on the legacy
+            // append path so the log stays lossless.
+            Err(()) => publish_event(host, room_id, "append", rel, chunk, &cfg.node).await,
+        };
+        if !ok {
+            break;
         }
+        consumed += chunk.len();
+    }
+    if consumed > 0 {
+        write_off(&cfg.state_dir, rel, off + consumed as u64);
+    }
+    if tmem.dirty {
+        save_task_mem(&cfg.state_dir, tmem);
+        tmem.dirty = false;
     }
 }
 
@@ -1369,8 +2924,12 @@ async fn ingest_append_files(host: &dyn HubHost, room_id: &str, cfg: &HubReplicC
 //            concurrent edit of another section on a peer is never overwritten
 //            by a whole-file snapshot. First sight of a card adopts the file as
 //            the base (it was replicated as whole snapshots before) without
-//            shipping anything. The file hash is recorded as OURS
-//            (applied=false) once every needed event was published.
+//            shipping anything. Each event carries a per-section version
+//            counter and, when a section is over the event budget, an mxc
+//            pointer instead of the text: no whole-file snapshot is published
+//            here any more, so there is no file-size cap. The file hash is
+//            recorded as OURS (applied=false) once every needed event was
+//            published.
 //   input:  host, room_id, cfg, card memory, section memory (both persisted)
 //   output: none
 //   sideEffects: publishes events; updates card and section memory
@@ -1385,21 +2944,13 @@ async fn ingest_cards(
     let mut changed = false;
     for rel in card_targets(cfg) {
         let Ok(bytes) = std::fs::read(cfg.hub_dir.join(&rel)) else { continue };
-        if bytes.len() > MAX_EVENT_BODY_BYTES {
-            eprintln!(
-                "[matrix-hs] hub-replic: {rel} is {} bytes — over the {} snapshot cap, skipped",
-                bytes.len(),
-                MAX_EVENT_BODY_BYTES
-            );
-            continue;
-        }
         let hash = sha256_hex(&bytes);
         if mem.cards.get(&rel).is_some_and(|cs| cs.hash == hash) {
             // Unchanged since we last shipped/applied it.
             continue;
         }
         let Ok(body) = String::from_utf8(bytes) else {
-            eprintln!("[matrix-hs] hub-replic: {rel} is not valid UTF-8, skipped");
+            mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: {rel} is not valid UTF-8, skipped");
             continue;
         };
         let sections = split_card_sections(&body);
@@ -1420,7 +2971,13 @@ async fn ingest_cards(
                 for (i, (h, text)) in split_card_sections(&base).into_iter().enumerate() {
                     regs.insert(
                         h,
-                        SectionReg { body: text, order: i as u64, gone: false, event_id: base_id.clone() },
+                        SectionReg {
+                            body: text,
+                            order: i as u64,
+                            gone: false,
+                            event_id: base_id.clone(),
+                            version: 0,
+                        },
                     );
                 }
             }
@@ -1435,11 +2992,19 @@ async fn ingest_cards(
             if same {
                 continue;
             }
-            match publish_section_event(host, room_id, &rel, h, text, i as u64, false, &cfg.node).await {
+            let base = regs.get(h).map(|r| r.event_id.clone()).unwrap_or_default();
+            let version = regs.get(h).map(|r| r.version + 1).unwrap_or(1);
+            match publish_section_event(host, room_id, &rel, h, text, i as u64, false, &base, version).await {
                 Some(id) => {
                     regs.insert(
                         h.clone(),
-                        SectionReg { body: text.clone(), order: i as u64, gone: false, event_id: id },
+                        SectionReg {
+                            body: text.clone(),
+                            order: i as u64,
+                            gone: false,
+                            event_id: id,
+                            version,
+                        },
                     );
                     published = true;
                 }
@@ -1453,11 +3018,14 @@ async fn ingest_cards(
             .map(|(h, r)| (h.clone(), r.order))
             .collect();
         for (h, order) in removed {
-            match publish_section_event(host, room_id, &rel, &h, "", order, true, &cfg.node).await {
+            let base = regs.get(&h).map(|r| r.event_id.clone()).unwrap_or_default();
+            let version = regs.get(&h).map(|r| r.version + 1).unwrap_or(1);
+            match publish_section_event(host, room_id, &rel, &h, "", order, true, &base, version).await {
                 Some(id) => {
                     if let Some(r) = regs.get_mut(&h) {
                         r.gone = true;
                         r.event_id = id;
+                        r.version = version;
                     }
                     published = true;
                 }
@@ -1487,9 +3055,9 @@ async fn ingest_cards(
 //            delivers on) and whose target (m.relates_to.event_id) is a hub
 //            card/task record appends ONE line
 //              decision: yes|no ref=<event_id> from=<mxid>
-//            (✅ = yes, ❌ = no) to journal.<node>.jsonl through the same append
-//            class materialise applies a foreign event with, so the decision
-//            joins the journal every consumer already reads. ref is the
+//            (✅ = yes, ❌ = no) to journal.<node>.jsonl through
+//            hub_write::append_owner_record, so the decision joins the journal
+//            every consumer already reads, on a read-only hub too. ref is the
 //            reaction's TARGET (the card/task event), from the reactor's mxid.
 //            Each reaction is filed once: its id is recorded in
 //            state_dir/hubrep-decisions.seen (loaded by the driver at start),
@@ -1557,18 +3125,14 @@ fn ingest_decisions(
             if !records.contains(target) {
                 continue;
             }
-            let view = HubEventView {
-                kind: "append".into(),
-                path: format!("journal.{}.jsonl", cfg.node),
-                node: cfg.node.clone(),
-                hash: String::new(),
-                body: format!("decision: {verdict} ref={target} from={}\n", pdu.sender),
-                section: None,
-                order: 0,
-                gone: false,
-            };
-            if let Err(e) = apply_event_to_disk(&cfg.hub_dir, &view) {
-                eprintln!("[matrix-hs] hub-replic: decision append {room_id}: {e}");
+            let line = format!("decision: {verdict} ref={target} from={}\n", pdu.sender);
+            if let Err(e) = crate::hub_write::append_owner_record(
+                &cfg.hub_dir,
+                &cfg.node,
+                cfg.decisions,
+                &line,
+            ) {
+                mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: decision append {room_id}: {e}");
                 continue; // not recorded — retried next tick
             }
             seen.insert(pdu.event_id.clone());
@@ -1581,7 +3145,7 @@ fn ingest_decisions(
         }
     }
     if filed > 0 {
-        eprintln!("[matrix-hs] hub-replic: filed {filed} operator decision line(s)");
+        mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: filed {filed} operator decision line(s)");
     }
     filed
 }
@@ -1598,8 +3162,8 @@ fn ingest_decisions(
 //            no hub/queue content key (an echo of a hub file, never chat) and
 //            has a non-empty body appends ONE line
 //              reply: from=<mxid> sig=<origin> room=<room_id> text=<body>
-//            to journal.<node>.jsonl through the same append class
-//            (apply_event_to_disk) ingest_decisions/materialise use, so the
+//            to journal.<node>.jsonl through the same door
+//            (hub_write::append_owner_record) as ingest_decisions, so the
 //            role's answer joins the journal every consumer reads with the
 //            sender's verified signature preserved. Newlines/tabs in the body
 //            are flattened to spaces so one reply is exactly one journal line.
@@ -1681,21 +3245,17 @@ fn ingest_replies(
             if flat.is_empty() {
                 continue;
             }
-            let view = HubEventView {
-                kind: "append".into(),
-                path: format!("journal.{}.jsonl", cfg.node),
-                node: cfg.node.clone(),
-                hash: String::new(),
-                body: format!(
-                    "reply: from={} sig={} room={} text={}\n",
-                    pdu.sender, origin, room_id, flat
-                ),
-                section: None,
-                order: 0,
-                gone: false,
-            };
-            if let Err(e) = apply_event_to_disk(&cfg.hub_dir, &view) {
-                eprintln!("[matrix-hs] hub-replic: reply append {room_id}: {e}");
+            let line = format!(
+                "reply: from={} sig={} room={} text={}\n",
+                pdu.sender, origin, room_id, flat
+            );
+            if let Err(e) = crate::hub_write::append_owner_record(
+                &cfg.hub_dir,
+                &cfg.node,
+                cfg.decisions,
+                &line,
+            ) {
+                mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: reply append {room_id}: {e}");
                 continue; // not recorded — retried next tick
             }
             seen.insert(pdu.event_id.clone());
@@ -1708,31 +3268,101 @@ fn ingest_replies(
         }
     }
     if filed > 0 {
-        eprintln!("[matrix-hs] hub-replic: filed {filed} role reply line(s)");
+        mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: filed {filed} role reply line(s)");
+    }
+    filed
+}
+
+// apply_plugin_outbox:start
+//   purpose: Apply typed writes drained from the hub plugin's outbox (scripting
+//            hub_send payload {kind: answer|reaction, card, value yes|no}) to
+//            this node's journal through the same append class and owner-gated
+//            switch as ingest_decisions/ingest_replies. kind answer carries the
+//            role's chat answer, reaction carries the ✅/❌ mapping (yes/no);
+//            the line is `decision: <value> ref=<card> from=plugin:<kind>`.
+//            Each unique write is filed once: its stable key (kind:card:value)
+//            lives in state_dir/hubrep-outbox.seen, loaded by the driver at
+//            start, so a repeated delivery cannot duplicate the append.
+//   input:  cfg (hub_dir, node, state_dir, decisions), seen set, drained writes
+//   output: number of decision lines appended
+//   sideEffects: appends to journal.<node>.jsonl and hubrep-outbox.seen
+// apply_plugin_outbox:end
+fn apply_plugin_outbox(
+    cfg: &HubReplicConfig,
+    seen: &mut HashSet<String>,
+    writes: Vec<crate::scripting::HubWrite>,
+) -> usize {
+    if !cfg.decisions {
+        return 0;
+    }
+    let mut filed = 0usize;
+    for write in writes {
+        if write.kind != "answer" && write.kind != "reaction" {
+            continue;
+        }
+        if write.value != "yes" && write.value != "no" {
+            continue;
+        }
+        let card: String = write
+            .card
+            .chars()
+            .map(|c| if c == '\n' || c == '\r' || c == '\t' { ' ' } else { c })
+            .collect();
+        let card = card.trim();
+        if card.is_empty() {
+            continue;
+        }
+        let key = format!("{}:{}:{}", write.kind, card, write.value);
+        if seen.contains(&key) {
+            continue;
+        }
+        let line = format!(
+            "decision: {} ref={} from=plugin:{}\n",
+            write.value, card, write.kind
+        );
+        if let Err(e) = crate::hub_write::append_owner_record(
+            &cfg.hub_dir,
+            &cfg.node,
+            cfg.decisions,
+            &line,
+        ) {
+            mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: plugin outbox append: {e}");
+            continue; // not recorded — retried next tick
+        }
+        seen.insert(key.clone());
+        let _ = std::fs::create_dir_all(&cfg.state_dir);
+        let _ = append(
+            &cfg.state_dir.join("hubrep-outbox.seen"),
+            &format!("{key}\n"),
+        );
+        filed += 1;
+    }
+    if filed > 0 {
+        mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: filed {filed} plugin outbox line(s)");
     }
     filed
 }
 
 // ───────────────── per-project journal rooms (MATRIX_HS_HUBD_HUB_ROOMS) ──────
 
-// hub-room identity and face constants live in the shared policy crate; kept
-// re-exported here so the server API and its tests are unchanged.
+// hub-room identity and face constants live in the shared contract crate;
+// kept re-exported here so the server API and its tests are unchanged.
 // hub_rooms_reexport:start
-//   purpose: One source for the room identity/face constants: the policy crate
-//            owns them and this module re-exports them under the old names.
+//   purpose: One source for the room identity/face constants: the contract
+//            crate owns them and this module re-exports them under the old names.
 //   input:  none
 //   output: the same public items as before the extraction
 //   sideEffects: none
 // hub_rooms_reexport:end
-pub use hub_rooms::{
+pub use hub_contract::face::{
     FLEET_SPACE_ALIAS, FLEET_SPACE_NAME, FLEET_SPACE_TOPIC, OWNER_ROOM_NAME, OWNER_ROOM_TOPIC,
-    PROJECT_ROOM_PREFIX,
 };
+pub use hub_contract::identity::PROJECT_ROOM_PREFIX;
 
 /// Content key of a journal-line event inside a project room (same vendor bag
 /// as the hub room, distinct `kind` so nothing can mistake it for a replica
 /// append/full payload).
-pub use hub_rooms::PROJECT_CONTENT_KEY;
+pub use hub_contract::card::PROJECT_CONTENT_KEY;
 
 /// fleet_space_room_id:start
 ///   purpose: Deterministic room id of the fleet space room. The `!fleet-space`
@@ -1743,7 +3373,7 @@ pub use hub_rooms::PROJECT_CONTENT_KEY;
 ///   sideEffects: none
 /// fleet_space_room_id:end
 pub fn fleet_space_room_id() -> String {
-    hub_rooms::fleet_space_room_id(HUB_ROOM_DOMAIN)
+    hub_contract::identity::fleet_space_room_id(HUB_ROOM_DOMAIN)
 }
 
 /// owner_room_id:start
@@ -1755,7 +3385,7 @@ pub fn fleet_space_room_id() -> String {
 ///   sideEffects: none
 /// owner_room_id:end
 pub fn owner_room_id() -> String {
-    hub_rooms::owner_room_id(HUB_ROOM_DOMAIN)
+    hub_contract::identity::owner_room_id(HUB_ROOM_DOMAIN)
 }
 
 // per_project_from_lookup:start
@@ -1779,7 +3409,7 @@ pub fn per_project_from_lookup(get: &dyn Fn(&str) -> Option<String>) -> bool {
 //   sideEffects: none
 // project_room_id:end
 pub fn project_room_id(slug: &str) -> String {
-    hub_rooms::project_room_id(slug, HUB_ROOM_DOMAIN)
+    hub_contract::identity::project_room_id(slug, HUB_ROOM_DOMAIN)
 }
 
 // project_state_events:start
@@ -1795,45 +3425,7 @@ pub fn project_room_id(slug: &str) -> String {
 //   sideEffects: none
 // project_state_events:end
 pub fn project_state_events(slug: &str) -> Vec<StateEvent> {
-    let room_id = project_room_id(slug);
-    let mk = |event_type: &str, state_key: &str, content: Value| StateEvent {
-        event_type: event_type.to_string(),
-        state_key: state_key.to_string(),
-        sender: HUB_USER.to_string(),
-        content,
-        event_id: hub_event_id(&room_id, event_type, state_key),
-        room_id: room_id.clone(),
-        origin_server_ts: 0,
-    };
-    vec![
-        mk(
-            "m.room.create",
-            "",
-            json!({
-                "creator": HUB_USER,
-                "room_version": "10",
-                HUB_CONTENT_KEY: { "kind": "hub-project", "project": slug }
-            }),
-        ),
-        mk(
-            "m.room.member",
-            HUB_USER,
-            json!({ "membership": "join", "displayname": "hubd project journal" }),
-        ),
-        mk(
-            "m.room.power_levels",
-            "",
-            json!({
-                "users": { HUB_USER: 100 },
-                "users_default": 0,
-                "state_default": 50,
-                "events_default": 0,
-                "ban": 50, "kick": 50, "redact": 50, "invite": 50
-            }),
-        ),
-        mk("m.room.join_rules", "", hub_rooms::join_rule_content()),
-        mk("m.room.history_visibility", "", hub_rooms::history_visibility_content()),
-    ]
+    projection().project_state_events(slug)
 }
 
 /// 5x7 pixel glyphs for the room-avatar letter, one row per bit (A-Z, 0-9).
@@ -2028,7 +3620,7 @@ fn upsert_room_state_event(
         .into_iter()
         .find(|e| e.event_type == ty && e.state_key == state_key)
         .map(|e| e.content);
-    if cur.as_ref() == Some(content) {
+    if cur.as_ref() == Some(&json_bytes(content)) {
         return;
     }
     // First write of this state slot (no current event yet) keeps the stable
@@ -2046,13 +3638,13 @@ fn upsert_room_state_event(
         event_type: ty.to_string(),
         state_key: state_key.to_string(),
         sender: HUB_USER.to_string(),
-        content: content.clone(),
+        content: json_bytes(content),
         event_id,
         room_id: room_id.to_string(),
         origin_server_ts: ts,
     };
     if let Err(e) = host.apply_state_event(ev) {
-        eprintln!("[matrix-hs] hub-replic: {label} {ty} for {room_id}: {e}");
+        mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: {label} {ty} for {room_id}: {e}");
     }
 }
 
@@ -2112,7 +3704,7 @@ pub fn ensure_project_room_with_hub(
     operators: &[String],
 ) -> String {
     let sink = AppRoomSink { host, hub_dir, operators };
-    hub_rooms::ensure_project_room(&sink, slug, None, host.server_name(), HUB_ROOM_DOMAIN)
+    projection().ensure_project_room(&sink, slug, None, host.server_name(), HUB_ROOM_DOMAIN)
 }
 
 // ensure_project_room_with_hub_room:start
@@ -2131,7 +3723,7 @@ pub fn ensure_project_room_with_hub_room(
     operators: &[String],
 ) -> String {
     let sink = AppRoomSink { host, hub_dir, operators };
-    hub_rooms::ensure_project_room(&sink, slug, Some(room_id), host.server_name(), HUB_ROOM_DOMAIN)
+    projection().ensure_project_room(&sink, slug, Some(room_id), host.server_name(), HUB_ROOM_DOMAIN)
 }
 
 // ensure_project_avatar_with_hub:start
@@ -2140,7 +3732,7 @@ pub fn ensure_project_room_with_hub_room(
 //            alias/name/topic is written, only the face a client cannot miss.
 //   input:  host, project slug, existing room id, optional hub card dir
 //   output: none
-//   sideEffects: as hub_rooms::ensure_project_avatar
+//   sideEffects: as the projection's ensure_project_avatar
 // ensure_project_avatar_with_hub:end
 pub fn ensure_project_avatar_with_hub(
     host: &dyn HubHost,
@@ -2153,14 +3745,14 @@ pub fn ensure_project_avatar_with_hub(
         hub_dir,
         operators: &[],
     };
-    hub_rooms::ensure_project_avatar(&sink, slug, room_id);
+    projection().ensure_project_avatar(&sink, slug, room_id);
 }
 
 // app_room_sink:start
 //   purpose: The server's implementation of the shared policy's RoomSink: every
 //            side effect (host store, aliases, media, invites, logging) happens
 //            here, while WHAT to dress and in what order is decided by
-//            hub_rooms. One implementation, also usable by a client core with
+//            the hub plugin. One implementation, also usable by a client core with
 //            its own sink.
 //   input:  AppState reference, optional hub card dir, the operator mxids
 //           invited into every hub room
@@ -2173,7 +3765,7 @@ struct AppRoomSink<'a> {
     operators: &'a [String],
 }
 
-impl hub_rooms::RoomSink for AppRoomSink<'_> {
+impl RoomSink for AppRoomSink<'_> {
     fn ensure_room_state(&self, room_id: &str) {
         self.host.ensure_room(room_id);
     }
@@ -2197,40 +3789,16 @@ impl hub_rooms::RoomSink for AppRoomSink<'_> {
         Some(std::fs::read_to_string(&p).unwrap_or_default())
     }
 
-    fn seed_project_room(&self, room_id: &str, slug: &str) {
-        for ev in project_state_events(slug) {
+    fn seed_room(&self, room_id: &str, events: Vec<StateEvent>) {
+        for ev in events {
             if let Err(e) = self.host.apply_state_event(ev) {
-                eprintln!("[matrix-hs] hub-replic: seed project room {room_id}: {e}");
+                mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: seed room {room_id}: {e}");
             }
         }
-        // selective_secret_persist for project room: generate and store room secret
+        // selective_secret_persist: generate and store the room secret once
         let room_secret: Vec<u8> = (0..32).map(|_| rand::random::<u8>()).collect();
         self.host.persist_room_secret(room_id, &room_secret);
-        eprintln!("[matrix-hs] hub-replic: seeded project room {room_id}");
-    }
-
-    fn seed_owner_room(&self, room_id: &str) {
-        for ev in owner_state_events() {
-            if let Err(e) = self.host.apply_state_event(ev) {
-                eprintln!("[matrix-hs] hub-replic: seed owner room {room_id}: {e}");
-            }
-        }
-        // selective_secret_persist for owner room: generate and store room secret
-        let room_secret: Vec<u8> = (0..32).map(|_| rand::random::<u8>()).collect();
-        self.host.persist_room_secret(room_id, &room_secret);
-        eprintln!("[matrix-hs] hub-replic: seeded owner room {room_id}");
-    }
-
-    fn seed_fleet_space(&self, room_id: &str) {
-        for ev in space_state_events() {
-            if let Err(e) = self.host.apply_state_event(ev) {
-                eprintln!("[matrix-hs] hub-replic: seed fleet space {room_id}: {e}");
-            }
-        }
-        // selective_secret_persist for fleet space: generate and store room secret
-        let room_secret: Vec<u8> = (0..32).map(|_| rand::random::<u8>()).collect();
-        self.host.persist_room_secret(room_id, &room_secret);
-        eprintln!("[matrix-hs] hub-replic: seeded fleet space {room_id}");
+        mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: seeded room {room_id}");
     }
 
     fn upsert_name(&self, room_id: &str, name: &str) {
@@ -2279,13 +3847,13 @@ impl hub_rooms::RoomSink for AppRoomSink<'_> {
                 event_type: "m.room.member".to_string(),
                 state_key: user.clone(),
                 sender: HUB_USER.to_string(),
-                content: json!({ "membership": membership }),
+                content: json_bytes(&json!({ "membership": membership })),
                 event_id: hub_event_id(room_id, "m.room.member", user),
                 room_id: room_id.to_string(),
                 origin_server_ts: self.host.hlc_now(),
             };
             if let Err(e) = self.host.apply_state_event(ev) {
-                eprintln!("[matrix-hs] hub-replic: invite {user} into {room_id}: {e}");
+                mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: invite {user} into {room_id}: {e}");
             }
         }
     }
@@ -2316,59 +3884,6 @@ impl hub_rooms::RoomSink for AppRoomSink<'_> {
     }
 }
 
-// owner_state_events:start
-//   purpose: Seed burst of the owner decisions room — byte-identical on every
-//            node for the same (empty) key (fixed sender HUB_USER, ts 0,
-//            sha256 ids over the room id), so concurrent seeding converges to
-//            an LWW tie. Same shape as project_state_events: invite rule,
-//            shared history (the owner reads decisions without joining first
-//            through an invited operator window), no harden pass.
-//   input:  —
-//   output: the seed burst
-//   sideEffects: none
-// owner_state_events:end
-fn owner_state_events() -> Vec<StateEvent> {
-    let room_id = owner_room_id();
-    let mk = |event_type: &str, state_key: &str, content: Value| StateEvent {
-        event_type: event_type.to_string(),
-        state_key: state_key.to_string(),
-        sender: HUB_USER.to_string(),
-        content,
-        event_id: hub_event_id(&room_id, event_type, state_key),
-        room_id: room_id.clone(),
-        origin_server_ts: 0,
-    };
-    vec![
-        mk(
-            "m.room.create",
-            "",
-            json!({
-                "creator": HUB_USER,
-                "room_version": "10",
-                HUB_CONTENT_KEY: { "kind": "hub-owner" }
-            }),
-        ),
-        mk(
-            "m.room.member",
-            HUB_USER,
-            json!({ "membership": "join", "displayname": "hubd owner journal" }),
-        ),
-        mk(
-            "m.room.power_levels",
-            "",
-            json!({
-                "users": { HUB_USER: 100 },
-                "users_default": 0,
-                "state_default": 50,
-                "events_default": 0,
-                "ban": 50, "kick": 50, "redact": 50, "invite": 50
-            }),
-        ),
-        mk("m.room.join_rules", "", hub_rooms::join_rule_content()),
-        mk("m.room.history_visibility", "", hub_rooms::history_visibility_content()),
-    ]
-}
-
 // ensure_owner_room:start
 //   purpose: Find-or-seed the owner decisions room and keep its fixed face up
 //            to date: name/topic/avatar per ensure call (content-compare
@@ -2387,59 +3902,7 @@ pub fn ensure_owner_room(host: &dyn HubHost, operators: &[String]) -> String {
         hub_dir: None,
         operators,
     };
-    hub_rooms::ensure_owner_room(&sink, HUB_ROOM_DOMAIN)
-}
-
-// space_state_events:start
-//   purpose: Seed burst of the fleet space room. The m.room.create content
-//            carries "type": "m.space" (the spec's space marker a client
-//            reads) plus the vendor kind tag; the rest mirrors the project
-//            seed so seeding stays convergent.
-//   input:  —
-//   output: the seed burst
-//   sideEffects: none
-// space_state_events:end
-fn space_state_events() -> Vec<StateEvent> {
-    let room_id = fleet_space_room_id();
-    let mk = |event_type: &str, state_key: &str, content: Value| StateEvent {
-        event_type: event_type.to_string(),
-        state_key: state_key.to_string(),
-        sender: HUB_USER.to_string(),
-        content,
-        event_id: hub_event_id(&room_id, event_type, state_key),
-        room_id: room_id.clone(),
-        origin_server_ts: 0,
-    };
-    vec![
-        mk(
-            "m.room.create",
-            "",
-            json!({
-                "creator": HUB_USER,
-                "room_version": "10",
-                "type": "m.space",
-                HUB_CONTENT_KEY: { "kind": "hub-space" }
-            }),
-        ),
-        mk(
-            "m.room.member",
-            HUB_USER,
-            json!({ "membership": "join", "displayname": "hubd space" }),
-        ),
-        mk(
-            "m.room.power_levels",
-            "",
-            json!({
-                "users": { HUB_USER: 100 },
-                "users_default": 0,
-                "state_default": 50,
-                "events_default": 0,
-                "ban": 50, "kick": 50, "redact": 50, "invite": 50
-            }),
-        ),
-        mk("m.room.join_rules", "", hub_rooms::join_rule_content()),
-        mk("m.room.history_visibility", "", hub_rooms::history_visibility_content()),
-    ]
+    projection().ensure_owner_room(&sink, HUB_ROOM_DOMAIN)
 }
 
 // ensure_fleet_space:start
@@ -2464,7 +3927,7 @@ pub fn ensure_fleet_space(host: &dyn HubHost, children: &[String], operators: &[
         hub_dir: None,
         operators,
     };
-    hub_rooms::ensure_fleet_space(&sink, children, host.server_name(), HUB_ROOM_DOMAIN)
+    projection().ensure_fleet_space(&sink, children, host.server_name(), HUB_ROOM_DOMAIN)
 }
 
 // ───────────── per-project reply path (readonly return half) ─────────────
@@ -2490,14 +3953,7 @@ static PROJECT_REPLY_WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::
 //   sideEffects: creates/appends to the file
 // append:end
 fn append(path: &Path, text: &str) -> std::io::Result<u64> {
-    use std::io::Write as _;
-    let mut f = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?;
-    f.write_all(text.as_bytes())?;
-    f.flush()?;
-    Ok(f.metadata()?.len())
+    crate::hub_write::append(path, text)
 }
 
 // front_matter_pairs:start
@@ -2597,7 +4053,7 @@ pub fn head_role_map(hub_dir: &Path) -> HashMap<String, String> {
                 out.insert(slug.clone(), cands[0].1.clone());
             }
             _ => {
-                eprintln!(
+                mrgd_core::wall_eprintln!(
                     "[matrix-hs] hub-replic: WARNING project '{slug}' has {} head role cards ({:?}) with no unique live — operator messages there are NOT delivered",
                     cands.len(),
                     cands.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>()
@@ -2842,7 +4298,8 @@ pub fn ensure_room_member(
     let existing = host.member_state(room_id, sender);
     let has_avatar = existing
         .as_ref()
-        .and_then(|c| c.get("avatar_url").and_then(|v| v.as_str()))
+        .map(|c| json_value(c))
+        .and_then(|v| v.get("avatar_url").and_then(|a| a.as_str()).map(str::to_string))
         .is_some();
     if has_avatar {
         return;
@@ -2852,6 +4309,7 @@ pub fn ensure_room_member(
     // update id or the join-seed event_id dedupes the new avatar/displayname.
     let is_retrofit = existing.is_some();
     let content = json!({ "membership": "join", "displayname": name, "avatar_url": avatar });
+    let content_bytes = json_bytes(&content);
     let ts = host.hlc_now();
     let event_id = if is_retrofit {
         hub_update_event_id(room_id, "m.room.member", sender, &content, ts)
@@ -2862,13 +4320,13 @@ pub fn ensure_room_member(
         event_type: "m.room.member".to_string(),
         state_key: sender.to_string(),
         sender: sender.to_string(),
-        content,
+        content: content_bytes,
         event_id,
         room_id: room_id.to_string(),
         origin_server_ts: ts,
     };
     if let Err(e) = host.apply_state_event(ev) {
-        eprintln!("[matrix-hs] hub-replic: member seed for {sender} in {room_id}: {e}");
+        mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: member seed for {sender} in {room_id}: {e}");
     }
 }
 
@@ -2897,16 +4355,16 @@ pub fn ensure_member_localpart(
         event_type: "m.room.member".to_string(),
         state_key: sender.to_string(),
         sender: sender.to_string(),
-        content: json!({
+        content: json_bytes(&json!({
             "membership": "join",
             "displayname": localpart(sender),
-        }),
+        })),
         event_id: hub_event_id(room_id, "m.room.member", sender),
         room_id: room_id.to_string(),
         origin_server_ts: host.hlc_now(),
     };
     if let Err(e) = host.apply_state_event(ev) {
-        eprintln!(
+        mrgd_core::wall_eprintln!(
             "[matrix-hs] hub-replic: member localpart for {sender} in {room_id}: {e}"
         );
     }
@@ -2992,7 +4450,7 @@ pub fn send_project_messages(
 ) -> usize {
     let Some(cmd) = cfg.send_cmd.as_ref() else {
         if !PROJECT_REPLY_WARNED.swap(true, std::sync::atomic::Ordering::SeqCst) {
-            eprintln!(
+            mrgd_core::wall_eprintln!(
                 "[matrix-hs] hub-replic: WARNING {}=1 with HUB_ROOMS=per-project and MATRIX_HS_HUBD_SEND_CMD unset — messages from project rooms are NOT delivered to the hub",
                 "MATRIX_HS_HUBD_READONLY"
             );
@@ -3007,7 +4465,7 @@ pub fn send_project_messages(
         };
         let Some(role) = heads.get(slug) else {
             if !PROJECT_REPLY_WARNED.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                eprintln!(
+                mrgd_core::wall_eprintln!(
                     "[matrix-hs] hub-replic: WARNING project '{slug}' has no head role card in resources/ — operator messages there are NOT delivered"
                 );
             }
@@ -3066,7 +4524,7 @@ pub fn send_project_messages(
                         .and_then(|_| std::fs::write(&cursor, text))
                         .is_err()
                     {
-                        eprintln!(
+                        mrgd_core::wall_eprintln!(
                             "[matrix-hs] hub-replic: cannot write send cursor {}; sending nothing",
                             cursor.display()
                         );
@@ -3084,7 +4542,7 @@ pub fn send_project_messages(
             }
             // Record first: at-most-once beats at-least-once for a live hub.
             if append(&cursor, &format!("{id}\n")).is_err() {
-                eprintln!(
+                mrgd_core::wall_eprintln!(
                     "[matrix-hs] hub-replic: cannot record send cursor {}; stopping",
                     cursor.display()
                 );
@@ -3093,14 +4551,14 @@ pub fn send_project_messages(
             done.insert(id.clone());
             match run_send_cmd(cmd, role, &body, &from) {
                 Ok(()) => n += 1,
-                Err(e) => eprintln!(
+                Err(e) => mrgd_core::wall_eprintln!(
                     "[matrix-hs] hub-replic: send to hub failed for {id} in {slug} ({e}); not retried"
                 ),
             }
         }
     }
     if n > 0 {
-        eprintln!("[matrix-hs] hub-replic: sent {n} operator message(s) to project head roles");
+        mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: sent {n} operator message(s) to project head roles");
     }
     n
 }
@@ -3215,7 +4673,7 @@ pub fn ensure_agent_user(
                 .unwrap_or(0)
         );
         let Some(hash) = host.hash_password(&nonce) else {
-            eprintln!("[matrix-hs] hub-replic: hash for synthetic user {localpart} failed");
+            mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: hash for synthetic user {localpart} failed");
             return;
         };
         host.register_user(localpart, &hash, "");
@@ -3363,7 +4821,7 @@ impl JournalCursors {
             let path = JournalCursors::path(state_dir);
             let tmp = path.with_extension("tmp");
             if let Err(e) = std::fs::write(&tmp, s).and_then(|()| std::fs::rename(&tmp, &path)) {
-                eprintln!("[matrix-hs] hub-replic: save journal cursors {}: {e}", path.display());
+                mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: save journal cursors {}: {e}", path.display());
                 let _ = std::fs::remove_file(&tmp);
             }
         }
@@ -3824,7 +5282,7 @@ struct PendingNotice {
 /// service root counts — it is one) and the service lines buffered since.
 #[derive(Default)]
 pub struct RateState {
-    throttle: hub_rooms::NoticeThrottle,
+    throttle: hub_contract::throttle::NoticeThrottle,
     pending: Vec<PendingNotice>,
 }
 
@@ -3950,6 +5408,40 @@ impl NoticeWatermark {
     }
 }
 
+// cap_notice_batch_body:start
+//   purpose: Cap a service-batch notice body at NOTICE_BATCH_MAX_BYTES:
+//            the head lines, then one overflow marker line with the
+//            number of dropped lines.
+//   input:  joined — the deduped batch bodies joined by "\n"
+//   output: a body of at most NOTICE_BATCH_MAX_BYTES bytes
+//   sideEffects: none
+// cap_notice_batch_body:end
+fn cap_notice_batch_body(joined: &str) -> String {
+    if joined.len() <= NOTICE_BATCH_MAX_BYTES {
+        return joined.to_string();
+    }
+    // Slack for the overflow marker line ("…+N строк").
+    const SLACK: usize = 32;
+    let lines: Vec<&str> = joined.split('\n').collect();
+    let mut kept: Vec<&str> = Vec::new();
+    let mut used = 0usize;
+    for line in &lines {
+        let extra = if kept.is_empty() { 0 } else { 1 };
+        if used + extra + line.len() + SLACK > NOTICE_BATCH_MAX_BYTES {
+            break;
+        }
+        used += extra + line.len();
+        kept.push(line);
+    }
+    let dropped = lines.len() - kept.len();
+    let mut out = kept.join("\n");
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    out.push_str(&format!("…+{} строк", dropped));
+    out
+}
+
 // notice_flush_room:start
 //   purpose: Flush ONE day-group of the room's pending service batch as a
 //            single m.notice in that day's thread — only when the gap since
@@ -4006,6 +5498,7 @@ pub async fn notice_flush_room(
             .join("\n")
     };
     let joined = redact_secrets(&joined);
+    let joined = cap_notice_batch_body(&joined);
     let mentions = entry.pending[..split].iter().any(|p| p.mentions);
     let sender = entry.pending[split - 1].sender.clone();
     let mut content = json!({
@@ -4101,7 +5594,7 @@ async fn notice_flush_due(
         .await
         .is_err()
         {
-            eprintln!(
+            mrgd_core::wall_eprintln!(
                 "[matrix-hs] hub-replic: service batch flush to {room_id} failed; retries next tick"
             );
         }
@@ -4324,7 +5817,7 @@ async fn publish_task_pdu(
     let bytes = match serde_json::to_vec(&content) {
         Ok(b) => b,
         Err(e) => {
-            eprintln!("[matrix-hs] hub-replic: encode task root {slug}: {e}");
+            mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: encode task root {slug}: {e}");
             return Err(());
         }
     };
@@ -4338,14 +5831,14 @@ async fn publish_task_pdu(
         &sender,
         "m.room.message",
         bytes,
-        json!({}),
+        json_bytes(&json!({})),
         Some(origin_server_ts),
     )
     .await
     {
         Ok(event_id) => Ok(event_id),
         Err(e) => {
-            eprintln!("[matrix-hs] hub-replic: publish task root to {slug}: {e}");
+            mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: publish task root to {slug}: {e}");
             Err(())
         }
     }
@@ -4396,7 +5889,7 @@ async fn publish_task_root(
                 "body": plain,
                 "format": "org.matrix.custom.html",
                 "formatted_body": html,
-                PROJECT_CONTENT_KEY: hub_rooms::task_root_key(slug, task_id, 0, None),
+                PROJECT_CONTENT_KEY: hub_contract::card::task_root_key(slug, task_id, 0, None),
             }),
             mentions,
             owner_mxid,
@@ -4423,7 +5916,7 @@ async fn publish_task_root(
                 "format": "org.matrix.custom.html",
                 "formatted_body": html,
             },
-            PROJECT_CONTENT_KEY: hub_rooms::task_root_key(slug, task_id, 1, Some(&event_id)),
+            PROJECT_CONTENT_KEY: hub_contract::card::task_root_key(slug, task_id, 1, Some(&event_id)),
         }),
         origin_server_ts,
     )
@@ -4484,7 +5977,7 @@ async fn publish_task_edit(
                 "formatted_body": html,
                 "m.relates_to": { "rel_type": "m.replace", "event_id": root },
                 "m.new_content": rendered,
-                PROJECT_CONTENT_KEY: hub_rooms::task_root_key(slug, task_id, version, Some(root)),
+                PROJECT_CONTENT_KEY: hub_contract::card::task_root_key(slug, task_id, version, Some(root)),
             }),
             mentions,
             owner_mxid,
@@ -4716,7 +6209,7 @@ async fn publish_service_root(
         }),
     };
     let bytes = serde_json::to_vec(&content).map_err(|e| {
-        eprintln!("[matrix-hs] hub-replic: encode service root {slug}: {e}");
+        mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: encode service root {slug}: {e}");
     })?;
     let sender = format!("@hubd:{}", host.server_name());
     // The bridge identity's face: the service-day thread is its message (same
@@ -4728,7 +6221,7 @@ async fn publish_service_root(
         &sender,
         "m.room.message",
         bytes,
-        json!({}),
+        json_bytes(&json!({})),
         Some(origin_server_ts),
     )
     .await
@@ -4736,7 +6229,7 @@ async fn publish_service_root(
         // The edit does not move the thread: the root stays the root.
         Ok(event_id) => Ok(root.map(str::to_string).unwrap_or(event_id)),
         Err(e) => {
-            eprintln!("[matrix-hs] hub-replic: publish service root {slug}: {e}");
+            mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: publish service root {slug}: {e}");
             Err(())
         }
     }
@@ -4761,7 +6254,7 @@ async fn publish_line_pdu(
     let bytes = match serde_json::to_vec(&content) {
         Ok(b) => b,
         Err(e) => {
-            eprintln!("[matrix-hs] hub-replic: encode journal line {slug}: {e}");
+            mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: encode journal line {slug}: {e}");
             return Ok(false);
         }
     };
@@ -4788,14 +6281,14 @@ async fn publish_line_pdu(
         &sender,
         "m.room.message",
         bytes,
-        json!({}),
+        json_bytes(&json!({})),
         Some(origin_server_ts),
     )
     .await
     {
         Ok(_) => Ok(true),
         Err(e) => {
-            eprintln!("[matrix-hs] hub-replic: publish journal line to {slug}: {e}");
+            mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: publish journal line to {slug}: {e}");
             Err(())
         }
     }
@@ -4852,8 +6345,29 @@ async fn publish_line_pdu(
 //   sideEffects: inserts 0-4 PDUs (batch notice, line, root, root edit); may
 //           seed a room and a synthetic user
 // publish_journal_line:end
-// journal_line_ts lives in the shared policy crate (hub_rooms); the replay
+// journal_line_ts lives in the shared contract crate (hub-contract); the replay
 // clock's source stamp is the same for the server and a client core.
+
+// strip_reflect_tail:start
+//   purpose: Cut a journal line's text at its REFLECT tail: " · REFLECT ·"
+//            or " REFLECT " ends the body; a text that starts with REFLECT
+//            has no body at all.
+//   input:  text
+//   output: the trimmed text before the tail
+//   sideEffects: none
+// strip_reflect_tail:end
+fn strip_reflect_tail(text: &str) -> String {
+    let cut = if let Some(p) = text.find(" · REFLECT ·") {
+        p
+    } else if text.starts_with("REFLECT") {
+        0
+    } else if let Some(p) = text.find(" REFLECT ") {
+        p
+    } else {
+        text.len()
+    };
+    text[..cut].trim().to_string()
+}
 
 async fn publish_journal_line(
     host: &dyn HubHost,
@@ -4876,7 +6390,7 @@ async fn publish_journal_line(
         Ok(v) => v,
         Err(e) => {
             // A corrupt line must not stall the tail: skip and move on.
-            eprintln!("[matrix-hs] hub-replic: {file}: unparseable journal line skipped ({e})");
+            mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: {file}: unparseable journal line skipped ({e})");
             return Ok(false);
         }
     };
@@ -4910,13 +6424,13 @@ async fn publish_journal_line(
         // is consumed (see the contract above); a revived project gets its room
         // back through the regular ensure step on the next line/tick. Say so:
         // a line that vanishes silently is how a frozen bridge went unnoticed.
-        eprintln!(
+        mrgd_core::wall_eprintln!(
             "[matrix-hs] hub-replic: {file}: project '{slug}' is not live (card older than the live window) - line not delivered to a room"
         );
         return Ok(false);
     }
     if line.len() > MAX_EVENT_BODY_BYTES {
-        eprintln!(
+        mrgd_core::wall_eprintln!(
             "[matrix-hs] hub-replic: {file}: journal line of {} bytes over the {} cap, skipped",
             line.len(),
             MAX_EVENT_BODY_BYTES
@@ -4948,14 +6462,7 @@ async fn publish_journal_line(
         display.as_ref().map(|(n, a)| (*n, a.as_str())),
     );
     let body = {
-        let mut t = text.to_string();
-        if let Some(p) = t.find(" · REFLECT ·") {
-            t.truncate(p);
-        }
-        if let Some(p) = t.find(" REFLECT ") {
-            t.truncate(p);
-        }
-        let t = t.trim().to_string();
+        let t = strip_reflect_tail(text);
         // Secrets never reach the room, whatever the kind: tokens, bearer
         // strings and intranet addresses are cut before any rendering path.
         redact_secrets(&t)
@@ -4974,7 +6481,7 @@ async fn publish_journal_line(
     // Replayed journal lines keep the source ts from the hub journal so the
     // timeline's clock is the journal's clock, not the replay clock.
     let now = now_ms();
-    let line_ts = hub_rooms::journal_line_ts(&parsed).unwrap_or(now);
+    let line_ts = hub_contract::timestamps::journal_line_ts(&parsed).unwrap_or(now);
     let meta = json!({
         "kind": "journal-line",
         "project": slug,
@@ -5004,7 +6511,7 @@ async fn publish_journal_line(
     // by law, whatever id they mention.
     if kind_lc != "law" {
         if let Some(task_id) = journal_task_id(&parsed, &body) {
-            let ts = hub_rooms::journal_line_ts(&parsed);
+            let ts = hub_contract::timestamps::journal_line_ts(&parsed);
             let importance = parsed.get("importance").and_then(|v| v.as_str());
             return publish_task_line(
                 host,
@@ -5049,7 +6556,7 @@ async fn publish_journal_line(
     if watermark.contains(room_id.as_str(), body_sha1.as_str()) {
         return Ok(false);
     }
-    let day = journal_day_stamp(hub_rooms::journal_line_ts(&parsed), now_ms());
+    let day = journal_day_stamp(hub_contract::timestamps::journal_line_ts(&parsed), now_ms());
     let existing = match threads.map.get(&room_id) {
         Some((d, r, c)) if d == &day => Some((r.clone(), *c)),
         _ => find_service_root(host, &room_id, &day),
@@ -5126,33 +6633,38 @@ async fn publish_journal_line(
     Ok(true)
 }
 
-// ingest_journal_per_project:start
-//   purpose: Per-project mode's journal half: EVERY journal.<node>.jsonl in
-//            the hub dir (the mesh brings all nodes' files, not just ours)
-//            is tailed inode-cursively; each complete line is published into
-//            its project room (see publish_journal_line). The offset advances
-//            only past lines that were consumed — a publish failure parks the
-//            cursor at the failed line so the next tick retries it; unparseable
-//            and project-less lines consume their bytes (skip ≠ stall).
-//            First sight of an inode starts at 0: the room's shared history
-//            is the journal history, including the day before the node
+// ingest_journal:start
+//   purpose: The journal half's ingest and, in mirror mode, its project-room
+//            view. Our own journal.<node>.jsonl lines ship as typed journal
+//            events (publish_journal_data) so a peer rebuilds the log byte for
+//            byte. mirror (per-project mode) also tails EVERY
+//            journal.<node>.jsonl in the hub dir (the mesh brings all nodes'
+//            files, not just ours) inode-cursively and publishes each complete
+//            line into its project room (see publish_journal_line). The offset
+//            advances only past lines that were consumed — a publish failure
+//            parks the cursor at the failed line so the next tick retries it;
+//            unparseable and project-less lines consume their bytes (skip ≠
+//            stall). First sight of an inode starts at 0: the room's shared
+//            history is the journal history, including the day before the node
 //            started (acceptance: "записи за предыдущие сутки").
-//            Before any tailing, the tick's ensure pass names/topics EVERY
-//            live project room from its card (feed law (vi)), so a room with
-//            no new lines still converges — the day-thread cache rides along
-//            per driver (threads) and rebuilds from timelines when absent.
-//   input:  host, cfg, roles — the fleet-role allow-list for synthetic
+//            In mirror mode the tick's ensure pass names/topics EVERY live
+//            project room from its card (feed law (vi)), so a room with no new
+//            lines still converges — the day-thread cache rides along per
+//            driver (threads) and rebuilds from timelines when absent.
+//   input:  host, cfg, mirror — also mirror the lines into project rooms and
+//           curate them; roles — the fleet-role allow-list for synthetic
 //           accounts, resolved once per tick by the caller; displays — the role
 //           cards' display info keyed by localpart, resolved once at startup
-//           (see role_display_map); threads — the
-//           driver's service-thread cache; roots — the driver's task-root map
-//           (persisted back to state_dir at the end of every tick)
+//           (see role_display_map); threads — the driver's service-thread
+//           cache; roots — the driver's task-root map (persisted back to
+//           state_dir at the end of every mirror tick)
 //   output: none
 //   sideEffects: publishes events; persists cursors
-// ingest_journal_per_project:end
-async fn ingest_journal_per_project(
+// ingest_journal:end
+async fn ingest_journal(
     host: &dyn HubHost,
     cfg: &HubReplicConfig,
+    mirror: bool,
     roles: &HashSet<String>,
     displays: &HashMap<String, RoleDisplay>,
     operators: &[String],
@@ -5163,6 +6675,185 @@ async fn ingest_journal_per_project(
 ) {
     #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
+    // Our own journal file is the one this node carries as typed events; every
+    // other node's file is mirrored into project rooms as a view only.
+    let own_journal = format!("journal.{}.jsonl", cfg.node);
+    let mut live_projects: HashSet<String> = HashSet::new();
+    let mut files: Vec<(String, u64)> = Vec::new();
+    if mirror {
+        live_projects = curate_project_rooms(host, cfg, operators);
+        if let Ok(rd) = std::fs::read_dir(&cfg.hub_dir) {
+            for e in rd.flatten() {
+                let name = e.file_name();
+                let Some(name) = name.to_str() else { continue };
+                if !(name.starts_with("journal.") && name.ends_with(".jsonl")) {
+                    continue;
+                }
+                if let Ok(meta) = e.metadata() {
+                    if meta.is_file() {
+                        #[cfg(unix)]
+                        let ino = meta.ino();
+                        #[cfg(not(unix))]
+                        let ino = 0u64;
+                        files.push((name.to_string(), ino));
+                    }
+                }
+            }
+        }
+    } else if let Ok(meta) = std::fs::metadata(cfg.hub_dir.join(&own_journal)) {
+        if meta.is_file() {
+            #[cfg(unix)]
+            let ino = meta.ino();
+            #[cfg(not(unix))]
+            let ino = 0u64;
+            files.push((own_journal.clone(), ino));
+        }
+    }
+    if files.is_empty() {
+        return;
+    }
+    files.sort();
+
+    let mut cursors = JournalCursors::load(&cfg.state_dir);
+    if mirror {
+        let live: HashSet<u64> = files.iter().map(|(_, ino)| *ino).collect();
+        cursors.prune(&live);
+    }
+
+    for (name, ino) in files {
+        let path = cfg.hub_dir.join(&name);
+        let Ok(meta) = std::fs::metadata(&path) else { continue };
+        let size = meta.len();
+        let Ok(text) = std::fs::read_to_string(&path) else { continue };
+        let mut off = match cursors.get(ino) {
+            Some(o) => o,
+            None => {
+                // The name is known under another inode: an in-place rewrite. Carry
+                // the offset over if the consumed prefix survived; otherwise start
+                // over LOUDLY (silent re-read of the whole window was the frozen
+                // bridge's failure shape).
+                match cursors.adopt_rewrite(&name, ino, &text) {
+                    Some(o) => {
+                        mrgd_core::wall_eprintln!(
+                            "[matrix-hs] hub-replic: {name}: rewrote in place, offset {o} carried over (prefix verified)"
+                        );
+                        o
+                    }
+                    None => {
+                        let old = cursors.names.get(&name).map(|n| n.ino);
+                        if old.is_some() {
+                            mrgd_core::wall_eprintln!(
+                                "[matrix-hs] hub-replic: {name}: rewrote in place, consumed prefix NOT found at old offset - re-reading from 0 (duplicates of the old window possible)"
+                            );
+                        }
+                        0
+                    }
+                }
+            }
+        };
+        if size < off {
+            mrgd_core::wall_eprintln!(
+                "[matrix-hs] hub-replic: {name}: shrank below the cursor ({size} < {off}) - re-reading from 0"
+            );
+            off = 0;
+            cursors.set(&name, ino, 0, "");
+        }
+        if size == off {
+            continue;
+        }
+        let start = off as usize;
+        if start > text.len() || !text.is_char_boundary(start) {
+            mrgd_core::wall_eprintln!(
+                "[matrix-hs] hub-replic: {name}: cursor {start} is not a line boundary - re-reading from 0"
+            );
+            cursors.set(&name, ino, 0, "");
+            continue;
+        }
+        let mut consumed = off;
+        for line in text[start..].split_inclusive('\n') {
+            if !line.ends_with('\n') {
+                break; // half-written tail — next tick
+            }
+            // The data half of the line, own journal only (a peer's file is
+            // already carried by its own node's events and is only mirrored
+            // here): the typed journal event a peer rebuilds the log from.
+            // Shipped before the view; a failure parks the cursor at the line,
+            // and a retry repeats the event at the same offset, which the
+            // rebuild dedupes by offset.
+            if name == own_journal
+                && publish_journal_data(host, &name, line, consumed, &cfg.node).await.is_err()
+            {
+                break;
+            }
+            if !mirror {
+                // Typed-only tail: the line is data, the project-room view
+                // belongs to mirror mode.
+                consumed += line.len() as u64;
+                cursors.set(&name, ino, consumed, &sha256_hex(line.trim_end().as_bytes()));
+                continue;
+            }
+            match publish_journal_line(
+                host,
+                roles,
+                displays,
+                &live_projects,
+                operators,
+                &name,
+                line,
+                &cfg.hub_dir,
+                threads,
+                roots,
+                rate,
+                watermark,
+                cfg.owner_mxid.as_deref(),
+                cfg.owner_name.as_deref(),
+                cfg.notice_gap_ms,
+            )
+            .await
+            {
+                Ok(_) => {
+                    // Published or legitimately skipped — bytes are consumed.
+                    consumed += line.len() as u64;
+                    cursors.set(&name, ino, consumed, &sha256_hex(line.trim_end().as_bytes()));
+                }
+                Err(()) => {
+                    // Publish failed: park the cursor AT this line, retry next
+                    // tick. A line can
+                    // wait here only while the room path is broken; the warn
+                    // log from publish_journal_line names the room.
+                    break;
+                }
+            }
+        }
+    }
+    cursors.save(&cfg.state_dir);
+    if mirror {
+        // The tick's rate pass: batches whose gap has passed flush even when no
+        // new line arrives (a quiet room must not hold its service noise hostage
+        // until the next burst).
+        notice_flush_due(host, threads, rate, watermark, cfg.owner_mxid.as_deref(), cfg.notice_gap_ms).await;
+        watermark.save(&cfg.state_dir);
+        task_roots_save(roots, &cfg.state_dir);
+    }
+}
+
+// curate_project_rooms:start
+//   purpose: The project-room pass of the journal mirror: keep the slug→room
+//            registry current (a rename transfers history), name/topic EVERY
+//            live project room from its card (feed law (vi)), top up the
+//            avatars of rooms whose project aged out, and link every live room
+//            plus the owner decisions room into the fleet space. Cheap when
+//            unchanged: the ensure helpers compare content before sending.
+//   input:  host, cfg, operators
+//   output: the live project slugs this tick
+//   sideEffects: seeds/updates rooms, membership and space children; writes
+//            the registry file
+// curate_project_rooms:end
+fn curate_project_rooms(
+    host: &dyn HubHost,
+    cfg: &HubReplicConfig,
+    operators: &[String],
+) -> HashSet<String> {
     let file_slugs = live_project_slugs(&cfg.hub_dir, &cfg.keep);
     // Registry of slug -> room_id persisted in the bridge host dir, so a renamed
     // project slug reuses its existing room instead of seeding a new ghost
@@ -5273,129 +6964,7 @@ async fn ingest_journal_per_project(
         .chain(std::iter::once(owner_room_id()))
         .collect();
     ensure_fleet_space(host, &space_children, operators);
-    let mut files: Vec<(String, u64)> = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(&cfg.hub_dir) {
-        for e in rd.flatten() {
-            let name = e.file_name();
-            let Some(name) = name.to_str() else { continue };
-            if !(name.starts_with("journal.") && name.ends_with(".jsonl")) {
-                continue;
-            }
-            if let Ok(meta) = e.metadata() {
-                if meta.is_file() {
-                    #[cfg(unix)]
-                    let ino = meta.ino();
-                    #[cfg(not(unix))]
-                    let ino = 0u64;
-                    files.push((name.to_string(), ino));
-                }
-            }
-        }
-    }
-    if files.is_empty() {
-        return;
-    }
-    files.sort();
-
-    let mut cursors = JournalCursors::load(&cfg.state_dir);
-    let live: HashSet<u64> = files.iter().map(|(_, ino)| *ino).collect();
-    cursors.prune(&live);
-
-    for (name, ino) in files {
-        let path = cfg.hub_dir.join(&name);
-        let Ok(meta) = std::fs::metadata(&path) else { continue };
-        let size = meta.len();
-        let Ok(text) = std::fs::read_to_string(&path) else { continue };
-        let mut off = match cursors.get(ino) {
-            Some(o) => o,
-            None => {
-                // The name is known under another inode: an in-place rewrite. Carry
-                // the offset over if the consumed prefix survived; otherwise start
-                // over LOUDLY (silent re-read of the whole window was the frozen
-                // bridge's failure shape).
-                match cursors.adopt_rewrite(&name, ino, &text) {
-                    Some(o) => {
-                        eprintln!(
-                            "[matrix-hs] hub-replic: {name}: rewrote in place, offset {o} carried over (prefix verified)"
-                        );
-                        o
-                    }
-                    None => {
-                        let old = cursors.names.get(&name).map(|n| n.ino);
-                        if old.is_some() {
-                            eprintln!(
-                                "[matrix-hs] hub-replic: {name}: rewrote in place, consumed prefix NOT found at old offset - re-reading from 0 (duplicates of the old window possible)"
-                            );
-                        }
-                        0
-                    }
-                }
-            }
-        };
-        if size < off {
-            eprintln!(
-                "[matrix-hs] hub-replic: {name}: shrank below the cursor ({size} < {off}) - re-reading from 0"
-            );
-            off = 0;
-            cursors.set(&name, ino, 0, "");
-        }
-        if size == off {
-            continue;
-        }
-        let start = off as usize;
-        if start > text.len() || !text.is_char_boundary(start) {
-            eprintln!(
-                "[matrix-hs] hub-replic: {name}: cursor {start} is not a line boundary - re-reading from 0"
-            );
-            cursors.set(&name, ino, 0, "");
-            continue;
-        }
-        let mut consumed = off;
-        for line in text[start..].split_inclusive('\n') {
-            if !line.ends_with('\n') {
-                break; // half-written tail — next tick
-            }
-            match publish_journal_line(
-                host,
-                roles,
-                displays,
-                &live_projects,
-                operators,
-                &name,
-                line,
-                &cfg.hub_dir,
-                threads,
-                roots,
-                rate,
-                watermark,
-                cfg.owner_mxid.as_deref(),
-                cfg.owner_name.as_deref(),
-                cfg.notice_gap_ms,
-            )
-            .await
-            {
-                Ok(_) => {
-                    // Published or legitimately skipped — bytes are consumed.
-                    consumed += line.len() as u64;
-                    cursors.set(&name, ino, consumed, &sha256_hex(line.trim_end().as_bytes()));
-                }
-                Err(()) => {
-                    // Publish failed: park the cursor AT this line, retry next
-                    // tick (same contract as ingest_append_files). A line can
-                    // wait here only while the room path is broken; the warn
-                    // log from publish_journal_line names the room.
-                    break;
-                }
-            }
-        }
-    }
-    // The tick's rate pass: batches whose gap has passed flush even when no
-    // new line arrives (a quiet room must not hold its service noise hostage
-    // until the next burst).
-    notice_flush_due(host, threads, rate, watermark, cfg.owner_mxid.as_deref(), cfg.notice_gap_ms).await;
-    cursors.save(&cfg.state_dir);
-    watermark.save(&cfg.state_dir);
-    task_roots_save(roots, &cfg.state_dir);
+    live_projects
 }
 
 // ───────────────────────── materialise ───────────────────────────────────────
@@ -5408,7 +6977,7 @@ async fn ingest_journal_per_project(
 // HubEventView:end
 #[derive(Debug, Clone)]
 pub struct HubEventView {
-    pub kind: String, // "append" | "full" | "section"
+    pub kind: String, // "append" | "full" | "section" | "task" | "task-edit" | "journal"
     pub path: String,
     pub node: String,
     pub hash: String,
@@ -5419,27 +6988,99 @@ pub struct HubEventView {
     pub order: u64,
     /// Tombstone: the section was removed.
     pub gone: bool,
+    /// Version of the typed card state (0 for a legacy timeline event).
+    pub version: u64,
+    /// Event id the writer knew as the previous section version; the task's
+    /// root event id for a task event.
+    pub base: String,
+    /// One-line text a client without rfw renders instead of the structure.
+    pub fallback_text: String,
+    /// Set when the full text (section text, task log line) is an mxc
+    /// attachment, not the body.
+    pub pointer: Option<SectionPointer>,
+    /// Task id of a typed task event.
+    pub task: Option<String>,
+    /// Task-log carriers only: a legacy append event carries the same line and
+    /// writes it, so the typed apply must not.
+    pub appended: bool,
 }
 
 // decode_hub_event:start
 //   purpose: Parse a timeline event into a HubEventView (checks our content
 //            key; anything else — including human chat in the room — is not
-//            ours to apply).
+//            ours to apply). Both shapes decode: the legacy message event
+//            (body at the top level, no version) and the typed section state
+//            payload (version, fallback_text, body or mxc pointer inside the
+//            hub bag). A pointer event's body is its fallback text; the
+//            caller resolves the attachment.
 //   input:  event JSON
 //   output: Option<HubEventView>
 //   sideEffects: none
 // decode_hub_event:end
 pub fn decode_hub_event(ev: &Value) -> Option<HubEventView> {
     let meta = ev.get(HUB_CONTENT_KEY)?;
+    let fallback_text = meta
+        .get("fallback_text")
+        .and_then(|f| f.as_str())
+        .unwrap_or("")
+        .to_string();
+    let kind = meta.get("kind")?.as_str()?;
+    if kind == card_kind::TASK || kind == card_kind::TASK_EDIT || kind == card_kind::JOURNAL {
+        // A typed task or journal event: the payload is the summary, the
+        // carrier beside it holds the source line (or an mxc pointer to it)
+        // and its file. The journal has no version: its register is the file's
+        // line count, kept by the materialise half, not a field of the event.
+        let raw = ev.get(TASK_RAW_KEY)?;
+        let path = raw.get("path")?.as_str()?.to_string();
+        let line = raw.get("line").and_then(|l| l.as_str()).map(str::to_string);
+        let pointer = raw
+            .get("pointer")
+            .and_then(|p| serde_json::from_value::<SectionPointer>(p.clone()).ok());
+        let hash = line.as_ref().map(|l| sha256_hex(l.as_bytes())).unwrap_or_default();
+        let body = line.or_else(|| Some(fallback_text.clone()).filter(|f| !f.is_empty()))?;
+        return Some(HubEventView {
+            kind: kind.to_string(),
+            path,
+            node: String::new(),
+            hash,
+            body,
+            section: None,
+            order: 0,
+            gone: false,
+            version: meta.get("version").and_then(|v| v.as_u64()).unwrap_or(0),
+            base: meta.get("root").and_then(|r| r.as_str()).unwrap_or("").to_string(),
+            fallback_text,
+            pointer,
+            task: meta.get("task").and_then(|t| t.as_str()).map(str::to_string),
+            appended: raw
+                .get("appended")
+                .and_then(|a| a.as_bool())
+                .unwrap_or(false),
+        });
+    }
+    let pointer = meta
+        .get("pointer")
+        .and_then(|p| serde_json::from_value::<SectionPointer>(p.clone()).ok());
     Some(HubEventView {
-        kind: meta.get("kind")?.as_str()?.to_string(),
+        kind: kind.to_string(),
         path: meta.get("path")?.as_str()?.to_string(),
-        node: meta.get("node")?.as_str()?.to_string(),
+        node: meta.get("node").and_then(|n| n.as_str()).unwrap_or("").to_string(),
         hash: meta.get("hash").and_then(|h| h.as_str()).unwrap_or("").to_string(),
-        body: ev.get("body")?.as_str()?.to_string(),
+        body: meta
+            .get("body")
+            .and_then(|b| b.as_str())
+            .map(str::to_string)
+            .or_else(|| ev.get("body").and_then(|b| b.as_str()).map(str::to_string))
+            .or_else(|| Some(fallback_text.clone()).filter(|f| !f.is_empty()))?,
         section: meta.get("section").and_then(|s| s.as_str()).map(str::to_string),
         order: meta.get("order").and_then(|o| o.as_u64()).unwrap_or(0),
         gone: meta.get("gone").and_then(|g| g.as_bool()).unwrap_or(false),
+        version: meta.get("version").and_then(|v| v.as_u64()).unwrap_or(0),
+        base: meta.get("base").and_then(|b| b.as_str()).unwrap_or("").to_string(),
+        fallback_text,
+        pointer,
+        task: None,
+        appended: false,
     })
 }
 
@@ -5473,24 +7114,13 @@ fn apply_event_to_disk(hub_dir: &Path, ev: &HubEventView) -> Result<(), String> 
     match ev.kind.as_str() {
         "append" => {
             if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                crate::hub_write::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
-            use std::io::Write;
-            let mut f = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&target)
-                .map_err(|e| e.to_string())?;
-            f.write_all(ev.body.as_bytes()).map_err(|e| e.to_string())?;
+            crate::hub_write::append(&target, &ev.body).map_err(|e| e.to_string())?;
             Ok(())
         }
         "full" => {
-            if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
-            let tmp = target.with_extension("mrgdhub.tmp");
-            std::fs::write(&tmp, ev.body.as_bytes()).map_err(|e| e.to_string())?;
-            std::fs::rename(&tmp, &target).map_err(|e| e.to_string())?;
+            crate::hub_write::replace(&target, &ev.body).map_err(|e| e.to_string())?;
             Ok(())
         }
         other => Err(format!("unknown kind {other:?}")),
@@ -5519,6 +7149,816 @@ fn room_events(host: &dyn HubHost) -> Vec<Value> {
             Some(ev)
         })
         .collect()
+}
+
+// BusWitnessRoom:start
+//   purpose: The production WitnessLog: the catalog head-witness room carried
+//            by the SAME Bus the hub projection already runs on (Bus is not
+//            extended; this is one more consumer of its existing methods).
+//            append_witness stores one signed envelope as a room event in
+//            WITNESS_ROOM_ID; witness_events reads that room's log back as
+//            envelope JSON in room order, so every node holding the room sees
+//            one shared witness history.
+//   input:  Arc<dyn HubHost> (the server's Bus handle)
+//   output: WitnessLog (append / events)
+//   sideEffects: appends one event to the service room; reads its timeline
+// BusWitnessRoom:end
+pub struct BusWitnessRoom {
+    host: Arc<dyn HubHost>,
+}
+
+/// The room event kind carrying a catalog witness envelope; other events in
+/// the shared service room are not witnesses.
+pub const WITNESS_EVENT_KIND: &str = "m.catalog.witness";
+
+impl BusWitnessRoom {
+    pub fn new(host: Arc<dyn HubHost>) -> Self {
+        Self { host }
+    }
+}
+
+impl WitnessLog for BusWitnessRoom {
+    fn append_witness(&self, envelope_json: &str) -> Result<(), CatalogError> {
+        let host = self.host.clone();
+        let sender = format!("@hubd:{}", host.server_name());
+        let payload = envelope_json.as_bytes().to_vec();
+        let fut = async move {
+            host.ensure_room(WITNESS_ROOM_ID);
+            host.insert_event(
+                WITNESS_ROOM_ID,
+                &sender,
+                WITNESS_EVENT_KIND,
+                payload,
+                b"{}".to_vec(),
+                None,
+            )
+            .await
+        };
+        witness_block_on(fut)
+            .map(|_id| ())
+            .map_err(|e| CatalogError(format!("witness room append: {e}")))
+    }
+
+    fn witness_events(&self) -> Result<Vec<String>, CatalogError> {
+        // room_log, not room_events: a host's timeline may hand back only the
+        // event content, while the log keeps kind and content apart, so the
+        // witness kind filter is exact on every Bus implementation.
+        let Some(log) = self.host.room_log(WITNESS_ROOM_ID) else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        for ev in log {
+            if ev.kind != WITNESS_EVENT_KIND {
+                continue;
+            }
+            if let Ok(line) = String::from_utf8(ev.content) {
+                out.push(line);
+            }
+        }
+        Ok(out)
+    }
+}
+
+// witness_block_on:start
+//   purpose: Drive the Bus's async insert_event from the sync WitnessLog port.
+//            With a runtime present the future is handed to a scoped thread
+//            that re-enters that SAME runtime (Handle::block_on), so it keeps
+//            its driver while the caller only parks on join; with no runtime
+//            the thread builds a small current-thread runtime. block_in_place
+//            is deliberately not used: it needs the multi-thread feature and
+//            panics on a current-thread runtime.
+//   input:  one Send + 'static future
+//   output: its output
+//   sideEffects: spawns one short-lived thread
+// witness_block_on:end
+fn witness_block_on<F>(fut: F) -> F::Output
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send,
+{
+    let handle = tokio::runtime::Handle::try_current().ok();
+    std::thread::scope(|scope| {
+        scope
+            .spawn(move || match handle {
+                Some(h) => h.block_on(fut),
+                None => tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("witness room runtime")
+                    .block_on(fut),
+            })
+            .join()
+            .expect("witness room driver thread")
+    })
+}
+
+// SectionEv:start
+//   purpose: One section event as the conflict scan reads it: the event id,
+//            the card path and heading it addresses, its author node, the
+//            section body and the event id it was written against (base).
+//   input:  parsed from one room event by section_ev
+//   output: plain data
+//   sideEffects: none
+// SectionEv:end
+#[derive(Clone, Debug)]
+struct SectionEv {
+    id: String,
+    path: String,
+    heading: String,
+    node: String,
+    body: String,
+    base: String,
+}
+
+// SectionConflict:start
+//   purpose: One concurrent same-section write pair: the event later in room
+//            order (winner, the body the fold keeps) and the one it overrode
+//            (loser, whose body is dropped).
+//   input:  built by section_conflicts
+//   output: plain data
+//   sideEffects: none
+// SectionConflict:end
+#[derive(Clone, Debug)]
+struct SectionConflict {
+    path: String,
+    heading: String,
+    winner: String,
+    winner_node: String,
+    loser: String,
+    loser_node: String,
+}
+
+// section_ev:start
+//   purpose: Read one room event as a section event: our content key, kind
+//            "section", an event id and a body. Anything else (journal
+//            appends, whole-card snapshots, chat, the conflict notice
+//            itself) is None.
+//   input:  client-event JSON (event_id and content fields)
+//   output: Option<SectionEv>
+//   sideEffects: none
+// section_ev:end
+fn section_ev(ev: &Value) -> Option<SectionEv> {
+    let meta = ev.get(HUB_CONTENT_KEY)?;
+    if meta.get("kind")?.as_str()? != "section" {
+        return None;
+    }
+    Some(SectionEv {
+        id: ev.get("event_id")?.as_str()?.to_string(),
+        path: meta.get("path")?.as_str()?.to_string(),
+        heading: meta.get("section")?.as_str()?.to_string(),
+        node: meta.get("node").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        body: ev.get("body")?.as_str()?.to_string(),
+        base: meta.get("base").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+    })
+}
+
+// section_conflicts:start
+//   purpose: Find concurrent same-section writes among one room's hub events,
+//            read in room order (the only clock every node shares). Journals
+//            and task event logs are append-only per node and cannot
+//            conflict; cards are last-writer-wins per section, so the one
+//            divergence a merge cannot decide is two nodes writing the SAME
+//            (card, heading) from different bases: the later event keeps the
+//            section and the other body is dropped. A section event carries
+//            `base`, the event id of the section it was written against;
+//            walking the base chain tells whether it had already seen the
+//            other event. A pair conflicts when its bodies and nodes differ
+//            and neither base chain reaches the other event. A whole-card
+//            snapshot resets the chain of its card: it is a new base.
+//   input:  events in room order (client-event JSON, as room_events builds them)
+//   output: conflicts, winner = the event later in room order
+//   sideEffects: none
+// section_conflicts:end
+fn section_conflicts(events: &[Value]) -> Vec<SectionConflict> {
+    enum Item {
+        Full(String),
+        Sec(SectionEv),
+    }
+    let mut chain: HashMap<String, String> = HashMap::new();
+    let mut items: Vec<Item> = Vec::new();
+    for ev in events {
+        let meta = ev.get(HUB_CONTENT_KEY);
+        if meta.and_then(|m| m.get("kind")).and_then(|k| k.as_str()) == Some("full") {
+            if let Some(path) = meta.and_then(|m| m.get("path")).and_then(|p| p.as_str()) {
+                items.push(Item::Full(path.to_string()));
+                continue;
+            }
+        }
+        if let Some(s) = section_ev(ev) {
+            chain.insert(s.id.clone(), s.base.clone());
+            items.push(Item::Sec(s));
+        }
+    }
+    // Did `from` (a base id) get written after `target`? The chain is bounded
+    // so a malformed cycle can never spin the projection.
+    let covered = |from: &str, target: &str| -> bool {
+        let mut cur = from.to_string();
+        let mut hops = 0usize;
+        while !cur.is_empty() && hops < 1024 {
+            if cur == target {
+                return true;
+            }
+            cur = chain.get(&cur).cloned().unwrap_or_default();
+            hops += 1;
+        }
+        false
+    };
+    let mut last: HashMap<(String, String), SectionEv> = HashMap::new();
+    let mut out = Vec::new();
+    for item in items {
+        match item {
+            Item::Full(path) => last.retain(|(p, _), _| p != &path),
+            Item::Sec(s) => {
+                let key = (s.path.clone(), s.heading.clone());
+                if let Some(prev) = last.get(&key) {
+                    if prev.node != s.node
+                        && prev.body != s.body
+                        && !covered(&s.base, &prev.id)
+                        && !covered(&prev.base, &s.id)
+                    {
+                        out.push(SectionConflict {
+                            path: s.path.clone(),
+                            heading: s.heading.clone(),
+                            winner: s.id.clone(),
+                            winner_node: s.node.clone(),
+                            loser: prev.id.clone(),
+                            loser_node: prev.node.clone(),
+                        });
+                    }
+                }
+                last.insert(key, s);
+            }
+        }
+    }
+    out
+}
+
+// conflict_project:start
+//   purpose: The project a conflicting card belongs to, for room routing:
+//            projects/<slug>.md is that project; a resource card is its
+//            frontmatter `project`, else the fleet-infra room the journal uses
+//            for resources; sections.json (or anything else) is hub-wide and
+//            has no project, so its notice goes to the hub room.
+//   input:  card path relative to the hub, hub dir (one resource card read)
+//   output: Some(project slug) or None
+//   sideEffects: none
+// conflict_project:end
+fn conflict_project(path: &str, hub_dir: &Path) -> Option<String> {
+    if let Some(slug) = path.strip_prefix("projects/").and_then(|p| p.strip_suffix(".md")) {
+        return Some(role_slug(slug));
+    }
+    if path.starts_with("resources/") && path.ends_with(".md") {
+        let text = std::fs::read_to_string(hub_dir.join(path)).unwrap_or_default();
+        let project = front_matter_pairs(&text)
+            .into_iter()
+            .find(|(k, _)| k == "project")
+            .map(|(_, v)| v)
+            .unwrap_or_default();
+        if !project.trim().is_empty() {
+            return Some(role_slug(&project));
+        }
+        return Some(RESOURCE_ROOM_SLUG.to_string());
+    }
+    None
+}
+
+// notify_conflicts:start
+//   purpose: Turn each detected section conflict into ONE room message to the
+//            project's owner agent. Exactly one node sends per pair - the node
+//            whose edit lost the room-order race - so every node computes the
+//            same sender and the room holds one notice, not one per node. Every
+//            other node ensures the project room, so the notice reaches it. The
+//            pair is recorded in state_dir/hubrep-conflicts.seen only after the
+//            insert succeeded, so a restart or a rebuild never re-sends it. The
+//            notice is a plain room message (CONFLICT_CONTENT_KEY), not hub
+//            file material and not agent chat; the transport that carried the
+//            card events does not matter.
+//   input:  host, cfg, events in room order
+//   output: none
+//   sideEffects: inserts room messages; may seed the project room; appends to
+//            the seen file
+// notify_conflicts:end
+async fn notify_conflicts(host: &dyn HubHost, cfg: &HubReplicConfig, events: &[Value]) {
+    let conflicts = section_conflicts(events);
+    if conflicts.is_empty() {
+        return;
+    }
+    let seen_path = cfg.state_dir.join("hubrep-conflicts.seen");
+    let mut seen: HashSet<String> = std::fs::read_to_string(&seen_path)
+        .map(|s| s.lines().map(str::to_string).collect())
+        .unwrap_or_default();
+    let mut heads: Option<HashMap<String, String>> = None;
+    for c in conflicts {
+        if c.loser_node != cfg.node {
+            // The other side of the pair sends nothing but must hold the room:
+            // a node drops wire events of rooms outside its own set, so without
+            // this the notice would exist only on the node that sent it.
+            if let Some(s) = conflict_project(&c.path, &cfg.hub_dir) {
+                if host.room_state(&project_room_id(&s)).is_empty() {
+                    ensure_project_room_with_hub(host, &s, Some(&cfg.hub_dir), &cfg.operators);
+                }
+            }
+            continue;
+        }
+        let mut pair = [c.winner.clone(), c.loser.clone()];
+        pair.sort();
+        let key = pair.join(" ");
+        if seen.contains(&key) {
+            continue;
+        }
+        let slug = conflict_project(&c.path, &cfg.hub_dir);
+        let room = match &slug {
+            Some(s) => ensure_project_room_with_hub(host, s, Some(&cfg.hub_dir), &cfg.operators),
+            None => ensure_hub_room(host, &cfg.operators),
+        };
+        let head = {
+            let map = heads.get_or_insert_with(|| head_role_map(&cfg.hub_dir));
+            slug.as_ref()
+                .and_then(|s| map.get(s))
+                .map(|h| journal_agent_localpart(Some(h.as_str())))
+        };
+        let who = match &slug {
+            Some(s) => match &head {
+                Some(h) => format!("@{h}:{} (глава проекта {s})", host.server_name()),
+                None => format!("владельцу проекта {s}"),
+            },
+            None => "владельцу хаба".to_string(),
+        };
+        let body = format!(
+            "Хаб: конфликт правок. Кому: {who}.\nРаздел «{heading}» карточки {path} правили одновременно узлы {wn} и {ln}; в комнате оставлено событие {w} (узел {wn}), не слито событие {l} (узел {ln}). Нужна ручная сверка раздела.",
+            heading = c.heading,
+            path = c.path,
+            wn = c.winner_node,
+            ln = c.loser_node,
+            w = c.winner,
+            l = c.loser,
+        );
+        let content = json!({
+            "msgtype": "m.text",
+            "body": body,
+            CONFLICT_CONTENT_KEY: {
+                "card": c.path,
+                "section": c.heading,
+                "project": slug,
+                "winner": c.winner,
+                "winner_node": c.winner_node,
+                "loser": c.loser,
+                "loser_node": c.loser_node,
+            }
+        });
+        let Some(bytes) = serde_json::to_vec(&content).ok() else { continue };
+        let sender = format!("@hubd:{}", host.server_name());
+        match host.insert_event(&room, &sender, "m.room.message", bytes, json_bytes(&json!({})), None).await {
+            Ok(_) => {
+                if let Err(e) = append(&seen_path, &format!("{key}\n")) {
+                    mrgd_core::wall_eprintln!(
+                        "[matrix-hs] hub-replic: conflict notice sent but not recorded ({e}); it may repeat after a restart"
+                    );
+                } else {
+                    seen.insert(key);
+                }
+            }
+            Err(e) => mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: conflict notice {room}: {e}"),
+        }
+    }
+}
+
+// StateConflict:start
+//   purpose: One concurrent same-version section write: the typed state event
+//            the room kept (winner) and the register event it replaced
+//            (loser, held by THIS node before the merge).
+//   input:  built by apply_section_state
+//   output: plain data
+//   sideEffects: none
+// StateConflict:end
+#[derive(Clone, Debug)]
+struct StateConflict {
+    path: String,
+    heading: String,
+    winner: String,
+    loser: String,
+}
+
+// apply_section_state:start
+//   purpose: Apply the hub room's typed section state to the local hub files,
+//            over whatever the legacy timeline fold has already written. Per
+//            state event: skip when the register already holds it (or a
+//            higher version); keep a local run that differs from the register
+//            (an unpublished edit) instead of overwriting it; otherwise
+//            replace/remove the run and write the assembled card, recording
+//            the file as applied so ingest does not echo it back. A
+//            same-version replacement of a different event is a concurrent
+//            edit: it is returned so the losing node can be told.
+//   input:  cfg, card memory, section memory, the room's typed section state
+//   output: conflicts (winner event id, replaced register event id)
+//   sideEffects: writes hub files and card/section memory
+// apply_section_state:end
+fn apply_section_state(
+    cfg: &HubReplicConfig,
+    mem: &mut CardMem,
+    smem: &mut SectionMem,
+    state_events: &[(String, HubEventView)],
+) -> Vec<StateConflict> {
+    let mut conflicts = Vec::new();
+    for (id, h) in state_events {
+        let Some(rel) = sanitize_rel_path(&h.path) else { continue };
+        let Some(heading) = h.section.clone() else { continue };
+        let disk = std::fs::read_to_string(cfg.hub_dir.join(&rel)).unwrap_or_default();
+        let path_regs = smem.cards.entry(rel.clone()).or_insert_with(|| {
+            split_card_sections(&disk)
+                .into_iter()
+                .enumerate()
+                .map(|(i, (ph, text))| {
+                    (
+                        ph,
+                        SectionReg { body: text, order: i as u64, gone: false, event_id: String::new(), version: 0 },
+                    )
+                })
+                .collect()
+        });
+        let old = path_regs.get(&heading).cloned();
+        if !section_state_is_newer(old.as_ref(), id.as_str(), h) {
+            continue; // already applied (or an older version)
+        }
+        if let Some(r) = old.as_ref() {
+            if r.version == h.version && r.event_id != id.as_str() && r.body != h.body {
+                conflicts.push(StateConflict {
+                    path: rel.clone(),
+                    heading: heading.clone(),
+                    winner: id.clone(),
+                    loser: r.event_id.clone(),
+                });
+            }
+        }
+        let mut secs: HashMap<String, String> = split_card_sections(&disk).into_iter().collect();
+        let local = secs.get(&heading).cloned();
+        let synced = match old.as_ref() {
+            Some(r) => match &local {
+                Some(l) => *l == r.body,
+                None => r.gone,
+            },
+            None => local.is_none(),
+        };
+        if synced {
+            if h.gone {
+                secs.remove(&heading);
+            } else {
+                secs.insert(heading.clone(), h.body.clone());
+            }
+            path_regs.insert(
+                heading.clone(),
+                SectionReg {
+                    body: h.body.clone(),
+                    order: h.order,
+                    gone: h.gone,
+                    event_id: id.clone(),
+                    version: h.version,
+                },
+            );
+            let headings: HashSet<String> = secs.keys().cloned().collect();
+            let next_order = path_regs.values().map(|r| r.order).max().map(|m| m + 1).unwrap_or(0);
+            let mut parts: Vec<(u64, String, String)> = secs
+                .into_iter()
+                .enumerate()
+                .map(|(i, (h, t))| {
+                    (
+                        path_regs.get(&h).map(|r| r.order).unwrap_or(next_order + i as u64),
+                        h,
+                        t,
+                    )
+                })
+                .collect();
+            parts.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            let assembled: String = parts.iter().map(|(_, _, t)| t.as_str()).collect();
+            // A run that differs from its register (or has none) is a local
+            // edit: keep CardMem stale so the ingest tick ships it.
+            let local_kept = parts.iter().any(|(_, h, t)| {
+                path_regs.get(h).map(|r| r.gone || r.body != *t).unwrap_or(true)
+            }) || path_regs.iter().any(|(h, r)| !r.gone && !headings.contains(h));
+            let path = cfg.hub_dir.join(&rel);
+            let current = std::fs::read_to_string(&path).unwrap_or_default();
+            if assembled != current {
+                if crate::hub_write::replace(&path, &assembled).is_ok() && !local_kept {
+                    mem.cards.insert(
+                        rel.clone(),
+                        CardState { hash: sha256_hex(assembled.as_bytes()), applied: true },
+                    );
+                    mem.dirty = true;
+                }
+            } else if !local_kept {
+                mem.cards.insert(
+                    rel.clone(),
+                    CardState { hash: sha256_hex(assembled.as_bytes()), applied: true },
+                );
+                mem.dirty = true;
+            }
+        } else {
+            // The local run is not the one the register knows: an unpublished
+            // local edit. Keep the text, but record the state version so the
+            // next ingest ships the edit as a newer version instead of
+            // reusing the one just merged.
+            path_regs.insert(
+                heading.clone(),
+                SectionReg {
+                    body: h.body.clone(),
+                    order: h.order,
+                    gone: h.gone,
+                    event_id: id.clone(),
+                    version: h.version,
+                },
+            );
+        }
+        smem.dirty = true;
+    }
+    conflicts
+}
+
+// apply_task_events:start
+//   purpose: Apply the room's typed task events to the local task logs, over
+//            whatever the legacy fold has already written. The timeline is the
+//            history: every TaskEdit adds its raw line to the file its carrier
+//            names, in room order, and each file is written ONCE per pass. The
+//            state is the winner: a TaskCard version the timeline does not
+//            carry is added too, and the per-task register takes the highest
+//            version, so the next ingest ships a local edit as a newer
+//            version. A file whose local tail is ahead of the room (an
+//            unpublished edit) is kept, never truncated; a register already
+//            holding a higher version is not regressed. A line whose carrier says
+//            `appended` is written by its append event, never here (two writers
+//            put it in the file twice whenever the two events arrive in
+//            different passes): from the first such line on, this apply only
+//            updates the registers.
+//   input:  cfg, task memory, timeline events (id, view), state events (id, view)
+//   output: none
+//   sideEffects: writes task log files; updates task memory
+// apply_task_events:end
+fn apply_task_events(
+    cfg: &HubReplicConfig,
+    tmem: &mut TaskMem,
+    timeline: &[(String, HubEventView)],
+    state: &[(String, HubEventView)],
+) {
+    let mut files: HashMap<String, Vec<(String, bool)>> = HashMap::new();
+    let mut order: Vec<String> = Vec::new();
+    let mut maxv: HashMap<String, u64> = HashMap::new();
+    for (id, h) in timeline {
+        let Some(rel) = sanitize_rel_path(&h.path) else { continue };
+        let Some(task) = h.task.clone() else { continue };
+        if !files.contains_key(&rel) {
+            order.push(rel.clone());
+        }
+        files
+            .entry(rel)
+            .or_default()
+            .push((format!("{}\n", h.body), h.appended));
+        let e = maxv.entry(task.clone()).or_insert(0);
+        if h.version > *e {
+            *e = h.version;
+        }
+        let reg = tmem.tasks.entry(task).or_default();
+        if h.version > reg.version {
+            reg.version = h.version;
+            reg.event_id = id.clone();
+            reg.line = h.body.clone();
+            if !h.base.is_empty() {
+                reg.root = h.base.clone();
+            }
+            tmem.dirty = true;
+        }
+    }
+    for (id, h) in state {
+        let Some(rel) = sanitize_rel_path(&h.path) else { continue };
+        let Some(task) = h.task.clone() else { continue };
+        let reg = tmem.tasks.get(&task).cloned().unwrap_or_default();
+        if reg.version > h.version {
+            continue; // a newer version is already known
+        }
+        if !files.contains_key(&rel) {
+            order.push(rel.clone());
+        }
+        let lines = files.entry(rel).or_default();
+        let carried = format!("{}\n", h.body);
+        let seen = maxv.get(&task).copied().unwrap_or(0);
+        if h.version >= seen && !lines.iter().any(|(l, _)| l == &carried) {
+            // The timeline did not carry this version (or lost its event):
+            // the state fills the gap.
+            lines.push((carried, h.appended));
+        }
+        let mut next = reg;
+        next.version = h.version;
+        next.event_id = id.clone();
+        next.line = h.body.clone();
+        next.root = if h.base.is_empty() { id.clone() } else { h.base.clone() };
+        tmem.tasks.insert(task, next);
+        tmem.dirty = true;
+    }
+    for rel in order {
+        let lines = files.remove(&rel).unwrap_or_default();
+        let mut assembled: String = lines.iter().map(|(l, _)| l.as_str()).collect();
+        // The bytes this apply may write: those before the first line that has
+        // an append event of its own.
+        let own: usize = lines
+            .iter()
+            .take_while(|(_, appended)| !appended)
+            .map(|(l, _)| l.len())
+            .sum();
+        if assembled.is_empty() {
+            continue;
+        }
+        let path = cfg.hub_dir.join(&rel);
+        let disk = std::fs::read_to_string(&path).unwrap_or_default();
+        if disk == assembled {
+            continue;
+        }
+        if disk.starts_with(&assembled) {
+            // An unpublished local tail: never truncate it; ingest ships it.
+            continue;
+        }
+        if !assembled.starts_with(&disk) {
+            mrgd_core::wall_eprintln!(
+                "[matrix-hs] hub-replic: task log {rel}: local and room histories diverge; kept local"
+            );
+            continue;
+        }
+        assembled.truncate(own);
+        if disk.len() >= assembled.len() {
+            continue;
+        }
+        if crate::hub_write::replace(&path, &assembled).is_err() {
+            mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: write task log {rel}");
+        }
+    }
+}
+
+// apply_journal_events:start
+//   purpose: Apply the room's typed journal events to the local journal logs,
+//            over whatever the legacy append fold has already written. Every
+//            event carries its raw line and the byte offset it starts at, so
+//            the lines of one file reassemble in FILE order whatever the room
+//            order; a repeated offset (a retried publish) applies once and a
+//            gap (a line the room does not carry) stops the rebuild at the
+//            last contiguous byte. One write per file per pass with the
+//            synced guard: a local tail the room does not have is kept, never
+//            truncated, and a register already holding a higher version is
+//            not regressed. A line whose carrier says `appended` is written by
+//            its append event, never here: from the first such line on, this
+//            apply only updates the register once the file holds the lines.
+//   input:  cfg, journal memory, the room's events (client-event JSON), host
+//           (media store for pointer carriers)
+//   output: none
+//   sideEffects: writes journal files; updates journal memory
+// apply_journal_events:end
+fn apply_journal_events(
+    host: &dyn HubHost,
+    cfg: &HubReplicConfig,
+    jmem: &mut JournalMem,
+    events: &[Value],
+) {
+    let mut files: HashMap<String, Vec<(u64, String, String, bool)>> = HashMap::new();
+    for ev in events {
+        let Some(meta) = ev.get(HUB_CONTENT_KEY) else { continue };
+        if meta.get("kind").and_then(|k| k.as_str()) != Some(card_kind::JOURNAL) {
+            continue;
+        }
+        let Some(raw) = ev.get(TASK_RAW_KEY) else { continue };
+        let Ok(raw) = serde_json::from_value::<JournalRaw>(raw.clone()) else { continue };
+        let id = ev.get("event_id").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+        let Some(line) = journal_raw_line(host, &raw) else { continue };
+        files
+            .entry(raw.path)
+            .or_default()
+            .push((raw.off, line, id, raw.appended));
+    }
+    for (rel, mut items) in files {
+        let Some(rel) = sanitize_rel_path(&rel) else { continue };
+        items.sort_by_key(|(off, _, _, _)| *off);
+        // A retried publish repeats the same offset: the line applies once.
+        items.dedup_by_key(|(off, _, _, _)| *off);
+        let mut assembled = String::new();
+        let mut version = 0u64;
+        let mut last_id = String::new();
+        let mut last_line = String::new();
+        // The bytes this apply may write: those before the first line that has
+        // an append event of its own.
+        let mut own: Option<usize> = None;
+        for (off, line, id, appended) in items {
+            if off < assembled.len() as u64 {
+                continue; // an overlapping re-read of the same bytes
+            }
+            if off > assembled.len() as u64 {
+                break; // a gap: the contiguous prefix is all the room proves
+            }
+            if appended {
+                own.get_or_insert(assembled.len());
+            }
+            assembled.push_str(&line);
+            assembled.push('\n');
+            version += 1;
+            last_id = id;
+            last_line = line;
+        }
+        if version == 0 {
+            continue;
+        }
+        let reg = JournalReg { version, event_id: last_id, line: last_line };
+        let known = jmem.files.get(&rel).cloned().unwrap_or_default();
+        if reg.version < known.version {
+            continue; // a register already holds a higher version
+        }
+        let path = cfg.hub_dir.join(&rel);
+        let disk = std::fs::read_to_string(&path).unwrap_or_default();
+        if disk == assembled || disk.starts_with(&assembled) {
+            // In sync, or a local tail the room does not carry yet: the tail
+            // is never truncated, ingest ships it as new lines.
+            if reg != known {
+                jmem.files.insert(rel, reg);
+                jmem.dirty = true;
+            }
+            continue;
+        }
+        if !assembled.starts_with(&disk) {
+            mrgd_core::wall_eprintln!(
+                "[matrix-hs] hub-replic: journal {rel}: local and room histories diverge; kept local"
+            );
+            continue;
+        }
+        if let Some(own) = own {
+            assembled.truncate(own);
+            if disk.len() >= assembled.len() {
+                continue;
+            }
+        }
+        if crate::hub_write::replace(&path, &assembled).is_ok() {
+            jmem.files.insert(rel, reg);
+            jmem.dirty = true;
+        } else {
+            mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: write journal {rel}");
+        }
+    }
+}
+
+// notify_state_conflicts:start
+//   purpose: One room message per concurrent typed section pair. Only the
+//            node that held the losing register sees the conflict (the
+//            winner's node already has the event applied and stays silent),
+//            and the sorted event-id pair dedups it in
+//            state_dir/hubrep-conflicts.seen, so a restart or a rebuild never
+//            re-sends it. Routed like the legacy notice: a project card goes
+//            to its project room, anything else to the hub room.
+//   input:  host, cfg, conflicts from apply_section_state
+//   output: none
+//   sideEffects: inserts room messages; may seed the project room; appends to
+//            the seen file
+// notify_state_conflicts:end
+async fn notify_state_conflicts(host: &dyn HubHost, cfg: &HubReplicConfig, conflicts: &[StateConflict]) {
+    if conflicts.is_empty() {
+        return;
+    }
+    let seen_path = cfg.state_dir.join("hubrep-conflicts.seen");
+    let mut seen: HashSet<String> = std::fs::read_to_string(&seen_path)
+        .map(|s| s.lines().map(str::to_string).collect())
+        .unwrap_or_default();
+    for c in conflicts {
+        let mut pair = [c.winner.clone(), c.loser.clone()];
+        pair.sort();
+        let key = pair.join(" ");
+        if seen.contains(&key) {
+            continue;
+        }
+        let slug = conflict_project(&c.path, &cfg.hub_dir);
+        let room = match &slug {
+            Some(s) => ensure_project_room_with_hub(host, s, Some(&cfg.hub_dir), &cfg.operators),
+            None => ensure_hub_room(host, &cfg.operators),
+        };
+        let body = format!(
+            "Хаб: конфликт правок. Раздел «{h}» карточки {p} правили одновременно; в комнате оставлено событие {w}, не слито событие {l}. Нужна ручная сверка раздела.",
+            h = c.heading,
+            p = c.path,
+            w = c.winner,
+            l = c.loser,
+        );
+        let content = json!({
+            "msgtype": "m.text",
+            "body": body,
+            CONFLICT_CONTENT_KEY: {
+                "card": c.path,
+                "section": c.heading,
+                "project": slug,
+                "winner": c.winner,
+                "loser": c.loser,
+            }
+        });
+        let Some(bytes) = serde_json::to_vec(&content).ok() else { continue };
+        let sender = format!("@hubd:{}", host.server_name());
+        match host.insert_event(&room, &sender, "m.room.message", bytes, json_bytes(&json!({})), None).await {
+            Ok(_) => {
+                if append(&seen_path, &format!("{key}\n")).is_ok() {
+                    seen.insert(key);
+                }
+            }
+            Err(e) => mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: state conflict notice {room}: {e}"),
+        }
+    }
 }
 
 // materialise:start
@@ -5558,13 +7998,64 @@ async fn materialise(
     cfg: &HubReplicConfig,
     mem: &mut CardMem,
     smem: &mut SectionMem,
+    tmem: &mut TaskMem,
+    jmem: &mut JournalMem,
 ) {
     // Readonly: every write below lands in hub_dir. Fail closed for any caller.
     if cfg.readonly {
         return;
     }
     let events = room_events(host);
+    // A carrier's attachment may live only on the node that published it:
+    // pull the room's media in before any decoder resolves a pointer.
+    let state_raw: Vec<Vec<u8>> = host
+        .room_state(&hub_room_id())
+        .into_iter()
+        .map(|st| st.content)
+        .collect();
+    pull_attachments(host, &events, &state_raw).await;
+    // Typed card state lives in room state, not in the PDU log, so it is
+    // read once here and applied after (or without) any timeline fold.
+    let state_events = section_state_events(host);
+    let task_state = task_state_events(host);
+    // The task edit timeline, decoded once: every TaskEdit PDU with its raw
+    // line resolved (the state pass overlays the winner on top of it).
+    let task_timeline: Vec<(String, HubEventView)> = events
+        .iter()
+        .filter_map(|ev| {
+            let mut h = decode_hub_event(ev)?;
+            if h.kind != card_kind::TASK_EDIT {
+                return None;
+            }
+            h.body = task_raw_of(host, &h)?;
+            Some((
+                ev.get("event_id").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+                h,
+            ))
+        })
+        .collect();
+    if events.is_empty() && state_events.is_empty() && task_state.is_empty() {
+        return;
+    }
+    let mut conflicts: Vec<StateConflict> = Vec::new();
     if events.is_empty() {
+        // State-only room: nothing to fold, no cursor to advance (it tracks
+        // room-log ids). The typed state is the whole input.
+        conflicts.extend(apply_section_state(cfg, mem, smem, &state_events));
+        apply_task_events(cfg, tmem, &[], &task_state);
+        notify_state_conflicts(host, cfg, &conflicts).await;
+        if mem.dirty {
+            save_card_mem(&cfg.state_dir, mem);
+            mem.dirty = false;
+        }
+        if smem.dirty {
+            save_section_mem(&cfg.state_dir, smem);
+            smem.dirty = false;
+        }
+        if tmem.dirty {
+            save_task_mem(&cfg.state_dir, tmem);
+            tmem.dirty = false;
+        }
         return;
     }
     let cursor_path = cfg.state_dir.join("hubrep-cursor");
@@ -5610,6 +8101,11 @@ async fn materialise(
         };
         for ev in &events {
             let Some(h) = decode_hub_event(ev) else { continue };
+            if h.version > 0 {
+                // Typed section state: the state pass below is its authority,
+                // the timeline copy is history and must not regress it.
+                continue;
+            }
             if h.node == cfg.node {
                 // Our own events: the disk is their source, never their
                 // target. Applying them back would revert a local edit made
@@ -5632,14 +8128,14 @@ async fn materialise(
                             .map(|(i, (ph, text))| {
                                 (
                                     ph,
-                                    SectionReg { body: text, order: i as u64, gone: false, event_id: String::new() },
+                                    SectionReg { body: text, order: i as u64, gone: false, event_id: String::new(), version: 0 },
                                 )
                             })
                             .collect()
                     });
                     path_regs.insert(
                         heading,
-                        SectionReg { body: h.body.clone(), order: h.order, gone: h.gone, event_id: id },
+                        SectionReg { body: h.body.clone(), order: h.order, gone: h.gone, event_id: id, version: h.version },
                     );
                     let assembled = assemble_card(path_regs, &[]);
                     content.insert(rel.clone(), assembled);
@@ -5668,6 +8164,12 @@ async fn materialise(
                 section: None,
                 order: 0,
                 gone: false,
+                version: 0,
+                base: String::new(),
+                fallback_text: String::new(),
+                pointer: None,
+                task: None,
+                appended: false,
             };
             if apply_event_to_disk(&cfg.hub_dir, &view).is_ok() {
                 if let Some(path_regs) = regs.get(&rel) {
@@ -5680,6 +8182,16 @@ async fn materialise(
                 );
             }
         }
+        // Typed section state is the authority over the timeline: apply it
+        // after the fold, with the local-edit guard, so a rebuild never
+        // overwrites an unpublished local run with the last published state.
+        conflicts.extend(apply_section_state(cfg, mem, smem, &state_events));
+        // The task logs get the same ONE apply on a rebuild: the typed
+        // timeline plus the state winner, guarded per file.
+        apply_task_events(cfg, tmem, &task_timeline, &task_state);
+        // The journal logs get their ONE apply on a rebuild too: the typed
+        // journal events in file order, guarded per file.
+        apply_journal_events(host, cfg, jmem, &events);
         mem.dirty = true;
     } else {
         // ordered() is a (depth, ts, id) linearisation, so an event from a peer
@@ -5701,6 +8213,10 @@ async fn materialise(
                 continue;
             }
             let Some(h) = decode_hub_event(ev) else { continue };
+            if h.version > 0 {
+                // Typed section state: the state pass below is its authority.
+                continue;
+            }
             if h.kind == "section" {
                 let Some(rel) = sanitize_rel_path(&h.path) else { continue };
                 let Some(heading) = h.section.clone() else { continue };
@@ -5712,7 +8228,7 @@ async fn materialise(
                         .map(|(i, (ph, text))| {
                             (
                                 ph,
-                                SectionReg { body: text, order: i as u64, gone: false, event_id: String::new() },
+                                SectionReg { body: text, order: i as u64, gone: false, event_id: String::new(), version: 0 },
                             )
                         })
                         .collect()
@@ -5747,7 +8263,7 @@ async fn materialise(
                 }
                 path_regs.insert(
                     heading,
-                    SectionReg { body: h.body.clone(), order: h.order, gone: h.gone, event_id: id },
+                    SectionReg { body: h.body.clone(), order: h.order, gone: h.gone, event_id: id, version: h.version },
                 );
                 smem.dirty = true;
                 continue;
@@ -5763,7 +8279,7 @@ async fn materialise(
                 for (i, (ph, text)) in split_card_sections(&h.body).into_iter().enumerate() {
                     m.insert(
                         ph,
-                        SectionReg { body: text, order: i as u64, gone: false, event_id: id.clone() },
+                        SectionReg { body: text, order: i as u64, gone: false, event_id: id.clone(), version: 0 },
                     );
                 }
                 smem.cards.insert(h.path.clone(), m);
@@ -5806,13 +8322,7 @@ async fn materialise(
             if assembled == current {
                 continue;
             }
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let tmp = path.with_extension("mrgdhub.tmp");
-            if std::fs::write(&tmp, assembled.as_bytes()).is_ok() && std::fs::rename(&tmp, &path).is_ok()
-                && !local_kept
-            {
+            if crate::hub_write::replace(&path, &assembled).is_ok() && !local_kept {
                 // No local edit was kept: the file is exactly the registers now,
                 // so ingest must not echo it back.
                 mem.cards.insert(
@@ -5822,6 +8332,13 @@ async fn materialise(
                 mem.dirty = true;
             }
         }
+        // Typed section state is the authority over the timeline: apply it
+        // after the fold. The state holds the latest version per heading; the
+        // register keeps the local-edit guard, so an unpublished local run is
+        // never overwritten by an older state event.
+        conflicts.extend(apply_section_state(cfg, mem, smem, &state_events));
+        apply_task_events(cfg, tmem, &task_timeline, &task_state);
+        apply_journal_events(host, cfg, jmem, &events);
     }
 
     // Everything in the room is now considered; persist the id set (pruned to
@@ -5835,17 +8352,17 @@ async fn materialise(
     let need_write = rebuild || existing_set.as_ref() != Some(&all_set);
     if need_write {
         if let Err(e) = std::fs::create_dir_all(&cfg.state_dir) {
-            eprintln!("[matrix-hs] hub-replic: create host dir {}: {e}", cfg.state_dir.display());
+            mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: create host dir {}: {e}", cfg.state_dir.display());
         } else {
             let tmp = applied_path.with_extension("tmp");
             match std::fs::write(&tmp, all_ids.join("\n")) {
                 Ok(()) => {
                     if let Err(e) = std::fs::rename(&tmp, &applied_path) {
-                        eprintln!("[matrix-hs] hub-replic: rename applied {}: {e}", applied_path.display());
+                        mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: rename applied {}: {e}", applied_path.display());
                         let _ = std::fs::remove_file(&tmp);
                     }
                 }
-                Err(e) => eprintln!("[matrix-hs] hub-replic: write applied {}: {e}", applied_path.display()),
+                Err(e) => mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: write applied {}: {e}", applied_path.display()),
             }
         }
     }
@@ -5856,20 +8373,26 @@ async fn materialise(
         .and_then(|v| v.as_str())
     {
         if let Err(e) = std::fs::create_dir_all(&cfg.state_dir) {
-            eprintln!("[matrix-hs] hub-replic: create host dir {}: {e}", cfg.state_dir.display());
+            mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: create host dir {}: {e}", cfg.state_dir.display());
         } else {
             let tmp = cursor_path.with_extension("tmp");
             match std::fs::write(&tmp, id) {
                 Ok(()) => {
                     if let Err(e) = std::fs::rename(&tmp, &cursor_path) {
-                        eprintln!("[matrix-hs] hub-replic: rename cursor {}: {e}", cursor_path.display());
+                        mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: rename cursor {}: {e}", cursor_path.display());
                         let _ = std::fs::remove_file(&tmp);
                     }
                 }
-                Err(e) => eprintln!("[matrix-hs] hub-replic: write cursor {}: {e}", cursor_path.display()),
+                Err(e) => mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: write cursor {}: {e}", cursor_path.display()),
             }
         }
     }
+    // Conflicts the fold resolved by room order are not silent: one notice per
+    // dropped edit goes to the project room of its owner agent (see
+    // notify_conflicts). Runs on every pass; the seen file keeps it at one.
+    notify_conflicts(host, cfg, &events).await;
+    // Same for a concurrent typed section pair the state merge replaced.
+    notify_state_conflicts(host, cfg, &conflicts).await;
     if mem.dirty {
         save_card_mem(&cfg.state_dir, mem);
         mem.dirty = false;
@@ -5877,6 +8400,14 @@ async fn materialise(
     if smem.dirty {
         save_section_mem(&cfg.state_dir, smem);
         smem.dirty = false;
+    }
+    if tmem.dirty {
+        save_task_mem(&cfg.state_dir, tmem);
+        tmem.dirty = false;
+    }
+    if jmem.dirty {
+        save_journal_mem(&cfg.state_dir, jmem);
+        jmem.dirty = false;
     }
 }
 // ───────────────────────── driver ───────────────────────────────────────────
@@ -5907,7 +8438,7 @@ pub async fn spawn(host: Arc<dyn HubHost>) -> bool {
 //   sideEffects: spawns a tokio task; reads/writes hub files
 // spawn_with:end
 pub fn spawn_with(host: Arc<dyn HubHost>, cfg: HubReplicConfig) -> bool {
-    eprintln!(
+    mrgd_core::wall_eprintln!(
         "[matrix-hs] hub-replic: hub {} as node '{}' (poll {} ms){}{}",
         cfg.hub_dir.display(),
         cfg.node,
@@ -5923,9 +8454,11 @@ pub fn spawn_with(host: Arc<dyn HubHost>, cfg: HubReplicConfig) -> bool {
         // the integration test flaky and would make a freshly joined node
         // miss whatever shipped during its first seconds.
         #[cfg(feature = "cluster")]
-        host.subscribe_hub();
+        host.subscribe_inbound().await;
         let mut mem = load_card_mem(&cfg.state_dir);
         let mut smem = load_section_mem(&cfg.state_dir);
+        let mut tmem = load_task_mem(&cfg.state_dir);
+        let mut jmem = load_journal_mem(&cfg.state_dir);
         // The room→head-role map is read ONCE at startup (frontmatter of the hub's
         // resource cards): a card added mid-run needs a restart, which keeps the
         // reply path deterministic and avoids re-reading the whole directory per tick.
@@ -5988,6 +8521,15 @@ pub fn spawn_with(host: Arc<dyn HubHost>, cfg: HubReplicConfig) -> bool {
         } else {
             HashSet::new()
         };
+        // Plugin-outbox write keys already filed (see apply_plugin_outbox):
+        // loaded once at start so a redelivered write cannot duplicate a line.
+        let mut outbox_seen: HashSet<String> = if cfg.decisions {
+            std::fs::read_to_string(cfg.state_dir.join("hubrep-outbox.seen"))
+                .map(|s| s.lines().map(str::to_string).collect())
+                .unwrap_or_default()
+        } else {
+            HashSet::new()
+        };
         // One-time retrofit: dress existing senders in rooms that have no member
         // event yet (quiet historical senders never reach the publication path).
         let host: &dyn HubHost = host.as_ref();
@@ -5996,20 +8538,26 @@ pub fn spawn_with(host: Arc<dyn HubHost>, cfg: HubReplicConfig) -> bool {
         loop {
             tick_n += 1;
             if std::env::var("MATRIX_HS_DBG").is_ok() && tick_n <= 5 {
-                eprintln!("[matrix-hs] DBG hub-replic tick={} node={} start", tick_n, cfg.node);
+                mrgd_core::wall_eprintln!("[matrix-hs] DBG hub-replic tick={} node={} start", tick_n, cfg.node);
             }
             #[cfg(feature = "cluster")]
             host.drain_cluster().await;
             if std::env::var("MATRIX_HS_DBG").is_ok() && tick_n <= 5 {
-                eprintln!("[matrix-hs] DBG hub-replic tick={} node={} after_drain_cluster", tick_n, cfg.node);
+                mrgd_core::wall_eprintln!("[matrix-hs] DBG hub-replic tick={} node={} after_drain_cluster", tick_n, cfg.node);
             }
             let room = ensure_hub_room(host, &operators);
             if std::env::var("MATRIX_HS_DBG").is_ok() && tick_n <= 5 {
-                eprintln!("[matrix-hs] DBG hub-replic tick={} node={} after_ensure_hub_room room={}", tick_n, cfg.node, room);
+                mrgd_core::wall_eprintln!("[matrix-hs] DBG hub-replic tick={} node={} after_ensure_hub_room room={}", tick_n, cfg.node, room);
             }
             if !cfg.readonly {
-                materialise(host, &cfg, &mut mem, &mut smem).await;
+                materialise(host, &cfg, &mut mem, &mut smem, &mut tmem, &mut jmem).await;
             }
+            // Plugin outbox: drained AFTER materialise so a card a peer just
+            // shipped is on disk first. Like ingest_decisions/ingest_replies
+            // this is under its own switch (MATRIX_HS_HUB_DECISIONS) and NOT
+            // behind MATRIX_HS_HUBD_READONLY; switch off discards the writes.
+            let plugin_writes = crate::scripting::take_hub_writes_for(&cfg.hub_dir);
+            apply_plugin_outbox(&cfg, &mut outbox_seen, plugin_writes);
             // Operator decisions: its own switch (MATRIX_HS_HUB_DECISIONS),
             // deliberately NOT behind MATRIX_HS_HUBD_READONLY — see
             // ingest_decisions. Runs before the journal ingest so a line filed
@@ -6020,12 +8568,13 @@ pub fn spawn_with(host: Arc<dyn HubHost>, cfg: HubReplicConfig) -> bool {
             // journal ingest so a line filed this tick ships this tick.
             ingest_replies(host, &cfg, &mut replies_seen);
             ingest_cards(host, &room, &cfg, &mut mem, &mut smem).await;
+            // The task-event log is a typed timeline: every line ships as the
+            // TaskCard state and TaskEdit of its version, straight into the
+            // mesh room (it has no project routing of its own and other nodes
+            // still materialise it).
+            let tasks_rel = format!("tasks.{}.events.jsonl", cfg.node);
+            ingest_task_events(host, &room, &cfg, &tasks_rel, &mut tmem).await;
             if cfg.per_project {
-                // Journal lines go to per-project rooms; the task-event log
-                // keeps the single-room mesh path (it has no project routing
-                // of its own and other nodes still materialise it).
-                let tasks_only = vec![format!("tasks.{}.events.jsonl", cfg.node)];
-                ingest_append_files(host, &room, &cfg, &tasks_only).await;
                 // A read-only replica does not mirror hub journals into Matrix
                 // project rooms: the per-project tick seeds/ensures rooms, writes
                 // operator membership and publishes journal lines as room messages.
@@ -6033,9 +8582,10 @@ pub fn spawn_with(host: Arc<dyn HubHost>, cfg: HubReplicConfig) -> bool {
                 // and a membership prune is not undone by the next ensure tick. The
                 // Matrix -> hub operator-message return path below still runs.
                 if !cfg.readonly {
-                    ingest_journal_per_project(
+                    ingest_journal(
                         host,
                         &cfg,
+                        true,
                         &roles,
                         &displays,
                         &operators,
@@ -6051,7 +8601,21 @@ pub fn spawn_with(host: Arc<dyn HubHost>, cfg: HubReplicConfig) -> bool {
                     send_project_messages(host, &cfg, &heads, &operators, &mut sent);
                 }
             } else {
-                ingest_append_files(host, &room, &cfg, &append_files_for(&cfg)).await;
+                // No project rooms to mirror into: the journal still ships as
+                // typed events, the same data path the mirror mode uses.
+                ingest_journal(
+                    host,
+                    &cfg,
+                    false,
+                    &roles,
+                    &displays,
+                    &operators,
+                    &mut svc_threads,
+                    &mut task_roots,
+                    &mut notice_rate,
+                    &mut notice_watermark,
+                )
+                .await;
             }
             tokio::time::sleep(std::time::Duration::from_millis(cfg.poll_ms)).await;
         }
@@ -6071,7 +8635,9 @@ pub fn spawn_with(host: Arc<dyn HubHost>, cfg: HubReplicConfig) -> bool {
 pub(crate) async fn materialise_for_test(host: &dyn HubHost, cfg: &HubReplicConfig) {
     let mut mem = CardMem::default();
     let mut smem = load_section_mem(&cfg.state_dir);
-    materialise(host, cfg, &mut mem, &mut smem).await;
+    let mut tmem = load_task_mem(&cfg.state_dir);
+    let mut jmem = load_journal_mem(&cfg.state_dir);
+    materialise(host, cfg, &mut mem, &mut smem, &mut tmem, &mut jmem).await;
 }
 
 // journal_line_ts_tests:start
@@ -6083,7 +8649,7 @@ pub(crate) async fn materialise_for_test(host: &dyn HubHost, cfg: &HubReplicConf
 // journal_line_ts_tests:end
 #[cfg(test)]
 mod journal_line_ts_tests {
-    use hub_rooms::journal_line_ts;
+    use hub_contract::timestamps::journal_line_ts;
 
     #[test]
     fn string_stamp_resolves_to_journal_clock() {
@@ -6168,6 +8734,73 @@ mod journal_cursor_rewrite_tests {
     }
 }
 
+// service_batch_cap_tests:start
+//   purpose: The REFLECT tail cut (a text that starts with REFLECT has no
+//            body) and the service-batch body cap (head lines plus one
+//            overflow marker line "…+N строк").
+// service_batch_cap_tests:end
+#[cfg(test)]
+mod service_batch_cap_tests {
+    use super::{cap_notice_batch_body, strip_reflect_tail, NOTICE_BATCH_MAX_BYTES};
+
+    #[test]
+    fn reflect_tail_cut() {
+        assert_eq!(
+            strip_reflect_tail("hello world · REFLECT · goal: x result: done"),
+            "hello world"
+        );
+        assert_eq!(strip_reflect_tail("hello world REFLECT tail"), "hello world");
+        assert_eq!(strip_reflect_tail("REFLECT · goal: x"), "");
+        assert_eq!(strip_reflect_tail("plain line"), "plain line");
+    }
+
+    #[test]
+    fn batch_body_under_cap_is_unchanged() {
+        assert_eq!(cap_notice_batch_body("a\nb"), "a\nb");
+    }
+
+    #[test]
+    fn batch_body_over_cap_keeps_head_lines_plus_overflow_marker() {
+        let lines: Vec<String> = (0..74)
+            .map(|i| format!("svc line {i} {}", "x".repeat(80)))
+            .collect();
+        let joined = lines.join("\n");
+        assert!(
+            joined.len() > NOTICE_BATCH_MAX_BYTES,
+            "fixture must exceed the cap: {} bytes",
+            joined.len()
+        );
+        let body = cap_notice_batch_body(&joined);
+        assert!(
+            body.len() <= NOTICE_BATCH_MAX_BYTES,
+            "body {} bytes over cap",
+            body.len()
+        );
+        let body_lines: Vec<&str> = body.split('\n').collect();
+        let marker = *body_lines
+            .last()
+            .expect("capped body has a marker line");
+        assert!(
+            marker.starts_with("…+") && marker.ends_with("строк"),
+            "overflow marker {marker:?} must be «…+N строк»"
+        );
+        let count_text = marker
+            .trim_start_matches('…')
+            .trim_start_matches('+')
+            .trim_end_matches(" строк");
+        assert!(
+            !count_text.is_empty(),
+            "marker must carry the dropped count: {marker:?}"
+        );
+        for line in &body_lines[..body_lines.len() - 1] {
+            assert!(
+                lines.iter().any(|l| l.as_str() == *line),
+                "kept line {line:?} is not a head line of the fixture"
+            );
+        }
+    }
+}
+
 // test_hub:start
 //   purpose: A HubHost for the crate's own tests: in-memory state, timeline and
 //            media maps, a shared event counter standing in for the server's
@@ -6181,6 +8814,12 @@ mod journal_cursor_rewrite_tests {
 pub(crate) struct TestHub {
     server: String,
     inner: Arc<Mutex<TestHubInner>>,
+    /// This node's own media store. Node-local like the server's
+    /// `AppState::media`: a blob is stored only by the node that put it.
+    media: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+    /// Media stores of the peers on the mesh, reachable by a pull on a local
+    /// miss (the test stand-in for `ClusterState::fetch_media`).
+    media_peers: Vec<Arc<Mutex<HashMap<String, Vec<u8>>>>>,
 }
 
 #[cfg(test)]
@@ -6191,7 +8830,6 @@ struct TestHubInner {
     users: HashMap<String, String>,
     profiles: HashMap<String, (String, String)>,
     aliases: HashMap<String, String>,
-    media: HashMap<String, Vec<u8>>,
     next_id: u64,
 }
 
@@ -6207,10 +8845,22 @@ impl TestHub {
                 users: HashMap::new(),
                 profiles: HashMap::new(),
                 aliases: HashMap::new(),
-                media: HashMap::new(),
                 next_id: 0,
             })),
+            media: Arc::new(Mutex::new(HashMap::new())),
+            media_peers: Vec::new(),
         }
+    }
+
+    /// A second node on the SAME room (the room is the shared mesh) with its
+    /// OWN media store: the cluster shape where a blob stored on one node is
+    /// pulled by another on demand.
+    pub(crate) fn peer_of(other: &TestHub, server: &str) -> Self {
+        let mut hub = TestHub::new(server);
+        hub.inner = other.inner.clone();
+        hub.media_peers.push(other.media.clone());
+        hub.media_peers.extend(other.media_peers.iter().cloned());
+        hub
     }
 
     fn mint(&self) -> String {
@@ -6260,34 +8910,57 @@ impl HubHost for TestHub {
             .cloned()
             .unwrap_or_default()
     }
-    fn room_events(&self, room_id: &str) -> Vec<Value> {
+    fn room_events(&self, room_id: &str) -> Vec<Vec<u8>> {
         self.inner
             .lock()
             .expect("test hub lock")
             .timeline
             .get(room_id)
-            .map(|v| v.iter().map(|(_, ev)| ev.clone()).collect())
+            .map(|v| v.iter().map(|(_, ev)| json_bytes(ev)).collect())
             .unwrap_or_default()
     }
     fn event_id(&self, room_id: &str, kind: &str, sender: &str) -> String {
         hub_event_id(room_id, kind, sender)
     }
     fn store_media(&self, media_id: &str, data: Vec<u8>, _content_type: &str) -> String {
-        self.inner
+        self.media
             .lock()
             .expect("test hub lock")
-            .media
             .insert(media_id.to_string(), data);
         format!("mxc://hubtest/{media_id}")
     }
     fn get_media(&self, uri: &str) -> Option<(String, Vec<u8>)> {
         let id = uri.rsplit('/').next()?;
-        self.inner
+        self.media
             .lock()
             .expect("test hub lock")
-            .media
             .get(id)
             .map(|d| ("image/png".to_string(), d.clone()))
+    }
+    fn fetch_media<'a>(
+        &'a self,
+        uri: &'a str,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Option<(String, Vec<u8>)>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            if let Some(hit) = self.get_media(uri) {
+                return Some(hit);
+            }
+            let id = uri.rsplit('/').next()?;
+            // Pull once from the first peer that holds it and keep the copy,
+            // exactly as a clustered host caches a fetched blob.
+            let found = self
+                .media_peers
+                .iter()
+                .find_map(|p| p.lock().ok()?.get(id).cloned());
+            let bytes = found?;
+            self.media
+                .lock()
+                .ok()?
+                .insert(id.to_string(), bytes.clone());
+            Some(("image/png".to_string(), bytes))
+        })
     }
     fn register_alias(&self, alias: &str, room_id: &str) {
         self.inner
@@ -6349,7 +9022,7 @@ impl HubHost for TestHub {
             .get(room_id)
             .cloned()
     }
-    fn member_state(&self, room_id: &str, user_id: &str) -> Option<Value> {
+    fn member_state(&self, room_id: &str, user_id: &str) -> Option<Vec<u8>> {
         self.room_state(room_id)
             .into_iter()
             .find(|e| e.event_type == "m.room.member" && e.state_key == user_id)
@@ -6375,7 +9048,7 @@ impl HubHost for TestHub {
         sender: &'a str,
         kind: &'a str,
         content: Vec<u8>,
-        _extra_fields: Value,
+        _extra_fields: Vec<u8>,
         origin_server_ts: Option<u64>,
     ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
         Box::pin(async move {
@@ -6426,7 +9099,7 @@ mod notice_flush_dedupe_tests {
         now_ms, HubHost, NoticeRate, NoticeWatermark, PendingNotice, PROJECT_CONTENT_KEY, RateState,
         SERVICE_ROOT_PREFIX, ServiceThreads, TaskRoots, TEST_FAIL_NOTICE_FLUSH,
         TEST_FAIL_ROOT_EDIT, TestHub, fleet_roles, ensure_project_room_with_hub, publish_journal_line,
-        notice_flush_room, role_display_map, sha1_hex,
+        notice_flush_room, role_display_map, sha1_hex, json_bytes,
     };
     use serde_json::{json, Value};
     use std::collections::HashSet;
@@ -6448,8 +9121,61 @@ mod notice_flush_dedupe_tests {
 
     const TS: u64 = 1_742_000_000_000; // 15.03 UTC
 
+    // A minimal projection for tests that only need the project room to
+    // exist: the real policy is the plugin package's and is exercised where
+    // that package is available, not from the runtime crate.
+    struct TestProjection;
+    impl super::HubProjection for TestProjection {
+        fn ensure_project_room(
+            &self,
+            sink: &dyn super::RoomSink,
+            slug: &str,
+            room_id_override: Option<&str>,
+            _server_name: &str,
+            domain: &str,
+        ) -> String {
+            let id = room_id_override
+                .map(str::to_string)
+                .unwrap_or_else(|| hub_contract::identity::project_room_id(slug, domain));
+            sink.ensure_room_state(&id);
+            id
+        }
+        fn ensure_project_avatar(&self, _sink: &dyn super::RoomSink, _slug: &str, _room_id: &str) {}
+        fn ensure_owner_room(&self, sink: &dyn super::RoomSink, domain: &str) -> String {
+            let id = hub_contract::identity::owner_room_id(domain);
+            sink.ensure_room_state(&id);
+            id
+        }
+        fn ensure_fleet_space(
+            &self,
+            sink: &dyn super::RoomSink,
+            _children: &[String],
+            _server_name: &str,
+            domain: &str,
+        ) -> String {
+            let id = hub_contract::identity::fleet_space_room_id(domain);
+            sink.ensure_room_state(&id);
+            id
+        }
+        fn project_state_events(&self, _slug: &str) -> Vec<super::StateEvent> {
+            Vec::new()
+        }
+        fn owner_state_events(&self) -> Vec<super::StateEvent> {
+            Vec::new()
+        }
+        fn space_state_events(&self) -> Vec<super::StateEvent> {
+            Vec::new()
+        }
+    }
+
+    fn install_test_projection() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| super::install_projection(Box::new(TestProjection)));
+    }
+
     // CONTRACT: Fresh per-test temp dir with projects/ and resources/.
     fn tmp(tag: &str) -> PathBuf {
+        install_test_projection();
         let d = std::env::temp_dir().join(format!("mhs_notdedup_{tag}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(d.join("projects")).unwrap();
@@ -6962,7 +9688,7 @@ mod notice_flush_dedupe_tests {
             &format!("@hubd:{}", host.server_name()),
             "m.room.message",
             serde_json::to_vec(&content).unwrap(),
-            json!({}),
+            json_bytes(&json!({})),
             Some(TS),
         )
         .await
@@ -6998,14 +9724,14 @@ mod notice_flush_dedupe_tests {
 // member_localpart_tests:end
 #[cfg(test)]
 mod member_localpart_tests {
-    use super::{ensure_member_localpart, hub_event_id, HubHost, StateEvent, TestHub};
+    use super::{ensure_member_localpart, hub_event_id, json_bytes, json_value, HubHost, StateEvent, TestHub};
     use serde_json::json;
 
     fn member(host: &dyn HubHost, room_id: &str, sender: &str) -> Option<serde_json::Value> {
         host.room_state(room_id)
             .into_iter()
             .find(|e| e.event_type == "m.room.member" && e.state_key == sender)
-            .map(|e| e.content)
+            .map(|e| json_value(&e.content))
     }
 
     fn member_count(host: &dyn HubHost, room_id: &str, sender: &str) -> usize {
@@ -7056,7 +9782,7 @@ mod member_localpart_tests {
             event_type: "m.room.member".to_string(),
             state_key: sender.to_string(),
             sender: sender.to_string(),
-            content: json!({ "membership": "join", "displayname": "old name" }),
+            content: json_bytes(&json!({ "membership": "join", "displayname": "old name" })),
             event_id: hub_event_id(room, "m.room.member", sender),
             room_id: room.to_string(),
             origin_server_ts: 0,

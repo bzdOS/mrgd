@@ -97,7 +97,7 @@ step_enter_homeserver() {
     mark_caddy_log
     timeout 8 adb -s "$DEVICE" shell input tap 536 875 2>&1
     sleep 1
-    timeout 8 adb -s "$DEVICE" shell input text "m.hubd.net" 2>&1
+    timeout 8 adb -s "$DEVICE" shell input text "matrix.example.org" 2>&1
     sleep 2
     screenshot "03_homeserver_typed"
     show_caddy_since_marker
@@ -147,13 +147,13 @@ step_tap_login() {
 }
 
 # login_via_mxid: full, verified-working login flow using a complete Matrix ID
-# (e.g. "@user:m.hubd.net"), which is the exact path that was broken before two
+# (e.g. "@user:matrix.example.org"), which is the exact path that was broken before two
 # fixes landed: (1) matrix-hs's empty-body 404/405 responses (commit adding
 # fallback_unrecognized in lib.rs — a Matrix client's JSON error parser can
 # choke on an empty body and surface a generic error instead of falling back
 # gracefully), and (2) server_name being "localhost" (unresolvable by any real
 # external client attempting MXID-domain-based homeserver rediscovery — fixed
-# by migrating server_name to m.hubd.net, see the data migration of 2026-07-25).
+# by migrating server_name to matrix.example.org, see the data migration of 2026-07-25).
 step_login_via_mxid() {
     local mxid="$1" pass="$2"
     step_fresh_launch > /dev/null
@@ -162,7 +162,7 @@ step_login_via_mxid() {
     sleep 3
     timeout 8 adb -s "$DEVICE" shell input tap 536 875 2>&1    # homeserver search field
     sleep 1
-    timeout 8 adb -s "$DEVICE" shell input text "m.hubd.net" 2>&1
+    timeout 8 adb -s "$DEVICE" shell input text "matrix.example.org" 2>&1
     sleep 2
     timeout 8 adb -s "$DEVICE" shell input tap 536 950 2>&1    # select suggestion
     sleep 2
@@ -215,9 +215,9 @@ case "${1:-}" in
         echo ""
         echo "login_via_mxid is the recommended, fully-verified end-to-end regression"
         echo "check: fresh-launches FluffyChat and drives it through Sign in -> select"
-        echo "m.hubd.net -> full Matrix ID -> password -> Login, exactly reproducing"
+        echo "matrix.example.org -> full Matrix ID -> password -> Login, exactly reproducing"
         echo "the real client flow that was broken (empty error bodies + server_name="
-        echo "localhost). Example: $0 login_via_mxid '@debugtest2:m.hubd.net' testpw123"
+        echo "localhost). Example: $0 login_via_mxid '@debugtest2:matrix.example.org' testpw123"
         exit 1
         ;;
 esac

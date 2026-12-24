@@ -64,7 +64,8 @@
 use mrgd::persist::{compact_all, replay_from_dir, replay_non_rooms_from_dir, replay_rooms_from_dir};
 #[cfg(feature = "cluster")]
 use mrgd::state::{ClusterConfig, ClusterState};
-use mrgd::{router, AppState};
+use mrgd::state::RegistrationGate;
+use mrgd::{lifecycle, router, AppState};
 #[cfg(feature = "cluster")]
 use mrgd::substrate::barrier_growset::{GrowSetClaimStore, ReconcileDriver};
 #[cfg(feature = "cluster")]
@@ -82,6 +83,8 @@ mod memprobe;
 use mrgd::carriers;
 use mrgd::cluster_env;
 
+mod argv;
+
 // ONE program (matrix-hs) instead of 21: the former bin programs are now
 // probe/admin/git-remote subcommands of this binary.
 #[cfg(feature = "cluster")]
@@ -96,6 +99,10 @@ mod wake_e0;
 mod git_remote_mrgd;
 #[cfg(feature = "cluster")]
 mod heap_survey;
+// One retained-bytes walk shared by the allocator probe (FreeBSD) and the
+// heap-survey profile (cluster): compiled when either consumer is.
+#[cfg(any(target_os = "freebsd", feature = "cluster"))]
+mod map_gauges;
 mod growset_converge;
 mod mrgd_admin;
 mod project_reply_probe;
@@ -162,19 +169,73 @@ mod probe_dispatch_tests {
 // REPLAY_CHUNK_FILES:end
 const REPLAY_CHUNK_FILES: usize = 32;
 
+// CONTRACT: Whether the program was started under the git helper's name.
+fn is_git_helper(prog: &str) -> bool {
+    prog.rsplit('/').next() == Some("git-remote-mrgd")
+}
+
 // main:start
 //   purpose: Process entry: install memprobe or the SIGUSR2 guard, build AppState, optionally open
 //            the cluster layer and bridges, serve the router until a shutdown signal.
 //   input:  env (MATRIX_HS_*)
-//   output: Ok(()) after graceful shutdown, Err on startup failure
+//   output: Ok(()) after graceful shutdown, Err on startup failure; how the
+//           process stops is lifecycle's
 //   sideEffects: binds the listen socket, spawns background tasks, reads and writes the data dir
 // main:end
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let args: Vec<_> = std::env::args_os().collect();
+    // git calls the helper with the remote's name and URL; those are its own,
+    // and neither begins with a dash.
+    let helper = args.first().is_some_and(|prog| is_git_helper(&prog.to_string_lossy()));
+    let subcommands: &[&str] = if cfg!(feature = "cluster") {
+        &["hub-invite", "hub-serve", "probe", "admin"]
+    } else {
+        &["probe", "admin"]
+    };
+    let help = format!(
+        "a node configured by MATRIX_HS_* variables; subcommands {}",
+        subcommands.join(", ")
+    );
+    let option = args.get(1).is_some_and(|a| a.to_string_lossy().starts_with('-'));
+    if !helper || option {
+        if let Some(code) = argv::answered(args.get(1..).unwrap_or_default(), subcommands, &help) {
+            std::process::exit(code);
+        }
+    }
+    lifecycle::run(node())
+}
+
+async fn node() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // ONE program (matrix-hs) instead of 21: the former bin programs are
     // subcommands: `matrix-hs probe <name>`, `matrix-hs admin ...`,
     // git-remote mode (argv[0] = git-remote-mrgd).
     let args: Vec<String> = std::env::args().collect();
+    // `matrix-hs hub-invite issue|devices|revoke ...`: who may take this node's hub.
+    #[cfg(feature = "cluster")]
+    if args.len() >= 2 && args[1] == "hub-invite" {
+        match runtime::hub_invite::command(&args[2..]) {
+            Ok(out) => println!("{out}"),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+        return Ok(());
+    }
+    // `matrix-hs hub-serve ...`: give this node's hub to the admitted devices.
+    #[cfg(feature = "cluster")]
+    if args.len() >= 2 && args[1] == "hub-serve" {
+        match runtime::hub_sync::peer::serve_command(&args[2..]) {
+            Ok(_server) => {
+                println!("serving the hub");
+                std::future::pending::<()>().await;
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+    }
     if args.len() >= 2 && args[1] == "probe" {
         let (name, tail) = probe_tail(&args);
         #[cfg(feature = "cluster")]
@@ -228,7 +289,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         return Ok(());
     }
     if let Some(prog) = args.first() {
-        if prog.rsplit('/').next() == Some("git-remote-mrgd") {
+        if is_git_helper(prog) {
             #[cfg(feature = "http-client")]
             {
                 if let Err(e) = git_remote_mrgd::run() {
@@ -269,6 +330,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let listen: SocketAddr = std::env::var("MATRIX_HS_LISTEN")
         .unwrap_or_else(|_| "127.0.0.1:8448".to_string())
         .parse()?;
+    // Who may register is settled before anything is opened: a setting the node
+    // cannot honour stops it here.
+    let registration = match RegistrationGate::for_server(&[listen.ip()]) {
+        Ok(gate) => gate,
+        Err(e) => {
+            eprintln!("matrix-hs: {e}");
+            std::process::exit(2);
+        }
+    };
+    if matches!(registration, RegistrationGate::Open) {
+        eprintln!(
+            "matrix-hs: WARNING registration is open to anyone who reaches {listen} \
+             (MATRIX_HS_REGISTRATION=open): for tests only, never behind a reverse proxy"
+        );
+    }
 
     // Relay mode (docs/relay-mailbox.md §3, DECIDE): MATRIX_HS_RELAY=1 — no CS-API (axum not
     // started, no /_matrix/client, no accounts/tokens), no wildcard discovery, no proactive
@@ -280,7 +356,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         #[cfg(feature = "cluster")]
         {
             println!("matrix-hs relay mode (MATRIX_HS_RELAY=1): CS-API not started");
-            mrgd::relay::run_relay(shutdown_signal()).await?;
+            let cap = std::time::Duration::from_secs(shutdown_drain_secs());
+            lifecycle::exit_within(cap, || "relay cap reached — forcing exit".into());
+            mrgd::relay::run_relay(lifecycle::shutdown_signal()).await?;
             return Ok(());
         }
         #[cfg(not(feature = "cluster"))]
@@ -290,7 +368,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
     }
 
-    let state = build_state().await?;
+    let state = build_state(registration).await?;
 
     // Register the server with memprobe so its three blind structures
     // (to_device_seen, typing outer rooms, uia_sessions) are sampled into the
@@ -299,15 +377,78 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     #[cfg(target_os = "freebsd")]
     memprobe::watch(state.clone());
 
-    // Load DC++-style Lua server scripts (on_room_visible, ...). Missing dir or
-    // no scripts → no-op (server runs fully spec-compliant). Override path with
-    // MATRIX_HS_SCRIPTS_DIR. Hot-reload: SIGHUP-friendly via re-calling load_dir.
+    // Load DC++-style Lua server scripts (on_room_visible, ...) into the sandbox:
+    // dangerous globals removed, memory/time ceilings enforced by the runtime.
+    // Missing dir or no scripts → no-op (server runs fully spec-compliant). Override
+    // path with MATRIX_HS_SCRIPTS_DIR. Hot-reload via re-calling load_dir.
     // The default is relative to the working directory, so a checkout runs without
     // configuration; set the env var when the scripts live elsewhere.
     let scripts_dir = std::env::var("MATRIX_HS_SCRIPTS_DIR")
         .unwrap_or_else(|_| "scripts".to_string());
-    state.scripting.load_dir(&scripts_dir);
+    if let Err(e) = state.scripting.load_dir(&scripts_dir) {
+        mrgd_core::wall_eprintln!("[matrix-hs] scripting: load_dir: {e}");
+    }
 
+    // Until its journal is read a room looks absent: a request would answer 404 for
+    // it, and a driver would seed it again over the saved one. So with the replay in
+    // the background both wait for its end.
+    let replay_sync = std::env::var("MATRIX_HS_REPLAY_SYNC").map(|v| v == "1").unwrap_or(false);
+    let replay_dir = if replay_sync { None } else { state.persist.data_dir.clone() };
+    if replay_dir.is_none() {
+        start_room_drivers(state.clone());
+    }
+    let (replayed, rooms_ready) = tokio::sync::watch::channel(replay_dir.is_none());
+    let node_state = state.clone();
+
+    let app = lifecycle::hold_until(router(state.clone()), rooms_ready);
+
+    println!("matrix-hs listening on http://{listen}");
+
+    // Periodic RSS/swap self-report (gamma-33): matrix-hs went silent for two
+    // days on a node while leaking 20 GiB, and the journal held exactly one
+    // line — nothing to correlate a regression against. Ten minutes of
+    // quiet-node memory numbers are a few kB of journal and turn "it got slow
+    // sometime last week" into a curve. Linux-only path; other OSes skip.
+    tokio::spawn(async_loop_report_rss());
+
+    let listener = tokio::net::TcpListener::bind(listen).await?;
+    // Streaming room replay: deferred until the listener is bound so /versions
+    // answers while room journals are still being replayed (stand guard).
+    if let Some(dir) = replay_dir {
+        tokio::spawn(async move {
+            // A node short of its rooms would seed them anew, so it does not go on.
+            if let Err(e) = replay_rooms_from_dir(&state, &dir, Some(REPLAY_CHUNK_FILES)).await {
+                eprintln!("persistence: room replay failed: {e}");
+                std::process::exit(1);
+            }
+            println!("persistence: room replay finished");
+            // The rooms to subscribe are those replayed (design section 5, restart).
+            #[cfg(feature = "cluster")]
+            mrgd::node_invite::build_startup_set(&state).await;
+            start_room_drivers(state);
+            replayed.send_replace(true);
+            println!("persistence: compacting journals after replay");
+            compact_all(&dir);
+        });
+    }
+    // Serve starts accepting at startup and stays up until a shutdown signal
+    // arrives; the whole stop is then capped, so that neither an open long-poll
+    // /sync nor a stuck task or lock can hang the exit past
+    // SHUTDOWN_DRAIN_SECS. The cap clock starts at the signal, not at startup,
+    // so a live mesh is not killed by uptime.
+    let cap = std::time::Duration::from_secs(shutdown_drain_secs());
+    lifecycle::serve(listener, app, node_state, cap).await?;
+    Ok(())
+}
+
+// start_room_drivers:start
+//   purpose: Start what reads and seeds rooms on its own, once the rooms are read.
+//   input:  state
+//   output: none
+//   sideEffects: spawns the queue bridge, the push gateway, hub replication and
+//                the catalog sync
+// start_room_drivers:end
+fn start_room_drivers(state: std::sync::Arc<AppState>) {
     // hubd queue bridge: mirror queues/<role>.<node>.queue.md into well-known rooms
     // and remote rooms back into per-host files. No-op unless
     // MATRIX_HS_HUBD_QUEUES_DIR is set — see src/hubd_bridge.rs.
@@ -333,100 +474,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     // Hub catalog peer sync: the node keeps its catalog in line with the mesh
     // peers named by the carrier table, and exposes only the three-value
-    // replication status (offline | synced | syncing). No-op unless
+    // replication status (offline | synced | syncing) through the client-facing
+    // /_mrgd/hub_sync surface (one handle shared by both). No-op unless
     // MATRIX_HS_HUBD_HUB_DIR is set.
-    spawn_hub_sync();
-
-    // The drain-cap watcher below is a separate `Send` task (the serve future is
-    // not `Send`); give it its own Arc clone so the force-exit line can report
-    // the live in-process counts that kept the graceful drain open.
-    let shutdown_watch_state = state.clone();
-    let replay_state_for_spawn = state.clone();
-
-    let app = router(state);
-
-    println!("matrix-hs listening on http://{listen}");
-
-    // Periodic RSS/swap self-report (gamma-33): matrix-hs went silent for two
-    // days on a node while leaking 20 GiB, and the journal held exactly one
-    // line — nothing to correlate a regression against. Ten minutes of
-    // quiet-node memory numbers are a few kB of journal and turn "it got slow
-    // sometime last week" into a curve. Linux-only path; other OSes skip.
-    tokio::spawn(async_loop_report_rss());
-
-    let listener = tokio::net::TcpListener::bind(listen).await?;
-    // Streaming room replay: deferred until the listener is bound so /versions
-    // answers while room journals are still being replayed (stand guard).
-    let replay_sync = std::env::var("MATRIX_HS_REPLAY_SYNC").map(|v| v == "1").unwrap_or(false);
-    if !replay_sync {
-        if let Some(dir) = replay_state_for_spawn.persist.data_dir.clone() {
-            let replay_state = replay_state_for_spawn.clone();
-            let replay_dir = dir.clone();
-            tokio::spawn(async move {
-                match replay_rooms_from_dir(&replay_state, &replay_dir, Some(REPLAY_CHUNK_FILES)).await {
-                    Ok(()) => {
-                        println!("persistence: room replay finished");
-                        println!("persistence: compacting journals after replay");
-                        compact_all(&replay_dir);
-                    }
-                    Err(e) => eprintln!("persistence: room replay failed: {e}"),
-                }
-            });
-        }
-    }
-    let drain_cap = shutdown_drain_secs();
-
-    // Serve starts accepting at startup and stays up until a shutdown signal
-    // arrives; the graceful drain is then capped so an open long-poll /sync
-    // cannot hang the exit past SHUTDOWN_DRAIN_SECS. The cap clock starts at
-    // the signal, not at startup, so a live mesh is not killed by uptime.
-    // `serve` itself is awaited directly (it is not `Send`); the drain-cap
-    // backstop runs in a separate `Send` watcher task.
-    let serve = axum::serve(listener, app).with_graceful_shutdown(shutdown_signal());
-    let drain_cap_watcher = drain_cap;
-    tokio::spawn(async move {
-        shutdown_signal().await;
-        tokio::time::sleep(std::time::Duration::from_secs(drain_cap_watcher)).await;
-        let n_rooms = shutdown_watch_state
-            .rooms
-            .lock()
-            .map(|g| g.len())
-            .unwrap_or(0);
-        let n_room_state = shutdown_watch_state
-            .room_state
-            .lock()
-            .map(|g| g.len())
-            .unwrap_or(0);
-        // Live zenoh side at the cap: how many room sinks (subscriptions)
-        // are still open and how many peers are still connected. These are
-        // the counts that actually hold the graceful drain open when the data
-        // maps above are already empty, so they must be named, not just the
-        // cluster build flag.
-        #[cfg(feature = "cluster")]
-        let (n_cluster_sinks, n_zenoh_peers) = {
-            let mut sinks = 0usize;
-            let mut peers = 0usize;
-            if let Some(cluster) = shutdown_watch_state.cluster.as_ref() {
-                sinks = cluster.list_room_ids().len();
-                peers = cluster.session().info().peers_zid().await.count();
-            }
-            (sinks, peers)
-        };
-        #[cfg(not(feature = "cluster"))]
-        let (n_cluster_sinks, n_zenoh_peers) = (0usize, 0usize);
-        eprintln!(
-            "[matrix-hs] shutdown: drain cap {drain_cap_watcher}s reached with requests still open — forcing exit (pid={pid}, rooms={n_rooms}, room_state={n_room_state}, cluster_sinks={n_cluster_sinks}, zenoh_peers={n_zenoh_peers}, cluster={cluster}); live zenoh pairs or HTTP connections did not close; see zenoh_link_obfs/zenoh_transport close-reason logs.",
-            pid = std::process::id(),
-            cluster = cfg!(feature = "cluster"),
-        );
-        std::process::exit(0);
-    });
-
-    match serve.await {
-        Ok(()) => {}
-        Err(e) => return Err(e.into()),
-    }
-    Ok(())
+    spawn_hub_sync(state.clone());
 }
 
 // shutdown_drain_secs:start
@@ -450,26 +501,30 @@ fn shutdown_drain_secs() -> u64 {
 //   purpose: Start the background hub-catalog sync when the node has a hub
 //            directory (MATRIX_HS_HUBD_HUB_DIR). Peers are the mesh carrier
 //            table's node ids except this node: each gets a catalog remote
-//            (mrgd://<node>) once, then HubSync runs in a loop. The task prints
-//            only the three-value replication status (offline | synced |
-//            syncing); the catalog, its remotes and the transport stay inside
-//            the node.
-//   input:  env MATRIX_HS_HUBD_HUB_DIR (on-switch), MATRIX_HS_CARRIERS (peer
-//           node ids), MRGD_NODE_ID / MATRIX_HS_NODE_ID (self), and
-//           MATRIX_HS_HUB_SYNC_MS (period, default 30000). The git transport
-//           helper reads MRGD_GIT_* from this process's environment, inherited
-//           by the git child.
+//            (mrgd://<node>) once, then the shared HubSync handle runs in a
+//            loop. The task prints only the three-value replication status
+//            (offline | synced | syncing); the catalog, its remotes and the
+//            transport stay inside the node. The same handle answers the
+//            client-facing /_mrgd/hub_sync surface (AppState::hub_sync).
+//   input:  state (its hub directory), env MATRIX_HS_CARRIERS (peer node ids),
+//           MRGD_NODE_ID / MATRIX_HS_NODE_ID (self), and MATRIX_HS_HUB_SYNC_MS
+//           (period, default 30000). The git transport helper reads MRGD_GIT_*
+//           from this process's environment, inherited by the git child.
 //   output: bool (true = task started)
 //   sideEffects: spawns a tokio task; runs git in the hub catalog
 // spawn_hub_sync:end
-fn spawn_hub_sync() -> bool {
-    let Some(hub_dir) = std::env::var("MATRIX_HS_HUBD_HUB_DIR")
-        .ok()
-        .map(|dir| dir.trim().to_string())
-        .filter(|dir| !dir.is_empty())
-    else {
+fn spawn_hub_sync(state: std::sync::Arc<AppState>) -> bool {
+    if state.hub_dir().is_some_and(|d| runtime::hub_write::is_sealed(&d)) {
+        mrgd_core::wall_eprintln!("[matrix-hs] hub-sync: off (the hub is read-only)");
+        return false;
+    }
+    let Some(sync) = state.hub_sync() else {
         return false;
     };
+    let hub_path = sync.hub_dir().to_path_buf();
+    // mrgd:// peers are fetched by this process, not by an external program.
+    #[cfg(feature = "http-client")]
+    git_remote_mrgd::register_hub_carrier();
     let self_node = std::env::var("MRGD_NODE_ID")
         .or_else(|_| std::env::var("MATRIX_HS_NODE_ID"))
         .unwrap_or_default();
@@ -481,9 +536,8 @@ fn spawn_hub_sync() -> bool {
             peers.push(entry.node_id);
         }
     }
-    let hub_path = std::path::PathBuf::from(hub_dir);
     if runtime::hub_git::reconcile_peer_remotes(&hub_path, &peers).is_err() {
-        eprintln!("[matrix-hs] hub-sync: offline");
+        mrgd_core::wall_eprintln!("[matrix-hs] hub-sync: offline");
         return false;
     }
     let period_ms = std::env::var("MATRIX_HS_HUB_SYNC_MS")
@@ -491,17 +545,16 @@ fn spawn_hub_sync() -> bool {
         .and_then(|value| value.trim().parse::<u64>().ok())
         .filter(|&ms| ms > 0)
         .unwrap_or(30_000);
-    let sync = std::sync::Arc::new(runtime::hub_sync::HubSync::new(hub_path));
     tokio::spawn(async move {
         loop {
-            eprintln!("[matrix-hs] hub-sync: syncing");
+            mrgd_core::wall_eprintln!("[matrix-hs] hub-sync: syncing");
             let worker = sync.clone();
             let status = match tokio::task::spawn_blocking(move || worker.sync()).await {
                 Ok(Ok(status)) => status.state(),
                 // The reason stays inside the node; the outward word is offline.
                 Ok(Err(_)) | Err(_) => "offline",
             };
-            eprintln!("[matrix-hs] hub-sync: {status}");
+            mrgd_core::wall_eprintln!("[matrix-hs] hub-sync: {status}");
             tokio::time::sleep(std::time::Duration::from_millis(period_ms)).await;
         }
     });
@@ -556,7 +609,7 @@ fn guard_sigusr2(reason: String) {
                 while s.recv().await.is_some() {
                     n += 1;
                     if n == 1 {
-                        eprintln!(
+                        mrgd_core::wall_eprintln!(
                             "[matrix-hs] SIGUSR2 received, memprobe not active ({reason}) — ignored (further signals counted silently)"
                         );
                     }
@@ -564,7 +617,7 @@ fn guard_sigusr2(reason: String) {
             });
         }
         Err(e) => {
-            eprintln!("[matrix-hs] SIGUSR2 listener unavailable ({e}); setting SIG_IGN");
+            mrgd_core::wall_eprintln!("[matrix-hs] SIGUSR2 listener unavailable ({e}); setting SIG_IGN");
             // SAFETY: SIG_IGN installation is async-signal-safe and done once at startup.
             unsafe {
                 libc::signal(libc::SIGUSR2, libc::SIG_IGN);
@@ -572,90 +625,6 @@ fn guard_sigusr2(reason: String) {
         }
     }
 }
-
-// async_shutdown_signal:start
-//   purpose: resolve when the operator asks the process to stop, so it leaves
-//            through main() instead of being stopped at the signal.
-//   why: a process that has no handler for SIGTERM/SIGINT is killed by the
-//        kernel at the signal — nothing the process registered as an exit hook
-//        runs, so MALLOC_CONF=stats_print printed no dump at all and a stopped
-//        service could never show a final snapshot. This resolves on the first
-//        TERM or INT and hands control back to serve(), which then finishes the
-//        requests it already accepted.
-//   kills: (1) the first TERM or INT wins, so a second Ctrl-C is not a question
-//            an unattended stop has to answer; (2) nothing here escalates to
-//            SIGKILL — the allocator has to be able to finish its statistics
-//            before the process exits, and that is the whole point.
-//   exposes: nothing. The future resolves exactly once.
-//   todo: the USR2 allocator sampler is a separate handler and is untouched.
-//   windows: no POSIX signals exist there; the same contract is served by
-//            Ctrl-C alone (tokio::signal::ctrl_c) in a parallel function
-//            selected by cfg, so the non-unix build sees no unix imports.
-#[cfg(unix)]
-async fn shutdown_signal() {
-    use tokio::signal::unix::{signal, SignalKind};
-
-    let mut term = match signal(SignalKind::terminate()) {
-        Ok(s) => Some(s),
-        Err(e) => {
-            eprintln!("[matrix-hs] shutdown: SIGTERM handler unavailable: {e}");
-            None
-        }
-    };
-    let mut int = match signal(SignalKind::interrupt()) {
-        Ok(s) => Some(s),
-        Err(e) => {
-            eprintln!("[matrix-hs] shutdown: SIGINT handler unavailable: {e}");
-            None
-        }
-    };
-
-    let which = match (term.as_mut(), int.as_mut()) {
-        (Some(t), Some(i)) => tokio::select! {
-            _ = t.recv() => "SIGTERM",
-            _ = i.recv() => "SIGINT",
-        },
-        (Some(t), None) => {
-            t.recv().await;
-            "SIGTERM"
-        }
-        (None, Some(i)) => {
-            i.recv().await;
-            "SIGINT"
-        }
-        // Neither signal can be caught: behave as before rather than inventing
-        // a shutdown nobody asked for.
-        (None, None) => {
-            std::future::pending::<()>().await;
-            unreachable!()
-        }
-    };
-
-    println!(
-        "[matrix-hs] {which} received — draining accepted requests, then exiting through main()"
-    );
-}
-
-// Non-unix mirror of shutdown_signal: same contract (resolve exactly once on a
-// real stop, hand control back to serve()), driven by Ctrl-C instead of
-// SIGTERM/SIGINT. If the handler cannot be registered, hang forever exactly
-// like the unix (None, None) branch instead of inventing a shutdown.
-#[cfg(not(unix))]
-async fn shutdown_signal() {
-    match tokio::signal::ctrl_c().await {
-        Ok(()) => {
-            println!(
-                "[matrix-hs] Ctrl-C received — draining accepted requests, then exiting through main()"
-            );
-        }
-        Err(e) => {
-            eprintln!("[matrix-hs] shutdown: Ctrl-C handler unavailable: {e}");
-            std::future::pending::<()>().await;
-            unreachable!()
-        }
-    }
-}
-// async_shutdown_signal:end
 
 // async_loop_report_rss:start
 //   purpose: Log VmRSS/VmSwap/VmHWM from /proc/self/status every 10 minutes,
@@ -677,7 +646,7 @@ async fn async_loop_report_rss() {
                     .map(|v| format!("{v} kB"))
                     .unwrap_or_else(|| "?".to_string())
             };
-            eprintln!(
+            mrgd_core::wall_eprintln!(
                 "[matrix-hs] mem: rss={} swap={} peak={}",
                 pick("VmRSS:"),
                 pick("VmSwap:"),
@@ -714,8 +683,9 @@ async fn async_loop_report_rss() {
 //                (cluster) waits for a peer + its signing key, then runs a catch-up
 //                pass, then spawns the mid-life re-query task (handle stored in ClusterState)
 // build_state:end
-async fn build_state() -> Result<std::sync::Arc<AppState>, Box<dyn std::error::Error + Send + Sync>>
-{
+async fn build_state(
+    registration: RegistrationGate,
+) -> Result<std::sync::Arc<AppState>, Box<dyn std::error::Error + Send + Sync>> {
     let data_dir: Option<PathBuf> = std::env::var("MATRIX_HS_DATA_DIR").ok().map(PathBuf::from);
 
     #[cfg(feature = "cluster")]
@@ -928,7 +898,7 @@ async fn build_state() -> Result<std::sync::Arc<AppState>, Box<dyn std::error::E
 
         // Own Zenoh id at startup: lets an operator verify "who closed whom"
         // between two nodes directly, instead of set-disjunct on CLOSE-REASON.
-        println!(
+        mrgd_core::wall_println!(
             "[matrix-hs] startup: own zid={} node_id={node_id}",
             session.zid().to_string()
         );
@@ -939,7 +909,7 @@ async fn build_state() -> Result<std::sync::Arc<AppState>, Box<dyn std::error::E
         let barrier_store: Arc<dyn mrgd::substrate::barrier::ClaimStore + Send + Sync> =
             Arc::new(growset_store);
 
-        println!(
+        mrgd_core::wall_println!(
             "cluster mode: grow-set barrier started \
              node_id={node_id} prefix={barrier_key_prefix}"
         );
@@ -965,7 +935,7 @@ async fn build_state() -> Result<std::sync::Arc<AppState>, Box<dyn std::error::E
             let g = mrgd::startup_gate::StartupGate::new(
                 mrgd::startup_gate::StartupGate::max_wait_from_env(),
             );
-            println!(
+            mrgd_core::wall_println!(
                 "cluster mode: grow-set gate armed (max {} ms) until peer catch-up and claims sync",
                 mrgd::startup_gate::StartupGate::max_wait_from_env().as_millis()
             );
@@ -1011,6 +981,7 @@ async fn build_state() -> Result<std::sync::Arc<AppState>, Box<dyn std::error::E
         let state = AppState::with_cluster(
             ClusterConfig::new(session, prefix.clone(), server_name.clone())
                 .with_node_id(node_id)
+                .with_registration_gate(registration)
                 .with_carriers(carrier_entries.unwrap_or_default())
                 .with_data_dir(data_dir.clone())
                 .with_catchup(mrgd::catchup::CatchupConfig::from_env())
@@ -1038,7 +1009,7 @@ async fn build_state() -> Result<std::sync::Arc<AppState>, Box<dyn std::error::E
         // announcing requires holding the private key of the announced pubkey.
         let own_announcement = state.signer.signed_announcement(&server_name);
         if let Err(e) = keys_sink.publish("announce", own_announcement.clone()) {
-            eprintln!("[matrix-hs] key announcement publish failed: {e}");
+            mrgd_core::wall_eprintln!("[matrix-hs] key announcement publish failed: {e}");
         }
         // ── Key rotation / revocation on boot (WIRE.md §5.5) ─────────────────────
         // Presence of <data_dir>/node_ed25519.key.prev means the operator replaced
@@ -1070,23 +1041,23 @@ async fn build_state() -> Result<std::sync::Arc<AppState>, Box<dyn std::error::E
                     }
                     if published {
                         if let Err(e) = std::fs::remove_file(&prev_path) {
-                            eprintln!(
+                            mrgd_core::wall_eprintln!(
                                 "[matrix-hs] rotate: frames published but .prev removal failed: {e} \
                                  — the rotation is already trusted by peers; re-publishing it is harmless"
                             );
                         }
-                        eprintln!(
+                        mrgd_core::wall_eprintln!(
                             "[matrix-hs] rotate: published rotation announcement for node {:?} (old key {}",
                             server_name,
                             if std::env::var("MATRIX_HS_REVOKE_PREV_KEY").as_deref() == Ok("1") { "revoked" } else { "kept alive" }
                         );
                     } else {
-                        eprintln!(
+                        mrgd_core::wall_eprintln!(
                             "[matrix-hs] rotate: publish FAILED — keeping .prev, retrying on next boot"
                         );
                     }
                 }
-                Ok(bytes) => eprintln!(
+                Ok(bytes) => mrgd_core::wall_eprintln!(
                     "[matrix-hs] rotate: {} has {} bytes, expected 32 — ignored",
                     prev_path.display(),
                     bytes.len()
@@ -1155,13 +1126,13 @@ async fn build_state() -> Result<std::sync::Arc<AppState>, Box<dyn std::error::E
                                 }
                             }
                         }
-                        Err(e) => eprintln!("[matrix-hs] key announcement drain error: {e}"),
+                        Err(e) => mrgd_core::wall_eprintln!("[matrix-hs] key announcement drain error: {e}"),
                     }
                     // At most one announce per tick: a fresh peer and a learned key in
                     // the same tick need the same single publication.
                     if announce_needed {
                         if let Err(e) = keys_sink_bg.publish("announce", announcement_bg.clone()) {
-                            eprintln!("[matrix-hs] key announcement re-publish failed: {e}");
+                            mrgd_core::wall_eprintln!("[matrix-hs] key announcement re-publish failed: {e}");
                         }
                     }
                 }
@@ -1184,7 +1155,7 @@ async fn build_state() -> Result<std::sync::Arc<AppState>, Box<dyn std::error::E
             tokio::spawn(async move {
                 while let Some(lost) = loser_rx.recv().await {
                     let Some(state_ref) = state_weak.upgrade() else { break; };
-                    eprintln!(
+                    mrgd_core::wall_eprintln!(
                         "[matrix-hs] grow-set loser: key={:?} \
                          winner={:?} loser={:?}",
                         lost.username, lost.winner_claimant, lost.loser_claimant,
@@ -1197,17 +1168,17 @@ async fn build_state() -> Result<std::sync::Arc<AppState>, Box<dyn std::error::E
                             &lost.loser_claimant,
                             &lost.winner_claimant,
                         ) {
-                            eprintln!("[matrix-hs] apply_username_loss error: {e}");
+                            mrgd_core::wall_eprintln!("[matrix-hs] apply_username_loss error: {e}");
                         }
                     } else if let Some(alias) = lost.username.strip_prefix("mx:alias:") {
                         // Alias conflict: relinquish the losing alias locally.
                         if let Err(e) =
                             state_ref.mark_alias_relinquished(alias, &lost.winner_claimant)
                         {
-                            eprintln!("[matrix-hs] mark_alias_relinquished error: {e}");
+                            mrgd_core::wall_eprintln!("[matrix-hs] mark_alias_relinquished error: {e}");
                         }
                     } else {
-                        eprintln!(
+                        mrgd_core::wall_eprintln!(
                             "[matrix-hs] grow-set loser: unrecognised key prefix {:?} — ignored",
                             lost.username
                         );
@@ -1277,7 +1248,7 @@ async fn build_state() -> Result<std::sync::Arc<AppState>, Box<dyn std::error::E
             None => match open_cluster_session().await {
                 Ok(s) => s,
                 Err(e) => {
-                    eprintln!("[matrix-hs] startup: queryable session: {e}; skipping catch-up");
+                    mrgd_core::wall_eprintln!("[matrix-hs] startup: queryable session: {e}; skipping catch-up");
                     return Ok(state);
                 }
             },
@@ -1285,7 +1256,7 @@ async fn build_state() -> Result<std::sync::Arc<AppState>, Box<dyn std::error::E
 
         // Catch-up queryables (history + state), phase 1; the handles live in ClusterState.
         if let Some(e) = state.cluster_serve().await {
-            eprintln!("[matrix-hs] startup: {e}");
+            mrgd_core::wall_eprintln!("[matrix-hs] startup: {e}");
             return Ok(state);
         }
 
@@ -1303,7 +1274,7 @@ async fn build_state() -> Result<std::sync::Arc<AppState>, Box<dyn std::error::E
             {
                 Ok(q) => q,
                 Err(e) => {
-                    eprintln!("[matrix-hs] startup: declare_queryable({media_wild}): {e}");
+                    mrgd_core::wall_eprintln!("[matrix-hs] startup: declare_queryable({media_wild}): {e}");
                     return Ok(state);
                 }
             };
@@ -1361,7 +1332,7 @@ async fn build_state() -> Result<std::sync::Arc<AppState>, Box<dyn std::error::E
         // other three, so a lib test can declare the same queryable directly
         // (this function, build_state, lives in the bin target).
         if let Err(e) = mrgd::routes::keys::serve_otk_claims(state.clone()).await {
-            eprintln!("[matrix-hs] startup: serve_otk_claims: {e}");
+            mrgd_core::wall_eprintln!("[matrix-hs] startup: serve_otk_claims: {e}");
             return Ok(state);
         }
 
@@ -1381,7 +1352,7 @@ async fn build_state() -> Result<std::sync::Arc<AppState>, Box<dyn std::error::E
                 .map(|z| z.to_string())
                 .collect();
             if !peers.is_empty() {
-                println!(
+                mrgd_core::wall_println!(
                     "[matrix-hs] handshake ok: peer zid={}",
                     peers.join(",")
                 );
@@ -1397,7 +1368,7 @@ async fn build_state() -> Result<std::sync::Arc<AppState>, Box<dyn std::error::E
                     &server_name,
                 );
                 if retried {
-                    println!(
+                    mrgd_core::wall_println!(
                         "[matrix-hs] startup invite discovery: fresh node, bounded retry armed after first peer"
                     );
                 }
@@ -1428,12 +1399,12 @@ async fn build_state() -> Result<std::sync::Arc<AppState>, Box<dyn std::error::E
             // Room replay streams in the background once the listener is up, so a
             // restart serves /versions instead of holding the whole journal set in
             // one blocking pass (the stand incident: ~2.9 GiB RSS against the cap).
-            let state = AppState::apply_server_registration_default(state);
+            let state = AppState::with_registration_gate(state, registration);
             // Room replay is deferred to main() after the listener binds.
             return Ok(state);
         }
         println!("single-node mode (build with --features cluster for multi-master)");
-        let state = AppState::apply_server_registration_default(AppState::new());
+        let state = AppState::with_registration_gate(AppState::new(), registration);
         Ok(state)
     }
 }

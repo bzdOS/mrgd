@@ -8,7 +8,7 @@ edition = "2021"
 # builds and exercises the real Lua/sandbox engine; the inert std-only stub is
 # still available with `--no-default-features`.
 default = ["scripting"]
-scripting = ["dep:mlua"]
+scripting = ["dep:mlua", "dep:libc"]
 # MCP plugin process host (ADR 2.2). When off, MCP code does not compile and
 # manifests with mcp_endpoint are rejected at validation.
 mcp = ["dep:jsonrpsee", "dep:thiserror"]
@@ -16,8 +16,18 @@ mcp = ["dep:jsonrpsee", "dep:thiserror"]
 # stays zenoh-free: the host trait methods are no-op defaults, and the server
 # turns these call sites on by enabling runtime/cluster with its own cluster.
 cluster = []
+# Node-to-node hub transfer over the node's own zenoh carriers. Apart from
+# `cluster`, so an application can link it without the server.
+carrier = ["mrgd-core/cluster", "dep:zenoh", "dep:snow", "dep:flate2", "dep:libc", "tokio/rt-multi-thread"]
+# The hub kept in a plain git repository, reached over ssh:// in process or as a
+# local path. Apart from `carrier`: an application links it with none of the
+# node-to-node exchange.
+hub-git = ["dep:chacha20poly1305", "dep:russh", "dep:bytes", "dep:flate2", "dep:libc", "tokio/rt-multi-thread", "tokio/net", "tokio/io-util"]
 
 [dependencies]
+# Git in process (the node runs no external program); built without TLS and SSH:
+# the node carries the network, or `hub-git` supplies ssh://.
+git2 = { version = "0.21", default-features = false, features = ["vendored-libgit2"] }
 # `send` makes mlua types Send+Sync (the host is shared behind an Arc).
 # `vendored` builds Lua 5.4 from source, so no system liblua dev package is needed.
 mlua = { version = "0.10", features = ["lua54", "vendored", "send"], optional = true }
@@ -27,11 +37,39 @@ tokio = { version = "1", features = ["process", "io-std", "time", "macros", "rt"
 serde_json = { version = "1" }
 jsonrpsee = { version = "0.26", features = ["client", "server", "tokio"], optional = true }
 thiserror = { version = "1", optional = true }
-# The bus seam and the shared hub-room policy the hub projection sits on.
+# The bus seam: the single inward contract the runtime is built on.
 bus = { path = "../bus" }
-hub-rooms = { path = "../hub-rooms" }
+hub-contract = { path = "../hub-contract" }
+# Only for the one log-line helper (wall mark); no server surface.
+mrgd-core = { path = "../mrgd-core" }
+zenoh = { version = "1", default-features = false, features = ["transport_tcp", "unstable"], optional = true }
+# The device key at rest under the application's storage key; the server links it
+# already.
+chacha20poly1305 = { version = "0.10", optional = true }
+# The ssh:// transport of `hub-git`.
+russh = { version = "0.67", default-features = false, features = ["ring", "flate2"], optional = true }
+bytes = { version = "1", optional = true }
 sha1 = "0.10"
 sha2 = "0.10"
 base64 = "0.22"
+# Ed25519 detached signatures for signed catalog packages (verify on install;
+# the publisher/signing key never lives in this tree — tests generate a pair).
+ed25519-dalek = "2"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
 rand = "0.9"
+# Noise handshake and records of the hub exchange between nodes.
+snow = { version = "0.9", default-features = false, features = ["default-resolver"], optional = true }
+# The first checkout of a large file, and the node's allocator settings.
+flate2 = { version = "1", optional = true }
+libc = { version = "0.2", optional = true }
+
+[dev-dependencies]
+# The crate's own tests cover the hub kept in a repository.
+runtime = { path = ".", features = ["hub-git"] }
+# The seam tests live with the runtime (the owner of the hub rules); the server
+# crate is only their harness, so the moved tests can still drive AppState.
+mrgd = { path = "../..", features = ["cluster"] }
+hub-rooms = { path = "../../plugins/hub/hub-rooms" }
+axum-test = "21"
+axum = "0.8"
+zenoh = { version = "1", default-features = false, features = ["transport_tcp", "unstable"] }

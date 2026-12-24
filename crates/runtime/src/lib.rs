@@ -13,10 +13,15 @@
 // PUBLIC_API: scripting::Scripting (load_dir, set_hub_dir, on_room_visible;
 //             Lua globals hub_rooms/hub_room_events/hub_journal_tail);
 //             manifest::{Manifest, ManifestError, parse_manifest, KNOWN_RIGHTS};
-//             sandbox::{run_sandboxed, run_sandboxed_with, SandboxLimits, SANDBOX_*};
+//             catalog::{CatalogIndex, VerifiedPackage, InstalledPackage,
+//                       package_digest, verify_package, install_package,
+//                       seal_package};
+//             sandbox::{new_sandboxed_lua, SandboxClock, run_sandboxed,
+//                       run_sandboxed_with, SandboxLimits, SANDBOX_*};
 //             mcp::{McpHost, McpPlugin, McpError, MCP_HANDSHAKE_TIMEOUT,
 //                   MCP_MAX_MESSAGE_SIZE, MCP_MAX_PLUGINS};
 //             hub_sync::{HubSync, HubSyncStatus};
+//             hub_invite::{issue, parse, redeem, admits, revoke};
 //             hub_git::reconcile_peer_remotes
 // END_AI_HEADER
 
@@ -30,10 +35,25 @@
 //! The `mcp` feature enables the MCP plugin process host (ADR 2.2), which
 //! spawns out-of-process plugins over stdio with JSON-RPC 2.0.
 
+pub mod catalog;
 pub mod hub;
+#[cfg(feature = "scripting")]
+mod cpu_time;
+#[cfg(feature = "scripting")]
+mod hub_plugin;
+#[cfg(feature = "scripting")]
+mod hub_scan;
+#[cfg(feature = "scripting")]
+mod hub_view;
+#[cfg(feature = "scripting")]
+pub mod embed;
 pub(crate) mod git_sync;
 pub mod hub_git;
+#[cfg(feature = "carrier")]
+pub mod hub_invite;
+pub mod hub_error;
 pub mod hub_sync;
+pub mod hub_write;
 #[cfg(test)]
 mod hub_git_loopback_test;
 #[cfg(test)]

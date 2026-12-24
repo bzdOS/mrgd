@@ -11,13 +11,25 @@
 //              May a user see a room they are NOT joined to in /sync and
 //              sliding_sync? Default false (standard Matrix membership).
 //              Used e.g. to give a monitoring account visibility into all rooms.
+//            on_message(user_id, room_id, body) -> bool
+//            on_command(user_id, room_id, command, args) -> bool
+//            on_timer(now_ms) -> bool
+//              DC-hub message/command/timer callbacks. Every one enters through
+//              with_hook, which re-arms the sandbox clock first; a denied global,
+//              a ceiling breach or a Lua error is returned to the host as mlua::Error.
+//
+//          Outgoing surface (host API only, no Lua network globals):
+//            hub_send(room_id, text)
+//              Queues an outgoing message in the host outbox. Lua has no socket
+//              global; the host drains the outbox with take_sends().
 //
 //          Read-only hub data surface (no writes, no plugin storage of its own):
 //            hub_rooms() -> {{id, name}, ...}          project rooms of the hub dir
 //            hub_room_events(room_id) -> {event, ...}  task events of that room
 //            hub_journal_tail(room_id, n?) -> {line, ...} journal tail of the room
 //            hub_tasks(room_id|slug) -> {event, ...}   tasks of one project
-//            hub_presence() -> {presence, ...}         agents present on the node
+//            hub_presence(secs?) -> {presence, ...}    agents present on the node,
+//              with secs only those seen within that many seconds
 //            hub_laws(room_id|slug) -> {string, ...}  laws of one project
 //            hub_widgets_vocab() -> {names={...}, by_role={role={...}}}
 //              widget vocabulary parsed from the Markdown file bound via
@@ -33,36 +45,162 @@
 //          be Default (empty, hooks return spec defaults) and populated after
 //          AppState construction in main.rs::build_state. mlua::Lua is Send+Sync.
 // DEPENDENCIES: mlua (lua54), only with the `scripting` feature; without it
-//          Scripting is an inert stub with the same API (hooks return defaults)
+//          Scripting is an inert stub with the same API (hooks return defaults).
+//          load_dir builds its Lua through sandbox::new_sandboxed_lua so production
+//          plugins run with dangerous globals removed and memory/time ceilings.
 // END_AI_HEADER
 
+#[cfg(feature = "scripting")]
+use crate::hub_view;
 #[cfg(feature = "scripting")]
 use mlua::{Function, Lua, Value as LuaValue};
 #[cfg(feature = "scripting")]
 use std::path::{Path, PathBuf};
 #[cfg(feature = "scripting")]
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 #[cfg(feature = "scripting")]
 use crate::manifest::{parse_manifest, EntryPoint};
+#[cfg(feature = "scripting")]
+use crate::sandbox::{new_sandboxed_lua, SandboxClock, SandboxLimits};
 
 /// Journal lines hub_journal_tail returns when the Lua caller omits the limit.
 #[cfg(feature = "scripting")]
 const HUB_JOURNAL_TAIL_DEFAULT: usize = 20;
+
+// HubWrite:start
+//   purpose: One typed hub write queued by the Lua plugin through hub_send as
+//            the payload table {kind, card, value}: kind is answer|reaction
+//            and value is yes|no. The hub replicator drains these after
+//            materialise and applies them under MATRIX_HS_HUB_DECISIONS.
+//   input:  none (plain data)
+//   output: plain struct
+//   sideEffects: none
+// HubWrite:end
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HubWrite {
+    pub kind: String,
+    pub card: String,
+    pub value: String,
+}
+
+/// One entry in the scripting host outbox: plain outgoing chat text from the
+/// original hub_send(room, text) form, or a typed hub write from the table
+/// payload form {kind, card, value}.
+#[cfg(feature = "scripting")]
+#[derive(Clone, Debug)]
+enum OutboxItem {
+    Text { room: String, text: String },
+    Write(HubWrite),
+}
+
+// hub_outboxes:start
+//   purpose: Route the plugin's typed hub writes to the hub replicator: the
+//            per-Scripting outbox handle is registered under the hub directory
+//            it serves, so the tick binds to the same hub dir and drains only
+//            writes meant for it (tests use distinct fixture dirs in parallel).
+//   input:  none (process-local registry)
+//   output: none
+//   sideEffects: registry entries hold Arc handles to Scripting outboxes
+// hub_outboxes:end
+#[cfg(feature = "scripting")]
+static HUB_OUTBOXES: std::sync::LazyLock<
+    Mutex<std::collections::HashMap<PathBuf, Arc<Mutex<Vec<OutboxItem>>>>>,
+> = std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+// register_outbox_for:start
+//   purpose: Publish one Scripting outbox handle under its current hub_dir so
+//            take_hub_writes_for can drain typed writes for that hub without
+//            adding a method to the bus host trait.
+//   input:  shared hub-dir handle, shared outbox handle
+//   output: none
+//   sideEffects: inserts or replaces the registry entry for that directory
+// register_outbox_for:end
+#[cfg(feature = "scripting")]
+fn register_outbox_for(
+    hub: &Arc<RwLock<Option<PathBuf>>>,
+    outbox: &Arc<Mutex<Vec<OutboxItem>>>,
+) {
+    let Some(dir) = hub_dir_path(hub) else {
+        return;
+    };
+    if let Ok(mut map) = HUB_OUTBOXES.lock() {
+        map.insert(dir, Arc::clone(outbox));
+    }
+}
+
+// take_hub_writes_for:start
+//   purpose: Drain only the typed hub writes queued for one hub directory,
+//            leaving plain text sends in the Scripting outbox for take_sends.
+//   input:  hub directory the replicator tick serves
+//   output: typed HubWrite entries in send order; empty when none / scripting off
+//   sideEffects: removes the drained Write entries from the registered outbox
+// take_hub_writes_for:end
+#[cfg(feature = "scripting")]
+pub fn take_hub_writes_for(hub_dir: &Path) -> Vec<HubWrite> {
+    let handle = HUB_OUTBOXES
+        .lock()
+        .ok()
+        .and_then(|map| map.get(hub_dir).cloned());
+    let Some(outbox) = handle else {
+        return Vec::new();
+    };
+    let Ok(mut guard) = outbox.lock() else {
+        return Vec::new();
+    };
+    let mut writes = Vec::new();
+    let mut keep = Vec::new();
+    for item in guard.drain(..) {
+        match item {
+            OutboxItem::Write(write) => writes.push(write),
+            other => keep.push(other),
+        }
+    }
+    *guard = keep;
+    writes
+}
+
+// take_hub_writes_for_stub:start
+//   purpose: Stub when the scripting feature is off (there is no Lua plugin
+//            and therefore no outbox writes to drain).
+//   input:  hub directory
+//   output: empty vector
+//   sideEffects: none
+// take_hub_writes_for_stub:end
+#[cfg(not(feature = "scripting"))]
+pub fn take_hub_writes_for(_hub_dir: &std::path::Path) -> Vec<HubWrite> {
+    Vec::new()
+}
 
 /// Server-side Lua scripting engine. Lives inside AppState.
 ///
 /// Empty by default (no hooks → standard Matrix behaviour). `load_dir` populates
 /// it from `*.lua` files or a manifest-driven plugin package; the held `Lua` is
 /// swapped atomically so scripts can be hot-reloaded without rebuilding the
-/// server. `hub_dir` binds the read-only `hub_*` globals to a hub directory.
+/// server. `hub_dir` binds the read-only `hub_*` globals to a hub directory. Every
+/// loaded state is sandboxed (globals locked down, memory ceiling, time hook); `clock`
+/// re-arms that time budget before each top-level Lua entry point. `outbox` collects
+/// sends made from Lua through the host API, never through a network global.
+// CONTRACT: Where the widget vocabulary comes from: a file the server names, or
+// the text compiled in with the embedded plugin.
+#[cfg(feature = "scripting")]
+#[derive(Clone)]
+enum Vocab {
+    File(PathBuf),
+    Text(Arc<str>),
+}
+
 #[cfg(feature = "scripting")]
 pub struct Scripting {
     lua: RwLock<Option<Arc<Lua>>>,
+    clock: RwLock<Option<SandboxClock>>,
     /// Hub directory the hub_* read surface serves; None = empty answers.
     hub_dir: Arc<RwLock<Option<PathBuf>>>,
     /// Widget-vocabulary file the hub_widgets_vocab surface serves; None = empty answer.
-    vocab_path: Arc<RwLock<Option<PathBuf>>>,
+    vocab_path: Arc<RwLock<Option<Vocab>>>,
+    /// Outgoing messages and typed hub writes queued by the Lua hub_send
+    /// native; drained by the host (take_sends / take_hub_writes).
+    outbox: Arc<Mutex<Vec<OutboxItem>>>,
 }
 
 #[cfg(feature = "scripting")]
@@ -70,8 +208,10 @@ impl Default for Scripting {
     fn default() -> Self {
         Self {
             lua: RwLock::new(None),
+            clock: RwLock::new(None),
             hub_dir: Arc::new(RwLock::new(None)),
             vocab_path: Arc::new(RwLock::new(None)),
+            outbox: Arc::new(Mutex::new(Vec::new())),
         }
     }
 }
@@ -79,8 +219,8 @@ impl Default for Scripting {
 #[cfg(feature = "scripting")]
 impl Scripting {
     // load_dir:start
-    //   purpose: Load Lua from `dir` into a fresh state and swap it in: first the
-    //            read-only hub_* surface is registered, then the scripts load —
+    //   purpose: Load Lua from `dir` into a fresh SANDBOXED state and swap it in: first
+    //            the read-only hub_* surface is registered, then the scripts load —
     //            a manifest.toml at `dir` makes it one plugin package
     //            (manifest-controlled), otherwise every flat *.lua file runs and
     //            every immediate subdirectory holding manifest.toml loads as a
@@ -88,12 +228,13 @@ impl Scripting {
     //            (the server runs fine with no scripts). MATRIX_HS_HUBD_HUB_DIR,
     //            when set, binds the hub_* surface to that directory.
     //   input:  scripts directory (flat dir or plugin package dir)
-    //   output: none (previous Lua state is replaced)
-    //   sideEffects: reads files under dir; executes Lua chunks; swaps self.lua;
-    //                may bind self.hub_dir from the process env
+    //   output: Ok(()) when loaded (previous state replaced); mlua::Error when a script
+    //           violates the sandbox (denied global, memory/time ceiling) or fails to
+    //           execute — returned to the host, previous state left in place.
+    //   sideEffects: reads files under dir; executes Lua chunks under sandbox limits;
+    //                swaps self.lua and self.clock; may bind self.hub_dir from the env
     // load_dir:end
-    pub fn load_dir(&self, dir: &str) {
-        let lua = Arc::new(Lua::new());
+    pub fn load_dir(&self, dir: &str) -> mlua::Result<()> {
         if let Ok(d) = std::env::var("MATRIX_HS_HUBD_HUB_DIR") {
             if !d.trim().is_empty() {
                 if let Ok(mut guard) = self.hub_dir.write() {
@@ -101,6 +242,7 @@ impl Scripting {
                 }
             }
         }
+        register_outbox_for(&self.hub_dir, &self.outbox);
         // vocab_env:start
         //   purpose: Bind the hub_widgets_vocab surface's file from the process
         //            env (MATRIX_HS_WIDGETS_VOCAB); unset/empty leaves None so
@@ -113,18 +255,40 @@ impl Scripting {
         if let Ok(v) = std::env::var("MATRIX_HS_WIDGETS_VOCAB") {
             if !v.trim().is_empty() {
                 if let Ok(mut guard) = self.vocab_path.write() {
-                    *guard = Some(PathBuf::from(v));
+                    *guard = Some(Vocab::File(PathBuf::from(v)));
                 }
             }
         }
-        let _ = register_hub_surface(
+        let (lua, clock) = new_sandboxed_lua(SandboxLimits::default())?;
+        register_hub_surface(
             &lua,
             Arc::clone(&self.hub_dir),
             Arc::clone(&self.vocab_path),
-        );
-        load_scripts_into(&lua, dir);
+            Arc::clone(&self.outbox),
+        )?;
+        clock.arm();
+        load_scripts_into(&lua, dir)?;
         if let Ok(mut guard) = self.lua.write() {
-            *guard = Some(lua);
+            *guard = Some(Arc::new(lua));
+        }
+        if let Ok(mut guard) = self.clock.write() {
+            *guard = Some(clock);
+        }
+        Ok(())
+    }
+
+    // arm_sandbox:start
+    //   purpose: Re-arm the loaded state's wall-clock budget before a top-level Lua
+    //            entry, so a persistent state does not stay expired from load time.
+    //   input:  none (reads the loaded sandbox clock, if any)
+    //   output: none
+    //   sideEffects: updates the shared deadline timestamp only
+    // arm_sandbox:end
+    fn arm_sandbox(&self) {
+        if let Ok(guard) = self.clock.read() {
+            if let Some(clock) = guard.as_ref() {
+                clock.arm();
+            }
         }
     }
 
@@ -141,6 +305,7 @@ impl Scripting {
         if let Ok(mut guard) = self.hub_dir.write() {
             *guard = Some(dir.to_path_buf());
         }
+        register_outbox_for(&self.hub_dir, &self.outbox);
     }
 
     // set_widgets_vocab:start
@@ -155,13 +320,14 @@ impl Scripting {
     // set_widgets_vocab:end
     pub fn set_widgets_vocab(&self, path: &Path) {
         if let Ok(mut guard) = self.vocab_path.write() {
-            *guard = Some(path.to_path_buf());
+            *guard = Some(Vocab::File(path.to_path_buf()));
         }
     }
 
     /// True if any Lua state currently holds the hook (used to short-circuit
     /// the lookup when scripting is disabled / unconfigured).
     fn with_hook<R>(&self, name: &str, with: impl FnOnce(&Function) -> R) -> Option<R> {
+        self.arm_sandbox();
         let guard = self.lua.read().ok()?;
         let lua = guard.as_ref()?;
         let f: Function = lua.globals().get(name).ok()?;
@@ -177,6 +343,124 @@ impl Scripting {
             f.call::<bool>((user_id, room_id)).unwrap_or(false)
         })
         .unwrap_or(false)
+    }
+
+    // on_message:start
+    //   purpose: Run the Lua on_message callback in the persistent sandboxed state.
+    //            It enters through with_hook, which re-arms the shared clock first,
+    //            so an expired earlier call cannot poison this one.
+    //   input:  user id, room id, message body.
+    //   output: None when scripting is off / no state / no such hook; Some(Ok(bool))
+    //           for a normal answer; Some(Err(mlua::Error)) for a denied global,
+    //           a memory/time ceiling breach or a Lua error — never a host panic.
+    //   sideEffects: re-arms the sandbox clock; the script may call hub_send, which
+    //                appends to the host outbox.
+    // on_message:end
+    pub fn on_message(
+        &self,
+        user_id: &str,
+        room_id: &str,
+        body: &str,
+    ) -> Option<mlua::Result<bool>> {
+        self.with_hook("on_message", |f| f.call::<bool>((user_id, room_id, body)))
+    }
+
+    // on_reaction:start
+    //   purpose: Run the Lua on_reaction callback (user, room, card, key) in
+    //            the persistent sandboxed state, re-arming the shared clock.
+    //            The hub plugin maps ✅/❌ to an outbox write via hub_send.
+    //   input:  user id, room id, card/task id, reaction key emoji.
+    //   output: None when scripting is off / no state / no hook; Some(Ok(bool))
+    //           or Some(Err(mlua::Error)) as for on_message.
+    //   sideEffects: re-arms the sandbox clock; hub_send from Lua fills the outbox.
+    // on_reaction:end
+    pub fn on_reaction(
+        &self,
+        user_id: &str,
+        room_id: &str,
+        card: &str,
+        key: &str,
+    ) -> Option<mlua::Result<bool>> {
+        self.with_hook("on_reaction", |f| {
+            f.call::<bool>((user_id, room_id, card, key))
+        })
+    }
+
+    // on_command:start
+    //   purpose: Run the Lua on_command callback under the same re-armed sandbox.
+    //   input:  user id, room id, command name, command arguments.
+    //   output: None when no hook; Some(Ok(bool)) or Some(Err(mlua::Error)) as for
+    //           on_message; errors reach the host instead of panicking it.
+    //   sideEffects: re-arms the sandbox clock; hub_send from Lua fills the outbox.
+    // on_command:end
+    pub fn on_command(
+        &self,
+        user_id: &str,
+        room_id: &str,
+        command: &str,
+        args: &str,
+    ) -> Option<mlua::Result<bool>> {
+        self.with_hook("on_command", |f| {
+            f.call::<bool>((user_id, room_id, command, args))
+        })
+    }
+
+    // on_timer:start
+    //   purpose: Run the Lua on_timer callback under the same re-armed sandbox.
+    //   input:  the timer's value in milliseconds.
+    //   output: None when no hook; Some(Ok(bool)) or Some(Err(mlua::Error)) as for
+    //           on_message; errors reach the host instead of panicking it.
+    //   sideEffects: re-arms the sandbox clock; hub_send from Lua fills the outbox.
+    // on_timer:end
+    pub fn on_timer(&self, now_ms: i64) -> Option<mlua::Result<bool>> {
+        self.with_hook("on_timer", |f| f.call::<bool>((now_ms,)))
+    }
+
+    // take_sends:start
+    //   purpose: Drain the outgoing chat messages queued by Lua's hub_send
+    //            native in its text form; typed hub writes stay for the hub tick.
+    //   input:  none.
+    //   output: (room id, text) pairs in call order; empty when nothing was sent.
+    //   sideEffects: empties the text entries of the host outbox.
+    // take_sends:end
+    pub fn take_sends(&self) -> Vec<(String, String)> {
+        let Ok(mut guard) = self.outbox.lock() else {
+            return Vec::new();
+        };
+        let mut sends = Vec::new();
+        let mut keep = Vec::new();
+        for item in guard.drain(..) {
+            match item {
+                OutboxItem::Text { room, text } => sends.push((room, text)),
+                other => keep.push(other),
+            }
+        }
+        *guard = keep;
+        sends
+    }
+
+    // take_hub_writes:start
+    //   purpose: Drain the typed hub writes queued by Lua's hub_send table
+    //            payload form on this Scripting instance (tests / direct
+    //            callers); text sends stay in the outbox.
+    //   input:  none.
+    //   output: HubWrite entries in call order.
+    //   sideEffects: removes the typed writes from this instance's outbox.
+    // take_hub_writes:end
+    pub fn take_hub_writes(&self) -> Vec<HubWrite> {
+        let Ok(mut guard) = self.outbox.lock() else {
+            return Vec::new();
+        };
+        let mut writes = Vec::new();
+        let mut keep = Vec::new();
+        for item in guard.drain(..) {
+            match item {
+                OutboxItem::Write(write) => writes.push(write),
+                other => keep.push(other),
+            }
+        }
+        *guard = keep;
+        writes
     }
 
     // hub_view_package:start
@@ -217,6 +501,67 @@ impl Scripting {
             run.map_err(|e| e.to_string())
         })
     }
+
+    // load_embedded:start
+    //   purpose: Load a hub plugin given as text over one hub directory: nothing
+    //            is read from the process env or a package dir.
+    //   input:  manifest.toml text, module source, widget vocabulary, hub dir,
+    //           the caller's primitives, set before the module runs
+    //   output: Ok once the module has run
+    //   sideEffects: binds hub_dir and the vocabulary; swaps self.lua/self.clock
+    // load_embedded:end
+    pub(crate) fn load_embedded(
+        &self,
+        manifest: &str,
+        module: &str,
+        vocab: Arc<str>,
+        dir: &Path,
+        natives: impl FnOnce(&Lua) -> mlua::Result<()>,
+    ) -> mlua::Result<()> {
+        let external = |e: String| mlua::Error::RuntimeError(e);
+        let manifest = parse_manifest(manifest).map_err(|e| external(e.to_string()))?;
+        self.set_hub_dir(dir);
+        if let Ok(mut guard) = self.vocab_path.write() {
+            *guard = Some(Vocab::Text(vocab));
+        }
+        let (lua, clock) = new_sandboxed_lua(SandboxLimits::default())?;
+        register_hub_surface(
+            &lua,
+            Arc::clone(&self.hub_dir),
+            Arc::clone(&self.vocab_path),
+            Arc::clone(&self.outbox),
+        )?;
+        lua.globals()
+            .set("hub_widget_set_version", manifest.min_widget_set.version.clone())?;
+        natives(&lua)?;
+        clock.arm();
+        lua.load(module).set_name("hub.lua").exec()?;
+        *self.lua.write().map_err(|_| external("poisoned".into()))? = Some(Arc::new(lua));
+        *self.clock.write().map_err(|_| external("poisoned".into()))? = Some(clock);
+        Ok(())
+    }
+
+    // CONTRACT: Call a global plugin function (name, table) -> table as JSON.
+    pub(crate) fn call_json(
+        &self,
+        hook: &str,
+        name: &str,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let lua = self
+            .lua
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+            .ok_or("no plugin loaded")?;
+        let table = json_to_lua(&lua, args).map_err(|e| e.to_string())?;
+        self.with_hook(hook, |f| {
+            f.call::<LuaValue>((name, table))
+                .and_then(lua_to_json)
+                .map_err(|e| e.to_string())
+        })
+        .ok_or_else(|| format!("the plugin has no {hook}"))?
+    }
 }
 
 // load_scripts_into:start
@@ -226,32 +571,36 @@ impl Scripting {
 //            (original behaviour) and every immediate subdirectory that holds a
 //            manifest.toml loads as a package beside them.
 //   input:  Lua state, directory path
-//   output: none
+//   output: Ok(()) when every chunk loaded; the first mlua error (denied global,
+//           memory/time ceiling, Lua error) is returned to the host instead of a panic
 //   sideEffects: reads files under dir; executes Lua chunks (globals only)
 // load_scripts_into:end
 #[cfg(feature = "scripting")]
-fn load_scripts_into(lua: &Lua, dir: &str) {
+fn load_scripts_into(lua: &Lua, dir: &str) -> mlua::Result<()> {
     let root = Path::new(dir);
     if root.join("manifest.toml").is_file() {
-        load_package(lua, root);
-        return;
+        return load_package(lua, root);
     }
     let Ok(entries) = std::fs::read_dir(root) else {
-        return;
+        return Ok(());
     };
-    for ent in entries.flatten() {
-        let path = ent.path();
+    // Name order: a later script replaces a hook of the same name, and the
+    // order a directory lists its entries in differs between file systems.
+    let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    for path in paths {
         if path.is_dir() {
             if path.join("manifest.toml").is_file() {
-                load_package(lua, &path);
+                load_package(lua, &path)?;
             }
         } else if path.extension().and_then(|e| e.to_str()) == Some("lua") {
             if let Ok(src) = std::fs::read_to_string(&path) {
                 // exec registers top-level `function on_*` in _G.
-                let _ = lua.load(&src).set_name(path.to_string_lossy()).exec();
+                lua.load(&src).set_name(path.to_string_lossy()).exec()?;
             }
         }
     }
+    Ok(())
 }
 
 // load_package:start
@@ -261,30 +610,36 @@ fn load_scripts_into(lua: &Lua, dir: &str) {
 //            belongs to the out-of-process host (ADR 2.2) and is not touched
 //            here; an invalid manifest is logged and skipped, never fatal.
 //   input:  Lua state, package directory containing manifest.toml
-//   output: none
+//   output: Ok(()) when the module loaded; mlua error from the module chunk is
+//           returned to the host (invalid manifest still logged and skipped)
 //   sideEffects: reads the package files; executes the module chunk (globals)
 // load_package:end
 #[cfg(feature = "scripting")]
-fn load_package(lua: &Lua, pkg: &Path) {
+fn load_package(lua: &Lua, pkg: &Path) -> mlua::Result<()> {
     let Ok(text) = std::fs::read_to_string(pkg.join("manifest.toml")) else {
-        return;
+        return Ok(());
     };
     let manifest = match parse_manifest(&text) {
         Ok(m) => m,
         Err(e) => {
-            eprintln!("[matrix-hs] scripting: package {}: {e}", pkg.display());
-            return;
+            mrgd_core::wall_eprintln!("[matrix-hs] scripting: package {}: {e}", pkg.display());
+            return Ok(());
         }
     };
+    if manifest.name == "hub" {
+        lua.globals()
+            .set("hub_widget_set_version", manifest.min_widget_set.version.clone())?;
+    }
     match manifest.entry {
         EntryPoint::LuaModule { module } => {
             let src_path = pkg.join(format!("{module}.lua"));
             if let Ok(src) = std::fs::read_to_string(&src_path) {
-                let _ = lua.load(&src).set_name(src_path.to_string_lossy()).exec();
+                lua.load(&src).set_name(src_path.to_string_lossy()).exec()?;
             }
         }
         EntryPoint::McpEndpoint { .. } => {}
     }
+    Ok(())
 }
 
 // register_hub_surface:start
@@ -293,16 +648,20 @@ fn load_package(lua: &Lua, pkg: &Path) {
 //            through the shared handles, so set_hub_dir, set_widgets_vocab and
 //            hot-reload take effect without re-registration. All four only
 //            read hub files; none of them writes.
-//   input:  Lua state, shared hub-directory handle, shared vocab-path handle
+//   input:  Lua state, shared hub-directory handle, shared vocab-path handle,
+//           shared host outbox handle
 //   output: Ok(()) when hub_rooms, hub_room_events, hub_journal_tail,
-//           hub_tasks, hub_presence, hub_laws and hub_widgets_vocab are set
-//   sideEffects: adds four globals; file reads happen only when Lua calls them
+//           hub_tasks, hub_presence, hub_laws, hub_widgets_vocab and the native
+//           hub_send are set
+//   sideEffects: adds the globals; file reads happen only when Lua calls them;
+//                hub_send appends to the host outbox, never to a network
 // register_hub_surface:end
 #[cfg(feature = "scripting")]
 fn register_hub_surface(
     lua: &Lua,
     hub: Arc<RwLock<Option<PathBuf>>>,
-    vocab: Arc<RwLock<Option<PathBuf>>>,
+    vocab: Arc<RwLock<Option<Vocab>>>,
+    outbox: Arc<Mutex<Vec<OutboxItem>>>,
 ) -> mlua::Result<()> {
     let globals = lua.globals();
 
@@ -328,11 +687,8 @@ fn register_hub_surface(
         let Some(dir) = hub_dir_path(&h) else {
             return Ok(table);
         };
-        let Some(slug) = crate::hub::project_slug_from_room_id(&room_id) else {
-            return Ok(table);
-        };
-        let lines = read_room_json_lines(&dir, slug, "tasks.", ".events.jsonl");
-        for (i, ev) in lines.iter().enumerate() {
+        let scope = hub_view::scope_of(&room_id, false);
+        for (i, ev) in hub_view::task_events(&dir, &scope).iter().enumerate() {
             table.set(i + 1, json_to_lua(lua, ev)?)?;
         }
         Ok(table)
@@ -345,13 +701,9 @@ fn register_hub_surface(
         let Some(dir) = hub_dir_path(&h) else {
             return Ok(table);
         };
-        let Some(slug) = crate::hub::project_slug_from_room_id(&room_id) else {
-            return Ok(table);
-        };
-        let mut lines = read_room_json_lines(&dir, slug, "journal.", ".jsonl");
-        let take = limit.unwrap_or(HUB_JOURNAL_TAIL_DEFAULT).min(lines.len());
-        let start = lines.len() - take;
-        for (i, ev) in lines.split_off(start).iter().enumerate() {
+        let scope = hub_view::scope_of(&room_id, false);
+        let take = limit.unwrap_or(HUB_JOURNAL_TAIL_DEFAULT);
+        for (i, ev) in hub_view::journal_tail(&dir, &scope, take).iter().enumerate() {
             table.set(i + 1, json_to_lua(lua, ev)?)?;
         }
         Ok(table)
@@ -372,82 +724,47 @@ fn register_hub_surface(
         let Some(dir) = hub_dir_path(&h) else {
             return Ok(table);
         };
-        let slug = crate::hub::project_slug_from_room_id(&arg)
-            .map(|s| s.to_string())
-            .unwrap_or(arg);
-        let lines = read_room_json_lines(&dir, &slug, "tasks.", ".events.jsonl");
-        for (i, ev) in lines.iter().enumerate() {
+        let scope = hub_view::scope_of(&arg, true);
+        for (i, ev) in hub_view::task_events(&dir, &scope).iter().enumerate() {
             table.set(i + 1, json_to_lua(lua, ev)?)?;
         }
         Ok(table)
     })?;
     globals.set("hub_tasks", tasks)?;
 
+    // CONTRACT: hub_task_cards(room|slug) -> { total, items = {card...} }: the
+    // tasks folded from their events, bounded (see hub_view::task_cards).
+    let h = Arc::clone(&hub);
+    let cards = lua.create_function(move |lua, arg: String| {
+        let out = lua.create_table()?;
+        let cards = match hub_dir_path(&h) {
+            Some(dir) => hub_view::task_cards(&dir, &hub_view::scope_of(&arg, true)),
+            None => hub_view::Kanban::default(),
+        };
+        out.set("total", cards.total)?;
+        out.set("open", cards.open)?;
+        out.set("items", json_to_lua(lua, &serde_json::Value::Array(cards.items))?)?;
+        Ok(out)
+    })?;
+    globals.set("hub_task_cards", cards)?;
+
     // presence_surface:start
     //   purpose: Read-only presence of agents on this node: reads the
     //            presence/ directory (and presence.jsonl / presence.json) of
     //            the hub dir. Only reads; missing dir degrades to empty.
-    //   input:  none
+    //   input:  optional age limit in seconds on a row's last_seen
     //   output: array of presence objects
     //   sideEffects: file reads only
     // presence_surface:end
     let h = Arc::clone(&hub);
-    let presence = lua.create_function(move |lua, ()| {
+    let presence = lua.create_function(move |lua, within: Option<u64>| {
         let table = lua.create_table()?;
         let Some(dir) = hub_dir_path(&h) else {
             return Ok(table);
         };
-        let mut rows: Vec<serde_json::Value> = Vec::new();
-        // presence/<name>.json (object or array)
-        let pres_dir = dir.join("presence");
-        if let Ok(rd) = std::fs::read_dir(&pres_dir) {
-            let mut files: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-            files.sort();
-            for f in files {
-                if !f.is_file() {
-                    continue;
-                }
-                let Ok(text) = std::fs::read_to_string(&f) else {
-                    continue;
-                };
-                let trimmed = text.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
-                    match v {
-                        serde_json::Value::Array(arr) => rows.extend(arr),
-                        other => rows.push(other),
-                    }
-                }
-            }
-        }
-        // presence.jsonl
-        if let Ok(text) = std::fs::read_to_string(dir.join("presence.jsonl")) {
-            for line in text.lines() {
-                let line = line.trim();
-                if line.is_empty() {
-                    continue;
-                }
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
-                    rows.push(v);
-                }
-            }
-        }
-        // presence.json
-        if let Ok(text) = std::fs::read_to_string(dir.join("presence.json")) {
-            let trimmed = text.trim();
-            if !trimmed.is_empty() {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
-                    match v {
-                        serde_json::Value::Array(arr) => rows.extend(arr),
-                        other => rows.push(other),
-                    }
-                }
-            }
-        }
-        for (i, v) in rows.iter().enumerate() {
-            table.set(i + 1, json_to_lua(lua, v)?)?;
+        let within = within.map(std::time::Duration::from_secs);
+        for (i, row) in hub_view::presence(&dir, within).iter().enumerate() {
+            table.set(i + 1, json_to_lua(lua, row)?)?;
         }
         Ok(table)
     })?;
@@ -466,40 +783,11 @@ fn register_hub_surface(
         let Some(dir) = hub_dir_path(&h) else {
             return Ok(table);
         };
-        let slug = crate::hub::project_slug_from_room_id(&arg)
-            .map(|s| s.to_string())
-            .unwrap_or(arg);
-        let card_path = dir.join("projects").join(format!("{}.md", slug));
-        let Ok(text) = std::fs::read_to_string(&card_path) else {
-            return Ok(table);
+        let laws_out: Vec<String> = match hub_view::scope_of(&arg, true) {
+            hub_view::Scope::Project(slug) => project_laws(&dir, &slug),
+            hub_view::Scope::All => all_laws(&dir),
+            hub_view::Scope::Nothing => Vec::new(),
         };
-        let mut in_laws = false;
-        let mut laws_out: Vec<String> = Vec::new();
-        for line in text.lines() {
-            let trimmed = line.trim();
-            if trimmed.starts_with("## ") {
-                if in_laws {
-                    break;
-                }
-                if trimmed.eq_ignore_ascii_case("## laws") {
-                    in_laws = true;
-                }
-                continue;
-            }
-            if in_laws {
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let law = trimmed
-                    .trim_start_matches("- ")
-                    .trim_start_matches("* ")
-                    .trim()
-                    .to_string();
-                if !law.is_empty() {
-                    laws_out.push(law);
-                }
-            }
-        }
         for (i, law) in laws_out.iter().enumerate() {
             table.set(i + 1, law.clone())?;
         }
@@ -527,7 +815,10 @@ fn register_hub_surface(
             .read()
             .ok()
             .and_then(|guard| guard.clone())
-            .map(|path| read_widgets_vocab(&path))
+            .map(|vocab| match vocab {
+                Vocab::File(path) => read_widgets_vocab(&path),
+                Vocab::Text(text) => parse_widgets_vocab(&text),
+            })
             .unwrap_or_default();
         // Role groups keep first-seen order; names keep parse order.
         let mut groups: Vec<(String, Vec<String>)> = Vec::new();
@@ -550,6 +841,51 @@ fn register_hub_surface(
         Ok(outer)
     })?;
     globals.set("hub_widgets_vocab", widgets)?;
+
+    // hub_send_surface:start
+    //   purpose: Bind the outgoing send native: scripts hand either (room id,
+    //            text) for a chat message or (room id, {kind, card, value})
+    //            for a typed hub write (answer|reaction, yes|no). The host
+    //            queues it; Lua keeps no socket/http global — nothing in the
+    //            state can open a connection.
+    //   input:  Lua state, shared host outbox handle.
+    //   output: the hub_send global is set; the native returns Ok(()) on success.
+    //   sideEffects: adds one global; a call appends one entry to the host outbox.
+    // hub_send_surface:end
+    let out = Arc::clone(&outbox);
+    let hub_for_send = Arc::clone(&hub);
+    let send = lua.create_function(move |_lua, (room, payload): (String, LuaValue)| {
+        let item = match payload {
+            LuaValue::String(text) => OutboxItem::Text {
+                room,
+                text: text.to_str()?.to_owned(),
+            },
+            LuaValue::Table(t) => {
+                let kind: String = t.get("kind")?;
+                let card: String = t.get("card")?;
+                let value: String = t.get("value")?;
+                OutboxItem::Write(HubWrite { kind, card, value })
+            }
+            _ => {
+                return Err(mlua::Error::RuntimeError(
+                    "hub_send: payload must be text or {kind, card, value}".to_string(),
+                ));
+            }
+        };
+        match out.lock() {
+            Ok(mut guard) => {
+                guard.push(item);
+            }
+            Err(_) => {
+                return Err(mlua::Error::RuntimeError(
+                    "hub_send: host outbox lock poisoned".to_string(),
+                ));
+            }
+        }
+        register_outbox_for(&hub_for_send, &out);
+        Ok(())
+    })?;
+    globals.set("hub_send", send)?;
 
     Ok(())
 }
@@ -574,9 +910,14 @@ const WIDGET_ROLE_KEYWORDS: [&str; 10] = [
 // vocab_parser:end
 #[cfg(feature = "scripting")]
 fn read_widgets_vocab(path: &Path) -> Vec<(String, String)> {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return Vec::new();
-    };
+    std::fs::read_to_string(path)
+        .map(|text| parse_widgets_vocab(&text))
+        .unwrap_or_default()
+}
+
+// CONTRACT: (name, role) pairs of a vocabulary text, see the parser notes above.
+#[cfg(feature = "scripting")]
+fn parse_widgets_vocab(text: &str) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     for line in text.lines() {
         let lower = line.to_lowercase();
@@ -616,6 +957,15 @@ fn hub_dir_path(hub: &Arc<RwLock<Option<PathBuf>>>) -> Option<PathBuf> {
     hub.read().ok().and_then(|guard| guard.clone())
 }
 
+// CONTRACT: The lines of a file, one at a time; none when it cannot be read.
+#[cfg(feature = "scripting")]
+fn lines_of(path: &Path) -> impl Iterator<Item = String> {
+    use std::io::BufRead;
+    std::fs::File::open(path)
+        .into_iter()
+        .flat_map(|f| std::io::BufReader::new(f).lines().map_while(Result::ok))
+}
+
 // read_project_rooms:start
 //   purpose: The hub's project rooms as (room id, display name): one row per
 //            projects/*.md card, id from hub::project_room_id(role_slug(stem)),
@@ -626,7 +976,7 @@ fn hub_dir_path(hub: &Arc<RwLock<Option<PathBuf>>>) -> Option<PathBuf> {
 //   sideEffects: filesystem reads only; never writes
 // read_project_rooms:end
 #[cfg(feature = "scripting")]
-fn read_project_rooms(dir: &Path) -> Vec<(String, String)> {
+pub(crate) fn read_project_rooms(dir: &Path) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     if let Ok(rd) = std::fs::read_dir(dir.join("projects")) {
         for ent in rd.flatten() {
@@ -642,9 +992,7 @@ fn read_project_rooms(dir: &Path) -> Vec<(String, String)> {
             };
             let slug = crate::hub::role_slug(stem);
             let id = crate::hub::project_room_id(&slug);
-            let text = std::fs::read_to_string(&path).unwrap_or_default();
-            let name = text
-                .lines()
+            let name = lines_of(&path)
                 .find(|l| l.starts_with("# "))
                 .map(|l| l[2..].trim().to_string())
                 .filter(|s| !s.is_empty())
@@ -656,52 +1004,43 @@ fn read_project_rooms(dir: &Path) -> Vec<(String, String)> {
     out
 }
 
-// read_room_json_lines:start
-//   purpose: JSON lines of the room's project across the hub's append files:
-//            every `<prefix>*<suffix>` file in the hub root (sorted by name,
-//            line order inside), keeping only objects whose "project" field is
-//            the room's slug. Lines without a project belong to no room.
-//   input:  hub directory, project slug, file-name prefix and suffix
-//   output: parsed line objects in read order
-//   sideEffects: filesystem reads only; unparseable lines are skipped
-// read_room_json_lines:end
+// CONTRACT: The "## Laws" bullet lines of one project card, secrets cut.
 #[cfg(feature = "scripting")]
-fn read_room_json_lines(
-    dir: &Path,
-    slug: &str,
-    prefix: &str,
-    suffix: &str,
-) -> Vec<serde_json::Value> {
-    let mut files: Vec<PathBuf> = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(dir) {
-        for ent in rd.flatten() {
-            let name = ent.file_name();
-            let Some(name) = name.to_str() else { continue };
-            if name.starts_with(prefix) && name.ends_with(suffix) && ent.path().is_file() {
-                files.push(ent.path());
-            }
-        }
-    }
-    files.sort();
-    let mut out = Vec::new();
-    for file in files {
-        let Ok(text) = std::fs::read_to_string(&file) else {
-            continue;
-        };
-        for line in text.lines() {
-            let line = line.trim();
-            if line.is_empty() {
-                continue;
-            }
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
-                continue;
-            };
-            if v.get("project").and_then(|p| p.as_str()) == Some(slug) {
-                out.push(v);
-            }
-        }
-    }
-    out
+fn project_laws(dir: &Path, slug: &str) -> Vec<String> {
+    let card = dir.join("projects").join(format!("{slug}.md"));
+    lines_of(&card)
+        .map(|l| l.trim().to_string())
+        .skip_while(|l| !l.eq_ignore_ascii_case("## laws"))
+        .skip(1)
+        .take_while(|l| !l.starts_with("## "))
+        .map(|l| l.trim_start_matches("- ").trim_start_matches("* ").trim().to_string())
+        .filter(|l| !l.is_empty())
+        .take(100)
+        .map(|l| l.chars().take(2000).collect::<String>())
+        .map(|l| crate::hub::redact_secrets(&l).chars().take(400).collect())
+        .collect()
+}
+
+// CONTRACT: Every project's laws for the whole-hub view, each named by its
+// project, bounded so the package stays under the client limit.
+#[cfg(feature = "scripting")]
+fn all_laws(dir: &Path) -> Vec<String> {
+    let mut slugs: Vec<String> = std::fs::read_dir(dir.join("projects"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.strip_suffix(".md").map(str::to_string))
+        .collect();
+    slugs.sort();
+    slugs
+        .iter()
+        .flat_map(|slug| {
+            project_laws(dir, slug)
+                .into_iter()
+                .map(move |law| format!("{slug}: {law}"))
+        })
+        .take(100)
+        .collect()
 }
 
 // json_to_lua:start
@@ -713,11 +1052,15 @@ fn read_room_json_lines(
 //   sideEffects: allocates Lua values only; no I/O
 // json_to_lua:end
 #[cfg(feature = "scripting")]
-fn json_to_lua(lua: &Lua, v: &serde_json::Value) -> mlua::Result<LuaValue> {
+pub(crate) fn json_to_lua(lua: &Lua, v: &serde_json::Value) -> mlua::Result<LuaValue> {
     Ok(match v {
         serde_json::Value::Null => LuaValue::Nil,
         serde_json::Value::Bool(b) => LuaValue::Boolean(*b),
-        serde_json::Value::Number(n) => LuaValue::Number(n.as_f64().unwrap_or(f64::NAN)),
+        // A whole number stays whole: it reaches the plugin and comes back as 8, not 8.0.
+        serde_json::Value::Number(n) => match n.as_i64() {
+            Some(i) => LuaValue::Integer(i),
+            None => LuaValue::Number(n.as_f64().unwrap_or(f64::NAN)),
+        },
         serde_json::Value::String(s) => LuaValue::String(lua.create_string(s)?),
         serde_json::Value::Array(a) => {
             let t = lua.create_table()?;
@@ -736,6 +1079,12 @@ fn json_to_lua(lua: &Lua, v: &serde_json::Value) -> mlua::Result<LuaValue> {
     })
 }
 
+// The most a value returned by a plugin may take once converted.
+#[cfg(feature = "scripting")]
+const JSON_MAX_DEPTH: usize = 64;
+#[cfg(feature = "scripting")]
+const JSON_MAX_BYTES: usize = 16 * 1024 * 1024;
+
 // lua_to_json:start
 //   purpose: Reverse of json_to_lua for the package builder: a hub_widget_view
 //            Lua table becomes serde_json::Value so it can be serialized to the
@@ -744,10 +1093,32 @@ fn json_to_lua(lua: &Lua, v: &serde_json::Value) -> mlua::Result<LuaValue> {
 //            directly. The view only carries JSON-friendly data.
 //   input:  one owned mlua value returned by the view hook
 //   output: the equivalent serde_json value; RuntimeError on a non-JSON Lua type
+//           and on a value nested or grown past the limits below: a table that
+//           holds itself would overflow the stack, shared tables expand
 //   sideEffects: allocates JSON values only; no I/O
 // lua_to_json:end
 #[cfg(feature = "scripting")]
-fn lua_to_json(v: LuaValue) -> mlua::Result<serde_json::Value> {
+pub(crate) fn lua_to_json(v: LuaValue) -> mlua::Result<serde_json::Value> {
+    let mut left = JSON_MAX_BYTES;
+    json_within(v, JSON_MAX_DEPTH, &mut left)
+}
+
+// CONTRACT: Take `cost` from what is left of the converted value's size.
+#[cfg(feature = "scripting")]
+fn spend(left: &mut usize, cost: usize) -> mlua::Result<()> {
+    *left = left.checked_sub(cost).ok_or_else(|| {
+        mlua::Error::RuntimeError("sandbox: the returned value is too large".to_string())
+    })?;
+    Ok(())
+}
+
+// CONTRACT: lua_to_json with `depth` levels and `left` bytes still allowed.
+#[cfg(feature = "scripting")]
+fn json_within(v: LuaValue, depth: usize, left: &mut usize) -> mlua::Result<serde_json::Value> {
+    spend(left, 8)?;
+    if let LuaValue::String(s) = &v {
+        spend(left, s.as_bytes().len())?;
+    }
     Ok(match v {
         LuaValue::Nil => serde_json::Value::Null,
         LuaValue::Boolean(b) => serde_json::Value::Bool(b),
@@ -756,6 +1127,9 @@ fn lua_to_json(v: LuaValue) -> mlua::Result<serde_json::Value> {
             .map_or(serde_json::Value::Null, serde_json::Value::Number),
         LuaValue::String(s) => serde_json::Value::String(s.to_str()?.to_owned()),
         LuaValue::Table(t) => {
+            let depth = depth.checked_sub(1).ok_or_else(|| {
+                mlua::Error::RuntimeError("sandbox: the returned value is nested too deep".into())
+            })?;
             let mut pairs: Vec<(LuaValue, LuaValue)> = Vec::new();
             for pair in t.pairs::<LuaValue, LuaValue>() {
                 let (k, val) = pair?;
@@ -774,18 +1148,21 @@ fn lua_to_json(v: LuaValue) -> mlua::Result<serde_json::Value> {
                 items.sort_by_key(|(i, _)| *i);
                 let mut arr = Vec::with_capacity(items.len());
                 for (_, val) in items {
-                    arr.push(lua_to_json(val)?);
+                    arr.push(json_within(val, depth, left)?);
                 }
                 serde_json::Value::Array(arr)
             } else {
                 let mut map = serde_json::Map::new();
                 for (k, val) in pairs {
                     let key = match k {
-                        LuaValue::String(s) => s.to_str()?.to_owned(),
+                        LuaValue::String(s) => {
+                            spend(left, s.as_bytes().len())?;
+                            s.to_str()?.to_owned()
+                        }
                         LuaValue::Integer(i) => i.to_string(),
                         other => format!("{other:?}"),
                     };
-                    map.insert(key, lua_to_json(val)?);
+                    map.insert(key, json_within(val, depth, left)?);
                 }
                 serde_json::Value::Object(map)
             }
@@ -807,7 +1184,9 @@ pub struct Scripting;
 #[cfg(not(feature = "scripting"))]
 impl Scripting {
     /// No-op without the `scripting` feature.
-    pub fn load_dir(&self, _dir: &str) {}
+    pub fn load_dir(&self, _dir: &str) -> Result<(), String> {
+        Ok(())
+    }
 
     /// No-op without the `scripting` feature (there is no hub_* surface).
     pub fn set_hub_dir(&self, _dir: &std::path::Path) {}
@@ -846,9 +1225,75 @@ mod tests {
     use super::*;
 
     fn eval<R: mlua::FromLuaMulti>(s: &Scripting, src: &str) -> mlua::Result<R> {
+        s.arm_sandbox();
         let guard = s.lua.read().expect("lua lock");
         let lua = guard.as_ref().expect("lua state loaded");
         lua.load(src).set_name("hub-plugin-test").eval()
+    }
+
+    // test:production_load_dir_enforces_sandbox:start
+    //   purpose: The real production load_dir path runs plugins under the sandbox: a
+    //            script using os.time() and a busy infinite loop each return an mlua
+    //            error to the host instead of panicking; a normal script runs and a
+    //            rewritten script takes effect on hot-reload.
+    //   input:  temp dirs with the three Lua sources, written by the test.
+    //   output: Err(mlua::Error) for the two violations; normal hook answers; reload
+    //           swaps the hook; no panic in any case.
+    //   sideEffects: creates and removes temp dirs; no hub, no network, no env changes.
+    // test:production_load_dir_enforces_sandbox:end
+    #[test]
+    fn production_load_dir_enforces_sandbox() {
+        let base =
+            std::env::temp_dir().join(format!("mhs_sandbox_guard_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+
+        let denied = base.join("denied");
+        std::fs::create_dir_all(&denied).unwrap();
+        std::fs::write(denied.join("bad.lua"), "return os.time()\n").unwrap();
+        let s = Scripting::default();
+        let err = s
+            .load_dir(denied.to_str().unwrap())
+            .expect_err("os.time() must be denied by the sandbox");
+        assert!(
+            !err.to_string().is_empty(),
+            "denied global must carry an mlua error"
+        );
+
+        let runaway = base.join("runaway");
+        std::fs::create_dir_all(&runaway).unwrap();
+        std::fs::write(runaway.join("loop.lua"), "while true do end\n").unwrap();
+        let err = s
+            .load_dir(runaway.to_str().unwrap())
+            .expect_err("busy loop must be interrupted by the sandbox");
+        assert!(
+            err.to_string().contains("time limit"),
+            "expected a time-limit error, got: {err}"
+        );
+
+        let good = base.join("good");
+        std::fs::create_dir_all(&good).unwrap();
+        let hook = good.join("hook.lua");
+        std::fs::write(
+            &hook,
+            "function on_room_visible(u, r) return u == '@a:localhost' end\n",
+        )
+        .unwrap();
+        s.load_dir(good.to_str().unwrap())
+            .expect("normal script must load under the sandbox");
+        assert!(s.on_room_visible("@a:localhost", "!r:localhost"));
+        assert!(!s.on_room_visible("@b:localhost", "!r:localhost"));
+
+        std::fs::write(
+            &hook,
+            "function on_room_visible(u, r) return u == '@b:localhost' end\n",
+        )
+        .unwrap();
+        s.load_dir(good.to_str().unwrap())
+            .expect("hot-reload must load under the sandbox");
+        assert!(!s.on_room_visible("@a:localhost", "!r:localhost"));
+        assert!(s.on_room_visible("@b:localhost", "!r:localhost"));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -889,7 +1334,8 @@ mod tests {
 
         let pkg = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/hub");
         let s = Scripting::default();
-        s.load_dir(pkg.to_str().expect("utf-8 package path"));
+        s.load_dir(pkg.to_str().expect("utf-8 package path"))
+            .expect("test package must load under the sandbox");
         s.set_hub_dir(&hub);
 
         let summary = eval::<String>(
@@ -991,7 +1437,8 @@ mod tests {
 
         let pkg = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/hub");
         let s = Scripting::default();
-        s.load_dir(pkg.to_str().expect("utf-8 package path"));
+        s.load_dir(pkg.to_str().expect("utf-8 package path"))
+            .expect("test package must load under the sandbox");
         s.set_hub_dir(&hub);
         s.set_widgets_vocab(&vocab);
         let summary = eval::<String>(
@@ -999,7 +1446,7 @@ mod tests {
             r#"
             local view = hub_widget_view("!hub-alpha:hubd")
             assert(view.data.view == "HubWhole", "view name")
-            assert(#view.widgets == 10, "one widget per role: " .. #view.widgets)
+            assert(#view.widgets == 8, "one widget per filled part: " .. #view.widgets)
             local vocab = hub_widgets_vocab()
             local allowed = { HubFallback = true }
             for _, n in ipairs(vocab.names) do allowed[n] = true end
@@ -1011,18 +1458,22 @@ mod tests {
             assert(view.data.by_role.graph == "FakeMesh", "graph role")
             assert(view.data.by_role.journal == "FakeLog", "journal role")
             assert(view.data.by_role.attempts == "FakeAttempts", "attempts role")
-            assert(view.data.by_role.presence == "FakePresenceChip",
-                "presence now has a data source: " ..
-                tostring(view.data.by_role.presence))
-            assert(view.data.by_role.laws == "HubFallback",
-                "role outside vocab must fall back: " .. tostring(view.data.by_role.laws))
+            assert(view.data.by_role.presence == nil, "nobody is here: no presence part")
+            assert(view.data.by_role.laws == nil, "no laws: no laws part")
             assert(view.data.by_role.thread == "HubFallback", "thread falls back")
             local by = {}
-            for _, w in ipairs(view.widgets) do by[w.role] = w.data end
+            -- the kanban role is two parts, one per column
+            local columns = {}
+            for _, w in ipairs(view.widgets) do
+                by[w.role] = w.data
+                if w.role == "kanban" then
+                    for name, cards in pairs(w.data.columns) do columns[name] = cards end
+                end
+            end
             assert(by.kanban.tasks == 3, "kanban tasks: " .. tostring(by.kanban.tasks))
-            assert(by.kanban.columns.open[1] == "t2" and by.kanban.columns.open[2] == "t3",
+            assert(columns.open[1].id == "t3" and columns.open[2].id == "t2",
                 "kanban open cards")
-            assert(by.kanban.columns.closed[1] == "t1", "kanban closed cards")
+            assert(columns.closed[1].id == "t1", "kanban closed cards")
             assert(#by.graph.nodes == 3, "graph nodes: " .. #by.graph.nodes)
             assert(#by.graph.edges == 1 and by.graph.critical_path == 2,
                 "graph edges/critical: " .. #by.graph.edges .. "/" ..
@@ -1104,7 +1555,8 @@ mod tests {
 
         let pkg = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/hub");
         let s = Scripting::default();
-        s.load_dir(pkg.to_str().expect("utf-8 package path"));
+        s.load_dir(pkg.to_str().expect("utf-8 package path"))
+            .expect("test package must load under the sandbox");
         s.set_hub_dir(&hub);
         s.set_widgets_vocab(&vocab);
 
@@ -1135,7 +1587,7 @@ mod tests {
             .get("widgets")
             .and_then(|w| w.as_array())
             .expect("package has a widgets array");
-        assert_eq!(widgets.len(), 10, "one widget per VIEW_ROLES");
+        assert_eq!(widgets.len(), 7, "one widget per part with content");
         for w in widgets {
             let ty = w.get("type").and_then(|t| t.as_str()).unwrap_or("");
             assert!(!ty.is_empty(), "every widget has a type: {w}");
@@ -1166,6 +1618,313 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // test:hub_view_package_vocab_roles:start
+    //   purpose: The package path emits an rfw view whose widget names for every
+    //            listed role come only from the vocabulary: hub_view_package on
+    //            a fixture hub dir with a synthetic per-role dictionary returns
+    //            bytes whose widgets carry the role's vocabulary name and its
+    //            full composition when a data source exists, HubFallback when
+    //            not. No widget name is invented by the view.
+    //   input:  fixture hub dir + synthetic per-role vocab written by the test;
+    //           real plugin manifest for the widget-set version.
+    //   output: assertions pass; the named test finishes green.
+    //   sideEffects: creates/removes a temp dir; reads the package + manifest;
+    //                no hub, no network, no env changes.
+    // test:hub_view_package_vocab_roles:end
+    #[test]
+    fn hub_view_package_vocab_roles() {
+        let dir = std::env::temp_dir().join(format!("mhs_vocabroles_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let hub = dir.join("hub");
+        std::fs::create_dir_all(hub.join("projects")).unwrap();
+        std::fs::write(
+            hub.join("projects").join("alpha.md"),
+            "# Alpha Project\n\n## Laws\n- keep it small\n",
+        )
+        .unwrap();
+        std::fs::write(
+            hub.join("presence.nodeone.json"),
+            r#"{"agents":[{"agent":"dev","last_seen":"2999-01-01T12:00:00Z"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            hub.join("tasks.nodeone.events.jsonl"),
+            [
+                r#"{"ev":"add","id":"t1","project":"alpha"}"#,
+                r#"{"ev":"close","id":"t1","project":"alpha"}"#,
+                r#"{"ev":"add","id":"t2","project":"alpha"}"#,
+            ]
+            .join("\n")
+                + "\n",
+        )
+        .unwrap();
+        std::fs::write(
+            hub.join("journal.nodeone.jsonl"),
+            [
+                r#"{"ts":100,"project":"alpha","kind":"note","text":"a1"}"#,
+                r#"{"ts":101,"project":"alpha","kind":"done","text":"a2"}"#,
+                r#"{"ts":102,"project":"alpha","kind":"attempt","text":"a3"}"#,
+            ]
+            .join("\n")
+                + "\n",
+        )
+        .unwrap();
+        let vocab = dir.join("VOCAB.md");
+        std::fs::write(
+            &vocab,
+            "# Synthetic per-role widget vocabulary\n\
+             Board: `FakeKanbanCol` — kanban\n\
+             Mesh: `FakeGraphView` — graph\n\
+             Strip: `FakePresenceStrip` and `FakePresencePill` — presence\n\
+             Code: `FakeLawsCard` — laws\n\
+             Lines: `FakeJournalRow` — journal\n\
+             Tries: `FakeStatusChip` and `FakeTaskStepper` — attempts\n\
+             Digest: `FakeDigestRow` and `FakeMetricSpark` — morning\n\
+             Fresh: `FakeFreshRow` and `FakeFreshSpark` — whatsnew\n\
+             Fallback: `HubFallback`\n",
+        )
+        .unwrap();
+
+        let pkg = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/hub");
+        let s = Scripting::default();
+        s.load_dir(pkg.to_str().expect("utf-8 package path"))
+            .expect("test package must load under the sandbox");
+        s.set_hub_dir(&hub);
+        s.set_widgets_vocab(&vocab);
+
+        let manifest_text =
+            std::fs::read_to_string(pkg.join("manifest.toml")).expect("read hub manifest");
+        let manifest =
+            crate::manifest::parse_manifest(&manifest_text).expect("hub manifest parses");
+        let version = manifest.min_widget_set.version.clone();
+
+        let (bytes, _pointer) = s
+            .hub_view_package("!hub-alpha:hubd", &version, "HubFallback")
+            .expect("hub_widget_view hook exists")
+            .expect("package builds");
+
+        let pkg_json: serde_json::Value =
+            serde_json::from_slice(&bytes).expect("package bytes are JSON");
+        let widgets = pkg_json
+            .get("widgets")
+            .and_then(|w| w.as_array())
+            .expect("package has a widgets array");
+
+        let mut allowed: std::collections::HashSet<String> = std::collections::HashSet::new();
+        allowed.insert("HubFallback".to_string());
+        let mut by_role: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
+        for (name, role) in read_widgets_vocab(&vocab) {
+            allowed.insert(name.clone());
+            by_role.entry(role).or_default().push(name);
+        }
+        for w in widgets {
+            let ty = w.get("type").and_then(|t| t.as_str()).unwrap_or("");
+            assert!(
+                allowed.contains(ty),
+                "widget name not in the vocabulary: {ty}"
+            );
+            if let Some(comp) = w.get("composition").and_then(|c| c.as_array()) {
+                for n in comp {
+                    let n = n.as_str().unwrap_or("");
+                    assert!(
+                        allowed.contains(n),
+                        "composition name not in the vocabulary: {n}"
+                    );
+                }
+            }
+        }
+
+        let listed = [
+            "kanban", "graph", "presence", "laws", "journal", "attempts", "morning", "whatsnew",
+        ];
+        for role in listed {
+            let names = by_role.get(role).expect("listed role is in the vocabulary");
+            let w = widgets
+                .iter()
+                .find(|w| w.get("role").and_then(|r| r.as_str()) == Some(role))
+                .unwrap_or_else(|| panic!("{role} widget present"));
+            let ty = w.get("type").and_then(|t| t.as_str()).unwrap_or("");
+            assert_eq!(
+                ty,
+                names[0].as_str(),
+                "{role} uses its first vocabulary name"
+            );
+            assert_ne!(ty, "HubFallback", "{role} has vocabulary + data");
+            assert!(w.get("data").is_some(), "{role} widget carries data");
+            let comp = w
+                .get("composition")
+                .and_then(|c| c.as_array())
+                .unwrap_or_else(|| panic!("{role} composition present"));
+            let got: Vec<&str> = comp.iter().map(|n| n.as_str().unwrap_or("")).collect();
+            let want: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
+            assert_eq!(
+                got, want,
+                "{role} composition is the role's vocabulary names"
+            );
+        }
+
+        let fallback = widgets
+            .iter()
+            .find(|w| w.get("role").and_then(|r| r.as_str()) == Some("thread"))
+            .expect("thread widget present");
+        assert_eq!(
+            fallback.get("type").and_then(|t| t.as_str()),
+            Some("HubFallback"),
+            "role without vocabulary names falls back"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // test:hub_view_package_kanban_screen:start
+    //   purpose: The acceptance screen of the view slice through the package
+    //            path: hub_view_package on a fixture hub dir returns the rfw
+    //            description; its kanban screen carries the vocabulary's
+    //            kanban widget name and the project's kanban columns. Every
+    //            widget name is a vocabulary name or HubFallback, and each role
+    //            the vocabulary lacks is HubFallback, named one by one.
+    //   input:  fixture hub dir + synthetic vocabulary (only kanban and
+    //           presence named) written by the test; the real package and its
+    //           manifest widget-set version.
+    //   output: JSON assertions pass; the pointer sha256 is the hash of the
+    //           exact bytes and the fallback text is HubFallback.
+    //   sideEffects: creates/removes a temp dir; reads the package + manifest;
+    //                no hub, no network, no env changes.
+    // test:hub_view_package_kanban_screen:end
+    #[test]
+    fn hub_view_package_kanban_screen() {
+        let dir = std::env::temp_dir().join(format!("mhs_kanscreen_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let hub = dir.join("hub");
+        std::fs::create_dir_all(hub.join("projects")).unwrap();
+        std::fs::write(hub.join("projects").join("alpha.md"), "# Alpha Project\n").unwrap();
+        std::fs::write(
+            hub.join("tasks.nodeone.events.jsonl"),
+            [
+                r#"{"ev":"add","id":"t1","project":"alpha"}"#,
+                r#"{"ev":"add","id":"t2","project":"alpha"}"#,
+                r#"{"ev":"close","id":"t1","project":"alpha"}"#,
+                r#"{"ev":"add","id":"t3","project":"alpha","depends_on":["t1"]}"#,
+            ]
+            .join("\n")
+                + "\n",
+        )
+        .unwrap();
+        std::fs::write(
+            hub.join("journal.nodeone.jsonl"),
+            r#"{"ts":100,"project":"alpha","kind":"note","text":"a1"}"#.to_string() + "\n",
+        )
+        .unwrap();
+        let vocab = dir.join("VOCAB.md");
+        std::fs::write(
+            &vocab,
+            "# Synthetic widget vocabulary (kanban screen test)\n\
+             Board: `FakeKanbanBoard` and `FakeKanbanLane` — kanban\n\
+             Chip: `FakePresenceChip` — presence\n\
+             Fallback: `HubFallback`\n",
+        )
+        .unwrap();
+
+        let pkg = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/hub");
+        let s = Scripting::default();
+        s.load_dir(pkg.to_str().expect("utf-8 package path"))
+            .expect("test package must load under the sandbox");
+        s.set_hub_dir(&hub);
+        s.set_widgets_vocab(&vocab);
+
+        let manifest_text =
+            std::fs::read_to_string(pkg.join("manifest.toml")).expect("read hub manifest");
+        let manifest =
+            crate::manifest::parse_manifest(&manifest_text).expect("hub manifest parses");
+        let version = manifest.min_widget_set.version.clone();
+
+        let (bytes, pointer) = s
+            .hub_view_package("!hub-alpha:hubd", &version, "HubFallback")
+            .expect("hub_widget_view hook exists")
+            .expect("package builds");
+
+        let pkg_json: serde_json::Value =
+            serde_json::from_slice(&bytes).expect("package bytes are JSON");
+        assert_eq!(
+            pkg_json
+                .get("data")
+                .and_then(|d| d.get("view"))
+                .and_then(|v| v.as_str()),
+            Some("HubWhole"),
+            "view name"
+        );
+        let widgets = pkg_json
+            .get("widgets")
+            .and_then(|w| w.as_array())
+            .expect("package has a widgets array");
+
+        let mut allowed: std::collections::HashSet<String> = std::collections::HashSet::new();
+        allowed.insert("HubFallback".to_string());
+        for (name, _role) in read_widgets_vocab(&vocab) {
+            allowed.insert(name);
+        }
+
+        let kanban = widgets
+            .iter()
+            .find(|w| w.get("role").and_then(|r| r.as_str()) == Some("kanban"))
+            .expect("kanban screen present");
+        assert_eq!(
+            kanban.get("type").and_then(|t| t.as_str()),
+            Some("FakeKanbanBoard"),
+            "kanban screen uses the vocabulary's kanban name"
+        );
+        let data = kanban.get("data").expect("kanban screen carries data");
+        assert_eq!(data.get("tasks").and_then(|t| t.as_i64()), Some(3));
+        // Each column is its own part of the kanban role.
+        let column = |name: &str| -> Vec<String> {
+            widgets
+                .iter()
+                .filter(|w| w["role"] == "kanban")
+                .find_map(|w| w["data"]["columns"][name].as_array())
+                .map(|a| {
+                    a.iter()
+                        .map(|v| v["id"].as_str().unwrap_or("").to_string())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        assert_eq!(column("open"), ["t3", "t2"], "open column, newest first");
+        assert_eq!(column("closed"), ["t1"], "closed column");
+
+        for w in widgets {
+            let ty = w.get("type").and_then(|t| t.as_str()).unwrap_or("");
+            assert!(
+                allowed.contains(ty),
+                "widget name not in the vocabulary: {ty}"
+            );
+        }
+        let mut fallback_roles: Vec<&str> = widgets
+            .iter()
+            .filter(|w| w.get("type").and_then(|t| t.as_str()) == Some("HubFallback"))
+            .filter_map(|w| w.get("role").and_then(|r| r.as_str()))
+            .collect();
+        fallback_roles.sort();
+        assert_eq!(
+            fallback_roles,
+            ["graph", "journal", "morning", "thread", "whatsnew"],
+            "roles with content and no vocabulary are HubFallback, one by one"
+        );
+
+        for role in ["agenda", "attempts", "laws", "presence"] {
+            assert!(
+                widgets.iter().all(|w| w["role"] != role),
+                "{role} has nothing to show"
+            );
+        }
+
+        assert_eq!(pointer.sha256, crate::hub::sha256_hex(&bytes));
+        assert_eq!(pointer.widget_set_version, version);
+        assert_eq!(pointer.fallback_text, "HubFallback");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     // test:hub_plugin_view_conformance_real_vocab:start
     //   purpose: Conformance against the REAL vocabulary file, run only when
     //            MATRIX_HS_WIDGETS_VOCAB points at it (acceptance checklist):
@@ -1189,7 +1948,8 @@ mod tests {
         std::fs::write(dir.join("projects").join("alpha.md"), "# Alpha\n").unwrap();
         let pkg = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/hub");
         let s = Scripting::default();
-        s.load_dir(pkg.to_str().expect("utf-8 package path"));
+        s.load_dir(pkg.to_str().expect("utf-8 package path"))
+            .expect("test package must load under the sandbox");
         s.set_hub_dir(&dir);
         s.set_widgets_vocab(&path);
         eval::<String>(
@@ -1236,7 +1996,7 @@ mod tests {
         .unwrap();
 
         let s = Scripting::default();
-        s.load_dir("");
+        s.load_dir("").expect("empty dir is a sandbox no-op");
         s.set_widgets_vocab(&file);
         let summary = eval::<String>(
             &s,
@@ -1296,7 +2056,8 @@ mod tests {
 
         std::env::set_var("MATRIX_HS_WIDGETS_VOCAB", &file);
         let s = Scripting::default();
-        s.load_dir(empty.to_str().expect("utf-8 dir"));
+        s.load_dir(empty.to_str().expect("utf-8 dir"))
+            .expect("empty dir is a sandbox no-op");
         let n = eval::<usize>(
             &s,
             r#"
@@ -1310,7 +2071,8 @@ mod tests {
 
         std::env::remove_var("MATRIX_HS_WIDGETS_VOCAB");
         let s2 = Scripting::default();
-        s2.load_dir(empty.to_str().expect("utf-8 dir"));
+        s2.load_dir(empty.to_str().expect("utf-8 dir"))
+            .expect("empty dir is a sandbox no-op");
         let n = eval::<usize>(
             &s2,
             r#"
@@ -1344,7 +2106,7 @@ mod tests {
         let path = PathBuf::from(path);
         let raw = std::fs::read_to_string(&path).expect("vocab file must be readable");
         let s = Scripting::default();
-        s.load_dir("");
+        s.load_dir("").expect("empty dir is a sandbox no-op");
         s.set_widgets_vocab(&path);
         let joined = eval::<String>(
             &s,
@@ -1372,7 +2134,7 @@ mod tests {
     //            comes from the synthetic vocabulary's thread role (not a
     //            hardcoded name); the measured fields are printed by name.
     //   input:  fixture hub dir (projects/alpha.md, tasks.*.events.jsonl with a
-    //           root add plus report/attempt/close answers and a second root),
+    //           root add plus report/attempt answers and a second root),
     //           synthetic vocab binding a thread widget; real plugins/hub.
     //   output: package JSON thread widget data.cards carries t1 root + answers;
     //           assertions pass; eprintln names root, answer count, senders.
@@ -1392,7 +2154,6 @@ mod tests {
                 r#"{"ev":"add","id":"t1","project":"alpha","agent":"head","ts":100,"text":"ship the card"}"#,
                 r#"{"ev":"report","id":"t1","project":"alpha","agent":"dev","ts":101,"kind":"report","text":"first answer"}"#,
                 r#"{"ev":"attempt","id":"t1","project":"alpha","agent":"dev","ts":102,"kind":"attempt","text":"second answer"}"#,
-                r#"{"ev":"close","id":"t1","project":"alpha","agent":"head","ts":103,"status":"done"}"#,
                 r#"{"ev":"add","id":"t2","project":"alpha","agent":"head","ts":104,"text":"other root"}"#,
             ]
             .join("\n")
@@ -1411,7 +2172,8 @@ mod tests {
 
         let pkg = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/hub");
         let s = Scripting::default();
-        s.load_dir(pkg.to_str().expect("utf-8 package path"));
+        s.load_dir(pkg.to_str().expect("utf-8 package path"))
+            .expect("test package must load under the sandbox");
         s.set_hub_dir(&hub);
         s.set_widgets_vocab(&vocab);
 
@@ -1493,14 +2255,149 @@ mod tests {
             .iter()
             .map(|a| a.get("sender").and_then(|s| s.as_str()).unwrap_or("?"))
             .collect();
+        assert_eq!(answers.len(), 2, "t1 carries exactly the report and the attempt");
+        assert_eq!(senders, vec!["dev", "dev"], "every answer keeps its writer's signature");
+        let t2 = cards
+            .iter()
+            .find(|c| c.get("id").and_then(|i| i.as_str()) == Some("t2"))
+            .expect("t2 card present");
+        assert_eq!(
+            t2.get("root").and_then(|r| r.get("sender")).and_then(|s| s.as_str()),
+            Some("head"),
+            "t2 root keeps its writer's signature"
+        );
+        assert_eq!(
+            t2.get("n_answers").and_then(|n| n.as_i64()),
+            Some(0),
+            "t2 has no answers"
+        );
+        let sha = crate::hub::sha256_hex(&bytes);
         eprintln!(
-            "CARD_OK widget={} root=t1 root_sender={} answers={} answer_senders={:?}",
+            "CARD_OK widget={} cards={} root=t1 root_sender={} answers={} answer_senders={:?} \
+             t2_root_sender=head t2_answers=0 package_bytes={} package_sha256={}",
             thread.get("type").and_then(|t| t.as_str()).unwrap_or("?"),
+            cards.len(),
             root_sender,
             answers.len(),
-            senders
+            senders,
+            bytes.len(),
+            sha
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // test:script_callbacks_run_under_sandbox:start
+    //   purpose: Guard the D7 callback seam: os.time() and a busy loop used from
+    //            on_message/on_timer return mlua::Error to the host instead of a
+    //            panic, and a normal callback delivers an outgoing send through
+    //            the host API (no Lua network global).
+    //   input:  temp dirs with the three Lua sources, written by the test.
+    //   output: Err for the two violations; normal hooks answer and the outbox
+    //           holds the three delivered (room, text) pairs; no panic anywhere.
+    //   sideEffects: creates and removes temp dirs; no hub, no network, no env changes.
+    // test:script_callbacks_run_under_sandbox:end
+    #[test]
+    fn script_callbacks_run_under_sandbox() {
+        let base =
+            std::env::temp_dir().join(format!("mhs_callbacks_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+
+        let denied = base.join("denied_time");
+        std::fs::create_dir_all(&denied).unwrap();
+        std::fs::write(
+            denied.join("hook.lua"),
+            "function on_message(u, r, b) return os.time() > 0 end\n",
+        )
+        .unwrap();
+        let denied_host = Scripting::default();
+        denied_host
+            .load_dir(denied.to_str().unwrap())
+            .expect("denied-time script must still load");
+        let res = denied_host
+            .on_message("@a:localhost", "!r:localhost", "ping")
+            .expect("on_message hook exists");
+        assert!(res.is_err(), "os.time() in a callback must error to the host: {res:?}");
+
+        let runaway = base.join("runaway");
+        std::fs::create_dir_all(&runaway).unwrap();
+        std::fs::write(
+            runaway.join("hook.lua"),
+            "function on_timer(now) while true do end end\n",
+        )
+        .unwrap();
+        let runaway_host = Scripting::default();
+        runaway_host
+            .load_dir(runaway.to_str().unwrap())
+            .expect("runaway script must still load");
+        let res = runaway_host.on_timer(0).expect("on_timer hook exists");
+        let err = res.expect_err("busy loop in a callback must error to the host");
+        assert!(err.to_string().contains("time limit"), "expected time-limit error: {err}");
+
+        let good = base.join("good");
+        std::fs::create_dir_all(&good).unwrap();
+        std::fs::write(
+            good.join("hook.lua"),
+            "function on_message(u, r, b) hub_send(r, 'msg:'..b) return true end\n\
+             function on_command(u, r, c, a) hub_send(r, 'cmd:'..c) return true end\n\
+             function on_timer(now) hub_send('timer', tostring(now)) return true end\n",
+        )
+        .unwrap();
+        let good_host = Scripting::default();
+        good_host
+            .load_dir(good.to_str().unwrap())
+            .expect("normal script must load under the sandbox");
+        assert_eq!(
+            good_host
+                .on_message("@a:localhost", "!r:localhost", "hi")
+                .expect("on_message hook exists")
+                .expect("on_message must not error"),
+            true
+        );
+        assert_eq!(
+            good_host
+                .on_command("@a:localhost", "!r:localhost", "join", "x")
+                .expect("on_command hook exists")
+                .expect("on_command must not error"),
+            true
+        );
+        assert_eq!(
+            good_host
+                .on_timer(42)
+                .expect("on_timer hook exists")
+                .expect("on_timer must not error"),
+            true
+        );
+        let sends = good_host.take_sends();
+        assert_eq!(sends.len(), 3, "three callbacks must deliver three sends: {sends:?}");
+        assert_eq!(sends[0], ("!r:localhost".to_string(), "msg:hi".to_string()));
+        assert_eq!(sends[1], ("!r:localhost".to_string(), "cmd:join".to_string()));
+        assert_eq!(sends[2], ("timer".to_string(), "42".to_string()));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(all(test, feature = "scripting"))]
+mod conversion_tests {
+    use super::lua_to_json;
+    use mlua::{Lua, Value as LuaValue};
+
+    #[test]
+    fn a_hostile_value_is_refused() {
+        let lua = Lua::new();
+        for src in [
+            "local t = {} t.me = t return t",
+            "local t = {1} for _ = 1, 60 do t = {t, t} end return t",
+            "local s, t = string.rep('a', 1024 * 1024), {} for i = 1, 64 do t[i] = s end return t",
+        ] {
+            let value: LuaValue = lua.load(src).eval().unwrap();
+            assert!(lua_to_json(value).is_err(), "{src}");
+        }
+        let value: LuaValue = lua.load("return {a = {1, 2}, b = 'x'}").eval().unwrap();
+        assert_eq!(
+            lua_to_json(value).unwrap().to_string(),
+            r#"{"a":[1,2],"b":"x"}"#
+        );
     }
 }

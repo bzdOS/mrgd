@@ -1,9 +1,11 @@
 -- plugins/hub/hub.lua — read-only view over the node's hub state.
 -- The host binds the hub_* natives to this node's hub directory at load time;
--- this module only aggregates them. No storage of its own, no writes.
+-- this module only aggregates them. No storage of its own and no writes to the
+-- hub: role answers and ✅/❌ reactions leave only through the host's hub_send
+-- outbox as typed {kind, card, value} payloads, drained by the hub tick.
 -- Widget names come exclusively from the vocabulary served by
--- hub_widgets_vocab(): a part whose role the vocabulary lacks, or whose data
--- source this read surface does not have, is served as HubFallback instead.
+-- hub_widgets_vocab(): a part with nothing to show is left out of the view, and
+-- a part with content whose role the vocabulary lacks is served as HubFallback.
 
 -- hub_plugin_overview:start
 --   purpose: Aggregate the hub read surface for one project room: room count
@@ -31,24 +33,31 @@ function hub_plugin_overview(room_id)
     }
 end
 
--- view_roles:start
---   purpose: The parts of the "HubWhole" view in display order. A role is the
---            semantic group of a vocabulary line (kanban/graph/thread/...);
+-- view_parts:start
+--   purpose: The parts of the "HubWhole" view in display order: what happens
+--            now first (open tasks, journal), the reference parts last. A role
+--            is the semantic group of a vocabulary line (kanban/graph/...);
 --            hub_widget_view maps each role to a widget name of the vocabulary
---            and to the data this read surface can supply.
+--            and to the data this read surface can supply. The kanban is two
+--            parts, one per column, so the journal stands between them.
 --   input:   none
---   output:  array of role names
+--   output:  array of part names; ROLE_OF gives the role of a part that is not
+--            its own role
 --   sideEffects: none
--- view_roles:end
-local VIEW_ROLES = {
-    "kanban", "graph", "presence", "laws", "journal",
-    "attempts", "morning", "whatsnew", "agenda", "thread",
+-- view_parts:end
+local VIEW_PARTS = {
+    "open", "journal", "closed", "graph", "attempts",
+    "morning", "whatsnew", "agenda", "thread", "presence", "laws",
 }
+local ROLE_OF = { open = "kanban", closed = "kanban" }
+
+-- The view shows who checked in during the last day.
+local PRESENT_WITHIN_SECS = 24 * 60 * 60
 
 -- fallback_widget:start
---   purpose: The one widget served for a part that cannot be built: its role
---            has no widget name in the vocabulary, or the read surface has no
---            data for it. Agreed degradation path of the view.
+--   purpose: The one widget served for a part that cannot be drawn: it has
+--            content but its role has no widget name in the vocabulary. Agreed
+--            degradation path of the view.
 --   input:   none
 --   output:  widget name string
 --   sideEffects: none
@@ -72,33 +81,50 @@ local function first_widget(vocab, role)
 end
 
 -- kanban_data:start
---   purpose: Kanban columns of the room's task events: one card per task id
---            seen, in first-seen order, under "open" until a close/done event
---            moves it to "closed".
---   input:   task events from hub_room_events(room_id)
---   output:  table { tasks: number, columns: { open: {id...}, closed: {id...} } }
+--   purpose: Kanban columns of the room's tasks; the host folds the events into
+--            cards (add plus every later patch) and bounds them.
+--   input:   hub_task_cards(room_id) -> { total, items }, hub_presence() rows
+--   output:  table { tasks, columns: { open: {card...}, closed: {card...} } },
+--            card = { id, title, status, updated?, priority?, assignee?, dep?,
+--            live? }; live = a fresh presence row works on the task
 --   sideEffects: none
 -- kanban_data:end
-local function kanban_data(events)
-    local order, state = {}, {}
-    for _, ev in ipairs(events) do
-        local id = ev.id
-        if type(id) == "string" then
-            if state[id] == nil then
-                state[id] = "open"
-                order[#order + 1] = id
-            end
-            if ev.ev == "close" or ev.ev == "done" or ev.status == "done" then
-                state[id] = "closed"
-            end
+local function kanban_data(cards, present)
+    local busy = {}
+    for _, p in ipairs(present) do
+        if p.fresh and p.task_id and p.state ~= "waiting" and p.state ~= "exit" then
+            busy[tostring(p.task_id)] = true
         end
     end
     local columns = { open = {}, closed = {} }
-    for _, id in ipairs(order) do
-        local col = columns[state[id]]
-        col[#col + 1] = id
+    for _, c in ipairs(cards.items) do
+        local col = c.closed and columns.closed or columns.open
+        col[#col + 1] = {
+            id = c.id,
+            title = c.title,
+            priority = c.priority,
+            assignee = c.assignee,
+            dep = c.dep,
+            status = c.status,
+            updated = c.updated,
+            live = busy[c.id],
+        }
     end
-    return { tasks = #order, columns = columns }
+    return { tasks = cards.total, columns = columns }
+end
+
+-- kanban_column:start
+--   purpose: One column of the kanban as its own part.
+--   input:   kanban_data() result, column name
+--   output:  the part, or nil for an empty column
+--   sideEffects: none
+-- kanban_column:end
+local function kanban_column(kanban, column)
+    local cards = kanban.columns[column]
+    if #cards == 0 then
+        return nil
+    end
+    return { tasks = kanban.tasks, columns = { [column] = cards } }
 end
 
 -- graph_data:start
@@ -106,25 +132,16 @@ end
 --            dependency a task event declares (depends_on), plus the length of
 --            the longest dependency chain (critical path; 0 without edges).
 --            Cycles are cut by a visiting set.
---   input:   task events from hub_room_events(room_id)
+--   input:   task cards from hub_task_cards(room_id).items
 --   output:  table { nodes: {id...}, edges: {{from, to}...}, critical_path: number }
 --   sideEffects: none
 -- graph_data:end
-local function graph_data(events)
-    local nodes, seen, edges = {}, {}, {}
-    for _, ev in ipairs(events) do
-        local id = ev.id
-        if type(id) == "string" and not seen[id] then
-            seen[id] = true
-            nodes[#nodes + 1] = id
-        end
-        local deps = ev.depends_on
-        if type(id) == "string" and type(deps) == "table" then
-            for _, dep in ipairs(deps) do
-                if type(dep) == "string" then
-                    edges[#edges + 1] = { from = dep, to = id }
-                end
-            end
+local function graph_data(cards)
+    local nodes, edges = {}, {}
+    for _, card in ipairs(cards) do
+        nodes[#nodes + 1] = card.id
+        for _, dep in ipairs(card.depends_on or {}) do
+            edges[#edges + 1] = { from = dep, to = card.id }
         end
     end
     local adj = {}
@@ -165,15 +182,76 @@ local function graph_data(events)
     return { nodes = nodes, edges = edges, critical_path = critical }
 end
 
--- journal_data:start
---   purpose: Journal part of the view: the room's journal tail as returned by
---            the read surface, with its length.
+-- journal_rows:start
+--   purpose: Journal lines as the client's JournalRow reads them: kind, text and
+--            either time (a ready string) or ts (unix seconds; hub numeric
+--            stamps are milliseconds).
 --   input:   journal tail from hub_journal_tail(room_id)
---   output:  table { lines: number, entries: {line...} }
+--   output:  array of rows
+--   sideEffects: none
+-- journal_rows:end
+local function journal_rows(tail)
+    local rows = {}
+    for _, line in ipairs(tail) do
+        local row = { kind = line.kind or "note", text = line.text or "", agent = line.agent }
+        if type(line.ts) == "string" then
+            row.time = line.ts
+        elseif type(line.ts) == "number" then
+            row.ts = line.ts > 1e11 and math.floor(line.ts / 1000) or line.ts
+        end
+        rows[#rows + 1] = row
+    end
+    return rows
+end
+
+-- journal_data:start
+--   purpose: Journal part of the view: the rows of the tail, with their number.
+--   input:   journal tail from hub_journal_tail(room_id)
+--   output:  table { lines: number, entries: {row...} }
 --   sideEffects: none
 -- journal_data:end
 local function journal_data(tail)
-    return { lines = #tail, entries = tail }
+    local rows = journal_rows(tail)
+    return { lines = #rows, entries = rows }
+end
+
+-- people_data:start
+--   purpose: Presence part of the view as the client reads it.
+--   input:   hub_presence() rows
+--   output:  array of { name, note?, state? }
+--   sideEffects: none
+-- people_data:end
+local function people_data(rows)
+    local people = {}
+    for _, p in ipairs(rows) do
+        people[#people + 1] = { name = p.agent or p.name, note = p.status or p.note, state = p.state }
+    end
+    return people
+end
+
+-- digest_data:start
+--   purpose: Morning/whatsnew part of the view: journal rows from the read
+--            tail plus a per-kind count sparkline, so both digest roles can
+--            render through the vocabulary's row and metric widgets. Shapes
+--            read data only — no hub logic lives in the widgets.
+--   input:   journal tail from hub_journal_tail(room_id)
+--   output:  table { rows = {line...}, metrics = {{label, values}...} }
+--   sideEffects: none (reads the tail value only; writes nothing)
+-- digest_data:end
+local function digest_data(tail)
+    local counts, order = {}, {}
+    for _, line in ipairs(tail) do
+        local kind = (type(line) == "table" and line.kind) or "note"
+        if counts[kind] == nil then
+            order[#order + 1] = kind
+        end
+        counts[kind] = (counts[kind] or 0) + 1
+    end
+    local metrics = {}
+    for _, kind in ipairs(order) do
+        metrics[#metrics + 1] = { label = kind, values = { counts[kind] } }
+    end
+    return { rows = journal_rows(tail), metrics = metrics }
 end
 
 -- attempts_data:start
@@ -269,16 +347,92 @@ local function card_data(events)
     return { n = #list, cards = list }
 end
 
+-- filled:start
+--   purpose: A part is in the view only when it has something to show; the
+--            client would otherwise draw a dash or a bare heading.
+--   input:   the list the part is made of, the part
+--   output:  the part, or nil for an empty list
+--   sideEffects: none
+-- filled:end
+local function filled(list, part)
+    if #list == 0 then
+        return nil
+    end
+    return part
+end
+
+-- offered:start
+--   purpose: The actions of the view. "on" says where the client draws one
+--            ("task": in a card's dialog, it adds id; "project": a button, it
+--            adds project); one without "on" is not drawn. Only an action with
+--            writes = true may write.
+--   input:   none
+--   output:  array of { id, on?, label?, fields?, writes }
+--   sideEffects: none
+-- offered:end
+local function words(en, ru)
+    return { en = en, ru = ru }
+end
+
+local function choice(value, en, ru)
+    return { value = value, label = words(en, ru) }
+end
+
+local function offered()
+    return {
+        {
+            id = "task_add",
+            on = "project",
+            label = words("New task", "Новая задача"),
+            fields = {
+                { name = "title", label = words("Title", "Название"), kind = "text", required = true },
+                {
+                    name = "priority",
+                    label = words("Priority", "Важность"),
+                    kind = "choice",
+                    options = { choice("normal", "Normal", "Обычная"), choice("high", "High", "Высокая") },
+                },
+            },
+            writes = true,
+        },
+        {
+            id = "task_set",
+            on = "task",
+            label = words("Status", "Статус"),
+            fields = {
+                {
+                    name = "status",
+                    label = words("Status", "Статус"),
+                    kind = "choice",
+                    required = true,
+                    options = {
+                        choice("open", "Open", "Открыта"),
+                        choice("in_progress", "In progress", "В работе"),
+                        choice("blocked", "Blocked", "Ждёт"),
+                        choice("done", "Done", "Сделана"),
+                        choice("closed", "Closed", "Закрыта"),
+                    },
+                },
+            },
+            writes = true,
+        },
+        { id = "report", writes = true },
+        { id = "presence", writes = true },
+    }
+end
+
 -- hub_widget_view:start
 --   purpose: The "HubWhole" rfw description of one project room: each part of
---            VIEW_ROLES carries the widget name its vocabulary role assigns
---            plus the hub data this read surface can give it; a role missing
---            from the vocabulary or without a data source is served as
---            HubFallback. No vocabulary at all (env unset / file unreadable)
+--            VIEW_PARTS carries the widget name its vocabulary role assigns
+--            plus the hub data this read surface can give it; a role without
+--            content is left out, a role with content but no vocabulary name is
+--            served as HubFallback. No vocabulary at all (env unset / file unreadable)
 --            degrades the whole view to one HubFallback widget.
---   input:   room_id (string) — project room "!hub-<slug>:hubd".
+--   input:   room_id (string) — project room "!hub-<slug>:hubd", or the plugin
+--            room "!hubd-hub:hubd" for the whole hub.
 --   output:  table { data = { view: "HubWhole", by_role: { role = type } },
---            widgets: {{type, role, data?}, ...} }.
+--            widgets: {{type, role, data?, composition}, ...} }, where
+--            composition lists every vocabulary name of that role.
 --   sideEffects: none (reads hub files through the hub_* natives only).
 -- hub_widget_view:end
 function hub_widget_view(room_id)
@@ -290,46 +444,289 @@ function hub_widget_view(room_id)
                 by_role = { whole = FALLBACK_WIDGET },
             },
             widgets = { { type = FALLBACK_WIDGET, role = "whole" } },
+            actions = offered(),
         }
     end
     local room = room_id or ""
     local events = hub_room_events(room)
     local tail = hub_journal_tail(room)
-    local presence = hub_presence()
+    local present = hub_presence(PRESENT_WITHIN_SECS)
+    local people = people_data(present)
     local laws = hub_laws(room)
+    local cards = hub_task_cards(room)
+    local attempts = attempts_data(events, tail)
+    local thread = card_data(hub_tasks(room))
+    local kanban = kanban_data(cards, present)
     local data = {
-        kanban = kanban_data(events),
-        graph = graph_data(events),
-        presence = { people = presence },
-        laws = { laws = laws },
-        journal = journal_data(tail),
-        attempts = attempts_data(events, tail),
+        open = kanban_column(kanban, "open"),
+        closed = kanban_column(kanban, "closed"),
+        graph = filled(cards.items, graph_data(cards.items)),
+        presence = filled(people, { people = people }),
+        laws = filled(laws, { laws = laws }),
+        journal = filled(tail, journal_data(tail)),
+        attempts = filled(attempts.attempts, attempts),
+        morning = filled(tail, digest_data(tail)),
+        whatsnew = filled(tail, digest_data(tail)),
         -- thread_card:start
         --   purpose: Card (task root plus its answers, each with the agent
         --            signature) for the thread role; the widget name comes
         --            only from the vocabulary, else the loop serves fallback.
         --   input:   hub_tasks(room) task events for the project room.
-        --   output:  data.thread card part; a nil part leaves the role on
-        --            HubFallback. Read-only; no plugin storage, no writes.
+        --   output:  data.thread card part, absent without task events.
+        --            Read-only; no plugin storage, no writes.
         -- thread_card:end
-        thread = card_data(hub_tasks(room)),
+        thread = filled(thread.cards, thread),
     }
     local widgets, by_role = {}, {}
-    for _, role in ipairs(VIEW_ROLES) do
-        local name = first_widget(vocab, role)
-        local part = data[role]
-        local w = { role = role }
-        if name ~= nil and part ~= nil then
-            w.type = name
-            w.data = part
-        else
-            w.type = FALLBACK_WIDGET
+    for _, key in ipairs(VIEW_PARTS) do
+        local part, role = data[key], ROLE_OF[key] or key
+        if part ~= nil then
+            local name = first_widget(vocab, role)
+            local w = { role = role, composition = {} }
+            for _, n in ipairs(vocab.by_role[role] or {}) do
+                w.composition[#w.composition + 1] = n
+            end
+            if name ~= nil then
+                w.type = name
+                w.data = part
+            else
+                w.type = FALLBACK_WIDGET
+            end
+            widgets[#widgets + 1] = w
+            by_role[role] = w.type
         end
-        widgets[#widgets + 1] = w
-        by_role[role] = w.type
     end
     return {
-        data = { view = "HubWhole", by_role = by_role },
+        data = { view = "HubWhole", by_role = next(by_role) and by_role or nil },
         widgets = widgets,
+        actions = offered(),
     }
+end
+
+-- named_project:start
+--   purpose: The project an action names, as a slug: a room id or a slug.
+--   input:   args table
+--   output:  slug or nil
+--   sideEffects: none
+-- named_project:end
+local function named_project(args)
+    local p = args.project
+    if type(p) ~= "string" or p == "" then
+        return nil
+    end
+    return p:match("^!hub%-(.-):hubd$") or p
+end
+
+-- write_project:start
+--   purpose: The project a new record goes to: the named one (created when
+--            new), else the hub's first project.
+--   input:   args table
+--   output:  slug
+--   sideEffects: may create the project card
+-- write_project:end
+local function write_project(args)
+    local name = named_project(args)
+    if not name then
+        local first = hub_rooms()[1]
+        name = first and first.id:match("^!hub%-(.-):hubd$") or "home"
+    end
+    return hub_ensure_project(name)
+end
+
+local TASK_STATUS = {
+    open = true, todo = true, in_progress = true, blocked = true, done = true, closed = true,
+}
+
+local function required(args, key)
+    local v = args[key]
+    if type(v) ~= "string" or v == "" then
+        error("missing " .. key, 0)
+    end
+    return v
+end
+
+local ACTIONS = {}
+
+function ACTIONS.task_add(args)
+    local title = required(args, args.title and "title" or "text")
+    local id, project = hub_new_id(), write_project(args)
+    hub_write_task({
+        ev = "add",
+        id = id,
+        t = {
+            id = id,
+            text = title,
+            project = project,
+            importance = args.priority or args.importance or "normal",
+            assignee = args.assignee,
+            depends_on = args.depends_on,
+            status = "open",
+            created = hub_now(),
+        },
+    })
+    return { id = id, project = project }
+end
+
+function ACTIONS.task_set(args)
+    local id = required(args, "id")
+    if not hub_task_card(id) then
+        error("unknown task " .. id, 0)
+    end
+    if args.status ~= nil and not TASK_STATUS[args.status] then
+        error("unknown status " .. tostring(args.status), 0)
+    end
+    local patch = {
+        status = args.status,
+        text = args.title or args.text,
+        importance = args.priority or args.importance,
+        assignee = args.assignee,
+        depends_on = args.depends_on,
+    }
+    if next(patch) == nil then
+        error("nothing to change", 0)
+    end
+    if args.status == "done" then
+        patch.done = hub_now()
+    end
+    hub_write_task({ ev = "set", id = id, patch = patch })
+    return { id = id }
+end
+
+-- Without a project the list spans the whole hub; status is "open" or "closed".
+function ACTIONS.task_list(args)
+    local cards = hub_task_cards(named_project(args) or "!hubd-hub:hubd")
+    local items = {}
+    for _, c in ipairs(cards.items) do
+        if args.status == nil or (args.status == "closed") == c.closed then
+            items[#items + 1] = c
+        end
+    end
+    return { total = cards.total, open = cards.open, items = items }
+end
+
+function ACTIONS.report(args)
+    local project = write_project(args)
+    hub_write_journal({
+        agent = args.agent or hub_node(),
+        project = project,
+        kind = args.kind or "fact",
+        text = required(args, "text"),
+        task = args.task,
+    })
+    return { project = project }
+end
+
+function ACTIONS.whatsnew(args)
+    local project = named_project(args)
+    local room = project and ("!hub-" .. project .. ":hubd") or "!hubd-hub:hubd"
+    return {
+        journal = journal_rows(hub_journal_tail(room, args.limit and math.floor(args.limit))),
+        tasks = hub_task_cards(room).items,
+    }
+end
+
+-- With a status or state the caller's row is written first; answers who is here.
+function ACTIONS.presence(args)
+    if args.status or args.state then
+        hub_write_presence({
+            agent = args.agent or hub_node(),
+            status = args.status,
+            state = args.state,
+        })
+    end
+    return { people = people_data(hub_presence()) }
+end
+
+-- hub_call:start
+--   purpose: One hub action by name, for a host that lets the plugin write
+--            (it provides the hub_write_* primitives).
+--   input:   tool name, args table
+--   output:  result table; error text on a bad call
+--   sideEffects: what the action writes into the hub files
+-- hub_call:end
+function hub_call(tool, args)
+    local action = ACTIONS[tool]
+    if not action then
+        error("unknown tool " .. tostring(tool), 0)
+    end
+    return action(args)
+end
+
+-- hub_plugin_answer:start
+--   purpose: Turn one role-chat answer into a typed host outbox write:
+--            hub_send(room_id, {kind="answer", card=<card id>, value=yes|no}).
+--            The hub state stays read-only here; only the outbox is touched.
+--   input:   room_id (string), card (string, non-empty), value yes|no or ✅/❌.
+--   output:  true when the write was queued, false on a bad argument.
+--   sideEffects: appends one typed write to the host outbox via hub_send.
+-- hub_plugin_answer:end
+function hub_plugin_answer(room_id, card, value)
+    if type(room_id) ~= "string" or type(card) ~= "string" or card == "" then
+        return false
+    end
+    if value == "✅" then
+        value = "yes"
+    elseif value == "❌" then
+        value = "no"
+    end
+    if value ~= "yes" and value ~= "no" then
+        return false
+    end
+    hub_send(room_id, { kind = "answer", card = card, value = value })
+    return true
+end
+
+-- hub_plugin_reaction:start
+--   purpose: Turn one ✅/❌ reaction on a card into a typed host outbox write:
+--            hub_send(room_id, {kind="reaction", card=<card id>, value=yes|no}).
+--            Any other emoji is ignored; the hub state stays read-only.
+--   input:   room_id (string), card (string, non-empty), key reaction emoji.
+--   output:  true when the write was queued, false on a bad/unknown input.
+--   sideEffects: appends one typed write to the host outbox via hub_send.
+-- hub_plugin_reaction:end
+function hub_plugin_reaction(room_id, card, key)
+    if type(room_id) ~= "string" or type(card) ~= "string" or card == "" then
+        return false
+    end
+    local value
+    if key == "✅" then
+        value = "yes"
+    elseif key == "❌" then
+        value = "no"
+    else
+        return false
+    end
+    hub_send(room_id, { kind = "reaction", card = card, value = value })
+    return true
+end
+
+-- on_message:start
+--   purpose: Chat hook for a role answer in a project room. Recognised body:
+--            `answer <card> yes|no|✅|❌` (the verb is case-insensitive).
+--            Other chat bodies are left to the rest of the host (false).
+--   input:   user id, room id, message body.
+--   output:  true when an answer write was queued, false otherwise.
+--   sideEffects: queues one typed answer write via hub_plugin_answer/hub_send.
+-- on_message:end
+function on_message(user_id, room_id, body)
+    if type(body) ~= "string" then
+        return false
+    end
+    local verb, card, value = body:match("^%s*(%a+)%s+(%S+)%s+(%S+)%s*$")
+    if verb == nil or string.lower(verb) ~= "answer" then
+        return false
+    end
+    return hub_plugin_answer(room_id, card, value)
+end
+
+-- on_reaction:start
+--   purpose: Reaction hook for a role's ✅/❌ on a card/task id: maps the
+--            emoji to yes/no and queues a typed reaction write. Other emoji
+--            are ignored (false).
+--   input:   user id, room id, card/task id, reaction key emoji.
+--   output:  true when a reaction write was queued, false otherwise.
+--   sideEffects: queues one typed reaction write via hub_plugin_reaction/hub_send.
+-- on_reaction:end
+function on_reaction(user_id, room_id, card, key)
+    return hub_plugin_reaction(room_id, card, key)
 end

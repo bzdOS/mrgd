@@ -1,4 +1,4 @@
-# Roadmap — the path to v1.0
+# Roadmap
 
 Status: normative intent, not a schedule. The schedule is
 the v1.0 plan record (kept private) — step-by-step execution of the items below
@@ -8,6 +8,26 @@ not state. Companion to
 [`docs/DESIGN.md`](docs/DESIGN.md),
 the deployment topology record (kept private), and
 [`docs/AGENT-USE-CASES.md`](docs/AGENT-USE-CASES.md).
+
+## 0.1.0, the first public release (2026-12-24)
+
+This is the current state; the sections below are dated history and the plan
+they were written against. "v1.0" in them names a milestone of that plan, not a
+released version: the first tagged release is 0.1.0, see
+[`CHANGELOG.md`](CHANGELOG.md).
+
+Since the 2026-12-21 review the hub moved into applications: it is kept in a git
+repository and synced over ssh in process, its view comes from a plugin the hub
+itself can carry, a device can take it from a node with a one-time invite, and
+git itself runs in process.
+
+Open:
+
+1. The two-node soak has no published verdict.
+2. No Matrix federation and no state resolution v2 (see "Non-goals").
+3. No prebuilt binaries.
+
+---
 
 ## What this is for
 
@@ -144,7 +164,7 @@ verdict above):
    so the former caveat ("a reboot on either side ends the mesh") is withdrawn.
    Separately, the homeserver the owner actually uses daily remains the
    **gamma** node (the deployment topology record (kept private) §3a) and is deliberately *not* in the
-   mesh: it is a single non-cluster build carrying real household traffic, and
+   mesh: it is a single non-cluster build carrying real everyday traffic, and
    joining it is the owner's call, not a deployment step. Measurements: the deployment topology record (kept private) §3b and §3c.
 
 ### Definition of v1.0
@@ -190,6 +210,188 @@ createRoom/invite gaps, 2026-07-20). Prioritize accordingly.
 Those two sources are the two halves of §"What this is for" reporting in: the
 queue is the bus, Element X is the window. Both count. The queue has been the
 sharper of the two, which is consistent with where the product is.
+
+---
+
+## Progress review 2026-12-17
+
+This file was last edited 2026-09-28. Since then 536 non-merge commits have
+landed on main (`git rev-list --no-merges --count 6f4ea67..origin/main`, measured
+2026-12-17), and many of them belong to two lines this file did not describe: the
+M5 soak and the bus/runtime seam. Recorded here with their state, so the next
+stage is chosen rather than drifted into.
+
+### M5 soak
+
+- ✅ **Single-node soak: closed.** Six hours on the isolated single-node stand;
+  the verdict is [`docs/soak-verdict-2026-11-13.md`](docs/soak-verdict-2026-11-13.md).
+  RSS slopes over the analysed windows: +4.81 / +2.39 / +3.45 MiB/h. The
+  previously suspected ~15 MiB/h growth is not confirmed at RSS level; the
+  allocator view was unreadable in that run, so allocator-level growth is
+  neither confirmed nor refuted.
+- **Two-node soak: in progress** (opened 2026-12-16). No verdict published yet.
+  The watcher is `scripts/stand-soak-watch.sh`, whose two-node mode keeps a CSV
+  per node and ends with one combined verdict.
+
+### The bus/runtime seam ([`docs/adr-seam.md`](docs/adr-seam.md), §6 path)
+
+The ADR's §6 migration path is moving: its first three slices are in trunk, and
+the data package contract and the concurrent-edit tests the next steps lean on
+are settled too.
+
+- ✅ **1. Bus trait** (`crates/bus`). `Bus` with subscribe/send/state/media plus
+  the id and filter types that cross it; std-only (no dependencies), which is
+  what lets the bus build and test without the runtime. The "grep hub over the
+  bus is empty" half of gate (а), ordered after the hub-rooms move, is clean as
+  of 2026-12-17; the build-and-test half waits for the cargo slot.
+- ✅ **2. Runtime crate** (`crates/runtime`). The Lua scripting host moved out
+  of the server, the MCP plugin process host, the plugin manifest (TOML types
+  and validation) and the Lua sandbox (no io/os/network, bytecode refused).
+- ✅ **3. hub-rooms / hub_replic move.** The hub replication rules live in the
+  runtime crate behind a `HubHost` trait; the server keeps only an effects
+  adapter over its state. One implementation of the rules.
+- ✅ **Data package contract.** The hub view is a package
+  `{ data = { view, by_role }, widgets }` in both the normal and the fallback
+  path.
+- ✅ **Concurrent-edit tests.** One task edited concurrently from two nodes
+  converges in both arrival orders — on the hub mirror and on the git loopback
+  transport — with the same invariants each way (both markers alive, the
+  combined sorted task-event set equal, manifest sha256 equal), and the two
+  orders agreeing on the result.
+
+### Next stage
+
+1. **Close the two-node soak** and publish its verdict in the same shape as the
+   single-node one. That ends M5; whether matrix-hs is enabled on the owner's
+   line stays the owner's decision.
+2. **Finish the seam's gates and move up the ADR path.** The hub-grep half of
+   gate (а) is clean and its build-and-test half is one cargo run away; after
+   that come §6 step 4 (rfw renderer and widget dictionary, client track),
+   step 5 (the hubd plugin: data plus the "whole hub" view as rfw through the
+   runtime) and step 6 (catalog, witnesses, storefront). Step 5 is the next
+   slice on this repo's side.
+
+---
+
+## Progress review 2026-12-18
+
+Two updates to the bus/runtime seam since the previous review. Both are on the
+runtime side; the bus trait itself is unchanged.
+
+### The bus/runtime seam ([`docs/adr-seam.md`](docs/adr-seam.md), §6 path)
+
+- ✅ **4. Production Lua plugins run inside the sandbox.** The production
+  scripting host now loads plugins through the memory- and time-limited Lua
+  sandbox instead of the unrestricted standard library. io, os, package and
+  the loaders are removed, resource ceilings apply, and a script that breaks a
+  limit or calls a removed global returns an error to the host instead of
+  panicking, leaving the previously loaded state in place. Hot reload of
+  scripts is unchanged. Merged 2026-12-18.
+
+### Next stage
+
+1. **Script callbacks under the same sandbox.** Add `on_message`, `on_command`
+   and `on_timer` hooks and a script-initiated send, with the same memory and
+   time ceilings as the sandbox now used for production plugins. This is the
+   next slice in `crates/runtime`; the plugin view and the bus trait stay out
+   of it.
+
+---
+
+## Progress review 2026-12-20
+
+This file was last edited 2026-12-18 (`0cf7706`). Since then 25 non-merge
+commits have landed on main (`git rev-list --no-merges --count 0cf7706..origin/main`,
+measured 2026-12-20), and three of the lines tracked here moved: the concurrent
+card race, the soak's memory bound, and sync.
+
+### Card race
+
+- ✅ **The concurrent card race converges.** Two nodes editing one card section
+  at the same time assemble the same card and keep exactly one of the two
+  concurrent bodies. The convergence test had been `#[ignore]`d as the
+  reproducer of the fault; it is un-ignored and passing (`b9115ed13c`,
+  `hub_replic_conflict_card_race_converges` in
+  `crates/runtime/tests/hub_server_replic_test.rs`).
+
+### M5 soak
+
+- ✅ **The virtual-size bound held for three windows in a row.** The fix that
+  bounds the server's VSZ kept soak windows 2–4 under the 2 GiB bound; the peak
+  reached in the series was 1 099 587 584 B against 2 147 483 648 B. RSS still
+  grows slowly: the single-node verdict's Theil–Sen slopes are +4.81 / +2.39 /
+  +3.45 MiB/h, and its allocator view was unreadable, so the ~15 MiB/h
+  suspicion is neither confirmed nor refuted at allocator level.
+- **Two-node soak: still in progress** (opened 2026-12-16). No verdict
+  published yet.
+
+### Sync
+
+- ✅ **The sync chain is in trunk, counted by the merges themselves.** Five
+  commits, all reachable from `origin/main`: `f9043be` (withhold events and
+  invites from ignored senders), `d6a7e67` (read the spec-form
+  `ignored_user_list` and still deliver ignored state events), `33d1a98` (the
+  lenient array form of `ignored_users`), `4c4f51c` (trim filtered initial sync
+  to the room-card state minimum), `b30cb4a` (curate operator membership out of
+  dead entity rooms).
+
+### Bus/runtime seam
+
+- ✅ **The callback slice named as next on 2026-12-18 landed** (`02f254b`):
+  `on_message`, `on_command` and `on_timer` enter through the shared sandbox
+  clock, and outgoing sends go through a native `hub_send` into a host outbox
+  drained by `take_sends`. Guard test: `script_callbacks_run_under_sandbox`.
+
+### Next stage
+
+1. **Find the leak, then repeat the soak.** The 2026-12-15 alloc-peak sweep
+   points at allocator-retained freed extents (~443.5 MB retained at the end of
+   the run) from transient replay buffers; locate the holder, fix it, and
+   confirm with a repeat soak rather than one window.
+2. **Close the two-node soak (M5)** and publish its verdict in the same shape
+   as the single-node one. Whether matrix-hs is enabled on the owner's line
+   stays the owner's decision.
+
+---
+
+## Progress review 2026-12-21
+
+This file was last edited 2026-12-20 (`12e61f4`). Since then 21 non-merge
+commits have landed on main (`git rev-list --no-merges --count 12e61f4..origin/main`,
+measured 2026-12-21), and the replic line moved: the journal is typed in every
+mode, the consumer keeps the shape it reads, and media is pulled before the fold.
+
+### Hub replic (typed journal and the consumer seam)
+
+- ✅ **The journal is typed in every mode, and the consumer still reads it.**
+  `fafb035` turned journal entries into typed timeline events and `e083ee2` did
+  the same for tasks as typed card state and edit timeline; `556dacc` then kept
+  the consumer working by publishing the legacy `m.room.message` append
+  *beside* the typed event rather than instead of it. The consumer trunk is
+  green on k2 with the shim (`HUBFIXTURE k1–k4`).
+- ✅ **Media is pulled before a pointer carrier is folded.** `0981f26`: the
+  peer pulls the media a pointer carrier names before the peer fold, so a
+  folded pointer never names a blob the node cannot read.
+- ✅ **The replic line drops the legacy append ingest.** The journal is a typed
+  `JournalEntry` in all modes, and the single-room pin accepts a legacy append
+  only as a mirror of a typed journal event (same path, same body) — never on
+  its own. Accepted on the replic branch 2026-12-21; the merge into main goes
+  through the usual gate.
+
+### Next stage
+
+Next stage: the consumer trunk gate after the slice merge, the two-node soak
+(M5) verdict, and the observation-window defects.
+
+1. **Gate the consumer trunk after the slices merge.** The hub publication
+   contract is the consumer's only surface; with the shim and the typed pin in
+   main, run k2 on the trunk again before the next slice, so a red consumer is
+   caught at the merge rather than after it.
+2. **Close the two-node soak (M5)** and publish its verdict in the same shape
+   as the single-node one. Whether matrix-hs is enabled on the owner's line
+   stays the owner's decision.
+3. **Fix the defects the observation window turned up** and re-run the window;
+   a verdict read off a window with known defects is not a verdict.
 
 ---
 
@@ -607,7 +809,7 @@ and it is the release that would matter to anyone outside this operator.
 ## VoIP (hubd task `matrix-hs#gamma-5`) — server+relay proven end-to-end on LAN
 
 Reclassified from non-goal to on-the-path once a concrete consumer appeared:
-the EchoEar-2ST nursery-monitor speaker/mic (a companion project, not in this
+the EchoEar-2ST speaker/mic (a companion project, not in this
 repository). That
 reclassification is the "devices" half of §"What this is for" doing its job —
 a real machine on the bus asked for something, and that is the only thing that

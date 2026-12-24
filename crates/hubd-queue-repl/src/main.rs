@@ -265,8 +265,16 @@ async fn sub_loop(repl: Arc<Repl>, session: zenoh::Session) {
     }
 }
 
+#[path = "../../../src/argv.rs"]
+mod argv;
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let help = "queue replication, configured by HUBD_QUEUE_* variables";
+    if let Some(code) = argv::answered(&args, &[], help) {
+        std::process::exit(code);
+    }
     // Initialize a tracing subscriber so RUST_LOG=zenoh=trace reveals session
     // handshake / interest propagation / routing (debug aid for cross-node delivery).
     let _ = tracing_subscriber::fmt()
