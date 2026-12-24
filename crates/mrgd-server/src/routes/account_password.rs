@@ -217,7 +217,7 @@ pub async fn post_change_password(
             }
         }
     };
-    if !crate::auth::verify_password(&current_hash, current_password) {
+    if !crate::auth::verify_password_off(&current_hash, current_password).await {
         return error_response(
             StatusCode::FORBIDDEN,
             "M_FORBIDDEN",
@@ -235,7 +235,7 @@ pub async fn post_change_password(
             )
         }
     };
-    let new_hash = match crate::auth::hash_password(new_password) {
+    let new_hash = match crate::auth::hash_password_off(new_password).await {
         Ok(h) => h,
         Err(e) => {
             return error_response(

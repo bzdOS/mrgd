@@ -467,7 +467,7 @@ pub async fn post_register(
     // AS-created accounts have no password any client could present — their
     // only authentication is the AS token (see auth::unusable_password_hash).
     let password_hash = if as_authorized {
-        crate::auth::unusable_password_hash()
+        crate::auth::unusable_password_hash_off().await
     } else {
         let password_raw = body.password.as_deref().unwrap_or("");
         // Token gate: the owner sets the account password in the same registration
@@ -483,7 +483,7 @@ pub async fn post_register(
             )
                 .into_response();
         }
-        match crate::auth::hash_password(password_raw) {
+        match crate::auth::hash_password_off(password_raw).await {
             Ok(h) => h,
             Err(e) => {
                 return (

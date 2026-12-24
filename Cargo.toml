@@ -101,3 +101,11 @@ zenoh-util         = { git = "https://github.com/bzdOS/zenoh-freebsd" }
 # but Alpha. Keep the forks tracking zenoh =1.9.0 and re-base on upgrade.
 zenoh-link         = { path = "vendor/zenoh-link-patched" }
 zenoh-link-commons = { path = "vendor/zenoh-link-commons-patched" }
+
+# A password hash is the one computation every login test waits for; unoptimized
+# it takes most of a second on an idle machine.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3

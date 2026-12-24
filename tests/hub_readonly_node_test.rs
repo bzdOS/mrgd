@@ -101,7 +101,10 @@ fn start(root: &Path, envs: &[(&str, &str)]) -> (Node, u16) {
 
 // CONTRACT: A call that must answer 200; its JSON body.
 fn ok(port: u16, method: &str, path: &str, token: &str, body: Value) -> Value {
-    let (status, answer) = http(port, method, path, token, &body.to_string()).unwrap();
+    let asked = Instant::now();
+    let (status, answer) = http(port, method, path, token, &body.to_string()).unwrap_or_else(|| {
+        panic!("{method} {path}: no answer after {:?}", asked.elapsed())
+    });
     assert_eq!(status, 200, "{method} {path}: {answer}");
     serde_json::from_str(&answer).unwrap()
 }

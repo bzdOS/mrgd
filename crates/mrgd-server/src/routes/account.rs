@@ -356,7 +356,7 @@ fn device_delete_uia_challenge(state: &Arc<AppState>) -> Response {
     }
 }
 
-fn verify_device_delete_password(
+async fn verify_device_delete_password(
     state: &Arc<AppState>,
     user_id: &str,
     auth: &DeviceDeleteAuth,
@@ -408,7 +408,7 @@ fn verify_device_delete_password(
             }
         }
     };
-    if !crate::auth::verify_password(&password_hash, password) {
+    if !crate::auth::verify_password_off(&password_hash, password).await {
         return Err((
             StatusCode::FORBIDDEN,
             Json(json!({ "errcode": "M_FORBIDDEN", "error": "password does not match" })),
@@ -464,7 +464,7 @@ pub async fn post_delete_devices(
     if auth.auth_type.as_deref() != Some("m.login.password") {
         return device_delete_uia_challenge(&state);
     }
-    if let Err(resp) = verify_device_delete_password(&state, &user_id, &auth) {
+    if let Err(resp) = verify_device_delete_password(&state, &user_id, &auth).await {
         return resp;
     }
 
@@ -529,7 +529,7 @@ pub async fn delete_device(
     if auth.auth_type.as_deref() != Some("m.login.password") {
         return device_delete_uia_challenge(&state);
     }
-    if let Err(resp) = verify_device_delete_password(&state, &user_id, &auth) {
+    if let Err(resp) = verify_device_delete_password(&state, &user_id, &auth).await {
         return resp;
     }
 
