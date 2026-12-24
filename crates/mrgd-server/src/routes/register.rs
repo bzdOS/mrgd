@@ -654,7 +654,9 @@ pub async fn post_register(
         }
     }
     // Persist the new user registration (best-effort — after successful uniqueness check).
-    state.persist_user(username, &password_hash, &device_id);
+    if let Err(e) = state.persist_user(username, &password_hash, &device_id) {
+        eprintln!("matrix-hs persist: {e}");
+    }
 
     // One-time token consumption (token gate): truncate the token file AFTER the
     // account exists, so a replayed token reads as empty and fails closed. An fs

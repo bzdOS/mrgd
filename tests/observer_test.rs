@@ -41,6 +41,7 @@ mod tests {
                     provisional: false,
                     rename_required: false,
                     epoch: 0,
+                    kept_token: None,
                     observer: true,
                     displayname: None,
                     avatar_url: None,

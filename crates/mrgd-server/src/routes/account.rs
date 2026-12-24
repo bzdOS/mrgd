@@ -621,9 +621,8 @@ pub async fn post_deactivate(
     for device in state.list_devices(&target_id).unwrap_or_default() {
         state.remove_device(&target_id, &device);
     }
-    match state.push.pushers.lock() {
-        Ok(mut pushers) => pushers.retain(|key, _| key.0 != target_id),
-        Err(e) => return internal_error(&format!("pushers: {e}")),
+    if let Err(e) = state.change_pushers(|map| map.retain(|key, _| key.0 != target_id)) {
+        return internal_error(&e);
     }
     if let Err(e) = state.mark_device_list_changed(&target_id) {
         return internal_error(&format!("device list: {e}"));
@@ -724,18 +723,11 @@ pub async fn post_logout_all(State(state): State<Arc<AppState>>, headers: Header
         .strip_prefix('@')
         .and_then(|s| s.split(':').next())
         .unwrap_or(&user_id);
-    let epoch = match state.users.lock() {
-        Ok(mut users) => users.get_mut(localpart).map(|record| {
-            record.epoch = record.epoch.saturating_add(1);
-            record.epoch
-        }),
-        Err(e) => return internal_error(&format!("users: {e}")),
-    };
-    if let Some(epoch) = epoch {
-        let record = json!({ "localpart": localpart, "epoch": epoch });
-        if let Err(e) = state.persist_account_state(&record) {
-            return internal_error(&e);
-        }
+    if let Err(e) = state.revoke_sessions(localpart, None) {
+        return internal_error(&e);
+    }
+    if let Err(e) = state.change_pushers(|map| map.retain(|key, _| key.0 != user_id)) {
+        return internal_error(&e);
     }
 
     (StatusCode::OK, Json(json!({}))).into_response()

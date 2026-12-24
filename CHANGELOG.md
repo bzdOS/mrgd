@@ -2,6 +2,13 @@
 
 ## 0.1.1
 
+- Security: changing the password now logs out every other session, unless the
+  client sends `"logout_devices": false`.
+- Notifications survive a server restart. Each belongs to the session that set
+  it: it ends with a logout, a removed device or a password change made from
+  another session.
+- A journal left with an unfinished line by a failed write no longer swallows the
+  record written after it.
 - A node that missed a message no longer falls silently behind: it asks the
   other nodes for it until it has it, and the hub status lists what it waits
   for.

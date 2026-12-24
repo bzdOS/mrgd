@@ -76,6 +76,7 @@
 // END_AI_HEADER
 
 use crate::journal_repair::journal_lines;
+pub use crate::journal_repair::mend_tail;
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File, OpenOptions},
@@ -230,7 +231,6 @@ pub(crate) fn off_executor<R>(f: impl FnOnce() -> R) -> R {
 //   output: none (errors logged to stderr, not propagated)
 //   sideEffects: opens/creates file (cached), appends one line, calls fsync
 fn append_line_blocking(path: &Path, value: &Value) {
-    append_test_hook(path);
     let line = match serde_json::to_string(value) {
         Ok(mut s) => {
             s.push('\n');
@@ -255,14 +255,21 @@ fn append_line_blocking(path: &Path, value: &Value) {
 //   output: Ok(()) once written (and synced when a sync was due or forced)
 //   sideEffects: appends to the file
 fn write_line(path: &Path, line: &str, force_sync: bool) -> Result<(), String> {
+    append_test_hook(path);
     (|| -> Result<(), Box<dyn std::error::Error>> {
         let mut files = append_files().lock().map_err(|_| "append cache poisoned")?;
         use std::collections::hash_map::Entry;
         let file = match files.entry(path.to_path_buf()) {
             Entry::Occupied(o) => o.into_mut(),
-            Entry::Vacant(v) => v.insert(
-                OpenOptions::new().create(true).append(true).open(path)?,
-            ),
+            Entry::Vacant(v) => {
+                // A writer that died inside a line, a previous process or an
+                // earlier failed write here: this line must not join it.
+                match mend_tail(path) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                    _ => {}
+                }
+                v.insert(OpenOptions::new().create(true).append(true).open(path)?)
+            }
         };
         file.write_all(line.as_bytes())?;
         file.flush()?;
@@ -286,7 +293,13 @@ fn write_line(path: &Path, line: &str, force_sync: bool) -> Result<(), String> {
         }
         Ok(())
     })()
-    .map_err(|e| format!("append {}: {e}", path.display()))
+    .map_err(|e| {
+        // The next append opens the file anew and looks at its end first.
+        if let Ok(mut files) = append_files().lock() {
+            files.remove(path);
+        }
+        format!("append {}: {e}", path.display())
+    })
 }
 // write_line:end
 
@@ -1183,11 +1196,11 @@ impl AppState {
     //   input:  localpart, password_hash (Argon2id PHC string), device_id
     //   output: none
     //   sideEffects: appends one JSON line to accounts.jsonl
-    pub fn persist_user(&self, localpart: &str, password_hash: &str, device_id: &str) {
+    pub fn persist_user(&self, localpart: &str, password_hash: &str, device_id: &str) -> Result<(), String> {
         let ctx = &self.persist;
         let dir = match &ctx.data_dir {
             Some(d) => d,
-            None => return,
+            None => return Ok(()),
         };
         let path = dir.join("accounts.jsonl");
         let rec = json!({
@@ -1195,7 +1208,8 @@ impl AppState {
             "password_hash": password_hash,
             "device_id":     device_id,
         });
-        append_line(&path, &rec);
+        let line = format!("{rec}\n");
+        off_executor(|| write_line(&path, &line, false))
     }
     // AppState::persist_user:end
 
@@ -1204,7 +1218,7 @@ impl AppState {
     //            the request that asked for it is answered. It goes to
     //            account_state.jsonl, which replay applies on top of
     //            accounts.jsonl, so no account line, however late, undoes it.
-    //   input:  record — {"localpart", "deactivated": true} or {"localpart", "epoch"}
+    //   input:  record — {"localpart", "deactivated": true} or {"localpart", "epoch"[, "keep"]}
     //   output: Err when the record did not reach the disk; Ok without a data dir
     //   sideEffects: appends one line to account_state.jsonl
     // AppState::persist_account_state:end
@@ -1897,6 +1911,7 @@ pub fn replay_non_rooms_from_dir(
         replay_accounts(state, &accounts_path);
     }
     replay_account_state(state, &data_dir.join(ACCOUNT_STATE_JOURNAL));
+    state.load_pushers(data_dir);
 
     // ── 3. Aliases journal ───────────────────────────────────────────────────
     let aliases_path = data_dir.join("aliases.jsonl");
@@ -3446,6 +3461,7 @@ fn replay_accounts(state: &std::sync::Arc<AppState>, path: &Path) {
                     provisional: false,
                     rename_required: false,
                     epoch: 0,
+                    kept_token: None,
                     observer,
                     displayname: None,
                     avatar_url: None,
@@ -3480,7 +3496,8 @@ fn replay_account_state(state: &std::sync::Arc<AppState>, path: &Path) {
         if rec.get("deactivated").and_then(Value::as_bool) == Some(true) {
             state.deactivate_account(localpart);
         } else if let Some(epoch) = rec.get("epoch").and_then(Value::as_u64) {
-            state.restore_epoch(localpart, u32::try_from(epoch).unwrap_or(u32::MAX));
+            let keep = rec.get("keep").and_then(Value::as_str).map(str::to_string);
+            state.restore_epoch(localpart, u32::try_from(epoch).unwrap_or(u32::MAX), keep);
         }
     }
 }
