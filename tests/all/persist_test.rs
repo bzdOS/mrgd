@@ -2292,12 +2292,12 @@ mod persist_tests {
     }
 
     // replay_meta_stream_ignores_orphan_records:start
-    //   purpose: The forward-only pdumeta reader must reconstruct a signed Pdu
+    //   purpose: The pdumeta reader must reconstruct a signed Pdu
     //            even when the sidecar holds a record whose event never reached
     //            the journal (the meta-first crash window): that orphan is read
     //            first, skipped, and must not swallow the meta of the events after
     //            it. The old load-everything map made this work by accident; the
-    //            stream has to discard deliberately.
+    //            reader has to step over it.
     //   input:  temp data_dir: orphan meta (4 KiB content) then 3 journal+meta events
     //   output: replayed RoomLog holds exactly the 3 events, each with its real
     //           sig/signer and its raw content bytes
@@ -2355,6 +2355,34 @@ mod persist_tests {
         }
         drop(rooms);
         let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    // A journal line without a metadata record costs that event its signature
+    // only: the records of every later line are still found, past a megabyte.
+    #[test]
+    fn a_line_without_metadata_does_not_unsign_the_lines_after_it() {
+        let data_dir = make_temp_dir();
+        let room_id = "!meta_gap:localhost";
+        let state = AppState::with_data_dir(data_dir.to_path_buf());
+        let body = vec![5u8; 64 * 1024];
+        for i in 0..32u64 {
+            let id = format!("$g{i}");
+            state.persist_room_event(
+                room_id,
+                &json!({ "event_id": id, "room_id": room_id, "type": "m.room.message",
+                         "sender": "@u:localhost", "origin_server_ts": i, "content": {} }),
+            );
+            if i != 0 {
+                state.persist_room_pdu_meta(room_id, &id, &[7u8; 64], "node-a", &[], i, &body);
+            }
+        }
+        drop(state);
+
+        let replayed = AppState::with_data_dir(data_dir.to_path_buf());
+        replay_from_dir(&replayed, &data_dir).expect("replay_from_dir");
+        let rooms = replayed.rooms.lock().expect("rooms lock");
+        let signed: Vec<bool> = rooms[room_id].ordered().iter().map(|p| !p.sig.is_empty()).collect();
+        assert_eq!(signed, (0..32).map(|i| i != 0).collect::<Vec<_>>());
     }
 
     // replay_seen_window_matches_timeline_cap:start
