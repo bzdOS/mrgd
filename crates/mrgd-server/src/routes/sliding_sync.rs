@@ -170,7 +170,7 @@ pub async fn post_sliding_sync(
         .map(crate::routes::keys::count_by_algorithm)
         .unwrap_or_else(|| json!({}));
 
-    Ok(Json(json!({
+    let mut body = json!({
         "pos": format!("s{current_pos}"),
         "lists": lists_resp,
         "rooms": rooms_map,
@@ -181,7 +181,15 @@ pub async fn post_sliding_sync(
             "receipts":     { "rooms": receipts_rooms },
             "typing":       { "rooms": typing_rooms }
         }
-    })))
+    });
+    if let Some(rooms) = body["rooms"].as_object_mut() {
+        for room in rooms.values_mut() {
+            if let Some(events) = room["timeline"].as_array_mut() {
+                state.echo_txn(events, &caller.0, &caller.1);
+            }
+        }
+    }
+    Ok(Json(body))
 }
 
 // build_ephemeral_extensions:start

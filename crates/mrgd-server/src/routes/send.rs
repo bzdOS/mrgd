@@ -48,6 +48,7 @@ use crate::{
     auth::{self, authenticate},
     error::HsError,
     routes::room_state::require_joined_room,
+    state::sent_txns::{journal_txn, TxnKey, TXN_KEY},
     state::AppState,
 };
 use axum::{
@@ -67,6 +68,8 @@ use std::sync::Arc;
 //            Also appends to room_timeline and notifies long-poll waiters.
 //            cluster mode: publish a delta to the ZenohCrdtSink immediately after add so
 //            remote peers receive the new PDU without waiting for a background tick.
+//            A repeat of (user, device, room, event_type, txn_id) returns the
+//            event_id of the first and writes nothing.
 //   input:  room_id, event_type, txn_id (path params);
 //           Authorization header (optional, "Bearer tok_<user>");
 //           JSON body (raw event content)
@@ -77,7 +80,7 @@ use std::sync::Arc;
 // put_send_event:end
 pub async fn put_send_event(
     State(state): State<Arc<AppState>>,
-    Path((room_id, event_type, _txn_id)): Path<(String, String, String)>,
+    Path((room_id, event_type, txn_id)): Path<(String, String, String)>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<Json<Value>, HsError> {
@@ -86,7 +89,19 @@ pub async fn put_send_event(
     // room keyed by the alias string.
     let room_id = state.resolve_room_id(&room_id);
     // Resolve sender from Authorization header — signed token required.
-    let sender = authenticate(&headers, &state)?.0;
+    let (sender, device_id) = authenticate(&headers, &state)?;
+    // A repeated request is answered with the event it already made.
+    let key = TxnKey {
+        user_id: sender.clone(),
+        device_id,
+        room_id: room_id.clone(),
+        scope: format!("send/{event_type}"),
+        txn_id,
+    };
+    let _turn = state.sent.turn(&key).await;
+    if let Some(event_id) = state.sent.find(&key) {
+        return Ok(Json(json!({ "event_id": event_id })));
+    }
 
     // A request must not bring a room into existence. This is the same defect class the
     // join routes were fixed for, and here it was worse: the PDU went into the room this
@@ -119,7 +134,7 @@ pub async fn put_send_event(
         sender,
         event_type,
         body.to_vec(),
-        json!({}),
+        json!({ TXN_KEY: journal_txn(&key) }),
         None,
     )
     .await?;
@@ -159,6 +174,9 @@ pub async fn insert_pdu(
     extra_fields: Value,
     origin_server_ts: Option<u64>,
 ) -> Result<(String, Value), HsError> {
+    // The transaction id is for the journal line only, not for readers.
+    let mut extra_fields = extra_fields;
+    let txn = extra_fields.as_object_mut().and_then(|m| m.remove(TXN_KEY));
     // Scope the mutex guard to before any await points.
     let event_id;
     let client_event: Value;
@@ -276,7 +294,11 @@ pub async fn insert_pdu(
     state.collect_room_log(room_id);
 
     // Append to room_timeline and notify.
-    state.append_room_timeline(room_id, client_event.clone());
+    let mut stored = client_event.clone();
+    if let (Some(txn), Some(object)) = (txn, stored.as_object_mut()) {
+        object.insert(TXN_KEY.to_string(), txn);
+    }
+    state.append_room_timeline(room_id, stored.clone());
     // internal-task: persist the signed-PDU meta sidecar FIRST. The journal line written by
     // persist_room_event below is the commit point: a crash between the two writes leaves
     // either both, or meta-without-journal (an orphan meta entry replay never consults and
@@ -292,7 +314,7 @@ pub async fn insert_pdu(
         &content,
     );
     // Persist: append the client event to the room journal (commit point, best-effort).
-    state.persist_room_event(room_id, &client_event);
+    state.persist_room_event(room_id, &stored);
     state.notify.notify_waiters();
 
     // Push notifications: fan out to joined members' registered pushers. This is a

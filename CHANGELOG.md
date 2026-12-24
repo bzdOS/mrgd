@@ -2,6 +2,8 @@
 
 ## 0.1.1
 
+- A message sent again because its answer got lost is no longer posted twice,
+  also after a server restart; the sending device sees its transaction id.
 - Security: changing the password now logs out every other session, unless the
   client sends `"logout_devices": false`.
 - Notifications survive a server restart. Each belongs to the session that set
