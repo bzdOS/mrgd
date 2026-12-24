@@ -11,7 +11,7 @@
 // DEPENDENCIES: crate::hub_write, git2
 //          A checkout that failed with an error (a full disk) is put back at
 //          once, and until it is, nothing of the tree is committed.
-// PUBLIC_API (crate): own, writing, checkout_marked, settle
+// PUBLIC_API (crate): own, Owner, writing, checkout_marked, settle
 // END_AI_HEADER
 
 use std::fs::{File, OpenOptions, TryLockError};
@@ -32,13 +32,24 @@ const WRITING: &str = "mrgd-writing";
 /// The marker of a checkout that answered with an error.
 const FAILED: &str = "mrgd-checkout-failed";
 
+/// The owner lock, released when its node goes. Closing the file is not
+/// enough: a process another thread is starting holds a copy of the descriptor
+/// until its exec, and the lock stays with it.
+pub(crate) struct Owner(File);
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 // own:start
 //   purpose: Become the writer of the hub and clear what a killed one left.
 //   input:  hub directory, whether its history is the application's
 //   output: the held owner lock; None when the hub is not this process's
 //   sideEffects: removes *.lock under .git, restores a cut checkout
 // own:end
-pub(crate) fn own(hub_dir: &Path, history_is_ours: bool) -> Result<Option<File>, HubError> {
+pub(crate) fn own(hub_dir: &Path, history_is_ours: bool) -> Result<Option<Owner>, HubError> {
     if hub_write::is_sealed(hub_dir) || !history_is_ours {
         return Ok(None);
     }
@@ -63,7 +74,7 @@ pub(crate) fn own(hub_dir: &Path, history_is_ours: bool) -> Result<Option<File>,
         clear(&git, None).map_err(at)?;
         undo_cut_checkout(hub_dir, true).map_err(|e| format!("hub: restore: {e}"))?;
     }
-    Ok(Some(owner))
+    Ok(Some(Owner(owner)))
 }
 
 /// Held by a writer of a repository, shared by the writers alive at once.
@@ -369,6 +380,23 @@ fn cut_short(repo: &Repository, path: &Path, wanted: Oid) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // CONTRACT: A node that is gone leaves the hub to the next one, although a
+    // copy of its lock's descriptor is still open.
+    #[test]
+    fn a_dropped_owner_frees_the_hub_under_a_copy_of_its_descriptor() {
+        let dir = std::env::temp_dir().join(format!("mrgd_owner_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let held = own(&dir, true).expect("own").expect("the first");
+        // What a child process holds between fork and exec.
+        let copy = held.0.try_clone().expect("copy");
+        assert!(own(&dir, true).expect("own").is_none(), "two writers");
+        drop(held);
+        assert!(own(&dir, true).expect("own").is_some());
+        drop(copy);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     // CONTRACT: What a node's stop leaves in the middle of a commit does not
     // stop the next one, and a lock that is not its own stays.

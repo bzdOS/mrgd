@@ -235,8 +235,10 @@ impl Fencer for FreeBsdFencer {
 //
 // Flock semantics: open(O_CREAT|O_RDWR) the key path under mount, then flock(2)
 // LOCK_EX|LOCK_NB (non-blocking — CouplingFsError::Contended on EWOULDBLOCK).
-// File descriptors are tracked per-path in an open-fd table so release() calls
-// close(fd) which releases the flock automatically (FreeBSD flock(2) contract).
+// File descriptors are tracked per-path in an open-fd table; release() unlocks
+// (LOCK_UN) and then closes. close alone is not a release: a process being
+// spawned by another thread holds a copy of the descriptor until its exec, and
+// the lock stays with the copy.
 //
 // Fence semantics: a sidecar file `<path>.fence` (text u64) is written on every
 // exclusive acquire; fence_check() reads it and rejects if token < stored value.
@@ -285,6 +287,17 @@ impl FreeBsdCouplingFs {
     }
 }
 
+// CONTRACT: Give up the lock of a descriptor this module opened, whoever else
+// holds a copy of it, and close it.
+#[cfg(target_os = "freebsd")]
+fn unlock_and_close(fd: libc::c_int) {
+    // Safety: fd was opened by flock_acquire and is closed only here.
+    unsafe {
+        libc::flock(fd, libc::LOCK_UN);
+        libc::close(fd);
+    }
+}
+
 #[cfg(target_os = "freebsd")]
 impl CouplingFs for FreeBsdCouplingFs {
     // flock_acquire:start
@@ -308,9 +321,9 @@ impl CouplingFs for FreeBsdCouplingFs {
 
         // O_CREAT | O_RDWR — create the key file if it doesn't exist.
         // Safety: CString is valid; flags/mode are correct POSIX values.
-        let fd = unsafe {
-            libc::open(cpath.as_ptr(), libc::O_CREAT | libc::O_RDWR, 0o600)
-        };
+        // O_CLOEXEC: no program started from here may keep the lock.
+        let flags = libc::O_CREAT | libc::O_RDWR | libc::O_CLOEXEC;
+        let fd = unsafe { libc::open(cpath.as_ptr(), flags, 0o600) };
         if fd < 0 {
             let err = std::io::Error::last_os_error();
             return Err(CouplingFsError::Os(format!("open({abs}): {err}")));
@@ -357,27 +370,24 @@ impl CouplingFs for FreeBsdCouplingFs {
         // If there was a previous fd for this path (shouldn't happen if callers are correct)
         // close it gracefully.
         if let Some(old_fd) = guard.insert(path.to_string(), fd) {
-            // Safety: old_fd was opened by us.
-            unsafe { libc::close(old_fd); }
+            unlock_and_close(old_fd);
         }
 
         Ok(())
     }
 
     // flock_release:start
-    //   purpose: Release the flock on `path` by closing the tracked fd.
-    //            close(fd) on FreeBSD releases the flock automatically.
+    //   purpose: Release the flock on `path` and close the tracked fd.
     //   input:  path — VFS-relative path
     //   output: Result<(), CouplingFsError>
-    //   sideEffects: removes fd from map; closes fd (releases flock)
+    //   sideEffects: removes fd from map; unlocks and closes it
     // flock_release:end
     fn flock_release(&self, path: &str) -> Result<(), CouplingFsError> {
         let mut guard = self.fds.lock().unwrap_or_else(|e| e.into_inner());
         match guard.remove(path) {
             None => Err(CouplingFsError::NotFound(path.to_string())),
             Some(fd) => {
-                // Safety: fd was opened by flock_acquire and is still valid.
-                unsafe { libc::close(fd); }
+                unlock_and_close(fd);
                 Ok(())
             }
         }
@@ -392,7 +402,6 @@ impl CouplingFs for FreeBsdCouplingFs {
     //   sideEffects: reads sidecar file; no writes
     // fence_check:end
     fn fence_check(&self, path: &str, token: FenceToken) -> Result<(), CouplingFsError> {
-        use std::ffi::CString;
 
         let abs        = self.abs_path(path);
         let fence_path = format!("{abs}.fence");
@@ -497,6 +506,24 @@ mod tests {
         fs.flock_acquire("/kv/cfg", true, 1).expect("acquire");
         fs.flock_release("/kv/cfg").expect("release");
         fs.flock_acquire("/kv/cfg", true, 2).expect("reacquire after release");
+    }
+
+    #[cfg(target_os = "freebsd")]
+    #[test]
+    fn release_frees_the_lock_under_a_copy_of_its_descriptor() {
+        let dir = std::env::temp_dir().join(format!("couplingd-flock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let fs = FreeBsdCouplingFs::new(dir.to_string_lossy());
+        fs.flock_acquire("key", true, 1).expect("acquire");
+        let fd = fs.fds.lock().unwrap()["key"];
+        // Safety: fd is open; the copy is closed below.
+        let copy = unsafe { libc::dup(fd) };
+        fs.flock_release("key").expect("release");
+        fs.flock_acquire("key", true, 2).expect("free again");
+        // Safety: copy was opened above.
+        unsafe { libc::close(copy) };
+        fs.flock_release("key").expect("release");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

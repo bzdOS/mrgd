@@ -22,7 +22,7 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 
@@ -122,6 +122,8 @@ pub(crate) struct Plugin {
     embedded: Arc<Loaded>,
     state: RwLock<State>,
     reloading: Mutex<()>,
+    /// Processor microseconds the hub's packages have used on their threads.
+    spent: AtomicU64,
 }
 
 fn held<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -371,12 +373,17 @@ fn remember_overran(hub: &Path, hashes: &HashSet<String>) {
 //            function has no hook. A busy device only makes the wait longer.
 //   input:  the work
 //   output: what it returned, or how it stopped
-//   sideEffects: a thread; one that overran is left behind at idle priority
+//   sideEffects: a thread; one that overran is left behind at idle priority;
+//                adds the processor time waited for to `spent`
 // within:end
 fn within<T: Send + 'static>(
+    spent: &AtomicU64,
     work: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Result<T, Stopped> {
     let (tx, rx) = mpsc::channel();
+    let count = |used: Duration| {
+        spent.fetch_add(used.as_micros() as u64, Ordering::Relaxed);
+    };
     let started = Instant::now();
     let thread = std::thread::Builder::new()
         .name("hub-plugin".into())
@@ -387,7 +394,11 @@ fn within<T: Send + 'static>(
         })
         .map_err(|e| Stopped::Failed(e.to_string()))?;
     loop {
-        return match rx.recv_timeout(LOOK) {
+        let answer = rx.recv_timeout(LOOK);
+        if let Ok((_, used)) = &answer {
+            count(*used);
+        }
+        return match answer {
             Ok((Ok(value), _)) => Ok(value),
             Ok((Err(_), used)) if used >= SANDBOX_TIME_LIMIT => Err(Stopped::Overran),
             Ok((Err(e), _)) => Err(Stopped::Failed(e)),
@@ -396,6 +407,7 @@ fn within<T: Send + 'static>(
                 if used < SANDBOX_TIME_LIMIT + GRACE && started.elapsed() < STALLED {
                     continue;
                 }
+                count(used);
                 demote(&thread);
                 Err(Stopped::Overran)
             }
@@ -415,6 +427,7 @@ fn within<T: Send + 'static>(
 //   sideEffects: what the work does; the gate is shut again afterwards
 // enter:end
 fn enter<T: Send + 'static>(
+    spent: &AtomicU64,
     loaded: &Arc<Loaded>,
     writes: bool,
     work: impl FnOnce(&Loaded) -> Result<T, String> + Send + 'static,
@@ -426,7 +439,7 @@ fn enter<T: Send + 'static>(
     loaded.gate.store(writes, Ordering::Release);
     let done = if loaded.from_hub {
         let theirs = Arc::clone(loaded);
-        within(move || work(&theirs))
+        within(spent, move || work(&theirs))
     } else {
         work(loaded).map_err(Stopped::Failed)
     };
@@ -462,6 +475,7 @@ impl Plugin {
             }),
             embedded,
             reloading: Mutex::new(()),
+            spent: AtomicU64::new(0),
         })
     }
 
@@ -472,6 +486,11 @@ impl Plugin {
 
     fn set(&self, change: impl FnOnce(&mut State)) {
         change(&mut self.state.write().unwrap_or_else(|e| e.into_inner()));
+    }
+
+    // CONTRACT: Processor time the hub's packages have used so far.
+    pub(crate) fn package_time(&self) -> Duration {
+        Duration::from_micros(self.spent.load(Ordering::Relaxed))
     }
 
     pub(crate) fn info(&self) -> Info {
@@ -530,7 +549,7 @@ impl Plugin {
             return self.refuse(format!("version {version} ran past the time limit"));
         }
         let (dir, natives, theirs) = (self.dir.clone(), self.natives.clone(), hash.clone());
-        let loaded = within(move || {
+        let loaded = within(&self.spent, move || {
             let text = (&*package.manifest, &*package.module, &*package.vocab);
             load(&manifest, text, &dir, &natives, true, theirs)
         });
@@ -581,14 +600,14 @@ impl Plugin {
     pub(crate) fn view(&self, room_id: &str) -> Result<String, String> {
         let loaded = self.current();
         let room = room_id.to_string();
-        match enter(&loaded, false, move |l| view_of(l, &room)) {
+        match enter(&self.spent, &loaded, false, move |l| view_of(l, &room)) {
             Ok(view) => return Ok(view),
             Err(Stopped::Failed(why)) if !loaded.from_hub => return Err(why),
             Err(Stopped::Failed(why)) => self.refuse(why),
             Err(Stopped::Overran) => self.condemn(&loaded),
         }
         let room = room_id.to_string();
-        match enter(&self.embedded, false, move |l| view_of(l, &room)) {
+        match enter(&self.spent, &self.embedded, false, move |l| view_of(l, &room)) {
             Ok(view) => Ok(view),
             Err(Stopped::Failed(why)) => Err(why),
             Err(Stopped::Overran) => Err("the built-in view overran".into()),
@@ -607,7 +626,7 @@ impl Plugin {
         let loaded = self.current();
         let writes = !loaded.from_hub || loaded.writes.contains(tool);
         let name = tool.to_string();
-        let done = enter(&loaded, writes, move |l| {
+        let done = enter(&self.spent, &loaded, writes, move |l| {
             l.scripting.call_json("hub_call", &name, &args)
         });
         match done {
@@ -649,7 +668,7 @@ mod hub_plugin_tests {
     // passes and the plugin's thread gets little of it.
     #[test]
     fn waiting_without_processor_time_is_not_overrunning() {
-        let done = super::within(|| {
+        let done = super::within(&Default::default(), || {
             std::thread::sleep(super::SANDBOX_TIME_LIMIT + 2 * super::GRACE);
             Ok::<_, String>(7)
         });

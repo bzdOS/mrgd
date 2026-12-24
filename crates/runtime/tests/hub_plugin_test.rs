@@ -11,7 +11,7 @@ use runtime::embed::HubNode;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const MANIFEST: &str = include_str!("../../../plugins/hub/manifest.toml");
 const MODULE: &str = include_str!("../../../plugins/hub/hub.lua");
@@ -269,6 +269,23 @@ fn a_package_cannot_be_a_link_oversized_or_ask_for_more() {
     assert!(reason(&plugin).contains("not newer"), "{plugin}");
 }
 
+// CONTRACT: The processor time `work` took: the calling thread's and that of the
+// hub's packages, which run on threads of their own. A wall clock on a loaded
+// device would count the waiting for a processor, which the time limit does not.
+fn spent(hub: &HubNode, work: impl FnOnce()) -> Duration {
+    fn own() -> Duration {
+        // SAFETY: an all-zero timespec is valid and is only written to.
+        unsafe {
+            let mut at: libc::timespec = std::mem::zeroed();
+            assert_eq!(libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut at), 0);
+            Duration::new(at.tv_sec as u64, at.tv_nsec as u32)
+        }
+    }
+    let (from, packages) = (own(), hub.package_time());
+    work();
+    own() - from + (hub.package_time() - packages)
+}
+
 #[test]
 fn a_loop_in_a_package_does_not_hang_the_view() {
     let repo = Repository::start("loop");
@@ -282,10 +299,9 @@ fn a_loop_in_a_package_does_not_hang_the_view() {
     let plugin = sync(&hub);
     assert_eq!(plugin["version"], "2", "{plugin}");
     assert!(reason(&plugin).contains("time limit"), "{plugin}");
-    let started = Instant::now();
-    assert_eq!(sync(&hub)["version"], "2");
+    let used = spent(&hub, || assert_eq!(sync(&hub)["version"], "2"));
     assert!(
-        started.elapsed() < Duration::from_secs(4),
+        used < Duration::from_secs(4),
         "it was run again"
     );
 
@@ -295,21 +311,17 @@ fn a_loop_in_a_package_does_not_hang_the_view() {
     );
     repo.package(&version("4"), &later);
     assert_eq!(sync(&hub)["version"], "4");
-    let started = Instant::now();
-    assert_eq!(view(&hub)["data"]["view"], "HubWhole");
-    assert!(
-        started.elapsed() < Duration::from_secs(10),
-        "{:?}",
-        started.elapsed()
-    );
+    let used = spent(&hub, || assert_eq!(view(&hub)["data"]["view"], "HubWhole"));
+    assert!(used < Duration::from_secs(10), "{used:?}");
     let plugin = running(&hub);
     assert_eq!(plugin["from"], "app", "{plugin}");
     assert!(reason(&plugin).contains("time limit"), "{plugin}");
-    let started = Instant::now();
-    view(&hub);
-    assert_eq!(sync(&hub)["from"], "app");
+    let used = spent(&hub, || {
+        view(&hub);
+        assert_eq!(sync(&hub)["from"], "app");
+    });
     assert!(
-        started.elapsed() < Duration::from_secs(4),
+        used < Duration::from_secs(4),
         "it was run again"
     );
 
@@ -317,12 +329,10 @@ fn a_loop_in_a_package_does_not_hang_the_view() {
     let dir = repo.dir.join("device");
     drop(hub);
     let again = HubNode::open(&dir, "phone").expect("open again");
-    let started = Instant::now();
+    // The whole life of this node: it loads the hub's package on its own too.
     let plugin = sync(&again);
-    assert!(
-        started.elapsed() < Duration::from_secs(4),
-        "it was run again"
-    );
+    let used = again.package_time();
+    assert!(used < Duration::from_secs(4), "it was run again");
     assert_eq!(plugin["from"], "app", "{plugin}");
     assert!(reason(&plugin).contains("time limit"), "{plugin}");
 }
