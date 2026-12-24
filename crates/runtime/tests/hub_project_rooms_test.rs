@@ -21,6 +21,7 @@
 
 mod project_rooms_tests {
     use runtime::hub::{
+        NoticeClock,
         decode_hub_event, ensure_project_room_with_hub, fleet_space_room_id, hub_room_id, owner_room_id,
         per_project_from_lookup, project_room_id, project_state_events, redact_secrets,
         spawn_with, task_root_parts, HubReplicConfig, PROJECT_CONTENT_KEY, PROJECT_ROOM_PREFIX,
@@ -56,6 +57,7 @@ mod project_rooms_tests {
             owner_mxid: None,
             owner_name: None,
             notice_gap_ms: 60_000,
+            notice_clock: Default::default(),
             operators: Vec::new(),
             decisions: false,
         }
@@ -1217,6 +1219,8 @@ mod project_rooms_tests {
     //            second line never opens a second root, it edits the first and
     //            its reply points at the root. A line on the next day opens
     //            that day's root instead. Root sender is the bridge identity.
+    //            The notice clock is held: day batches leave one per gap, the
+    //            earlier day first, whatever the speed of the machine.
     //   input:  three service lines on 15.03 (ts 1742000000000) and one on 16.03
     //   output: root/chain/relates_to assertions (see inline reasons)
     //   sideEffects: temp dir; spawned driver task
@@ -1234,19 +1238,38 @@ mod project_rooms_tests {
         journal_line_ts(&dir, "journal.alpha.jsonl", "alpha", "agent-one", "broken", "n3", day1);
         journal_line_ts(&dir, "journal.alpha.jsonl", "alpha", "agent-one", "note", "n4", day2);
 
-        assert!(spawn_with(std::sync::Arc::new(mrgd::hub_host::HubState::new(state.clone())), cfg_one_batch(&dir, true)));
+        let mut held = cfg(&dir, true);
+        let gap = held.notice_gap_ms;
+        let clock = NoticeClock::held(day2);
+        held.notice_clock = clock.clone();
+        assert!(spawn_with(std::sync::Arc::new(mrgd::hub_host::HubState::new(state.clone())), held));
 
         let alpha = project_room_id("alpha");
+        let said = |body: &str| room_messages(&state, &alpha).iter().any(|(_, b)| b == body);
+        assert!(
+            wait_for(|| said("Служебное · 15.03 · 3") && said("Служебное · 16.03 · 1")).await,
+            "day roots never opened: {:?}",
+            room_messages(&state, &alpha)
+        );
+        assert!(!said("n1\nn2\nn3") && !said("n4"), "no batch leaves before the gap");
+        // One gap further on every look: the batches follow one another.
+        let mut at = day2;
         assert!(
             wait_for(|| {
-                let a = room_messages(&state, &alpha);
-                a.iter().any(|(_, b)| b == "n1\nn2\nn3") && a.iter().any(|(_, b)| b == "n4")
-                    && a.iter().any(|(_, b)| b == "Служебное · 16.03 · 1")
+                at += gap;
+                clock.set(at);
+                said("n1\nn2\nn3") && said("n4")
             })
             .await,
             "day threads never flushed: {:?}",
             room_messages(&state, &alpha)
         );
+        let order: Vec<String> = room_messages(&state, &alpha)
+            .into_iter()
+            .map(|(_, b)| b)
+            .filter(|b| b == "n1\nn2\nn3" || b == "n4")
+            .collect();
+        assert_eq!(order, ["n1\nn2\nn3", "n4"], "the earlier day's batch leaves first");
         let msgs = room_msg_pdus(&state, &alpha);
         let days = service_day_events(&msgs);
         let roots: Vec<&(String, Value)> = days.iter().filter(|(_, m)| m.get("root").is_none()).collect();
@@ -1284,6 +1307,42 @@ mod project_rooms_tests {
             let root_msg = msgs.iter().find(|(_, mid, _)| mid == id).expect("root pdu");
             assert_eq!(root_msg.0, "@hubd:hubtest", "the bridge owns the service thread");
         }
+    }
+
+    // test:feed_quiet_room_flushes_after_clock_step_back:start
+    //   purpose: A room with a line held by the gap and nothing new coming
+    //            still gets its batch when the clock steps back.
+    //   input:  one service line; the held clock then goes hour by hour back
+    //   output: the batch appears
+    //   sideEffects: temp dir; spawned driver task
+    // test:feed_quiet_room_flushes_after_clock_step_back:end
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn feed_quiet_room_flushes_after_clock_step_back() {
+        let dir = tmp("clockback");
+        let state = AppState::with_server_name("hubtest".to_string());
+        role_card(&dir, "agent-one", "alpha");
+        project_card(&dir, "alpha");
+        journal_line(&dir, "journal.alpha.jsonl", "alpha", "agent-one", "note", "held");
+
+        let mut held = cfg(&dir, true);
+        let mut at = 1_742_000_000_000u64;
+        let clock = NoticeClock::held(at);
+        held.notice_clock = clock.clone();
+        assert!(spawn_with(std::sync::Arc::new(mrgd::hub_host::HubState::new(state.clone())), held));
+
+        let alpha = project_room_id("alpha");
+        let said = |body: &str| room_messages(&state, &alpha).iter().any(|(_, b)| b == body);
+        assert!(wait_for(|| said("Служебное · 15.03 · 1")).await, "day root never opened");
+        assert!(
+            wait_for(|| {
+                at -= 3_600_000;
+                clock.set(at);
+                said("held")
+            })
+            .await,
+            "the batch is held by a stamp from the future: {:?}",
+            room_messages(&state, &alpha)
+        );
     }
 
     // CONTRACT: All task-root meta bags in a room timeline: (event_id, meta).

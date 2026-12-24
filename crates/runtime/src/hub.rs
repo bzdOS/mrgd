@@ -696,6 +696,9 @@ pub struct HubReplicConfig {
     /// Minimum gap between two m.notice events of one room (see
     /// NOTICE_GAP_MS_DEFAULT). Read from MATRIX_HS_HUBD_NOTICE_MIN_INTERVAL_MS.
     pub notice_gap_ms: u64,
+    /// The clock `notice_gap_ms` is measured on: the wall clock unless a test
+    /// holds it (see NoticeClock).
+    pub notice_clock: NoticeClock,
     /// MATRIX_HS_HUBD_OPERATORS resolved ONCE at driver start: the mxids invited
     /// into every hub room. A tick never re-reads the process env for it, so a
     /// concurrent test flipping the variable cannot change a running driver.
@@ -792,6 +795,7 @@ impl HubReplicConfig {
             owner_mxid,
             owner_name,
             notice_gap_ms,
+            notice_clock: NoticeClock::default(),
             operators: operators_from_lookup(get),
             decisions: decisions_from_lookup(get),
         })
@@ -1473,6 +1477,7 @@ mod task_state_v3_guard {
             owner_mxid: None,
             owner_name: None,
             notice_gap_ms: 60_000,
+            notice_clock: Default::default(),
             operators: Vec::new(),
             decisions: false,
             keep: Default::default(),
@@ -1653,6 +1658,7 @@ mod journal_state_v3_guard {
             owner_mxid: None,
             owner_name: None,
             notice_gap_ms: 60_000,
+            notice_clock: Default::default(),
             operators: Vec::new(),
             decisions: false,
             keep: Default::default(),
@@ -5292,6 +5298,38 @@ pub struct RateState {
 #[derive(Default)]
 pub struct NoticeRate {
     map: HashMap<String, RateState>,
+    clock: NoticeClock,
+}
+
+// NoticeClock:start
+//   purpose: The clock the notice rate law reads. By default the wall clock; a
+//            held clock stands still until it is set, so what the law lets
+//            out follows from the lines and the settings of the clock and not
+//            from how fast the driver got through them. Clones share the hand.
+//   input:  held(at_ms) / set(ms) on a held clock
+//   output: now_ms() — epoch ms
+//   sideEffects: set moves a held clock; the wall clock ignores it
+// NoticeClock:end
+#[derive(Clone, Debug, Default)]
+pub struct NoticeClock(Option<Arc<std::sync::atomic::AtomicU64>>);
+
+impl NoticeClock {
+    pub fn held(at_ms: u64) -> Self {
+        Self(Some(Arc::new(std::sync::atomic::AtomicU64::new(at_ms))))
+    }
+
+    pub fn set(&self, ms: u64) {
+        if let Some(hand) = &self.0 {
+            hand.store(ms, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    pub fn now_ms(&self) -> u64 {
+        match &self.0 {
+            Some(hand) => hand.load(std::sync::atomic::Ordering::SeqCst),
+            None => now_ms(),
+        }
+    }
 }
 
 // NoticeMark:start
@@ -5469,6 +5507,9 @@ pub async fn notice_flush_room(
     now: u64,
 ) -> Result<(), ()> {
     entry.throttle.set_min_gap_ms(gap_ms);
+    // A stamp ahead of the clock (the clock stepped back) would hold the room's
+    // batch for the whole length of the step.
+    entry.throttle.clamp_future(now);
     if entry.pending.is_empty() || !entry.throttle.may_flush(now) {
         return Ok(());
     }
@@ -5569,14 +5610,13 @@ async fn notice_flush_due(
     owner_mxid: Option<&str>,
     gap_ms: u64,
 ) {
-    let now = now_ms();
+    let now = rate.clock.now_ms();
     let rooms: Vec<String> = rate.map.keys().cloned().collect();
     for room_id in rooms {
         let Some(entry) = rate.map.get_mut(&room_id) else {
             continue;
         };
-        entry.throttle.set_min_gap_ms(gap_ms);
-        if entry.pending.is_empty() || !entry.throttle.may_flush(now) {
+        if entry.pending.is_empty() {
             continue;
         }
         let slug = project_slug_from_room_id(&room_id).unwrap_or("?").to_string();
@@ -6569,14 +6609,10 @@ async fn publish_journal_line(
         ),
         Some((r, c)) => (r.clone(), c + 1),
     };
-    let now = now_ms();
+    let now = rate.clock.now_ms();
     let entry = rate.map.entry(room_id.clone()).or_default();
     // The configured gap may differ from the default the entry was born with.
     entry.throttle.set_min_gap_ms(notice_gap_ms);
-    // A stale/future stamp (clock skew or a half-dead process that kept its
-    // in-memory rate map) would otherwise hold the room's notice hostage
-    // forever; clamp it so the next line can flush.
-    entry.throttle.clamp_future(now);
     // On a fresh restart the thread cache is empty even though the root
     // already lives in the room timeline. When the day root already exists
     // (replay scenario), treat the room as if it just flushed so the first
@@ -8496,7 +8532,10 @@ pub fn spawn_with(host: Arc<dyn HubHost>, cfg: HubReplicConfig) -> bool {
         // last m.notice + buffered service lines. In-memory; a restart loses
         // only sub-minute service noise and rebuilds the day root from the
         // timeline (find_service_root).
-        let mut notice_rate = NoticeRate::default();
+        let mut notice_rate = NoticeRate {
+            clock: cfg.notice_clock.clone(),
+            ..Default::default()
+        };
         // The durable notice watermark (room → flushed body sha1s), persisted
         // in state_dir so a crash-restart does not replay notices whose tail
         // was already shipped. Loaded once per start like task_roots.
