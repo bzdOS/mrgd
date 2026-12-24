@@ -312,6 +312,7 @@ fn two_devices_converge_and_write_only_their_own_refs() {
 
     let status = join(&a, &server.record(A));
     assert_eq!(status["joined"], true, "{status}");
+    assert_eq!(status["transport"], "ssh", "{status}");
     assert_eq!(status["state"], "synced", "{status}");
     assert_eq!(status["verdict"]["ok"], true, "{status}");
     assert!(status.get("unsent").is_none(), "{status}");

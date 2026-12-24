@@ -4,6 +4,8 @@
 
 - Plugins can read the hub's resource cards with `hub_resources`: names, kinds
   and the links between them.
+- The status of a joined hub says how it is reached: `"transport"` is `"disk"`
+  or `"ssh"`.
 
 ## 0.1.0
 
