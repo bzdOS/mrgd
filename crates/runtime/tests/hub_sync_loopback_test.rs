@@ -18,7 +18,12 @@
 // END_AI_HEADER
 
 #[cfg(feature = "cluster")]
+#[path = "common/warm_up.rs"]
+mod warm_up;
+
+#[cfg(feature = "cluster")]
 mod tests {
+    use super::warm_up;
     use mrgd::hub_host::HubState;
     use mrgd::state::ClusterConfig;
     use mrgd::AppState;
@@ -334,6 +339,7 @@ mod tests {
 
         // The warm-up: keep writing a journal line until B's disk shows it, so
         // the assertion below never races a subscriber that is still declaring.
+        let since = std::time::Instant::now();
         let mut warm = false;
         for i in 0..30 {
             journal_line(&dir_a, "node-a", &format!("warm {i}"));
@@ -343,7 +349,11 @@ mod tests {
                 break;
             }
         }
-        assert!(warm, "warm-up line must reach node-b");
+        if !warm {
+            let a = warm_up::End { state: &state_a, peer: "node-b", file: &dir_a.join("journal.node-a.jsonl") };
+            let b = warm_up::End { state: &state_b, peer: "node-a", file: &dir_b.join("journal.node-a.jsonl") };
+            panic!("warm-up line must reach node-b: {}", warm_up::report(30, since, a, b).await);
+        }
 
         // A → B: journal, task event, project card.
         journal_line(&dir_a, "node-a", "A journal round one");
