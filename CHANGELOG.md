@@ -2,6 +2,9 @@
 
 ## 0.1.1
 
+- A node that missed a message no longer falls silently behind: it asks the
+  other nodes for it until it has it, and the hub status lists what it waits
+  for.
 - Security: one one-time registration token could open several accounts when
   registrations arrived at the same time; it now opens one.
 - Deactivating an account now lasts: it survives a restart, ends every session,

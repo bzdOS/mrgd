@@ -983,6 +983,43 @@ fn try_promote_room_from_pdu_delta(
     false
 }
 
+// CONTRACT: What of a merge may join the timeline: events whose ancestors are
+// all here, oldest first. `held_back` are earlier ones the merge may have freed.
+fn in_causal_order<'a>(
+    state: &AppState,
+    room_id: &str,
+    new: Vec<&'a crate::substrate::matrix_events::Pdu>,
+    held_back: &'a [crate::substrate::matrix_events::Pdu],
+) -> Vec<&'a crate::substrate::matrix_events::Pdu> {
+    if new.is_empty() && held_back.is_empty() {
+        return new;
+    }
+    let mut pool = new;
+    let rooms = state.lock_rooms();
+    let Some(log) = rooms.get(room_id) else {
+        return pool;
+    };
+    if !held_back.is_empty() {
+        let known: std::collections::HashSet<String> = state
+            .room_timeline
+            .lock()
+            .ok()
+            .and_then(|rt| {
+                rt.get(room_id)
+                    .map(|v| v.iter().map(|e| e.event_id.to_string()).collect())
+            })
+            .unwrap_or_default();
+        pool.extend(held_back.iter().filter(|p| !known.contains(&p.event_id)));
+    }
+    if !log.missing_prevs().is_empty() {
+        let shown: std::collections::HashSet<&str> =
+            log.ordered().iter().map(|p| p.event_id.as_str()).collect();
+        pool.retain(|p| shown.contains(p.event_id.as_str()));
+    }
+    pool.sort_by_key(|p| (p.depth, p.ts, &p.event_id));
+    pool
+}
+
 // merge_catchup_delta:start
 //   purpose: Merge a RoomLogDelta received from a history catch-up query into the
 //            local AppState: updates the RoomLog, room_timeline, and (if persistence
@@ -1046,6 +1083,21 @@ pub fn merge_catchup_delta(
 
     // known_ids is only needed for candidates, so build it lazily and only then.
     let mut known_ids_built: Option<std::collections::HashSet<String>> = None;
+
+    // Events held here but hidden until an ancestor comes: if this delta brings
+    // it, they become new to the timeline together with it.
+    let held_back: Vec<crate::substrate::matrix_events::Pdu> = match state.lock_rooms().get(room_id) {
+        Some(log) if !log.missing_prevs().is_empty() => {
+            let shown: std::collections::HashSet<&str> =
+                log.ordered().iter().map(|p| p.event_id.as_str()).collect();
+            log.delta_signed()
+                .pdus
+                .into_iter()
+                .filter(|p| !shown.contains(p.event_id.as_str()))
+                .collect()
+        }
+        _ => Vec::new(),
+    };
 
     // Merge PDUs into RoomLog (verified — P1.1 internal-task) and collect the new, ACCEPTED ones
     // (not previously known AND actually present in the log after verification — a
@@ -1204,6 +1256,8 @@ pub fn merge_catchup_delta(
             }
         }
     }
+
+    let new_pdus = in_causal_order(state, room_id, new_pdus, &held_back);
 
     if new_pdus.is_empty() {
         return;

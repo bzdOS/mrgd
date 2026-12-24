@@ -22,6 +22,8 @@ pub mod persist;
 pub use mrgd_core::requery_backoff;
 #[cfg(feature = "cluster")]
 pub mod relay;
+#[cfg(feature = "cluster")]
+pub mod room_gap;
 pub mod state;
 pub use mrgd_core::substrate;
 pub use mrgd_core::startup_gate;

@@ -770,6 +770,12 @@ pub struct ClusterState {
     old_samples: std::sync::atomic::AtomicU64,
     /// Set once by `start_discovery`; true after the wildcard subscriber is declared.
     discovery: std::sync::OnceLock<crate::catchup::DiscoveryReady>,
+    /// Rooms whose events wait for an ancestor (crate::room_gap), by room id.
+    pub gaps: Mutex<std::collections::BTreeMap<String, crate::room_gap::RoomGap>>,
+    /// Questions sent for missing ancestors, all rooms together.
+    pub gap_queries: std::sync::atomic::AtomicU64,
+    /// Questions for a room's newest events (one per room once a peer answers).
+    pub newest_queries: std::sync::atomic::AtomicU64,
     /// The discovery task; aborted on drop.
     discovery_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     server_name: String,
@@ -887,6 +893,9 @@ impl ClusterState {
             sel_sinks: Mutex::new(HashMap::new()),
             old_samples: std::sync::atomic::AtomicU64::new(0),
             discovery: std::sync::OnceLock::new(),
+            gaps: Mutex::default(),
+            gap_queries: Default::default(),
+            newest_queries: Default::default(),
             discovery_task: Mutex::new(None),
             shutdown: tokio::sync::watch::channel(()).0,
             server_name: cfg.server_name,
@@ -3190,6 +3199,7 @@ impl AppState {
         // so a sample arriving before the link existed would kill the task.
         if let Some(cluster) = app.cluster.as_ref() {
             cluster.start_discovery();
+            crate::room_gap::start(&app);
         }
         app
     }

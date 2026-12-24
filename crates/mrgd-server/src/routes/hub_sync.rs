@@ -69,7 +69,8 @@ fn refuse_read_only(state: &AppState) -> Result<(), HsError> {
 //            polls this while it shows the state. No hub directory configured
 //            answers offline (nothing can be synced).
 //   input:  headers (Authorization), AppState
-//   output: Json<Value> {"state": "offline" | "synced" | "syncing", ...}
+//   output: Json<Value> {"state": "offline" | "synced" | "syncing", ...}, plus
+//           "gaps" [{room_id, waiting, missing, asked}] while a room waits
 //   sideEffects: none
 // get_hub_sync:end
 pub async fn get_hub_sync(
@@ -82,7 +83,16 @@ pub async fn get_hub_sync(
         .hub_sync()
         .map(|sync| sync.status())
         .unwrap_or(HubSyncStatus::Offline);
-    Ok(Json(status_json(status)))
+    #[allow(unused_mut)]
+    let mut body = status_json(status);
+    // Rooms whose events wait for an ancestor no peer has sent yet.
+    #[cfg(feature = "cluster")]
+    if let Some(Ok(gaps)) = state.cluster.as_ref().map(|c| c.gaps.lock()) {
+        if !gaps.is_empty() {
+            body["gaps"] = json!(gaps.values().collect::<Vec<_>>());
+        }
+    }
+    Ok(Json(body))
 }
 
 // post_hub_sync:start
