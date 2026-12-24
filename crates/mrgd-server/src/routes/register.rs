@@ -43,6 +43,10 @@ use serde::Deserialize;
 use serde_json::json;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use tokio::sync::Mutex;
+
+/// Held while a one-time registration token is compared and used up.
+static TOKEN_USE: Mutex<()> = Mutex::const_new(());
 
 // ── Query params ──────────────────────────────────────────────────────────────
 
@@ -591,6 +595,37 @@ pub async fn post_register(
         provisional = false;
     }
 
+    // The token was compared before the password was hashed, and hashing waits
+    // its turn: it is compared again and used up in one step, so one token opens
+    // one account.
+    let token_use = if registration_stage == Some("m.login.registration_token") {
+        Some(TOKEN_USE.lock().await)
+    } else {
+        None
+    };
+    if token_use.is_some() {
+        match state.verify_registration_token(auth.token.as_deref().unwrap_or("")) {
+            Ok(true) => {}
+            Ok(false) => {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({
+                        "errcode": "M_FORBIDDEN",
+                        "error":   "invalid registration token",
+                    })),
+                )
+                    .into_response();
+            }
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "errcode": "M_UNKNOWN", "error": e })),
+                )
+                    .into_response();
+            }
+        }
+    }
+
     // Local insert (after barrier claim, or directly in single-node mode).
     if state
         .register_user(username, &password_hash, &device_id, provisional)
@@ -634,6 +669,8 @@ pub async fn post_register(
                 .into_response();
         }
     }
+
+    drop(token_use);
 
     // ── 6. Build success response ─────────────────────────────────────────────
     let user_id = format!("@{}:{}", username, state.server_name);

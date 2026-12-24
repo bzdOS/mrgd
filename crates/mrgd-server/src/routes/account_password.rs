@@ -39,7 +39,11 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::json;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+/// One password write at a time: the order of the lines in accounts.jsonl is the
+/// order of the writes to the user table, which a restart relies on.
+static PASSWORD_WRITE: Mutex<()> = Mutex::new(());
 
 // PasswordChangeAuthBlock:start
 //   purpose: The auth sub-object inside a UIA password-change request body.
@@ -111,7 +115,9 @@ fn error_response(status: StatusCode, errcode: &str, error: &str) -> Response {
 //                      distinguish "wrong password" from "unknown user" in the
 //                      error message, matching login.rs's posture).
 //                   b. new_password missing/empty → 400 M_MISSING_PARAM.
-//                   c. Hash new_password, overwrite the in-memory UserRecord and
+//                   c. Hash new_password; if the stored hash is still the one
+//                      verified (403 M_FORBIDDEN otherwise, and for an account
+//                      that is gone), overwrite the in-memory UserRecord and
 //                      append a new accounts.jsonl record (persist_user is
 //                      last-write-wins per localpart — see persist.rs
 //                      replay_accounts doc comment).
@@ -195,7 +201,7 @@ pub async fn post_change_password(
 
     // ── Verify the supplied current password against the stored hash ────────
     let current_password = auth.password.as_deref().unwrap_or("");
-    let (current_hash, device_id) = {
+    let current_hash = {
         let users = match state.users.lock() {
             Ok(g) => g,
             Err(e) => {
@@ -207,7 +213,7 @@ pub async fn post_change_password(
             }
         };
         match users.get(&localpart) {
-            Some(rec) => (rec.password_hash.clone(), rec.device_id.clone()),
+            Some(rec) => rec.password_hash.clone(),
             None => {
                 return error_response(
                     StatusCode::FORBIDDEN,
@@ -246,7 +252,10 @@ pub async fn post_change_password(
         }
     };
 
-    {
+    // The password was checked and hashed with the table unlocked: the write is
+    // good only while the account still has the password that was checked.
+    let _write = PASSWORD_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    let device_id = {
         let mut users = match state.users.lock() {
             Ok(g) => g,
             Err(e) => {
@@ -257,10 +266,20 @@ pub async fn post_change_password(
                 )
             }
         };
-        if let Some(rec) = users.get_mut(&localpart) {
-            rec.password_hash = new_hash.clone();
+        match users.get_mut(&localpart) {
+            Some(rec) if rec.password_hash == current_hash => {
+                rec.password_hash = new_hash.clone();
+                rec.device_id.clone()
+            }
+            _ => {
+                return error_response(
+                    StatusCode::FORBIDDEN,
+                    "M_FORBIDDEN",
+                    "password does not match",
+                )
+            }
         }
-    }
+    };
     // Persist (last-write-wins per localpart — see persist.rs replay_accounts).
     state.persist_user(&localpart, &new_hash, &device_id);
 

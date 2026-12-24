@@ -389,32 +389,17 @@ async fn verify_device_delete_password(
         .strip_prefix('@')
         .and_then(|s| s.split(':').next())
         .unwrap_or(user_id);
-    let password_hash = {
-        let users = state.users.lock().map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "errcode": "M_UNKNOWN", "error": e.to_string() })),
+    // check_password also refuses a password changed while it was being checked.
+    crate::routes::login::check_password(state, localpart, password)
+        .await
+        .map_err(|e| match e {
+            HsError::Forbidden(_) => (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "errcode": "M_FORBIDDEN", "error": "password does not match" })),
             )
-                .into_response()
+                .into_response(),
+            other => other.into_response(),
         })?;
-        match users.get(localpart) {
-            Some(rec) => rec.password_hash.clone(),
-            None => {
-                return Err((
-                    StatusCode::FORBIDDEN,
-                    Json(json!({ "errcode": "M_FORBIDDEN", "error": "password does not match" })),
-                )
-                    .into_response())
-            }
-        }
-    };
-    if !crate::auth::verify_password_off(&password_hash, password).await {
-        return Err((
-            StatusCode::FORBIDDEN,
-            Json(json!({ "errcode": "M_FORBIDDEN", "error": "password does not match" })),
-        )
-            .into_response());
-    }
     Ok(())
 }
 
