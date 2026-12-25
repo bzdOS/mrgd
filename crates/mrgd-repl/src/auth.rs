@@ -82,6 +82,12 @@ pub fn verify_password(hash: &str, password: &str) -> bool {
 
 type HmacSha256 = Hmac<Sha256>;
 
+// CONTRACT: A device id a client may name: 1 to 255 bytes, no '|' (the field
+// separator of a token payload) and no control characters.
+pub fn is_valid_device_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 255 && !id.chars().any(|c| c == '|' || c.is_control())
+}
+
 // sign_token:start
 //   purpose: Mint a signed access token for (user_id, device_id, epoch).
 //            Format: "mxt_<base64url(payload)>.<base64url(hmac_sha256(secret, payload))>"
@@ -151,6 +157,11 @@ pub fn verify_token(secret: &[u8], token: &str) -> Option<(String, String, u32)>
     let device_id = parts.next().unwrap_or("");
     let epoch_str = parts.next()?;
     let epoch: u32 = epoch_str.parse().ok()?;
+    // Exactly the nonce is left: a payload has four fields.
+    parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
     Some((user_id.to_string(), device_id.to_string(), epoch))
 }
 
@@ -522,6 +533,13 @@ mod tests {
             verify_token(secret, &tampered).is_none(),
             "tampered token must be rejected"
         );
+    }
+
+    #[test]
+    fn token_with_extra_fields_rejected() {
+        let secret = b"test-secret-key-at-least-32bytes";
+        let token = sign_token(secret, "@alice:localhost", "D|7", 3);
+        assert!(verify_token(secret, &token).is_none(), "five fields passed");
     }
 
     #[test]

@@ -240,3 +240,30 @@ async fn a_pusher_ends_with_its_device_and_with_a_logout() {
     let again = login(&server, "u", "pw", "KEEPER").await;
     assert!(pushkeys(&server, &again).await.is_empty());
 }
+
+#[tokio::test]
+async fn a_device_id_with_a_separator_or_control_character_is_refused() {
+    let dir = data_dir("device-id");
+    let server = start(&dir);
+    register(&server, "u").await;
+    for device in ["D|7".to_string(), "D\n".to_string(), "d".repeat(256)] {
+        server
+            .post("/_matrix/client/v3/login")
+            .json(&json!({ "type": "m.login.password", "password": "pw", "device_id": device,
+                           "identifier": { "type": "m.id.user", "user": "u" } }))
+            .await
+            .assert_status_bad_request();
+        let challenge: Value = server
+            .post("/_matrix/client/v3/register")
+            .json(&json!({ "username": "v", "password": "pw" }))
+            .await
+            .json();
+        server
+            .post("/_matrix/client/v3/register")
+            .json(&json!({ "username": "v", "password": "pw", "device_id": device,
+                           "auth": { "type": "m.login.dummy", "session": challenge["session"] } }))
+            .await
+            .assert_status_bad_request();
+    }
+    register(&server, "v").await;
+}

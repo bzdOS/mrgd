@@ -521,12 +521,10 @@ pub async fn post_register(
     //   output: device id string
     //   sideEffects: reads OsRng when generating
     // registration_device_id:end
-    let device_id = body
-        .device_id
-        .as_deref()
-        .filter(|d| !d.trim().is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| format!("DEV{}", crate::auth::random_device_suffix()));
+    let device_id = match crate::routes::login::session_device_id(body.device_id.clone()) {
+        Ok(id) => id,
+        Err(e) => return e.into_response(),
+    };
 
     // ── 5. Barrier claim + register ───────────────────────────────────────────
     //

@@ -64,10 +64,14 @@ pub struct Identifier {
 //   output: device id string
 //   sideEffects: reads OsRng when generating
 // session_device_id:end
-fn session_device_id(requested: Option<String>) -> String {
-    requested
-        .filter(|d| !d.trim().is_empty())
-        .unwrap_or_else(|| format!("DEV{}", auth::random_device_suffix()))
+pub(crate) fn session_device_id(requested: Option<String>) -> Result<String, HsError> {
+    let Some(id) = requested.filter(|d| !d.trim().is_empty()) else {
+        return Ok(format!("DEV{}", auth::random_device_suffix()));
+    };
+    if !auth::is_valid_device_id(&id) {
+        return Err(HsError::BadRequest("device_id is too long or has '|' or control characters".to_string()));
+    }
+    Ok(id)
 }
 
 // check_password:start
@@ -173,10 +177,10 @@ pub async fn post_login(
             (format!("@{target}:{}", state.server_name), record.epoch)
         };
 
-        let device_id = body
-            .device_id
-            .clone()
-            .unwrap_or_else(|| format!("AS{}", crate::auth::random_device_suffix()));
+        let device_id = match body.device_id.clone() {
+            None => format!("AS{}", crate::auth::random_device_suffix()),
+            named => session_device_id(named)?,
+        };
         state.add_device(&user_id, &device_id).map_err(HsError::Storage)?;
         let access_token = auth::sign_token(&state.token_secret, &user_id, &device_id, epoch);
         let server_name = &state.server_name;
@@ -238,7 +242,7 @@ pub async fn post_login(
             .inspect_err(|_| info!(user_id = %new_user_id, outcome = 403, "login attempt"))?;
         let user_id = new_user_id.clone();
 
-        let device_id = session_device_id(body.device_id.clone());
+        let device_id = session_device_id(body.device_id.clone())?;
 
         state.add_device(&user_id, &device_id).map_err(HsError::Storage)?;
         let access_token = auth::sign_token(&state.token_secret, &user_id, &device_id, epoch);
@@ -267,7 +271,7 @@ pub async fn post_login(
         .inspect_err(|_| info!(user_id = %username, outcome = 403, "login attempt"))?;
     let user_id = format!("@{username}:{}", state.server_name);
 
-    let device_id = session_device_id(body.device_id.clone());
+    let device_id = session_device_id(body.device_id.clone())?;
 
     state.add_device(&user_id, &device_id).map_err(HsError::Storage)?;
     let access_token = auth::sign_token(&state.token_secret, &user_id, &device_id, epoch);
