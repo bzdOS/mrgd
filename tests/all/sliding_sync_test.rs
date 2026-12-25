@@ -237,6 +237,12 @@ mod tests {
             .await
             .json();
         assert!(!outside.to_string().contains(&room), "{outside}");
+        let outside: Value = server
+            .get("/_matrix/client/v3/sync")
+            .add_header(bob.0.clone(), bob.1.clone())
+            .await
+            .json();
+        assert!(!outside.to_string().contains(&room), "{outside}");
 
         server
             .post(&format!("/_matrix/client/v3/rooms/{room}/invite"))
