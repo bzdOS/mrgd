@@ -55,8 +55,9 @@ pub fn decode_segment(seg: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hex = &seg[i + 1..i + 3];
-            if let Ok(v) = u8::from_str_radix(hex, 16) {
+            // Bytes, not a str slice: what follows '%' may be half a character.
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok();
+            if let Some(v) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
                 out.push(v);
                 i += 3;
                 continue;
@@ -515,5 +516,14 @@ mod selective_key_tests {
         assert_eq!(k, format!("{p}/n/{h}/invite"));
         assert_eq!(node_invite_from_key(&k, p), Some(h.as_str()));
         assert_eq!(node_invite_from_key(&format!("{p}/r/{h}/catchup"), p), None);
+    }
+}
+
+#[cfg(test)]
+mod decode_tests {
+    #[test]
+    fn a_percent_before_a_multibyte_character_is_kept() {
+        assert_eq!(super::decode_segment("%a\u{20ac}"), "%a\u{20ac}");
+        assert_eq!(super::decode_segment("%2f%\u{e9}"), "/%\u{e9}");
     }
 }

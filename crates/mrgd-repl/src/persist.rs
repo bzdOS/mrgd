@@ -116,7 +116,11 @@ pub fn sanitize_filename(s: &str) -> String {
     }
     // Truncate at 200 bytes (safe well below typical NAME_MAX=255).
     if out.len() > 200 {
-        out.truncate(200);
+        let mut end = 200;
+        while !out.is_char_boundary(end) {
+            end -= 1;
+        }
+        out.truncate(end);
     }
     out
 }
@@ -3975,5 +3979,14 @@ mod replay_load_tests {
             assert_eq!(meta.take(id).map(|m| m.depth), Some(depth), "{id}");
         }
         assert!(meta.take("$x").is_none() && meta.take("$a").is_none());
+    }
+}
+
+#[cfg(test)]
+mod long_name_tests {
+    #[test]
+    fn a_long_name_is_cut_between_characters() {
+        let name = super::sanitize_filename(&format!("!{}\u{e9}", "a".repeat(196)));
+        assert!(name.len() <= 200 && name.starts_with("%21aaa"), "{name}");
     }
 }
