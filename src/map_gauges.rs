@@ -228,10 +228,10 @@ pub fn redaction_rows(state: &AppState) -> Vec<MapRow> {
         return Vec::new();
     };
     rd.iter()
-        .map(|(target, event)| MapRow {
+        .map(|((room, target), event)| MapRow {
             key: target.clone(),
             len: 1,
-            bytes: target.capacity() + value_bytes(event) + 32,
+            bytes: room.capacity() + target.capacity() + value_bytes(event) + 32,
         })
         .collect()
 }

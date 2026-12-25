@@ -2539,7 +2539,7 @@ pub struct AppState {
     /// exceeded, mark_redacted evicts excess entries. Eviction is safe because
     /// the map is rebuilt on replay from the room journals — evicted entries
     /// are restored on restart, so this is a memory bound, not a correctness bound.
-    pub redactions: Mutex<HashMap<String, Value>>,
+    pub redactions: Mutex<HashMap<(String, String), Value>>,
     /// GC cap for AppState.redactions — the in-memory redaction record map
     /// (event_id → redaction event JSON). 0 (default) = unlimited. When > 0,
     /// mark_redacted evicts excess entries when the map grows past it. This
@@ -5093,11 +5093,13 @@ impl AppState {
 
     pub fn mark_redacted(
         &self,
+        room_id: &str,
         target_event_id: &str,
         redaction_event: Value,
     ) -> Result<(), String> {
         let mut guard = self.redactions.lock().map_err(|e| e.to_string())?;
-        guard.insert(target_event_id.to_string(), redaction_event);
+        // A redaction reaches only events of the room it was sent to.
+        guard.insert((room_id.to_string(), target_event_id.to_string()), redaction_event);
         if self.redactions_max_entries > 0 && guard.len() > self.redactions_max_entries {
             // The redactions map is rebuilt on replay from the room journals
             // (persist.rs), so evicting entries here is safe — evicted redactions
@@ -5105,7 +5107,7 @@ impl AppState {
             // which is acceptable because the cap is a memory bound, not a
             // correctness bound.
             let excess = guard.len() - self.redactions_max_entries;
-            let keys: Vec<String> = guard.keys().take(excess).cloned().collect();
+            let keys: Vec<(String, String)> = guard.keys().take(excess).cloned().collect();
             for key in &keys {
                 guard.remove(key);
             }
@@ -5134,10 +5136,13 @@ impl AppState {
         let Some(event_id) = ev.get("event_id").and_then(|v| v.as_str()) else {
             return ev.clone();
         };
+        let Some(room_id) = ev.get("room_id").and_then(|v| v.as_str()) else {
+            return ev.clone();
+        };
         let Ok(guard) = self.redactions.lock() else {
             return ev.clone();
         };
-        let Some(redaction_event) = guard.get(event_id) else {
+        let Some(redaction_event) = guard.get(&(room_id.to_string(), event_id.to_string())) else {
             return ev.clone();
         };
 
@@ -5226,7 +5231,7 @@ impl AppState {
         // which is what makes a redaction survive a restart. The redactions lock is
         // taken and released before room_timeline is acquired; never nest them.
         if let Some(target) = Self::redaction_target(&mut ev) {
-            if let Err(e) = self.mark_redacted(&target, ev.clone()) {
+            if let Err(e) = self.mark_redacted(room_id, &target, ev.clone()) {
                 mrgd_core::wall_eprintln!("[matrix-hs] redaction of {target}: {e}");
             }
         }

@@ -234,7 +234,7 @@ mod tests {
         let body: Value = resp.json();
         assert_eq!(body["errcode"], "M_FORBIDDEN", "body was {body}");
         assert!(
-            !state.redactions.lock().expect("redactions lock").contains_key(&target),
+            !state.redactions.lock().expect("redactions lock").contains_key(&(room.clone(), target.clone())),
             "a refused redact must not be recorded"
         );
     }
@@ -291,5 +291,47 @@ mod tests {
             gone.text()
         );
         assert_eq!(gone.json::<Value>()["errcode"], "M_NOT_FOUND");
+    }
+
+    #[tokio::test]
+    async fn redact_leaves_events_of_other_rooms_alone() {
+        let server = test_server();
+        let owner = register_and_bearer(&server, "quiet_owner").await;
+        let other = register_and_bearer(&server, "other_owner").await;
+        let mut rooms = Vec::new();
+        for auth in [&owner, &other] {
+            let created: Value = server
+                .post("/_matrix/client/v3/createRoom")
+                .add_header(auth.0.clone(), auth.1.clone())
+                .json(&json!({}))
+                .await
+                .json();
+            rooms.push(created["room_id"].as_str().expect("room_id").to_string());
+        }
+        let sent: Value = server
+            .put(&format!("/_matrix/client/v3/rooms/{}/send/m.room.message/t1", rooms[0]))
+            .add_header(owner.0.clone(), owner.1.clone())
+            .json(&json!({ "msgtype": "m.text", "body": "stays" }))
+            .await
+            .json();
+        let target = sent["event_id"].as_str().expect("event_id");
+
+        server
+            .put(&format!("/_matrix/client/v3/rooms/{}/redact/{target}/t2", rooms[1]))
+            .add_header(other.0.clone(), other.1.clone())
+            .json(&json!({}))
+            .await
+            .assert_status_ok();
+
+        let page: Value = server
+            .get(&format!("/_matrix/client/v3/rooms/{}/messages?dir=b", rooms[0]))
+            .add_header(owner.0.clone(), owner.1.clone())
+            .await
+            .json();
+        let message = page["chunk"]
+            .as_array()
+            .and_then(|c| c.iter().find(|e| e["event_id"] == target))
+            .expect("the message is served");
+        assert_eq!(message["content"]["body"], "stays", "{message}");
     }
 }

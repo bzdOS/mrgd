@@ -79,7 +79,7 @@ use std::sync::Arc;
 //   sideEffects: inserts the m.room.redaction Pdu into AppState.rooms[room_id]
 //                (via insert_pdu — also appends to room_timeline, persists,
 //                notifies waiters, dispatches push, (cluster) publishes delta);
-//                inserts into AppState.redactions[event_id]
+//                inserts into AppState.redactions[(room_id, event_id)]
 // put_redact_event:end
 pub async fn put_redact_event(
     State(state): State<Arc<AppState>>,
@@ -142,7 +142,7 @@ pub async fn put_redact_event(
 
     // Record the redaction so every timeline-read path masks the target event.
     state
-        .mark_redacted(&event_id, redaction_client_event)
+        .mark_redacted(&room_id, &event_id, redaction_client_event)
         .map_err(HsError::Internal)?;
 
     Ok(Json(json!({ "event_id": redaction_event_id })))

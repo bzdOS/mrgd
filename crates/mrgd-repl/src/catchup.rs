@@ -1354,7 +1354,7 @@ pub fn merge_catchup_delta(
 
     // Timeline lock released — safe to take the redactions lock now.
     for (target, redaction_ev) in arrived_redactions {
-        if let Err(e) = state.mark_redacted(&target, redaction_ev) {
+        if let Err(e) = state.mark_redacted(room_id, &target, redaction_ev) {
             mrgd_core::wall_eprintln!("[matrix-hs] caught-up redaction of {target}: {e}");
         }
     }

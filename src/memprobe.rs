@@ -425,6 +425,7 @@ mod tests {
             });
         state
             .mark_redacted(
+                "!gauges:test",
                 "$timeline0",
                 json!({ "type": "m.room.redaction", "content": {} }),
             )

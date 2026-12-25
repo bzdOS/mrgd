@@ -1155,7 +1155,7 @@ pub(crate) async fn drain_cluster_deltas(state: &Arc<AppState>) -> Result<(), Hs
             eprintln!("[syncwake] cluster apply arrived_redactions={} any_new={}", n_arrived_redactions, any_new);
         }
         for (target, redaction_ev) in arrived_redactions {
-            if let Err(e) = state.mark_redacted(&target, redaction_ev) {
+            if let Err(e) = state.mark_redacted(&room_id, &target, redaction_ev) {
                 mrgd_core::wall_eprintln!("[matrix-hs] remote redaction of {target}: {e}");
             }
         }
