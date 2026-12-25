@@ -5,16 +5,8 @@
 **Update at once.** This is a security fix for 0.1.0 and 0.1.1: the permission
 checks in rooms are fixed.
 
-
 Nodes of one cluster trust each other. Do not share a cluster with a node you do
 not control.
-
-
-
-
-
-
-
 
 Changes of behaviour:
 
