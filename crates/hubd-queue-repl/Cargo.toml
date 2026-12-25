@@ -1,7 +1,7 @@
 [package]
 build = "../../build.rs"
 name        = "hubd-queue-repl"
-version     = "0.1.1"
+version     = "0.1.2"
 edition     = "2021"
 description = "Native Zenoh replication of hubd team queues — dir-watch append-only *.queue.md, publish deltas over Zenoh (replaces git mesh-sync). Task #8."
 

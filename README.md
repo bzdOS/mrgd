@@ -3,7 +3,7 @@
 A coordination bus for machines and agents, with a Matrix homeserver as its
 human-facing window.
 
-**Version 0.1.1**. Interfaces, the wire format
+**Version 0.1.2**. Interfaces, the wire format
 and the on-disk layout may still change between 0.x releases. See
 [`CHANGELOG.md`](CHANGELOG.md).
 
