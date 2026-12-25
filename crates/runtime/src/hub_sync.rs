@@ -32,6 +32,8 @@ use git2::Oid;
 mod channel;
 #[cfg(feature = "carrier")]
 mod direct;
+#[cfg(feature = "hub-git")]
+mod pack;
 #[cfg(feature = "carrier")]
 pub mod peer;
 pub(crate) mod recover;
@@ -592,7 +594,7 @@ impl HubSync {
             (_, 0) => self.push_to(peer, branch),
             (0, _) => Ok(fast_forward(&self.hub_dir, theirs)?),
             _ => {
-                let lost = merge(&self.hub_dir, theirs, "mrgd-node", "mrgd-node@local")?;
+                let lost = merge(&self.hub_dir, theirs, None, "mrgd-node", "mrgd-node@local")?;
                 self.push_to(peer, branch)
                     .map_err(|e| e.said_after(&format!("peer {peer}: ")))?;
                 if lost.is_empty() {

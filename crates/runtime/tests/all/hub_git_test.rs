@@ -20,6 +20,8 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
+#[path = "hub_git_test/exchange.rs"]
+mod exchange;
 #[path = "hub_git_test/resume.rs"]
 mod resume;
 
@@ -753,7 +755,8 @@ fn a_repository_that_cannot_take_the_commit_is_an_error_not_a_verdict() {
     add(&a, "kept here");
     // The ref of the device cannot be written: nobody judged the commit.
     let nodes = server.dir.join("repo.git/refs/nodes");
-    std::fs::remove_dir_all(&nodes).expect("refs");
+    // not there until something of a device's own was taken
+    let _ = std::fs::remove_dir_all(&nodes);
     std::fs::write(&nodes, "").expect("obstacle");
     let error = a.sync().expect_err("a commit the repository did not take");
     assert!(error.message.contains("hub sync: send"), "{error}");

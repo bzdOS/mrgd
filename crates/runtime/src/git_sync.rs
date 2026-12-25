@@ -597,7 +597,13 @@ pub(crate) fn fast_forward(dir: &Path, target: Oid) -> Result<(), String> {
 //            as a merge and checked out. A path both sides changed is settled
 //            without stopping the sync: an appended log (*.jsonl) gets the
 //            lines of both, anything else takes the peer's version.
-//   input:  dir (worktree with everything committed), the peer's tip, committer
+//   input:  dir (worktree with everything committed), the peer's tip,
+//           committer; `apart` for a history too short to find a base: the
+//           peer's tip taken last and what this node sent since. A file only
+//           this node writes (its name carries the node's) then keeps this
+//           side's content, and the commit leaves out what was never sent: the
+//           push carries the changes and nothing the other side already has.
+//           With nothing left to bring, the branch just takes the peer's tip.
 //   output: paths where the peer's version replaced a local change; the local
 //           version stays in the first parent of the merge commit
 //   sideEffects: writes objects, moves the branch, updates the worktree
@@ -605,6 +611,7 @@ pub(crate) fn fast_forward(dir: &Path, target: Oid) -> Result<(), String> {
 pub(crate) fn merge(
     dir: &Path,
     theirs: Oid,
+    apart: Option<(Oid, Option<Oid>)>,
     name: &str,
     email: &str,
 ) -> Result<Vec<String>, String> {
@@ -616,9 +623,19 @@ pub(crate) fn merge(
         .and_then(|head| head.peel_to_commit())
         .map_err(git_error("merge"))?;
     let theirs = repo.find_commit(theirs).map_err(git_error("merge"))?;
-    let mut index = repo
-        .merge_commits(&ours, &theirs, None)
-        .map_err(git_error("merge"))?;
+    let mut index = match apart {
+        Some((base, _)) => {
+            let base = repo.find_commit(base).map_err(git_error("merge"))?;
+            repo.merge_trees(
+                &base.tree().map_err(git_error("merge"))?,
+                &ours.tree().map_err(git_error("merge"))?,
+                &theirs.tree().map_err(git_error("merge"))?,
+                None,
+            )
+        }
+        None => repo.merge_commits(&ours, &theirs, None),
+    }
+    .map_err(git_error("merge"))?;
     let mut lost = Vec::new();
     if index.has_conflicts() {
         let conflicts = index
@@ -643,6 +660,10 @@ pub(crate) fn merge(
                     .map(|blob| blob.content().to_vec())
                     .map_err(git_error("merge read"))
             };
+            let own = apart.is_some()
+                && [format!(".{name}."), format!(".{name}-")]
+                    .iter()
+                    .any(|mark| path.contains(mark));
             let resolved = match (conflict.our, conflict.their) {
                 (Some(mine), Some(mut peer)) if path.ends_with(".jsonl") => {
                     let base = conflict.ancestor.as_ref().map(&read).transpose()?;
@@ -651,8 +672,15 @@ pub(crate) fn merge(
                     peer.id = repo.blob(&joined).map_err(git_error("merge write"))?;
                     Some(peer)
                 }
-                // A log one side removed keeps the other side's lines.
-                (Some(mine), None) if path.ends_with(".jsonl") => Some(mine),
+                // A log one side removed (moved into its month) keeps what the
+                // other side added since, and nothing that was moved.
+                (Some(mut mine), None) if path.ends_with(".jsonl") => {
+                    let base = conflict.ancestor.as_ref().map(&read).transpose()?;
+                    let added = union_lines(&base.unwrap_or_default(), &read(&mine)?, b"");
+                    mine.id = repo.blob(&added).map_err(git_error("merge write"))?;
+                    (!added.is_empty()).then_some(mine)
+                }
+                (Some(mine), _) if own => Some(mine),
                 (mine, peer) => {
                     if mine.is_some() {
                         lost.push(path.clone());
@@ -672,18 +700,39 @@ pub(crate) fn merge(
         .map_err(git_error("merge tree"))?;
     let tree = repo.find_tree(tree_id).map_err(git_error("merge tree"))?;
     let who = Signature::now(name, email).map_err(git_error("signature"))?;
+    // Without history the commits made here since the last push are dropped,
+    // unless one of their versions lost and has to stay findable.
+    let short = apart.is_some() && lost.is_empty();
+    let sent = match apart.and_then(|(_, sent)| sent).filter(|_| short) {
+        Some(sent) => repo.find_commit(sent).ok().filter(|s| s.id() != theirs.id()),
+        None => None,
+    };
+    let nothing_new = short && tree_id == theirs.tree_id();
+    let parents: Vec<&git2::Commit<'_>> = match (short, &sent) {
+        (false, _) => vec![&ours, &theirs],
+        (true, Some(sent)) => vec![sent, &theirs],
+        (true, None) => vec![&theirs],
+    };
     crate::hub_sync::recover::checkout_marked(&repo, tree_id, || {
         checkout_safely(&repo, tree.as_object())
             .map_err(git_error("merge checkout"))?;
-        repo.commit(
-            Some("HEAD"),
-            &who,
-            &who,
-            "merge: fleet hub into this node\n",
-            &tree,
-            &[&ours, &theirs],
-        )
-        .map_err(git_error("merge commit"))
+        let made = match nothing_new {
+            true => theirs.id(),
+            false => repo
+                .commit(
+                    None,
+                    &who,
+                    &who,
+                    "merge: fleet hub into this node\n",
+                    &tree,
+                    &parents,
+                )
+                .map_err(git_error("merge commit"))?,
+        };
+        let mut branch = repo.head().map_err(git_error("merge commit"))?;
+        branch
+            .set_target(made, "merge")
+            .map_err(git_error("merge commit"))
     })?;
     Ok(lost)
 }
