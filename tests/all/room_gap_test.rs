@@ -351,3 +351,44 @@ async fn events_of_one_room_do_not_join_another() {
     mrgd::catchup::merge_catchup_delta(&b, ROOM, &delta, None, &mut Default::default());
     assert_eq!((shown(&b), in_timeline(&b)), (3, 3));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn state_of_one_room_does_not_arrive_by_the_channel_of_another() {
+    use mrgd::state::{ClusterState, StateCatchupMsg, StateDeltaMsg, StateEvent};
+    const OTHER: &str = "!other:node-a";
+    let _zg = mrgd::test_util::ZENOH_TEST_LOCK.acquire().await.unwrap();
+    let [sa, _sb] = mrgd::test_util::open_mesh().await;
+    let prefix = mrgd::test_util::unique_prefix("mrgd/matrix/room/gap-state");
+    let b = node("node-b", sa, &prefix, None);
+    let ev = StateEvent {
+        event_type: "m.room.name".into(),
+        state_key: String::new(),
+        sender: "@u:node-a".into(),
+        content: serde_json::json!({ "name": "theirs" }),
+        event_id: "$name".into(),
+        room_id: ROOM.into(),
+        origin_server_ts: 1_000,
+    };
+    let named = |state: &AppState| {
+        state.room_state.lock().unwrap().get(ROOM).is_some_and(|v| v.iter().any(|e| e.event_id == "$name"))
+    };
+
+    // Both rooms are the node's own.
+    for room in [ROOM, OTHER] {
+        b.rooms.lock().unwrap().entry(room.to_string()).or_default();
+        b.room_state.lock().unwrap().entry(room.to_string()).or_default();
+    }
+    mrgd::catchup::merge_state_catchup(&b, OTHER, StateCatchupMsg::from_events(vec![ev.clone()]));
+    assert!(!named(&b), "catch-up");
+
+    let cluster = b.cluster.as_ref().expect("cluster");
+    let key = ClusterState::state_crdt_key();
+    let bytes = serde_json::to_vec(&StateDeltaMsg::from(&ev)).unwrap();
+    cluster.sink_for(OTHER).await.expect("sink").inject(key, bytes.clone());
+    mrgd::catchup::drain_cluster_state(&b).await.expect("drain");
+    assert!(!named(&b), "live");
+
+    cluster.sink_for(ROOM).await.expect("sink").inject(key, bytes);
+    mrgd::catchup::drain_cluster_state(&b).await.expect("drain");
+    assert!(named(&b), "by its own channel");
+}

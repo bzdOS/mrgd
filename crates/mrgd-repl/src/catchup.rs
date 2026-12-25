@@ -1375,7 +1375,13 @@ pub fn merge_state_catchup(
     room_id: &str,
     msg: crate::state::StateCatchupMsg,
 ) -> (usize, usize, usize) {
-    let events = msg.into_events();
+    let mut events = msg.into_events();
+    // A state event joins only the room whose channel it came by.
+    let foreign = events.len();
+    events.retain(|ev| ev.room_id == room_id);
+    if events.len() < foreign {
+        mrgd_core::wall_eprintln!("[matrix-hs] DENY {} state event(s) of other rooms in {room_id}", foreign - events.len());
+    }
     // selective_store_gate:start
     //   purpose: Store replicated state only for rooms in this node's selective
     //            set. A batch carrying an invite for a local user promotes the
@@ -2983,6 +2989,10 @@ pub async fn drain_cluster_state(state: &Arc<AppState>) -> Result<(), HsError> {
                 Err(_) => continue, // malformed sample — skip, never panic on network input
             };
             let ev: StateEvent = msg.into();
+            if ev.room_id != *room_id {
+                mrgd_core::wall_eprintln!("[matrix-hs] DENY state event of another room in {room_id}");
+                continue;
+            }
             if state
                 .apply_remote_state_event(ev)
                 .map_err(HsError::Internal)?
