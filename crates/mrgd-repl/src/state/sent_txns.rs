@@ -12,7 +12,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
-use std::sync::Mutex;
+use mrgd_core::sync::Mutex;
 
 use serde_json::{json, Value};
 

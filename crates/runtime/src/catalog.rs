@@ -41,7 +41,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use mrgd_core::sync::Mutex;
+use std::sync::Arc;
 use rand::RngCore;
 
 const SIGNATURE_FILE: &str = "signature.txt";

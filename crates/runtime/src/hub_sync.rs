@@ -20,7 +20,8 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use mrgd_core::sync::Mutex;
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use crate::git_sync::{
@@ -381,7 +382,7 @@ impl HubSync {
     #[cfg(feature = "hub-git")]
     pub(crate) fn join_repository(
         &self,
-        writer: &std::sync::RwLock<String>,
+        writer: &mrgd_core::sync::RwLock<String>,
         record: &str,
     ) -> Result<HubSyncStatus, HubError> {
         if self.syncing.swap(true, Ordering::AcqRel) {
@@ -399,7 +400,7 @@ impl HubSync {
     #[cfg(feature = "hub-git")]
     pub(crate) fn finish_join(
         &self,
-        writer: &std::sync::RwLock<String>,
+        writer: &mrgd_core::sync::RwLock<String>,
     ) -> Result<HubSyncStatus, HubError> {
         if self.syncing.swap(true, Ordering::AcqRel) {
             return Ok(HubSyncStatus::Syncing);

@@ -34,7 +34,8 @@ use crate::hub_write::resolve_lenient;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::{LazyLock, Mutex};
+use mrgd_core::sync::Mutex;
+use std::sync::LazyLock;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use hub_contract::cards_matrix::{
@@ -9127,7 +9128,7 @@ mod notice_flush_dedupe_tests {
     use serde_json::{json, Value};
     use std::collections::HashSet;
     use std::path::PathBuf;
-    use std::sync::Mutex;
+    use mrgd_core::sync::Mutex;
 
     // Serialise tests that arm task-local fail-inject flags.
     static SERIAL: Mutex<()> = Mutex::new(());

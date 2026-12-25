@@ -24,7 +24,7 @@ use std::borrow::Cow;
 use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::RwLock;
+use mrgd_core::sync::RwLock;
 
 /// Ends the name of a file that is still being written; never committed.
 pub(crate) const TMP_SUFFIX: &str = ".mrgdhub.tmp";

@@ -98,7 +98,8 @@ pub fn run() {
 #[cfg(feature = "cluster")]
 mod scenario {
     use std::collections::{BTreeMap, BTreeSet, HashMap};    use std::path::{Path, PathBuf};
-    use std::sync::{Arc, Mutex};
+    use mrgd_core::sync::Mutex;
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     use mrgd::substrate::barrier::ClaimStore;

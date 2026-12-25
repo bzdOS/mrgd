@@ -33,9 +33,10 @@
 //             CasResult, ClaimStore, MemClaimStore, claim, reconcile
 // END_AI_HEADER
 
+use crate::sync::Mutex;
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::Arc,
 };
 use thiserror::Error;
 

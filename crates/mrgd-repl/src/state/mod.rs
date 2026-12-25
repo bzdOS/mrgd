@@ -97,7 +97,7 @@
 //              OWNERSHIP-PARTITION cross-node deferral pattern already used for OTK
 //              claim in routes/keys.rs): a download miss on a node that did not receive
 //              the upload currently 404s instead of querying the owner over Zenoh.
-// DEPENDENCIES: std::sync::Mutex, crate::substrate::matrix_events::RoomLog,
+// DEPENDENCIES: mrgd_core::sync, crate::substrate::matrix_events::RoomLog,
 //               persist::PersistCtx,
 //               (cluster only) crate::substrate::crdt::ZenohCrdtSink, zenoh
 // PUBLIC_API: AppState, StateEvent, UserRecord, ClusterConfig (cluster only)
@@ -121,11 +121,12 @@ use crate::substrate::barrier::ClaimStore;
 use crate::substrate::matrix_events::RoomLog;
 use crate::substrate::node_auth::{NodeKeyStore, NodeSigner};
 use serde_json::{json, Value};
+use mrgd_core::sync::{Mutex, RwLock};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
-    sync::{Arc, Mutex, OnceLock, RwLock},
+    sync::{Arc, OnceLock},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -3718,7 +3719,7 @@ impl AppState {
     //   sideEffects: account_state.jsonl; the record's epoch and kept_token
     // AppState::revoke_sessions:end
     pub fn revoke_sessions(&self, localpart: &str, keep: Option<String>) -> Result<(), String> {
-        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        static ONE: mrgd_core::sync::Mutex<()> = mrgd_core::sync::Mutex::new(());
         let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
         let epoch = match self.users.lock().map_err(|e| e.to_string())?.get(localpart) {
             Some(record) => record.epoch.saturating_add(1),

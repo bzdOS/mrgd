@@ -25,7 +25,8 @@
 //! panicked. [`new_sandboxed_lua`] returns a state plus a resettable clock so a persistent
 //! scripting host can re-arm the budget before each top-level Lua entry point.
 
-use std::sync::{Arc, Mutex};
+use mrgd_core::sync::Mutex;
+use std::sync::Arc;
 use std::thread::ThreadId;
 use std::time::Duration;
 

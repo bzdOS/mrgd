@@ -23,7 +23,8 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use mrgd_core::sync::Mutex;
+use std::sync::{Arc, LazyLock, MutexGuard};
 use std::time::Duration;
 
 use git2::Oid;

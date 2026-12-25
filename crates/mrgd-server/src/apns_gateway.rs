@@ -37,7 +37,8 @@
 // PUBLIC_API: spawn
 // END_AI_HEADER
 
-use std::sync::{Arc, Mutex};
+use mrgd_core::sync::Mutex;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::extract::State;

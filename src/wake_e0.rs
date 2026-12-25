@@ -14,7 +14,7 @@ use mrgd::substrate::matrix_events::{delta_from_bytes, delta_to_bytes, Pdu, Room
 use mrgd::substrate::node_auth::NodeSigner;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::Mutex;
+use mrgd_core::sync::Mutex;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use zenoh::sample::SourceInfo;

@@ -19,7 +19,8 @@ use std::ffi::CStr;
 use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex, Arc};
+use mrgd_core::sync::Mutex;
+use std::sync::{LazyLock, Arc};
 use std::time::Duration;
 
 static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);

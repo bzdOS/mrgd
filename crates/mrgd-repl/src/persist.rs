@@ -141,7 +141,7 @@ pub struct PersistCtx {
     pub data_dir: Option<PathBuf>,
     /// Journal lines of what is already in memory and could not be written, in
     /// the order they must reach the disk.
-    unwritten: std::sync::Mutex<std::collections::VecDeque<(PathBuf, String)>>,
+    unwritten: mrgd_core::sync::Mutex<std::collections::VecDeque<(PathBuf, String)>>,
     behind: std::sync::atomic::AtomicBool,
 }
 // PersistCtx:end
@@ -323,8 +323,8 @@ fn fsync_interval_ms() -> u64 {
 //   input:   none (static)
 //   output:  none
 //   sideEffects: none
-static LAST_FSYNC: std::sync::Mutex<Option<std::time::Instant>> =
-    std::sync::Mutex::new(None);
+static LAST_FSYNC: mrgd_core::sync::Mutex<Option<std::time::Instant>> =
+    mrgd_core::sync::Mutex::new(None);
 // LAST_FSYNC:end
 
 // fsync_due:start
@@ -361,7 +361,7 @@ fn fsync_due(interval: u64) -> bool {
 //   output:  none
 //   sideEffects: none
 static APPEND_FILES: std::sync::OnceLock<
-    std::sync::Mutex<std::collections::HashMap<PathBuf, std::fs::File>>,
+    mrgd_core::sync::Mutex<std::collections::HashMap<PathBuf, std::fs::File>>,
 > = std::sync::OnceLock::new();
 // APPEND_FILES:end
 
@@ -372,8 +372,8 @@ static APPEND_FILES: std::sync::OnceLock<
 //   output: &'static Mutex<HashMap<PathBuf, File>>
 //   sideEffects: initialises on first call
 fn append_files(
-) -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, std::fs::File>> {
-    APPEND_FILES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+) -> &'static mrgd_core::sync::Mutex<std::collections::HashMap<PathBuf, std::fs::File>> {
+    APPEND_FILES.get_or_init(|| mrgd_core::sync::Mutex::new(std::collections::HashMap::new()))
 }
 // append_files:end
 
@@ -416,8 +416,8 @@ pub(crate) fn forget_append_handle(path: &Path) {
 //   sideEffects: runs and removes the registered hook for that path
 // compaction_test_hook:end
 pub type CompactionHook = Box<dyn FnOnce() + Send>;
-pub static COMPACTION_HOOKS: std::sync::Mutex<Vec<(PathBuf, CompactionHook)>> =
-    std::sync::Mutex::new(Vec::new());
+pub static COMPACTION_HOOKS: mrgd_core::sync::Mutex<Vec<(PathBuf, CompactionHook)>> =
+    mrgd_core::sync::Mutex::new(Vec::new());
 // CONTRACT: Test-only: run and remove the hook registered for this path, if any, before compaction proceeds.
 fn compaction_test_hook(path: &Path) {
     let hook = {
@@ -435,8 +435,8 @@ fn compaction_test_hook(path: &Path) {
 //            (e.g. the in-memory timeline) at the instant the journal line lands,
 //            to pin the write-order invariant compaction relies on.
 // append_test_hook:end
-pub static APPEND_HOOKS: std::sync::Mutex<Vec<(PathBuf, CompactionHook)>> =
-    std::sync::Mutex::new(Vec::new());
+pub static APPEND_HOOKS: mrgd_core::sync::Mutex<Vec<(PathBuf, CompactionHook)>> =
+    mrgd_core::sync::Mutex::new(Vec::new());
 // CONTRACT: Test-only: run and remove the hook registered for this path, if any, before an append proceeds.
 fn append_test_hook(path: &Path) {
     let hook = {
@@ -600,7 +600,7 @@ fn swap_journal_file_carry(
 //   output: a mutex taken around read -> temp -> swap
 //   sideEffects: none
 // REWRITE_LOCK:end
-static REWRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static REWRITE_LOCK: mrgd_core::sync::Mutex<()> = mrgd_core::sync::Mutex::new(());
 
 // CONTRACT: Take REWRITE_LOCK; a poisoned lock guards no data, so it is taken anyway.
 fn rewrite_guard() -> std::sync::MutexGuard<'static, ()> {
@@ -3091,7 +3091,7 @@ impl BoundedIdSet {
     }
 
     fn seeded_from_timeline(
-        timeline: &std::sync::Mutex<HashMap<String, crate::state::RoomTimeline>>,
+        timeline: &mrgd_core::sync::Mutex<HashMap<String, crate::state::RoomTimeline>>,
         room_id: &str,
         cap: usize,
     ) -> Self {

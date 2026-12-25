@@ -24,7 +24,8 @@ use mlua::{Lua, Value as LuaValue};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use mrgd_core::sync::{Mutex, RwLock};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The project a new hub starts with, so its view is not empty.

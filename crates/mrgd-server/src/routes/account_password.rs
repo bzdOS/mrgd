@@ -32,7 +32,8 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::json;
-use std::sync::{Arc, Mutex};
+use mrgd_core::sync::Mutex;
+use std::sync::Arc;
 
 /// One password write at a time: the order of the lines in accounts.jsonl is the
 /// order of the writes to the user table, which a restart relies on.

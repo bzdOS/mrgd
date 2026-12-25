@@ -23,7 +23,8 @@ use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex, MutexGuard, OnceLock, RwLock};
+use mrgd_core::sync::{Mutex, RwLock};
+use std::sync::{mpsc, Arc, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 const MANIFEST_LIMIT: u64 = 64 * 1024;

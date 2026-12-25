@@ -29,11 +29,12 @@
 //             AnnFrame, rotation_announcement, AnnOutcome
 // END_AI_HEADER
 
+use crate::sync::Mutex;
 use std::{
     collections::HashMap,
     fs,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::Arc,
 };
 
 use ed25519_dalek::{ed25519::signature::Signer as _, Signature, SigningKey, VerifyingKey};

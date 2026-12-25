@@ -168,7 +168,7 @@ async fn a_deactivation_that_cannot_be_written_is_an_error() {
 }
 
 #[tokio::test]
-async fn a_step_that_fails_on_a_lock_is_an_error() {
+async fn a_panic_elsewhere_under_the_lock_does_not_fail_the_step() {
     let dir = data_dir("lock");
     let (state, server) = start(&dir);
     assert_eq!(register(&server, "locked").await, 200);
@@ -179,7 +179,8 @@ async fn a_step_that_fails_on_a_lock_is_an_error() {
         panic!("poison the pusher table");
     })
     .join();
-    assert_eq!(deactivate(&server, &token, "pw").await, 500);
+    assert_eq!(deactivate(&server, &token, "pw").await, 200);
+    assert!(login(&server, "locked").await.is_none());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

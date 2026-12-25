@@ -125,7 +125,7 @@ impl HubState {
 //   sideEffects: none
 // hub_state_snapshot:end
 fn hub_state_snapshot(
-    map: &std::sync::Mutex<
+    map: &mrgd_core::sync::Mutex<
         std::collections::HashMap<String, Vec<crate::state::StateEvent>>,
     >,
     room_id: &str,

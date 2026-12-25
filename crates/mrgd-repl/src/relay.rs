@@ -23,7 +23,8 @@ use hmac::{Hmac, Mac};
 use rand::RngCore;
 use sha2::Sha256;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use mrgd_core::sync::Mutex;
+use std::sync::Arc;
 use crate::substrate::node_auth::{NodeKeyStore, NodeSigner};
 #[cfg(feature = "http-client")]
 use crate::wake::wake_push;

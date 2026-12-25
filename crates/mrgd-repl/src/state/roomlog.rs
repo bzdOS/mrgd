@@ -171,29 +171,11 @@ impl AppState {
     }
 
     // AppState::lock_rooms:start
-    //   purpose: Take the rooms mutex, surviving poison. A panic in any handler that
-    //            holds the lock marks a std Mutex poisoned for good, and every later
-    //            `lock().expect(..)` then panics too: one bad room would turn the whole
-    //            node into M_UNKNOWN. The map is a set of grow-only RoomLogs whose
-    //            mutations are single inserts/retains, so a half-finished critical
-    //            section cannot leave an invariant broken that a reader could trip
-    //            over; the right response is to log once, clear the flag and carry on.
-    //   input:  none
-    //   output: the MutexGuard over the rooms map (never fails)
-    //   sideEffects: on poison, writes one stderr line and clears the poison flag
+    //   purpose: Take the rooms mutex. It never fails: see mrgd_core::sync.
+    //   output: the MutexGuard over the rooms map
     // AppState::lock_rooms:end
     pub fn lock_rooms(&self) -> std::sync::MutexGuard<'_, HashMap<String, RoomLog>> {
-        match self.rooms.lock() {
-            Ok(g) => g,
-            Err(poisoned) => {
-                eprintln!(
-                    "matrix-hs: rooms mutex was poisoned by a panic in another handler; \
-                     recovering and continuing"
-                );
-                self.rooms.clear_poison();
-                poisoned.into_inner()
-            }
-        }
+        self.rooms.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     // AppState::room_log_depth:start
@@ -294,7 +276,7 @@ impl AppState {
     // AppState::dropped_head_events_from:start
     //   purpose: The same walk, but over a RoomLog the caller ALREADY holds locked.
     //            Re-locking state.rooms from a caller that holds it would self-deadlock
-    //            (std::sync::Mutex is not reentrant) and hang the request forever
+    //            (a Mutex is not reentrant) and hang the request forever
     //            instead of failing, so paths that already hold the guard use this
     //            variant: /messages through dropped_head_events, and /sync through
     //            dropped_head_count when no RAM window is active.

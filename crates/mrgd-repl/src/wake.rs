@@ -53,7 +53,8 @@ pub async fn wake_push(url: &str) -> Result<(), String> {
 mod tests {
     use super::*;
     use serde_json::Value;
-    use std::sync::{Arc, Mutex};
+    use mrgd_core::sync::Mutex;
+    use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     // wake_push_sends_empty_body:start

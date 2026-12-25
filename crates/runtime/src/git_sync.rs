@@ -21,7 +21,8 @@
 
 use std::io::Write;
 use std::path::Path;
-use std::sync::{Arc, RwLock};
+use mrgd_core::sync::RwLock;
+use std::sync::Arc;
 
 use git2::{
     build::CheckoutBuilder, IndexAddOption, ObjectType, Oid, PushOptions, Remote, RemoteCallbacks,

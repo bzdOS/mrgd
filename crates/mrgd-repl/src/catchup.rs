@@ -2913,11 +2913,11 @@ fn drain_invite_delay_secs(fails: u32) -> u64 {
 // drain_invite_backoff_map:end
 #[cfg(feature = "cluster")]
 fn drain_invite_backoff_map(
-) -> &'static std::sync::Mutex<std::collections::HashMap<String, DrainInviteBackoffEntry>> {
+) -> &'static mrgd_core::sync::Mutex<std::collections::HashMap<String, DrainInviteBackoffEntry>> {
     static MAP: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<String, DrainInviteBackoffEntry>>,
+        mrgd_core::sync::Mutex<std::collections::HashMap<String, DrainInviteBackoffEntry>>,
     > = std::sync::OnceLock::new();
-    MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+    MAP.get_or_init(|| mrgd_core::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
 // drain_cluster_state:start
@@ -3156,11 +3156,11 @@ mod front_tests {
     ) -> (
         tokio::sync::mpsc::UnboundedSender<FrontEvent>,
         Arc<AtomicUsize>,
-        Arc<std::sync::Mutex<Vec<u64>>>,
+        Arc<mrgd_core::sync::Mutex<Vec<u64>>>,
     ) {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let n = Arc::new(AtomicUsize::new(0));
-        let times = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let times = Arc::new(mrgd_core::sync::Mutex::new(Vec::new()));
         let start = tokio::time::Instant::now();
         let (n2, t2) = (n.clone(), times.clone());
         tokio::spawn(drive_fronts(

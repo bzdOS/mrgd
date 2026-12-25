@@ -61,7 +61,8 @@ use mlua::{Function, Lua, Value as LuaValue};
 #[cfg(feature = "scripting")]
 use std::path::{Path, PathBuf};
 #[cfg(feature = "scripting")]
-use std::sync::{Arc, Mutex, RwLock};
+use mrgd_core::sync::{Mutex, RwLock};
+use std::sync::Arc;
 
 #[cfg(feature = "scripting")]
 use crate::manifest::{parse_manifest, EntryPoint};

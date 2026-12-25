@@ -19,10 +19,11 @@
 //             CrdtSink, MemCrdtSink, ZenohCrdtSink (cluster only)
 // END_AI_HEADER
 
+use crate::sync::Mutex;
 use std::{
     collections::{HashMap, HashSet},
     hash::Hash,
-    sync::{Arc, Mutex},
+    sync::Arc,
 };
 use thiserror::Error;
 

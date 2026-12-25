@@ -103,7 +103,8 @@ use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::os::raw::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use mrgd_core::sync::Mutex;
+use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::map_gauges;

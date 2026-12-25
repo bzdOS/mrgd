@@ -54,9 +54,10 @@
 // PUBLIC_API: ClaimRecord, GrowSetClaimStore, LostClaim, ReconcileDriver
 // END_AI_HEADER
 
+use crate::sync::Mutex;
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -1373,7 +1374,8 @@ mod tests {
     #[test]
     fn antientropy_quiesces_when_unchanged() {
         use crate::substrate::crdt::{CrdtError, CrdtSink};
-        use std::sync::{Arc, Mutex};
+        use crate::sync::Mutex;
+        use std::sync::Arc;
         use std::time::Duration;
 
         /// Counting sink with Zenoh-like self-echo: what this node publishes

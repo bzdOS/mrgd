@@ -17,7 +17,8 @@ use std::fs::File;
 use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use mrgd_core::sync::Mutex;
+use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
 
 /// Kept of a task's title or text: enough to redact and then cut to a title.
