@@ -318,3 +318,36 @@ async fn a_stored_room_without_its_newest_events_is_completed() {
     assert_eq!(cluster.gap_queries.load(Ordering::Relaxed), 1);
     assert_eq!(in_timeline(&b), 90);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn events_of_one_room_do_not_join_another() {
+    const OTHER: &str = "!other:node-a";
+    let _zg = mrgd::test_util::ZENOH_TEST_LOCK.acquire().await.unwrap();
+    let [sa, sb] = mrgd::test_util::open_mesh().await;
+    let prefix = mrgd::test_util::unique_prefix("mrgd/matrix/room/gap-other");
+    let a = node("node-a", sa, &prefix, None);
+    let b = node("node-b", sb, &prefix, None);
+    trust(&a, &b);
+    let events = room_on(&a, 3);
+    let delta = RoomLogDelta { pdus: events.clone(), collected_depth: 0 };
+    let held = |state: &AppState| {
+        let log = state.rooms.lock().unwrap().get(OTHER).map_or(0, |l| l.len());
+        let line = state.room_timeline.lock().unwrap().get(OTHER).map_or(0, |v| v.len());
+        (log, line)
+    };
+
+    // Catch-up and the gap fetch.
+    mrgd::catchup::merge_catchup_delta(&b, OTHER, &delta, None, &mut Default::default());
+    assert_eq!(held(&b), (0, 0), "catch-up");
+
+    // Live, through the other room's inbox.
+    b.rooms.lock().unwrap().entry(OTHER.to_string()).or_default();
+    let sink = b.cluster.as_ref().expect("cluster").sink_for(OTHER).await.expect("sink");
+    sink.inject("events", delta_to_bytes(&delta));
+    mrgd::routes::sync::drain_all_cluster(&b).await.expect("drain");
+    assert_eq!(held(&b), (0, 0), "live");
+
+    // In their own room they are taken.
+    mrgd::catchup::merge_catchup_delta(&b, ROOM, &delta, None, &mut Default::default());
+    assert_eq!((shown(&b), in_timeline(&b)), (3, 3));
+}

@@ -947,7 +947,7 @@ fn try_promote_room_from_pdu_delta(
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
     for pdu in &delta.pdus {
-        if pdu.kind != "m.room.member" {
+        if pdu.kind != "m.room.member" || pdu.room_id != room_id {
             continue;
         }
         let content_val: serde_json::Value = match serde_json::from_slice(&pdu.content) {

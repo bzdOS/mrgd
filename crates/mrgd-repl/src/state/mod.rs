@@ -1514,7 +1514,7 @@ impl ClusterState {
                             crate::substrate::matrix_events::delta_from_bytes(&bytes)
                                 .map(|delta| {
                                     delta.pdus.iter().any(|pdu| {
-                                        if pdu.kind != "m.room.member" { return false; }
+                                        if pdu.kind != "m.room.member" || pdu.room_id != room_id { return false; }
                                         let Ok(content_val) = serde_json::from_slice::<serde_json::Value>(&pdu.content) else { return false; };
                                         if content_val.get("membership").and_then(|m| m.as_str()) != Some("invite") { return false; }
                                         let Some(invited_user) = content_val.get("state_key").and_then(|k| k.as_str()) else { return false; };

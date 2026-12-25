@@ -423,17 +423,25 @@ impl AppState {
         self.with_state(room_id, |room| check_message(room, sender, kind, redacts))
     }
 
-    // CONTRACT: A peer's delta without the events their senders had no right to.
-    // Events older than the current power levels were judged by the ones they
-    // were sent under, so history stays.
+    // CONTRACT: A peer's delta for `room_id` without the events of other rooms
+    // and those their senders had no right to. Events older than the current
+    // power levels were judged by the ones they were sent under, so history
+    // stays.
     pub fn permitted_delta<'a>(
         &self,
         room_id: &str,
         delta: &'a RoomLogDelta,
     ) -> Cow<'a, RoomLogDelta> {
+        // An event is signed for one room and joins no other.
+        let mut delta = Cow::Borrowed(delta);
+        let foreign = delta.pdus.iter().filter(|p| p.room_id != room_id).count();
+        if foreign > 0 {
+            mrgd_core::wall_eprintln!("[matrix-hs] DENY {foreign} event(s) of other rooms in {room_id}");
+            delta.to_mut().pdus.retain(|p| p.room_id == room_id);
+        }
         let state = self.with_state(room_id, <[StateEvent]>::to_vec);
         if creator(&state).is_none() && levels(&state).is_none() {
-            return Cow::Borrowed(delta);
+            return delta;
         }
         let since = slot(&state, "m.room.power_levels", "").map_or(0, |e| e.origin_server_ts);
         let allowed = |pdu: &Pdu| -> bool {
@@ -461,17 +469,10 @@ impl AppState {
                 .is_ok()
         };
         let kept: Vec<bool> = delta.pdus.iter().map(allowed).collect();
-        if kept.iter().all(|k| *k) {
-            return Cow::Borrowed(delta);
+        if kept.iter().any(|k| !*k) {
+            let mut verdicts = kept.into_iter();
+            delta.to_mut().pdus.retain(|_| verdicts.next().unwrap_or(false));
         }
-        let mut out = delta.clone();
-        out.pdus = delta
-            .pdus
-            .iter()
-            .zip(kept)
-            .filter(|(_, k)| *k)
-            .map(|(p, _)| p.clone())
-            .collect();
-        Cow::Owned(out)
+        delta
     }
 }
