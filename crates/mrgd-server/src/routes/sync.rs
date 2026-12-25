@@ -1130,6 +1130,9 @@ pub(crate) async fn drain_cluster_deltas(state: &Arc<AppState>) -> Result<(), Hs
                     pdu.depth,
                     &pdu.content,
                 );
+                if timeline_vec.has_message(&pdu.event_id) {
+                    continue;
+                }
                 // Persist remote PDU to the room journal (best-effort), after its meta.
                 let _ = state.persist_room_event(&pdu.room_id, &ev);
                 let mut entry = mrgd_repl::state::TimelineEntry::from_json(ev);

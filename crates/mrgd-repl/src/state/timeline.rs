@@ -55,6 +55,17 @@ impl RoomTimeline {
         self.ids.contains_key(event_id)
     }
 
+    // CONTRACT: Is this event here already as a message (not as the state line
+    // of the same id)? Two passes of replication can bring one event at once:
+    // the one that holds the timeline's lock second finds it and appends nothing.
+    pub fn has_message(&self, event_id: &str) -> bool {
+        self.contains(event_id)
+            && self
+                .entries
+                .iter()
+                .any(|e| e.event_id.as_ref() == event_id && e.state_key.is_none())
+    }
+
     pub fn push(&mut self, entry: TimelineEntry) {
         *self.ids.entry(entry.event_id.clone()).or_insert(0) += 1;
         self.entries.push(entry);
