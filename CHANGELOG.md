@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.1.2
+
+**Update at once.** This is a security fix for 0.1.0 and 0.1.1: the permission
+checks in rooms are fixed.
+
+
+Nodes of one cluster trust each other. Do not share a cluster with a node you do
+not control.
+
+
+
+
+
+
+
+
+Changes of behaviour:
+
+- In direct chats made by 0.1.0 or 0.1.1 the other person has level 0: they can
+  send and redact their own messages, but no longer rename the room, pin, turn
+  encryption on or invite. The one who made the chat can give them those rights
+  by raising their level to 50 ("Moderator" in Element). New
+  `trusted_private_chat` rooms give both sides 100.
+- Inviting needs the room's `invite` level, which is 50 in rooms made by this
+  server: ordinary members cannot invite.
+- State that ordinary members set, such as call membership, needs 50 as well,
+  unless the room's power levels say otherwise. `createRoom` now takes
+  `power_level_content_override`.
+- The username `hubd` belongs to the hub bridge and cannot be registered. To see
+  whether somebody registered it before, run
+  `grep -c '"localpart":"hubd"' "$MATRIX_HS_DATA_DIR/accounts.jsonl"`; anything
+  but `0` is such an account. To shut it out, stop the server, add the line
+  `{"localpart":"hubd","deactivated":true}` to `account_state.jsonl` in the same
+  directory and start it again.
+
 ## 0.1.1
 
 - Loading a room journal at start takes time in proportion to its length, not to
