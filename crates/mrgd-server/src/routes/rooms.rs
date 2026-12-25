@@ -428,13 +428,8 @@ pub async fn post_create_room(
                 "{}.secret",
                 crate::persist::sanitize_filename(&room_id)
             ));
-            if let Err(e) = std::fs::write(&path, &room_secret) {
+            if let Err(e) = mrgd_core::durable::replace_file(&path, &room_secret, true) {
                 mrgd_core::wall_eprintln!("[matrix-hs] selective: secret sidecar for {room_id}: {e}");
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
             }
         }
         #[cfg(feature = "cluster")]

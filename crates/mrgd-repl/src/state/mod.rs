@@ -6428,13 +6428,8 @@ pub fn selective_note_invite(
             "{}.secret",
             crate::persist::sanitize_filename(room_id)
         ));
-        if std::fs::write(&path, secret).is_err() {
+        if mrgd_core::durable::replace_file(&path, secret, true).is_err() {
             return false;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
         }
     }
     if let Ok(mut m) = state.room_secrets.lock() {

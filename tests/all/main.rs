@@ -42,6 +42,7 @@ mod join_not_found_test;
 mod keys_cluster_test;
 mod keys_test;
 mod lock_poison_test;
+mod secret_files_test;
 mod leak_survey_test;
 mod log_wall_guard_test;
 mod logout_test;

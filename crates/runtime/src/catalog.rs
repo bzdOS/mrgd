@@ -553,13 +553,8 @@ pub fn load_or_create_node_key(data_dir: &Path) -> Result<(SigningKey, String), 
     rand::rng().fill_bytes(&mut seed);
     let sk = SigningKey::from_bytes(&seed);
     std::fs::create_dir_all(data_dir).map_err(|e| CatalogError::io(data_dir, e))?;
-    std::fs::write(&key_path, STANDARD.encode(seed).as_bytes())
+    mrgd_core::durable::replace_file(&key_path, STANDARD.encode(seed).as_bytes(), true)
         .map_err(|e| CatalogError::io(&key_path, e))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
-    }
     let id = node_key_id(&sk.verifying_key());
     Ok((sk, id))
 }

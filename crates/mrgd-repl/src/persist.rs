@@ -1859,14 +1859,9 @@ fn backfill_missing_room_secrets(state: &std::sync::Arc<AppState>, data_dir: &Pa
         }
         // Generate and persist the secret
         let room_secret: Vec<u8> = (0..32).map(|_| rand::random::<u8>()).collect();
-        if let Err(e) = std::fs::write(&secret_path, &room_secret) {
+        if let Err(e) = mrgd_core::durable::replace_file(&secret_path, &room_secret, true) {
             mrgd_core::wall_eprintln!("[matrix-hs] backfill: secret sidecar for {room_id}: {e}");
             continue;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&secret_path, std::fs::Permissions::from_mode(0o600));
         }
         if let Ok(mut m) = state.room_secrets.lock() {
             m.insert(room_id.to_string(), room_secret.clone());

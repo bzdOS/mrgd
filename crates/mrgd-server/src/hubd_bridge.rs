@@ -1934,13 +1934,8 @@ pub async fn ensure_queue_room(state: &Arc<AppState>, role: &str) -> String {
         // Persist sidecar next to room journal (E3b selective replication, doc section 5).
         if let Some(dir) = state.persist.data_dir.as_ref().filter(|_| !state.room_set_aside(&room_id)) {
             let path = dir.join("rooms").join(format!("{}.secret", sanitize_filename(&room_id)));
-            if let Err(e) = std::fs::write(&path, &room_secret) {
+            if let Err(e) = mrgd_core::durable::replace_file(&path, &room_secret, true) {
                 mrgd_core::wall_eprintln!("[matrix-hs] hubd-bridge: selective: secret sidecar for {room_id}: {e}");
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
             }
         }
         // Cluster: set secret and open per-room sink so invite member event is stored on new layout.

@@ -50,29 +50,33 @@ fn std_locks(source: &str) -> bool {
     direct || grouped
 }
 
-fn walk(dir: &Path, found: &mut Vec<String>) {
-    for entry in std::fs::read_dir(dir).expect("source directory") {
-        let path = entry.expect("entry").path();
-        if path.is_dir() {
-            walk(&path, found);
-        } else if path.extension().is_some_and(|e| e == "rs")
-            && !path.ends_with("mrgd-core/src/sync.rs")
-            && std_locks(&std::fs::read_to_string(&path).expect("source"))
-        {
-            found.push(path.display().to_string());
+// Product sources of the workspace members for which `bad` holds.
+pub(crate) fn sources_where(bad: fn(&str) -> bool) -> Vec<String> {
+    fn walk(dir: &Path, bad: fn(&str) -> bool, found: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).expect("source directory") {
+            let path = entry.expect("entry").path();
+            if path.is_dir() {
+                walk(&path, bad, found);
+            } else if path.extension().is_some_and(|e| e == "rs")
+                && bad(&std::fs::read_to_string(&path).expect("source"))
+            {
+                found.push(path.display().to_string());
+            }
         }
     }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut found = Vec::new();
+    walk(&root.join("src"), bad, &mut found);
+    for member in ["runtime", "mrgd-core", "mrgd-repl", "mrgd-server", "hub-rooms", "bus"] {
+        walk(&root.join("crates").join(member).join("src"), bad, &mut found);
+    }
+    found
 }
 
 #[test]
 fn the_tree_locks_with_mrgd_core_sync() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut found = Vec::new();
-    walk(&root.join("src"), &mut found);
-    for member in ["runtime", "mrgd-core", "mrgd-repl", "mrgd-server", "hub-rooms", "bus"] {
-        walk(&root.join("crates").join(member).join("src"), &mut found);
-    }
-    // bus stands alone: its one std lock is in its own test.
-    found.retain(|p| !p.ends_with("crates/bus/src/lib.rs"));
+    let mut found = sources_where(std_locks);
+    // The one that wraps them, and bus, which stands alone and locks in its own test.
+    found.retain(|p| !p.ends_with("crates/mrgd-core/src/sync.rs") && !p.ends_with("crates/bus/src/lib.rs"));
     assert!(found.is_empty(), "std::sync locks in {found:?}");
 }
