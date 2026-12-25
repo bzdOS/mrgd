@@ -1244,7 +1244,7 @@ pub async fn get_room_messages(
         .map_err(|e| HsError::Internal(e.to_string()))?;
     let entries = rt.get(&room_id).map(|v| &v[..]).unwrap_or(&[]);
     let messages = entries.iter().filter(|e| e.state_key.is_none());
-    let render = |e: &TimelineEntry| state.apply_redaction(&e.to_json(room_id.as_str()));
+    let render = |e: &TimelineEntry| state.apply_redaction(&room_id, &e.to_json(room_id.as_str()));
 
     let (mut chunk, low, high, total) = if state.timeline_max_events == 0 {
         // Only the events of the page are rendered.
@@ -1260,7 +1260,7 @@ pub async fn get_room_messages(
         drop(rt);
         let first = tail.first().and_then(|ev| ev.get("event_id")).and_then(Value::as_str);
         let head = state.dropped_head_events(&room_id, first);
-        let mut all: Vec<Value> = head.iter().map(|ev| state.apply_redaction(ev)).collect();
+        let mut all: Vec<Value> = head.iter().map(|ev| state.apply_redaction(&room_id, ev)).collect();
         all.extend(tail);
         let (low, high) = range(all.len());
         (all[low..high].to_vec(), low, high, all.len())

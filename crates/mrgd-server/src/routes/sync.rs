@@ -434,7 +434,7 @@ pub(crate) fn newest_messages(
         .rev()
         .filter(|e| e.state_key.is_none())
         .take(limit)
-        .map(|e| state.apply_redaction(&e.to_json(room_id)))
+        .map(|e| state.apply_redaction(room_id, &e.to_json(room_id)))
         .collect();
     newest.reverse();
     newest
@@ -594,7 +594,7 @@ fn build_join_rooms(
                     if entry.state_key.is_some() {
                         state_evs.push(ev);
                     } else {
-                        msgs.push(state.apply_redaction(&ev));
+                        msgs.push(state.apply_redaction(room_id, &ev));
                     }
                 }
 
@@ -619,7 +619,7 @@ fn build_join_rooms(
                         .filter(|e| e.state_key.is_none())
                         .map(|e| {
                             let j = e.to_json(room_id.as_str());
-                            state.apply_redaction(&j)
+                            state.apply_redaction(room_id, &j)
                         })
                         .collect();
                 }

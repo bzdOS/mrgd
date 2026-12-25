@@ -5152,18 +5152,16 @@ impl AppState {
     //            build_join_rooms, routes/room_state.rs get_room_messages,
     //            routes/sliding_sync.rs build_rooms — so redaction masking is
     //            applied uniformly regardless of which endpoint served the event.
-    //   input:  ev — a client-event JSON value (must have an "event_id" field to be
+    //   input:  room_id — the room the event was read from; ev — a client-event
+    //           JSON value (must have an "event_id" field to be
     //           maskable; events without one, e.g. malformed input, pass through
     //           unchanged)
     //   output: Value — ev unchanged, or a masked clone
     //   sideEffects: none (read-only; on mutex poison, fails open and returns ev
     //                unchanged rather than panicking)
     // AppState::apply_redaction:end
-    pub fn apply_redaction(&self, ev: &Value) -> Value {
+    pub fn apply_redaction(&self, room_id: &str, ev: &Value) -> Value {
         let Some(event_id) = ev.get("event_id").and_then(|v| v.as_str()) else {
-            return ev.clone();
-        };
-        let Some(room_id) = ev.get("room_id").and_then(|v| v.as_str()) else {
             return ev.clone();
         };
         let Ok(guard) = self.redactions.lock() else {
