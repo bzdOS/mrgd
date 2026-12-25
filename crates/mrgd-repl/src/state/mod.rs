@@ -2478,8 +2478,8 @@ pub struct AppState {
     /// What keeps a position valid across a restart, see stream_log.
     pub stream: crate::stream_log::StreamLog,
     pub account_journal: crate::account_journal::AccountJournal,
-    /// Held while a change of a room is judged and applied, see authority.
-    pub room_gate: Mutex<()>,
+    /// One per room, held while a change of it is judged and applied, see authority.
+    pub room_gates: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 
     /// Hybrid logical clock, in milliseconds, used as `origin_server_ts` for state
     /// events and therefore as the LWW ordering key. Seeded from the wall clock and
@@ -2878,7 +2878,7 @@ impl Default for AppState {
             stream_pos: Arc::new(AtomicU64::new(0)),
             stream: Default::default(),
             account_journal: Default::default(),
-            room_gate: Default::default(),
+            room_gates: Default::default(),
             hlc: Arc::new(AtomicU64::new(0)),
             notify: Arc::new(tokio::sync::Notify::new()),
             room_timeline: Mutex::new(HashMap::new()),
@@ -2992,7 +2992,7 @@ impl AppState {
             stream_pos: Arc::new(AtomicU64::new(0)),
             stream: Default::default(),
             account_journal: Default::default(),
-            room_gate: Default::default(),
+            room_gates: Default::default(),
             hlc: Arc::new(AtomicU64::new(0)),
             notify: Arc::new(tokio::sync::Notify::new()),
             room_timeline: Mutex::new(HashMap::new()),
@@ -3061,7 +3061,7 @@ impl AppState {
             stream_pos: Arc::new(AtomicU64::new(0)),
             stream: Default::default(),
             account_journal: Default::default(),
-            room_gate: Default::default(),
+            room_gates: Default::default(),
             hlc: Arc::new(AtomicU64::new(0)),
             notify: Arc::new(tokio::sync::Notify::new()),
             room_timeline: Mutex::new(HashMap::new()),
@@ -3150,7 +3150,7 @@ impl AppState {
             stream_pos: Arc::new(AtomicU64::new(0)),
             stream: Default::default(),
             account_journal: Default::default(),
-            room_gate: Default::default(),
+            room_gates: Default::default(),
             hlc: Arc::new(AtomicU64::new(0)),
             notify: Arc::new(tokio::sync::Notify::new()),
             room_timeline: Mutex::new(HashMap::new()),

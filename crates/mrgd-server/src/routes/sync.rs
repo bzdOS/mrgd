@@ -1025,7 +1025,8 @@ pub(crate) async fn drain_cluster_deltas(state: &Arc<AppState>) -> Result<(), Hs
                     continue;
                 };
                 // Judged and added under one gate.
-                let _gate = state.room_gate.lock().unwrap_or_else(|e| e.into_inner());
+                let gate = state.room_gate(room_id);
+                let _gate = gate.lock().unwrap_or_else(|e| e.into_inner());
                 let delta = state.permitted_delta(room_id, &delta);
                 let mut rooms = state.lock_rooms();
                 let log = rooms.entry(room_id.clone()).or_default();

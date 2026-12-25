@@ -148,7 +148,8 @@ impl AppState {
         // ordered after theirs even if our own wall clock lags.
         self.hlc_observe(ev.origin_server_ts);
 
-        let _gate = self.room_gate.lock().unwrap_or_else(|e| e.into_inner());
+        let gate = self.room_gate(&ev.room_id);
+        let _gate = gate.lock().unwrap_or_else(|e| e.into_inner());
         {
             let mut rs = self.room_state.lock().map_err(|e| e.to_string())?;
             let room_vec = rs.entry(ev.room_id.clone()).or_default();

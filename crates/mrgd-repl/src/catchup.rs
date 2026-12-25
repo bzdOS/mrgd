@@ -1060,7 +1060,8 @@ pub fn merge_catchup_delta(
     state.ensure_room_state(room_id);
 
     // Judged and added under one gate, let go once the log has them.
-    let gate = state.room_gate.lock().unwrap_or_else(|e| e.into_inner());
+    let room_gate = state.room_gate(room_id);
+    let gate = room_gate.lock().unwrap_or_else(|e| e.into_inner());
     let permitted = state.permitted_delta(room_id, delta);
     let delta: &crate::substrate::matrix_events::RoomLogDelta = &permitted;
 

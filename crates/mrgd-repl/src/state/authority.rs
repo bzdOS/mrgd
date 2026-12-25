@@ -314,6 +314,13 @@ pub fn redacted_id<'a>(kind: &str, content: &'a Value, extra: &'a Value) -> Opti
 }
 
 impl AppState {
+    // CONTRACT: The gate of a room. Lock it before judging a change and keep it
+    // until the change is in; take it before any other lock of the state.
+    pub fn room_gate(&self, room_id: &str) -> Arc<Mutex<()>> {
+        let mut gates = self.room_gates.lock().unwrap_or_else(|e| e.into_inner());
+        gates.entry(room_id.to_string()).or_default().clone()
+    }
+
     // CONTRACT: `read` sees the room's state as it is, without a copy of it; it
     // must take no other lock of the state.
     fn with_state<T>(&self, room_id: &str, read: impl FnOnce(&[StateEvent]) -> T) -> T {
@@ -343,7 +350,8 @@ impl AppState {
     // CONTRACT: One state event of a local request or of a peer: judged and
     // written under the room gate. Err: nothing changed.
     pub fn write_state(&self, ev: &StateEvent, source: Source) -> Result<(), StateError> {
-        let _gate = self.room_gate.lock().unwrap_or_else(|e| e.into_inner());
+        let gate = self.room_gate(&ev.room_id);
+        let _gate = gate.lock().unwrap_or_else(|e| e.into_inner());
         self.with_state(&ev.room_id, |room| check_state(room, ev, source))
             .map_err(StateError::Denied)?;
         self.commit_state(ev).map_err(StateError::Internal)
@@ -358,7 +366,8 @@ impl AppState {
         creator: &str,
         events: Vec<StateEvent>,
     ) -> Result<Vec<StateEvent>, StateError> {
-        let _gate = self.room_gate.lock().unwrap_or_else(|e| e.into_inner());
+        let gate = self.room_gate(room_id);
+        let _gate = gate.lock().unwrap_or_else(|e| e.into_inner());
         if self.with_state(room_id, |room| !room.is_empty()) {
             return Ok(Vec::new());
         }
