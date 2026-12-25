@@ -3996,24 +3996,24 @@ impl AppState {
     //   sideEffects: mutates self.devices and self.revoked_devices; appends an
     //                un-revoke record to revoked_devices.jsonl when a marker was set
     // AppState::add_device:end
-    pub fn add_device(&self, user_id: &str, device_id: &str) {
+    pub fn add_device(&self, user_id: &str, device_id: &str) -> Result<(), String> {
         if device_id.is_empty() {
-            return;
+            return Ok(());
         }
         let new = self.devices.lock().is_ok_and(|devices| {
             devices.get(user_id).is_none_or(|set| !set.contains(device_id))
         });
         if new {
-            self.remember_device(user_id, device_id, json!(true));
+            self.remember_device(user_id, device_id, json!(true))?;
         }
-        let was_revoked = self
-            .revoked_devices
-            .lock()
-            .map(|mut revoked| revoked.remove(&(user_id.to_string(), device_id.to_string())))
-            .unwrap_or(false);
-        if was_revoked {
-            self.persist_device_unrevoked(user_id, device_id);
+        let slot = (user_id.to_string(), device_id.to_string());
+        if self.revoked_devices.lock().is_ok_and(|revoked| revoked.contains(&slot)) {
+            self.persist_device_unrevoked(user_id, device_id)?;
+            if let Ok(mut revoked) = self.revoked_devices.lock() {
+                revoked.remove(&slot);
+            }
         }
+        Ok(())
     }
 
     // AppState::list_devices:start
@@ -4067,7 +4067,8 @@ impl AppState {
     //                records to the key journals; bumps device_list_changes
     // AppState::remove_device:end
     pub fn remove_device(&self, user_id: &str, device_id: &str) {
-        self.remember_device(user_id, device_id, Value::Null);
+        // Refused (and logged) when it cannot be written; the revocation below holds anyway.
+        let _ = self.remember_device(user_id, device_id, Value::Null);
         // A device that is gone is not notified any more.
         if let Err(e) = self.change_pushers(|map| {
             map.retain(|key, p| key.0 != user_id || p.device_id != device_id)
@@ -4080,7 +4081,7 @@ impl AppState {
             .map(|mut revoked| revoked.insert((user_id.to_string(), device_id.to_string())))
             .unwrap_or(false);
         if newly_revoked {
-            self.persist_device_revoked(user_id, device_id);
+            let _ = self.persist_device_revoked(user_id, device_id); // queued
         }
         let key = (user_id.to_string(), device_id.to_string());
         if let Ok(mut queue) = self.to_device.to_device_queue.lock() {
@@ -4095,8 +4096,8 @@ impl AppState {
         if let Ok(mut otks) = self.e2ee.device_otks.lock() {
             otks.remove(&key);
         }
-        self.persist_device_keys_deleted(user_id, device_id);
-        self.persist_device_otks_deleted(user_id, device_id);
+        let _ = self.persist_device_keys_deleted(user_id, device_id); // queued
+        let _ = self.persist_device_otks_deleted(user_id, device_id); // queued
         let _ = self.mark_device_list_changed(user_id);
     }
 
@@ -4181,6 +4182,34 @@ impl AppState {
         content: &Value,
         msg_id: &str,
     ) -> Result<(), String> {
+        self.queue_to_device(target_user, target_device, sender, event_type, content, msg_id, false)
+    }
+
+    // CONTRACT: `enqueue_to_device` for what a peer sent: it is kept even if the
+    // disk refuses it now, and written later.
+    pub fn enqueue_to_device_from_peer(
+        &self,
+        target_user: &str,
+        target_device: &str,
+        sender: &str,
+        event_type: &str,
+        content: &Value,
+        msg_id: &str,
+    ) -> Result<(), String> {
+        self.queue_to_device(target_user, target_device, sender, event_type, content, msg_id, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn queue_to_device(
+        &self,
+        target_user: &str,
+        target_device: &str,
+        sender: &str,
+        event_type: &str,
+        content: &Value,
+        msg_id: &str,
+        from_peer: bool,
+    ) -> Result<(), String> {
         {
             // BOTH locks are held here, in the SAME order the drain handoff takes them
             // (seen -> delivered_ids), so this dedup check is atomic against a concurrent
@@ -4248,24 +4277,25 @@ impl AppState {
         // order, so a position minted before the lock lets a later writer push first
         // and a device receive a lower-pos message after a higher one.
         let pos = self.take_pos();
+        // Persist UNDER the queue lock: each message has a distinct pos and the
+        // journal must be in pos order, replay keeping file order.
+        if from_peer {
+            if let Some(dir) = &self.persist.data_dir {
+                let record = Self::to_device_line(target_user, target_device, sender, event_type, content, msg_id, pos);
+                let _ = self.write_or_queue(dir.join("to_device.jsonl"), &record);
+            }
+        } else if let Err(e) = self.persist_to_device(target_user, target_device, sender, event_type, content, msg_id, pos) {
+            // Not saved, not sent: the sender's retry must not be taken for a repeat.
+            if pending.is_empty() {
+                queue.remove(&(target_user.to_string(), target_device.to_string()));
+            }
+            drop(queue);
+            if let Ok(mut seen) = self.to_device.to_device_seen.lock() {
+                seen.remove(msg_id);
+            }
+            return Err(e);
+        }
         pending.push((pos, msg_id.to_string(), ev));
-
-        // Persist UNDER the queue lock: fetch_add gave each message a distinct
-        // pos, and the queue holds entries sorted by pos. If persist ran after
-        // drop(queue), two concurrent enqueuers could append to to_device.jsonl
-        // in an order that disagrees with their pos values; replay assigns
-        // fresh positions in file order, silently reversing FIFO. Holding the
-        // lock through append_line (which takes only APPEND_FILES, never the
-        // queue lock — no circular wait) pins on-disk order to pos order.
-        self.persist_to_device(
-            target_user,
-            target_device,
-            sender,
-            event_type,
-            content,
-            msg_id,
-            pos,
-        );
         drop(queue);
 
         self.notify.notify_waiters();
@@ -4437,7 +4467,7 @@ impl AppState {
         content_type: &str,
         bytes: Vec<u8>,
     ) -> Result<(), String> {
-        self.persist_media_blob(media_id, content_type, &bytes);
+        self.persist_media_blob(media_id, content_type, &bytes)?;
         // MEMORY (gamma-33, 2026-08-25): when persistence is on, the disk
         // copy is the source of truth and the in-RAM map holds ONLY the index
         // (empty-bytes sentinel) — get_media loads the blob from disk on
@@ -4520,7 +4550,7 @@ impl AppState {
     //                under <data_dir>/media/
     // AppState::cache_media_from_peer:end
     pub fn cache_media_from_peer(&self, media_id: &str, entry: &MediaEntry) -> Result<(), String> {
-        self.persist_media_blob(media_id, &entry.content_type, &entry.bytes);
+        self.persist_media_blob(media_id, &entry.content_type, &entry.bytes)?;
         // Same index-only rule as store_media under persistence (gamma-33):
         // the bytes were needed to write the disk copy, not to be retained.
         let mut indexed = entry.clone();
@@ -5223,6 +5253,11 @@ impl AppState {
     //   sideEffects: mutates room_key_backup_seq, room_key_versions,
     //                room_key_current_version
     // AppState::create_room_key_version:end
+    pub fn next_room_key_version(&self, user_id: &str) -> Result<String, String> {
+        let seq = self.e2ee.room_key_backup_seq.lock().map_err(|e| e.to_string())?;
+        Ok((seq.get(user_id).copied().unwrap_or(0) + 1).to_string())
+    }
+
     pub fn create_room_key_version(
         &self,
         user_id: &str,
@@ -5699,12 +5734,18 @@ impl AppState {
 
         // 1. device_keys keyed by (user_id, device_id == target_id)?
         {
-            let mut guard = self.e2ee.device_keys.lock().map_err(|e| e.to_string())?;
-            if let Some(dk) = guard.get_mut(&(user_id.to_string(), target_id.to_string())) {
-                fold_sigs(dk, sigs);
-                let updated = dk.clone();
-                drop(guard);
-                self.persist_device_keys(user_id, target_id, &updated);
+            let slot = (user_id.to_string(), target_id.to_string());
+            let held = self.e2ee.device_keys.lock().map_err(|e| e.to_string())?.get(&slot).cloned();
+            if let Some(mut updated) = held {
+                fold_sigs(&mut updated, sigs);
+                self.save_then(
+                    || self.persist_device_keys(user_id, target_id, &updated),
+                    || {
+                        if let Ok(mut guard) = self.e2ee.device_keys.lock() {
+                            guard.insert(slot.clone(), updated.clone());
+                        }
+                    },
+                )?;
                 return Ok(());
             }
         }
@@ -5831,12 +5872,12 @@ impl AppState {
             devices.get(user_id).is_some_and(|set| set.contains(device_id))
         });
         if !listed && !device_id.is_empty() && !self.device_revoked(user_id, device_id) {
-            self.remember_device(user_id, device_id, json!(true));
+            let _ = self.remember_device(user_id, device_id, json!(true));
         }
     }
 
     // CONTRACT: A device is listed or, with a null value, no longer is.
-    fn remember_device(&self, user_id: &str, device_id: &str, value: Value) {
+    fn remember_device(&self, user_id: &str, device_id: &str, value: Value) -> Result<(), String> {
         let listed = !value.is_null();
         let line = ("device", &[user_id, device_id][..], value);
         let apply = || {
@@ -5849,9 +5890,9 @@ impl AppState {
             }
             Ok(())
         };
-        if let Err(e) = self.remember(line, true, || true, apply) {
+        self.remember(line, true, || true, apply).inspect_err(|e| {
             mrgd_core::wall_eprintln!("[matrix-hs] device list of {user_id}: {e}");
-        }
+        })
     }
 
     // CONTRACT: A report joins the room's queue and the moderator's inbox

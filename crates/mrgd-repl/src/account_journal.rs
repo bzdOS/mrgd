@@ -30,7 +30,7 @@ pub struct AccountJournal {
     /// Set while the journals are read back: what is applied then is on disk.
     pub(crate) replaying: AtomicBool,
     /// Held from the line to the change, so that both happen in one order.
-    order: Mutex<()>,
+    pub(crate) order: Mutex<()>,
 }
 
 impl AppState {

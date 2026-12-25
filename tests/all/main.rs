@@ -23,6 +23,8 @@ mod catchup_keeps_history_test;
 mod cluster_test;
 mod createroom_extras_test;
 mod device_keys_persist_test;
+#[cfg(target_os = "linux")]
+mod disk_full_test;
 mod device_lists_cluster_test;
 mod device_lists_test;
 mod drain_keeps_history_test;

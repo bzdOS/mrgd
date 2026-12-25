@@ -43,6 +43,14 @@
   aliases or invites in it, or writes over them. An unreadable media file only
   gets a log line.
 - State files are replaced only after the new content is written and synced.
+- When the disk takes no more, nothing is confirmed that a restart would lose:
+  a change that cannot be written is refused (507, or 500) and not applied. A
+  room event that was already taken in stays in memory and is written as soon as
+  there is room; until then changes get 507, reads work, nothing is taken from
+  other nodes, and the repeat of a request succeeds by itself afterwards. A
+  logout takes effect at once even when it cannot be saved.
+- A half-written `pending_invites.json` left by 0.1.0 is set aside instead of
+  stopping the start.
 - Plugins can read the hub's resource cards with `hub_resources`: names, kinds
   and the links between them.
 - The status of a joined hub says how it is reached: `"transport"` is `"disk"`

@@ -142,11 +142,14 @@ pub async fn post_room_keys_version(
         .cloned()
         .ok_or_else(|| HsError::BadRequest("missing 'auth_data'".to_string()))?;
 
+    let next = state.next_room_key_version(&user_id).map_err(HsError::Internal)?;
     let version = state
-        .create_room_key_version(&user_id, algorithm.clone(), auth_data.clone())
+        .save_then(
+            || state.persist_room_key_version_create(&user_id, &next, &algorithm, &auth_data),
+            || state.create_room_key_version(&user_id, algorithm.clone(), auth_data.clone()),
+        )
+        .map_err(HsError::Storage)?
         .map_err(HsError::Internal)?;
-
-    state.persist_room_key_version_create(&user_id, &version, &algorithm, &auth_data);
 
     Ok(Json(json!({ "version": version })))
 }
@@ -222,21 +225,18 @@ pub async fn put_room_keys_version(
     let algorithm = body.get("algorithm").cloned();
     let auth_data = body.get("auth_data").cloned();
 
-    let existed = state
-        .update_room_key_version(&user_id, &version, algorithm.clone(), auth_data.clone())
-        .map_err(HsError::Internal)?;
-    if !existed {
+    if !state.room_key_version_exists(&user_id, &version) {
         return Err(HsError::NotFound(format!(
             "no such backup version: {version}"
         )));
     }
-
-    state.persist_room_key_version_update(
-        &user_id,
-        &version,
-        algorithm.as_ref(),
-        auth_data.as_ref(),
-    );
+    state
+        .save_then(
+            || state.persist_room_key_version_update(&user_id, &version, algorithm.as_ref(), auth_data.as_ref()),
+            || state.update_room_key_version(&user_id, &version, algorithm.clone(), auth_data.clone()),
+        )
+        .map_err(HsError::Storage)?
+        .map_err(HsError::Internal)?;
 
     Ok(Json(json!({})))
 }
@@ -259,16 +259,18 @@ pub async fn delete_room_keys_version(
 ) -> Result<Json<Value>, HsError> {
     let (user_id, _device_id) = authenticate(&headers, &state)?;
 
-    let existed = state
-        .delete_room_key_version(&user_id, &version)
-        .map_err(HsError::Internal)?;
-    if !existed {
+    if !state.room_key_version_exists(&user_id, &version) {
         return Err(HsError::NotFound(format!(
             "no such backup version: {version}"
         )));
     }
-
-    state.persist_room_key_version_delete(&user_id, &version);
+    state
+        .save_then(
+            || state.persist_room_key_version_delete(&user_id, &version),
+            || state.delete_room_key_version(&user_id, &version),
+        )
+        .map_err(HsError::Storage)?
+        .map_err(HsError::Internal)?;
 
     Ok(Json(json!({})))
 }
@@ -310,9 +312,12 @@ fn put_keys_scoped(
     let mut last_etag = 0u64;
     let mut store_one = |rid: &str, sid: &str, data: Value| -> Result<(), HsError> {
         state
-            .put_room_key_session(user_id, version, rid, sid, data.clone())
+            .save_then(
+                || state.persist_room_key_put(user_id, version, rid, sid, &data),
+                || state.put_room_key_session(user_id, version, rid, sid, data.clone()),
+            )
+            .map_err(HsError::Storage)?
             .map_err(HsError::Internal)?;
-        state.persist_room_key_put(user_id, version, rid, sid, &data);
         last_etag = state
             .bump_room_key_etag(user_id, version)
             .map_err(HsError::Internal)?
@@ -528,9 +533,12 @@ fn delete_keys_scoped(
         )));
     }
     state
-        .delete_room_key_data(user_id, version, room_id, session_id)
+        .save_then(
+            || state.persist_room_key_delete(user_id, version, room_id, session_id),
+            || state.delete_room_key_data(user_id, version, room_id, session_id),
+        )
+        .map_err(HsError::Storage)?
         .map_err(HsError::Internal)?;
-    state.persist_room_key_delete(user_id, version, room_id, session_id);
     let etag = state
         .bump_room_key_etag(user_id, version)
         .map_err(HsError::Internal)?

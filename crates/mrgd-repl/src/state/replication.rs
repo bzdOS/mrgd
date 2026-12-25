@@ -186,7 +186,8 @@ impl AppState {
     // CONTRACT: Apply a remote room-state event by LWW on (origin_server_ts, event_id); observes the peer clock first. Full contract: the AppState::apply_remote_state_event block above (before may_set_state).
     pub fn apply_remote_state_event(&self, ev: StateEvent) -> Result<bool, String> {
         // A set-aside room takes no state: neither a seed nor a peer's.
-        if self.room_set_aside(&ev.room_id) {
+        // Nor does a room take anything while the disk takes nothing.
+        if self.room_set_aside(&ev.room_id) || self.flush_unwritten().is_err() {
             return Ok(false);
         }
         self.ensure_room_state(&ev.room_id);
@@ -263,7 +264,7 @@ impl AppState {
         {
             // Timeline BEFORE journal: visible no later than it is durable.
             self.append_room_timeline(&ev.room_id, winner_json.clone());
-            self.persist_room_event(&ev.room_id, &winner_json);
+            let _ = self.persist_room_event(&ev.room_id, &winner_json); // queued
         }
 
         Ok(true)

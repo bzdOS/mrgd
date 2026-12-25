@@ -925,6 +925,11 @@ pub async fn drain_all_cluster(state: &Arc<AppState>) -> Result<(), HsError> {
 pub(crate) async fn drain_cluster_deltas(state: &Arc<AppState>) -> Result<(), HsError> {
     use crate::substrate::matrix_events::delta_from_bytes;
 
+    // What is not taken stays in the inbox until the disk takes writes again.
+    if state.flush_unwritten().is_err() {
+        return Ok(());
+    }
+
     let cluster = match &state.cluster {
         Some(c) => c,
         None => return Ok(()),
@@ -1109,7 +1114,7 @@ pub(crate) async fn drain_cluster_deltas(state: &Arc<AppState>) -> Result<(), Hs
                 }
                 // internal-task: persist the signed-PDU meta sidecar for this remote PDU too, so a
                 // restart of THIS node replays it as verifiable, not unsigned.
-                state.persist_room_pdu_meta(
+                let _ = state.persist_room_pdu_meta(
                     &pdu.room_id,
                     &pdu.event_id,
                     &pdu.sig,
@@ -1119,7 +1124,7 @@ pub(crate) async fn drain_cluster_deltas(state: &Arc<AppState>) -> Result<(), Hs
                     &pdu.content,
                 );
                 // Persist remote PDU to the room journal (best-effort), after its meta.
-                state.persist_room_event(&pdu.room_id, &ev);
+                let _ = state.persist_room_event(&pdu.room_id, &ev);
                 let mut entry = mrgd_repl::state::TimelineEntry::from_json(ev);
                 entry.pos = pos;
                 timeline_vec.push(entry);

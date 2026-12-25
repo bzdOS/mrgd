@@ -446,7 +446,7 @@ pub async fn post_create_room(
                 let ev_json = state_event_to_json(ev);
                 // Timeline BEFORE journal: visible no later than it is durable.
                 state.append_room_timeline(&room_id, ev_json.clone());
-                state.persist_room_event(&room_id, &ev_json);
+                let _ = state.persist_room_event(&room_id, &ev_json);
             }
             published
         } else {
@@ -496,21 +496,19 @@ pub async fn post_create_room(
     // Register alias if requested.
     if let Some(ref alias) = body.room_alias_name {
         let full_alias = format!("#{alias}:{server}");
-        {
-            let mut aliases = state
-                .aliases
-                .lock()
-                .map_err(|e| HsError::Internal(e.to_string()))?;
-            aliases.insert(full_alias.clone(), room_id.clone());
-        }
+        state
+            .save_then(
+                || state.persist_alias(&full_alias, &room_id),
+                || state.aliases.lock().map(|mut aliases| aliases.insert(full_alias.clone(), room_id.clone())).map(|_| ()).map_err(|e| e.to_string()),
+            )
+            .and_then(|done| done)
+            .map_err(HsError::Storage)?;
         // Track provisional flag so ReconcileDriver can relinquish on conflict.
         if alias_provisional_flag {
             if let Ok(mut prov) = state.alias_provisional.lock() {
                 prov.insert(full_alias.clone());
             }
         }
-        // Persist the alias mapping.
-        state.persist_alias(&full_alias, &room_id);
     }
 
     state.notify.notify_waiters();

@@ -105,10 +105,16 @@ pub async fn post_keys_upload(
 
     // ── Store device_keys if present ──────────────────────────────────────────
     if let Some(dk) = body.get("device_keys") {
-        if let Ok(mut guard) = state.e2ee.device_keys.lock() {
-            guard.insert(key.clone(), dk.clone());
-        }
-        state.persist_device_keys(&user_id, &device_id, dk);
+        state
+            .save_then(
+                || state.persist_device_keys(&user_id, &device_id, dk),
+                || {
+                    if let Ok(mut guard) = state.e2ee.device_keys.lock() {
+                        guard.insert(key.clone(), dk.clone());
+                    }
+                },
+            )
+            .map_err(HsError::Storage)?;
 
         // A device_keys upload establishes a (possibly brand new) Olm identity for
         // this device — e.g. a client reinstall/app-data-clear generates a fresh
@@ -122,27 +128,43 @@ pub async fn post_keys_upload(
         // keys it just uploaded when creating a fresh account, and throws "Upload
         // key failed" otherwise; stale leftover keys inflate that count and trip
         // this check, reproduced live against a real FluffyChat client.
-        if let Ok(mut guard) = state.e2ee.device_otks.lock() {
-            guard.remove(&key);
-            let left = guard.get(&key).cloned().unwrap_or_default();
-            drop(guard);
-            state.persist_device_otks(&user_id, &device_id, &left);
-        }
+        state
+            .save_then(
+                || state.persist_device_otks(&user_id, &device_id, &Default::default()),
+                || {
+                    if let Ok(mut guard) = state.e2ee.device_otks.lock() {
+                        guard.remove(&key);
+                    }
+                },
+            )
+            .map_err(HsError::Storage)?;
     }
 
     // ── Merge one_time_keys into device_otks ──────────────────────────────────
     if let Some(otk_map) = body.get("one_time_keys").and_then(|v| v.as_object()) {
-        if let Ok(mut guard) = state.e2ee.device_otks.lock() {
-            let slot = guard.entry(key.clone()).or_default();
-            for (alg_key_id, key_val) in otk_map {
-                // Merge; do not overwrite existing keys (idempotent re-upload).
-                slot.entry(alg_key_id.clone())
-                    .or_insert_with(|| key_val.clone());
-            }
-            let now = slot.clone();
-            drop(guard);
-            state.persist_device_otks(&user_id, &device_id, &now);
-        }
+        let held = |key: &(String, String)| {
+            state.e2ee.device_otks.lock().ok().and_then(|guard| guard.get(key).cloned()).unwrap_or_default()
+        };
+        // Merge; do not overwrite existing keys (idempotent re-upload).
+        let merged = std::cell::RefCell::new(Default::default());
+        state
+            .save_then(
+                || {
+                    let mut now = held(&key);
+                    for (alg_key_id, key_val) in otk_map {
+                        now.entry(alg_key_id.clone()).or_insert_with(|| key_val.clone());
+                    }
+                    state.persist_device_otks(&user_id, &device_id, &now)?;
+                    *merged.borrow_mut() = now;
+                    Ok(())
+                },
+                || {
+                    if let Ok(mut guard) = state.e2ee.device_otks.lock() {
+                        guard.insert(key.clone(), merged.take());
+                    }
+                },
+            )
+            .map_err(HsError::Storage)?;
     }
 
     // ── Device-list change tracking (E2EE device-lists feature) ──────────────
@@ -679,17 +701,37 @@ pub fn try_claim_local(
     device_id: &str,
     algorithm: &str,
 ) -> Option<(String, Value)> {
-    let mut guard = state.e2ee.device_otks.lock().ok()?;
-    let slot = guard.get_mut(&(user_id.to_string(), device_id.to_string()))?;
+    let slot = (user_id.to_string(), device_id.to_string());
     let prefix = format!("{algorithm}:");
-    let key_id = slot.keys().find(|k| k.starts_with(&prefix)).cloned()?;
-    let key_val = slot.remove(&key_id)?;
-    let left = slot.clone();
-    drop(guard);
-    // The pop is durable too: without this line a restart would resurrect the
-    // claimed key and the same OTK could be served twice.
-    state.persist_device_otks(user_id, device_id, &left);
-    Some((key_id, key_val))
+    let taken = std::cell::RefCell::new(None);
+    // The pop is durable first: a key handed out that is still on disk would be
+    // handed out again after a restart.
+    state
+        .save_then(
+            || {
+                let mut left = state.e2ee.device_otks.lock().map_err(|e| e.to_string())?.get(&slot).cloned().unwrap_or_default();
+                let Some(key_id) = left.keys().find(|k| k.starts_with(&prefix)).cloned() else {
+                    return Ok(());
+                };
+                let Some(key_val) = left.remove(&key_id) else {
+                    return Ok(());
+                };
+                state.persist_device_otks(user_id, device_id, &left)?;
+                *taken.borrow_mut() = Some((key_id, key_val));
+                Ok(())
+            },
+            || {
+                let (key_id, key_val) = taken.take()?;
+                if let Ok(mut guard) = state.e2ee.device_otks.lock() {
+                    if let Some(held) = guard.get_mut(&slot) {
+                        held.remove(&key_id);
+                    }
+                }
+                Some((key_id, key_val))
+            },
+        )
+        .ok()
+        .flatten()
 }
 
 // serve_otk_claims:start

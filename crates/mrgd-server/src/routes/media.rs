@@ -128,7 +128,7 @@ pub async fn post_upload(
     let media_id = AppState::new_media_id();
     state
         .store_media(&media_id, &content_type, body.to_vec())
-        .map_err(HsError::Internal)?;
+        .map_err(HsError::Storage)?;
 
     let content_uri = format!("mxc://{}/{}", state.server_name, media_id);
     Ok(Json(json!({ "content_uri": content_uri })))

@@ -174,6 +174,8 @@ pub async fn insert_pdu(
     extra_fields: Value,
     origin_server_ts: Option<u64>,
 ) -> Result<(String, Value), HsError> {
+    // Nothing is added while the disk takes nothing.
+    state.flush_unwritten().map_err(HsError::Storage)?;
     // The transaction id is for the journal line only, not for readers.
     let mut extra_fields = extra_fields;
     let txn = extra_fields.as_object_mut().and_then(|m| m.remove(TXN_KEY));
@@ -304,7 +306,7 @@ pub async fn insert_pdu(
     // either both, or meta-without-journal (an orphan meta entry replay never consults and
     // compaction eventually drops), but NEVER a journal line without its meta — so replay can
     // never resurrect an unsigned synthetic PDU from a crash between the two records.
-    state.persist_room_pdu_meta(
+    let _ = state.persist_room_pdu_meta(
         room_id,
         &event_id,
         &pdu_sig,
@@ -314,7 +316,7 @@ pub async fn insert_pdu(
         &content,
     );
     // Persist: append the client event to the room journal (commit point, best-effort).
-    state.persist_room_event(room_id, &stored);
+    let _ = state.persist_room_event(room_id, &stored);
     state.notify.notify_waiters();
 
     // Push notifications: fan out to joined members' registered pushers. This is a

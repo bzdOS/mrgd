@@ -143,7 +143,7 @@ pub async fn put_send_to_device(
                         content,
                         &msg_id,
                     )
-                    .map_err(HsError::Internal)?;
+                    .map_err(HsError::Storage)?;
 
                 #[cfg(feature = "cluster")]
                 publish_to_device_gossip(
@@ -289,6 +289,11 @@ async fn publish_to_device_gossip(
 pub(crate) async fn drain_to_device_gossip(state: &Arc<AppState>) -> Result<(), HsError> {
     use crate::substrate::crdt::CrdtSink as _;
 
+    // What is not taken stays in the inbox until the disk takes writes again.
+    if state.flush_unwritten().is_err() {
+        return Ok(());
+    }
+
     let Some(cluster) = &state.cluster else {
         return Ok(());
     };
@@ -308,7 +313,7 @@ pub(crate) async fn drain_to_device_gossip(state: &Arc<AppState>) -> Result<(), 
             Err(_) => continue, // malformed sample — skip, never panic on network input
         };
         state
-            .enqueue_to_device(
+            .enqueue_to_device_from_peer(
                 &msg.target_user,
                 &msg.target_device,
                 &msg.sender,

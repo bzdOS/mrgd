@@ -241,6 +241,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route("/_matrix/media/v3/config", get(routes::media::get_config))
         .fallback(fallback_unrecognized)
+        // Contract: unwritten_guard below.
+        .layer(axum::middleware::from_fn_with_state(state.clone(), unwritten_guard))
         // Applied over the whole router (both CS-API nests, media, sliding sync):
         // observer tokens are refused on every write method, everywhere (contract:
         // observer_write_guard above).
@@ -251,6 +253,38 @@ pub fn router(state: Arc<AppState>) -> Router {
         // Outermost, so it sees the final body (contract: json_compression).
         .layer(json_compression())
         .with_state(state)
+}
+
+// CONTRACT: While a journal line is unwritten, a request that would change
+// something is refused with 507 before it does, after one more attempt to write
+// what waits; and a change that leaves a line unwritten is answered 507, so
+// that nothing is confirmed that is not on disk. Reads pass. The requests that
+// end a session are not refused: they take effect and only then report it.
+async fn unwritten_guard(
+    axum::extract::State(state): axum::extract::State<Arc<AppState>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::http::Method;
+    let method = request.method().clone();
+    let path = request.uri().path().to_string();
+    let reads = !(method == Method::PUT || method == Method::POST || method == Method::DELETE)
+        || ["/sync", "/keys/query", "/publicRooms", "/search"].iter().any(|end| path.ends_with(end));
+    if reads {
+        return next.run(request).await;
+    }
+    let ends_session = ["/logout", "/logout/all", "/delete_devices", "/account/deactivate", "/account/password"]
+        .iter()
+        .any(|end| path.ends_with(end))
+        || (method == Method::DELETE && path.contains("/devices/"));
+    if !ends_session && state.flush_unwritten().is_err() {
+        return mrgd_repl::error::storage_response();
+    }
+    let response = next.run(request).await;
+    if response.status().is_success() && state.flush_unwritten().is_err() {
+        return mrgd_repl::error::storage_response();
+    }
+    response
 }
 
 // fallback_unrecognized:start

@@ -135,6 +135,10 @@ pub fn sanitize_filename(s: &str) -> String {
 //   sideEffects: if data_dir is Some, creates the directory tree on construction
 pub struct PersistCtx {
     pub data_dir: Option<PathBuf>,
+    /// Journal lines of what is already in memory and could not be written, in
+    /// the order they must reach the disk.
+    unwritten: std::sync::Mutex<std::collections::VecDeque<(PathBuf, String)>>,
+    behind: std::sync::atomic::AtomicBool,
 }
 // PersistCtx:end
 
@@ -156,7 +160,7 @@ impl PersistCtx {
                 );
             }
         }
-        PersistCtx { data_dir }
+        PersistCtx { data_dir, unwritten: Default::default(), behind: Default::default() }
     }
     // PersistCtx::new:end
 
@@ -175,30 +179,6 @@ impl PersistCtx {
 
 /// The journal of deactivations and revocation epochs, in the data directory.
 pub const ACCOUNT_STATE_JOURNAL: &str = "account_state.jsonl";
-
-// append_line:start
-//   purpose: Append a JSON-lines record to a file with O_APPEND + fsync semantics.
-//            O_APPEND makes the seek-then-write atomic at the OS level; fsync
-//            ensures the bytes reach stable storage before we return.
-//            File handles are CACHED across calls (one open per path, not one per
-//            line) — measured 2026-08-22: open+write+fsync+close per event capped
-//            ingest at ~312 ev/s on a decent SSD, and on the weak household node
-//            the syscall pair dominates. The cache is invalidated by compaction
-//            (which replaces files by rename) under the same mutex, so no handle
-//            ever points at a replaced inode. That mutex also makes
-//            append-during-compaction safe, which it was NOT before (a rename
-//            between another thread's open and write silently lost the line).
-//            On any error: print to stderr and return (best-effort, never panic).
-//   input:  path — file path to open or create; value — JSON value to serialise as one line
-//   output: none (errors logged to stderr, not propagated)
-//   sideEffects: opens/creates file (cached), appends one line, calls fsync;
-//                on a multi-thread tokio runtime the whole call runs under
-//                block_in_place (see off_executor), so a stalled fsync parks one
-//                thread and not one of the workers that serve HTTP
-fn append_line(path: &Path, value: &Value) {
-    off_executor(|| append_line_blocking(path, value))
-}
-// append_line:end
 
 // off_executor:start
 //   purpose: Run blocking disk work without costing the async runtime a worker.
@@ -224,28 +204,40 @@ pub(crate) fn off_executor<R>(f: impl FnOnce() -> R) -> R {
 }
 // off_executor:end
 
-// append_line_blocking:start
-//   purpose: The synchronous body of append_line: encode, take the append lock,
-//            write, flush, and fsync per the durability policy below.
-//   input:  path — journal file; value — JSON value to write as one line
-//   output: none (errors logged to stderr, not propagated)
-//   sideEffects: opens/creates file (cached), appends one line, calls fsync
-fn append_line_blocking(path: &Path, value: &Value) {
-    let line = match serde_json::to_string(value) {
-        Ok(mut s) => {
-            s.push('\n');
-            s
+// CONTRACT: A file a journal line goes to the end of.
+pub(crate) trait Tail {
+    fn end(&mut self) -> std::io::Result<u64>;
+    fn put(&mut self, bytes: &[u8], sync: bool) -> std::io::Result<()>;
+    fn cut(&mut self, end: u64) -> std::io::Result<()>;
+}
+
+impl Tail for File {
+    fn end(&mut self) -> std::io::Result<u64> {
+        Ok(self.metadata()?.len())
+    }
+    fn put(&mut self, bytes: &[u8], sync: bool) -> std::io::Result<()> {
+        self.write_all(bytes)?;
+        self.flush()?;
+        if sync {
+            self.sync_data()?;
         }
-        Err(e) => {
-            eprintln!("matrix-hs persist: encode for {}: {e}", path.display());
-            return;
-        }
-    };
-    if let Err(e) = write_line(path, &line, false) {
-        eprintln!("matrix-hs persist: {e}");
+        Ok(())
+    }
+    fn cut(&mut self, end: u64) -> std::io::Result<()> {
+        self.set_len(end)
     }
 }
-// append_line_blocking:end
+
+// CONTRACT: The whole line or nothing of it: after a failed write or sync the
+// file is cut back to what it was, so that what was reported as not saved is not
+// there after a restart and the next line does not join half of this one.
+fn append_whole(file: &mut impl Tail, line: &[u8], sync: bool) -> std::io::Result<()> {
+    let end = file.end()?;
+    file.put(line, sync).inspect_err(|_| {
+        // Shortening needs no space; if it fails too, the next open mends the tail.
+        let _ = file.cut(end);
+    })
+}
 
 // write_line:start
 //   purpose: Append one encoded line through the append cache and report a
@@ -271,8 +263,6 @@ fn write_line(path: &Path, line: &str, force_sync: bool) -> Result<(), String> {
                 v.insert(OpenOptions::new().create(true).append(true).open(path)?)
             }
         };
-        file.write_all(line.as_bytes())?;
-        file.flush()?;
         // Durability policy. Default: fsync every line (the journal is the ONLY
         // copy of an accepted event on a single-node deployment — e.g. the
         // household anchor — so losing the tail means losing messages).
@@ -288,9 +278,7 @@ fn write_line(path: &Path, line: &str, force_sync: bool) -> Result<(), String> {
         } else {
             fsync_due(interval)
         };
-        if sync_now {
-            file.sync_data()?;
-        }
+        append_whole(file, line.as_bytes(), sync_now)?;
         Ok(())
     })()
     .map_err(|e| {
@@ -453,6 +441,78 @@ fn append_test_hook(path: &Path) {
     };
     if let Some(h) = hook {
         h();
+    }
+}
+
+type Unwritten = std::collections::VecDeque<(PathBuf, String)>;
+
+fn write_unwritten(queue: &mut Unwritten) -> Result<(), String> {
+    while let Some((path, line)) = queue.front() {
+        write_line(path, line, false)?;
+        queue.pop_front();
+    }
+    Ok(())
+}
+
+impl AppState {
+    // CONTRACT: Write what an earlier failure left unwritten; Ok when nothing is
+    // left. While it is not, a client's write is refused before it changes
+    // anything, and nothing is taken from a peer.
+    pub fn flush_unwritten(&self) -> Result<(), String> {
+        let ctx = &self.persist;
+        if !ctx.behind.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(());
+        }
+        off_executor(|| {
+            let mut queue = ctx.unwritten.lock().unwrap_or_else(|e| e.into_inner());
+            write_unwritten(&mut queue)?;
+            ctx.behind.store(false, std::sync::atomic::Ordering::Release);
+            Ok(())
+        })
+    }
+
+    // CONTRACT: The journal line of something that stays in memory either way: a
+    // room event, a revocation, what a peer sent. Err: it waits in the queue and
+    // is written when the disk takes it again.
+    pub(crate) fn write_or_queue(&self, path: PathBuf, record: &Value) -> Result<(), String> {
+        let ctx = &self.persist;
+        let line = format!("{record}\n");
+        off_executor(|| {
+            let mut queue = ctx.unwritten.lock().unwrap_or_else(|e| e.into_inner());
+            let written = write_unwritten(&mut queue).and_then(|()| write_line(&path, &line, false));
+            if let Err(e) = &written {
+                eprintln!("matrix-hs persist: {e}; kept to be written later");
+                queue.push_back((path, line));
+            }
+            ctx.behind.store(!queue.is_empty(), std::sync::atomic::Ordering::Release);
+            written
+        })
+    }
+
+    // CONTRACT: One line of a journal in the data directory: Err means it is not
+    // there, and the caller does not apply the change. Ok without a data dir.
+    pub(crate) fn journal_line(&self, journal: &str, record: &Value) -> Result<(), String> {
+        let Some(dir) = &self.persist.data_dir else {
+            return Ok(());
+        };
+        let line = format!("{record}\n");
+        off_executor(|| write_line(&dir.join(journal), &line, false))
+            .inspect_err(|e| eprintln!("matrix-hs persist: {e}"))
+    }
+
+    // CONTRACT: `write` puts a change on disk, `apply` makes it in memory, in one
+    // order for all callers, so that a replay ends where the memory is. Neither
+    // may call this or `remember` again.
+    pub fn save_then<R>(
+        &self,
+        write: impl FnOnce() -> Result<(), String>,
+        apply: impl FnOnce() -> R,
+    ) -> Result<R, String> {
+        off_executor(|| {
+            let _order = self.account_journal.order.lock().unwrap_or_else(|e| e.into_inner());
+            write()?;
+            Ok(apply())
+        })
     }
 }
 
@@ -777,7 +837,7 @@ pub fn persist_room_gc(dir: &Path, room_id: &str, depth: u64) {
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    if let Err(e) = fs::write(&path, depth.to_string()) {
+    if let Err(e) = mrgd_core::durable::replace_file(&path, depth.to_string().as_bytes(), false) {
         eprintln!("matrix-hs persist_room_gc {room_id}: {e}");
     }
 }
@@ -1149,18 +1209,18 @@ impl AppState {
     //   input:  room_id — Matrix room identifier; ev — client event JSON value
     //   output: none
     //   sideEffects: appends one JSON line to rooms/<sanitized_room_id>.jsonl
-    pub fn persist_room_event(&self, room_id: &str, ev: &Value) {
+    pub fn persist_room_event(&self, room_id: &str, ev: &Value) -> Result<(), String> {
         if self.room_set_aside(room_id) {
-            return;
+            return Ok(());
         }
         let ctx = &self.persist;
         let dir = match &ctx.data_dir {
             Some(d) => d,
-            None => return,
+            None => return Ok(()),
         };
         let filename = format!("{}.jsonl", sanitize_filename(room_id));
         let path = dir.join("rooms").join(filename);
-        append_line(&path, ev);
+        self.write_or_queue(path, ev)
     }
     // AppState::persist_room_event:end
 
@@ -1201,14 +1261,14 @@ impl AppState {
         prev_events: &[String],
         depth: u64,
         content: &[u8],
-    ) {
+    ) -> Result<(), String> {
         if self.room_set_aside(room_id) {
-            return;
+            return Ok(());
         }
         let ctx = &self.persist;
         let dir = match &ctx.data_dir {
             Some(d) => d,
-            None => return,
+            None => return Ok(()),
         };
         let filename = format!("{}.pdumeta.jsonl", sanitize_filename(room_id));
         let path = dir.join("rooms").join(filename);
@@ -1220,7 +1280,7 @@ impl AppState {
             "depth":       depth,
             "content":     URL_SAFE_NO_PAD.encode(content),
         });
-        append_line(&path, &rec);
+        self.write_or_queue(path, &rec)
     }
     // AppState::persist_room_pdu_meta:end
 
@@ -1281,15 +1341,9 @@ impl AppState {
     //   input:  alias — full Matrix alias string; room_id — room identifier
     //   output: none
     //   sideEffects: appends one JSON line to aliases.jsonl
-    pub fn persist_alias(&self, alias: &str, room_id: &str) {
-        let ctx = &self.persist;
-        let dir = match &ctx.data_dir {
-            Some(d) => d,
-            None => return,
-        };
-        let path = dir.join("aliases.jsonl");
+    pub fn persist_alias(&self, alias: &str, room_id: &str) -> Result<(), String> {
         let rec = json!({ "alias": alias, "room_id": room_id });
-        append_line(&path, &rec);
+        self.journal_line("aliases.jsonl", &rec)
     }
     // AppState::persist_alias:end
 
@@ -1315,8 +1369,11 @@ impl AppState {
                 inserted = true;
             }
         }
-        if inserted {
-            self.persist_alias(alias, room_id);
+        // Not journalled, not kept: the next call tries again.
+        if inserted && self.persist_alias(alias, room_id).is_err() {
+            if let Ok(mut aliases) = self.aliases.lock() {
+                aliases.remove(alias);
+            }
         }
     }
 
@@ -1352,14 +1409,22 @@ impl AppState {
         content: &Value,
         msg_id: &str,
         pos: u64,
-    ) {
-        let ctx = &self.persist;
-        let dir = match &ctx.data_dir {
-            Some(d) => d,
-            None => return,
-        };
-        let path = dir.join("to_device.jsonl");
-        let rec = json!({
+    ) -> Result<(), String> {
+        let rec = Self::to_device_line(target_user, target_device, sender, event_type, content, msg_id, pos);
+        self.journal_line("to_device.jsonl", &rec)
+    }
+
+    // CONTRACT: One line of to_device.jsonl.
+    pub(crate) fn to_device_line(
+        target_user: &str,
+        target_device: &str,
+        sender: &str,
+        event_type: &str,
+        content: &Value,
+        msg_id: &str,
+        pos: u64,
+    ) -> Value {
+        json!({
             "pos":           pos,
             "msg_id":        msg_id,
             "target_user":   target_user,
@@ -1367,8 +1432,7 @@ impl AppState {
             "sender":        sender,
             "event_type":    event_type,
             "content":       content,
-        });
-        append_line(&path, &rec);
+        })
     }
 
     // AppState::persist_media_blob:start
@@ -1382,25 +1446,26 @@ impl AppState {
     //           string as received/defaulted at upload; bytes — raw file contents
     //   output: none (errors logged to stderr)
     //   sideEffects: creates <data_dir>/media/ (if absent) and writes two files
-    pub fn persist_media_blob(&self, media_id: &str, content_type: &str, bytes: &[u8]) {
+    pub fn persist_media_blob(&self, media_id: &str, content_type: &str, bytes: &[u8]) -> Result<(), String> {
         let ctx = &self.persist;
         let dir = match &ctx.data_dir {
             Some(d) => d,
-            None => return,
+            None => return Ok(()),
         };
         let media_dir = dir.join("media");
-        let result = (|| -> Result<(), Box<dyn std::error::Error>> {
-            fs::create_dir_all(&media_dir)?;
-            let filename = sanitize_filename(media_id);
-            let blob_path = media_dir.join(&filename);
-            fs::write(&blob_path, bytes)?;
-            let ct_path = media_dir.join(format!("{filename}.ct"));
-            fs::write(&ct_path, content_type.as_bytes())?;
-            Ok(())
-        })();
-        if let Err(e) = result {
+        let filename = sanitize_filename(media_id);
+        let blob_path = media_dir.join(&filename);
+        let written = fs::create_dir_all(&media_dir)
+            .and_then(|()| mrgd_core::durable::replace_file(&blob_path, bytes, false))
+            .and_then(|()| {
+                let ct_path = media_dir.join(format!("{filename}.ct"));
+                mrgd_core::durable::replace_file(&ct_path, content_type.as_bytes(), false)
+            });
+        written.map_err(|e| {
+            let _ = fs::remove_file(&blob_path);
             eprintln!("matrix-hs persist: persist_media_blob {media_id}: {e}");
-        }
+            format!("media {media_id}: {e}")
+        })
     }
     // AppState::persist_media_blob:end
 
@@ -1417,16 +1482,12 @@ impl AppState {
         version: &str,
         algorithm: &Value,
         auth_data: &Value,
-    ) {
-        let Some(dir) = &self.persist.data_dir else {
-            return;
-        };
-        let path = dir.join("room_key_versions.jsonl");
+    ) -> Result<(), String> {
         let rec = json!({
             "op": "create", "user_id": user_id, "version": version,
             "algorithm": algorithm, "auth_data": auth_data,
         });
-        append_line(&path, &rec);
+        self.journal_line("room_key_versions.jsonl", &rec)
     }
     // AppState::persist_room_key_version_create:end
 
@@ -1446,11 +1507,7 @@ impl AppState {
         version: &str,
         algorithm: Option<&Value>,
         auth_data: Option<&Value>,
-    ) {
-        let Some(dir) = &self.persist.data_dir else {
-            return;
-        };
-        let path = dir.join("room_key_versions.jsonl");
+    ) -> Result<(), String> {
         let mut rec = serde_json::Map::new();
         rec.insert("op".to_string(), json!("update"));
         rec.insert("user_id".to_string(), json!(user_id));
@@ -1461,7 +1518,7 @@ impl AppState {
         if let Some(ad) = auth_data {
             rec.insert("auth_data".to_string(), ad.clone());
         }
-        append_line(&path, &Value::Object(rec));
+        self.journal_line("room_key_versions.jsonl", &Value::Object(rec))
     }
     // AppState::persist_room_key_version_update:end
 
@@ -1471,13 +1528,9 @@ impl AppState {
     //   input:  user_id, version
     //   output: none
     //   sideEffects: appends one JSON line to room_key_versions.jsonl
-    pub fn persist_room_key_version_delete(&self, user_id: &str, version: &str) {
-        let Some(dir) = &self.persist.data_dir else {
-            return;
-        };
-        let path = dir.join("room_key_versions.jsonl");
+    pub fn persist_room_key_version_delete(&self, user_id: &str, version: &str) -> Result<(), String> {
         let rec = json!({ "op": "delete", "user_id": user_id, "version": version });
-        append_line(&path, &rec);
+        self.journal_line("room_key_versions.jsonl", &rec)
     }
     // AppState::persist_room_key_version_delete:end
 
@@ -1495,16 +1548,12 @@ impl AppState {
         room_id: &str,
         session_id: &str,
         data: &Value,
-    ) {
-        let Some(dir) = &self.persist.data_dir else {
-            return;
-        };
-        let path = dir.join("room_key_data.jsonl");
+    ) -> Result<(), String> {
         let rec = json!({
             "op": "put", "user_id": user_id, "version": version,
             "room_id": room_id, "session_id": session_id, "data": data,
         });
-        append_line(&path, &rec);
+        self.journal_line("room_key_data.jsonl", &rec)
     }
     // AppState::persist_room_key_put:end
 
@@ -1522,11 +1571,7 @@ impl AppState {
         version: &str,
         room_id: Option<&str>,
         session_id: Option<&str>,
-    ) {
-        let Some(dir) = &self.persist.data_dir else {
-            return;
-        };
-        let path = dir.join("room_key_data.jsonl");
+    ) -> Result<(), String> {
         let rec = match (room_id, session_id) {
             (Some(rid), Some(sid)) => json!({
                 "op": "delete_session", "user_id": user_id, "version": version,
@@ -1539,7 +1584,7 @@ impl AppState {
                 "op": "delete_all", "user_id": user_id, "version": version,
             }),
         };
-        append_line(&path, &rec);
+        self.journal_line("room_key_data.jsonl", &rec)
     }
     // AppState::persist_room_key_delete:end
 
@@ -1552,15 +1597,11 @@ impl AppState {
     //   input:  user_id, device_id, keys — the blob stored in device_keys
     //   output: none
     //   sideEffects: appends one JSON line to e2ee_device_keys.jsonl
-    pub fn persist_device_keys(&self, user_id: &str, device_id: &str, keys: &Value) {
-        let Some(dir) = &self.persist.data_dir else {
-            return;
-        };
-        let path = dir.join("e2ee_device_keys.jsonl");
+    pub fn persist_device_keys(&self, user_id: &str, device_id: &str, keys: &Value) -> Result<(), String> {
         let rec = json!({
             "op": "device_keys", "user_id": user_id, "device_id": device_id, "keys": keys,
         });
-        append_line(&path, &rec);
+        self.journal_line("e2ee_device_keys.jsonl", &rec)
     }
     // AppState::persist_device_keys:end
 
@@ -1579,15 +1620,11 @@ impl AppState {
         user_id: &str,
         device_id: &str,
         otks: &std::collections::HashMap<String, Value>,
-    ) {
-        let Some(dir) = &self.persist.data_dir else {
-            return;
-        };
-        let path = dir.join("e2ee_device_otks.jsonl");
+    ) -> Result<(), String> {
         let rec = json!({
             "op": "device_otks", "user_id": user_id, "device_id": device_id, "otks": otks,
         });
-        append_line(&path, &rec);
+        self.journal_line("e2ee_device_otks.jsonl", &rec)
     }
     // AppState::persist_device_otks:end
 
@@ -1600,15 +1637,14 @@ impl AppState {
     //   input:  user_id, device_id
     //   output: none
     //   sideEffects: appends one JSON line to e2ee_device_keys.jsonl
-    pub fn persist_device_keys_deleted(&self, user_id: &str, device_id: &str) {
-        let Some(dir) = &self.persist.data_dir else {
-            return;
-        };
-        let path = dir.join("e2ee_device_keys.jsonl");
+    pub fn persist_device_keys_deleted(&self, user_id: &str, device_id: &str) -> Result<(), String> {
         let rec = json!({
             "op": "device_keys_deleted", "user_id": user_id, "device_id": device_id,
         });
-        append_line(&path, &rec);
+        let Some(dir) = &self.persist.data_dir else {
+            return Ok(());
+        };
+        self.write_or_queue(dir.join("e2ee_device_keys.jsonl"), &rec)
     }
     // AppState::persist_device_keys_deleted:end
 
@@ -1619,15 +1655,14 @@ impl AppState {
     //   input:  user_id, device_id
     //   output: none
     //   sideEffects: appends one JSON line to e2ee_device_otks.jsonl
-    pub fn persist_device_otks_deleted(&self, user_id: &str, device_id: &str) {
-        let Some(dir) = &self.persist.data_dir else {
-            return;
-        };
-        let path = dir.join("e2ee_device_otks.jsonl");
+    pub fn persist_device_otks_deleted(&self, user_id: &str, device_id: &str) -> Result<(), String> {
         let rec = json!({
             "op": "device_otks_deleted", "user_id": user_id, "device_id": device_id,
         });
-        append_line(&path, &rec);
+        let Some(dir) = &self.persist.data_dir else {
+            return Ok(());
+        };
+        self.write_or_queue(dir.join("e2ee_device_otks.jsonl"), &rec)
     }
     // AppState::persist_device_otks_deleted:end
 
@@ -1642,15 +1677,14 @@ impl AppState {
     //   input:  user_id, device_id
     //   output: none
     //   sideEffects: appends one JSON line to revoked_devices.jsonl
-    pub fn persist_device_revoked(&self, user_id: &str, device_id: &str) {
-        let Some(dir) = &self.persist.data_dir else {
-            return;
-        };
-        let path = dir.join("revoked_devices.jsonl");
+    pub fn persist_device_revoked(&self, user_id: &str, device_id: &str) -> Result<(), String> {
         let rec = json!({
             "op": "device_revoked", "user_id": user_id, "device_id": device_id,
         });
-        append_line(&path, &rec);
+        let Some(dir) = &self.persist.data_dir else {
+            return Ok(());
+        };
+        self.write_or_queue(dir.join("revoked_devices.jsonl"), &rec)
     }
     // AppState::persist_device_revoked:end
 
@@ -1664,15 +1698,11 @@ impl AppState {
     //   input:  user_id, device_id
     //   output: none
     //   sideEffects: appends one JSON line to revoked_devices.jsonl
-    pub fn persist_device_unrevoked(&self, user_id: &str, device_id: &str) {
-        let Some(dir) = &self.persist.data_dir else {
-            return;
-        };
-        let path = dir.join("revoked_devices.jsonl");
+    pub fn persist_device_unrevoked(&self, user_id: &str, device_id: &str) -> Result<(), String> {
         let rec = json!({
             "op": "device_unrevoked", "user_id": user_id, "device_id": device_id,
         });
-        append_line(&path, &rec);
+        self.journal_line("revoked_devices.jsonl", &rec)
     }
     // AppState::persist_device_unrevoked:end
 }
@@ -3818,6 +3848,46 @@ mod window_pagination_tests {
         let want: Vec<String> = full[full.len() - 64..].to_vec();
         assert_eq!(got64, want, "bounded replay must match the old last-N path");
         let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod append_whole_test {
+    use super::{append_whole, Tail};
+
+    /// A disk that takes `room` more bytes.
+    struct Full {
+        held: Vec<u8>,
+        room: usize,
+    }
+
+    impl Tail for Full {
+        fn end(&mut self) -> std::io::Result<u64> {
+            Ok(self.held.len() as u64)
+        }
+        fn put(&mut self, bytes: &[u8], _sync: bool) -> std::io::Result<()> {
+            let taken = bytes.len().min(self.room);
+            self.held.extend_from_slice(&bytes[..taken]);
+            self.room -= taken;
+            if taken < bytes.len() {
+                return Err(std::io::ErrorKind::StorageFull.into());
+            }
+            Ok(())
+        }
+        fn cut(&mut self, end: u64) -> std::io::Result<()> {
+            self.held.truncate(end as usize);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_line_the_disk_took_half_of_is_not_there_and_the_next_one_is_whole() {
+        let mut disk = Full { held: b"one\n".to_vec(), room: 2 };
+        assert!(append_whole(&mut disk, b"second\n", true).is_err());
+        assert_eq!(disk.held, b"one\n");
+        disk.room = 100;
+        append_whole(&mut disk, b"third\n", true).expect("room again");
+        assert_eq!(disk.held, b"one\nthird\n");
     }
 }
 

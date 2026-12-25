@@ -65,6 +65,10 @@ pub enum HsError {
     /// (startup_gate.rs). Maps to 503 M_LIMIT_EXCEEDED with retry_after_ms.
     #[error("starting up, catching up with peer; retry in {0} ms")]
     GateClosed(u64),
+
+    /// A change could not be written to disk. 507 M_UNKNOWN: the client repeats it.
+    #[error("not saved: {0}")]
+    Storage(String),
 }
 
 // startup_gate_response:start
@@ -87,6 +91,16 @@ pub fn startup_gate_response(retry_after_ms: u64) -> Response {
         .into_response()
 }
 
+/// 507 for a change the disk did not take. The cause (it names server paths)
+/// stays in the log.
+pub fn storage_response() -> Response {
+    (
+        StatusCode::INSUFFICIENT_STORAGE,
+        Json(json!({ "errcode": "M_UNKNOWN", "error": "the server could not save this; retry later" })),
+    )
+        .into_response()
+}
+
 impl IntoResponse for HsError {
     // HsError::into_response:start
     //   purpose: Map each HsError variant to its HTTP status and Matrix errcode; GateClosed goes
@@ -98,6 +112,9 @@ impl IntoResponse for HsError {
     fn into_response(self) -> Response {
         if let HsError::GateClosed(ms) = &self {
             return startup_gate_response(*ms);
+        }
+        if let HsError::Storage(_) = &self {
+            return storage_response();
         }
         let (status, errcode, msg) = match &self {
             HsError::RoomNotFound(r) => (
@@ -116,7 +133,7 @@ impl IntoResponse for HsError {
             }
             HsError::MissingToken(m) => (StatusCode::UNAUTHORIZED, "M_MISSING_TOKEN", m.clone()),
             HsError::TooLarge(m) => (StatusCode::PAYLOAD_TOO_LARGE, "M_TOO_LARGE", m.clone()),
-            HsError::GateClosed(_) => unreachable!("handled above"),
+            HsError::GateClosed(_) | HsError::Storage(_) => unreachable!("handled above"),
         };
         (status, Json(json!({ "errcode": errcode, "error": msg }))).into_response()
     }

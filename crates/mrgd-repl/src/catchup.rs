@@ -1051,6 +1051,11 @@ pub fn merge_catchup_delta(
 ) {
     use std::sync::atomic::Ordering;
 
+    // Not taken is not held: the next pass asks for it again.
+    if state.flush_unwritten().is_err() {
+        return;
+    }
+
     // Ensure room structures exist.
     state.ensure_room_state(room_id);
 
@@ -1296,7 +1301,7 @@ pub fn merge_catchup_delta(
         // internal-task: persist the signed-PDU meta sidecar for this catch-up PDU too, so a
         // later restart of THIS node replays it as verifiable rather than falling back
         // to an unsigned synthetic Pdu.
-        state.persist_room_pdu_meta(
+        let _ = state.persist_room_pdu_meta(
             room_id,
             &pdu.event_id,
             &pdu.sig,
@@ -1306,7 +1311,7 @@ pub fn merge_catchup_delta(
             &pdu.content,
         );
         // Persist new event to journal (best-effort), after its meta.
-        state.persist_room_event(room_id, &ev);
+        let _ = state.persist_room_event(room_id, &ev);
         let mut entry = crate::state::TimelineEntry::from_json(ev);
         entry.pos = pos;
         timeline_vec.push(entry);
@@ -2922,6 +2927,11 @@ fn drain_invite_backoff_map(
 // drain_cluster_state:end
 #[cfg(feature = "cluster")]
 pub async fn drain_cluster_state(state: &Arc<AppState>) -> Result<(), HsError> {
+    // What is not taken stays in the inbox until the disk takes writes again.
+    if state.flush_unwritten().is_err() {
+        return Ok(());
+    }
+
     let cluster = match &state.cluster {
         Some(c) => c,
         None => return Ok(()),

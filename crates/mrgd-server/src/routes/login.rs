@@ -177,7 +177,7 @@ pub async fn post_login(
             .device_id
             .clone()
             .unwrap_or_else(|| format!("AS{}", crate::auth::random_device_suffix()));
-        state.add_device(&user_id, &device_id);
+        state.add_device(&user_id, &device_id).map_err(HsError::Storage)?;
         let access_token = auth::sign_token(&state.token_secret, &user_id, &device_id, epoch);
         let server_name = &state.server_name;
 
@@ -240,7 +240,7 @@ pub async fn post_login(
 
         let device_id = session_device_id(body.device_id.clone());
 
-        state.add_device(&user_id, &device_id);
+        state.add_device(&user_id, &device_id).map_err(HsError::Storage)?;
         let access_token = auth::sign_token(&state.token_secret, &user_id, &device_id, epoch);
         let server_name = &state.server_name;
 
@@ -269,7 +269,7 @@ pub async fn post_login(
 
     let device_id = session_device_id(body.device_id.clone());
 
-    state.add_device(&user_id, &device_id);
+    state.add_device(&user_id, &device_id).map_err(HsError::Storage)?;
     let access_token = auth::sign_token(&state.token_secret, &user_id, &device_id, epoch);
     let server_name = &state.server_name;
 
