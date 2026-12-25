@@ -595,6 +595,7 @@ mod tests {
         // Claim curve25519 → absent (wrong algorithm).
         let mismatch: Value = server
             .post("/_matrix/client/v3/keys/claim")
+            .add_header(hn.clone(), hv.clone())
             .json(&json!({
                 "one_time_keys": {
                     "@carol:localhost": {
@@ -617,6 +618,7 @@ mod tests {
         // Claim ed25519 → returns the key.
         let matched: Value = server
             .post("/_matrix/client/v3/keys/claim")
+            .add_header(hn.clone(), hv.clone())
             .json(&json!({
                 "one_time_keys": {
                     "@carol:localhost": {
@@ -652,9 +654,11 @@ mod tests {
     #[tokio::test]
     async fn otk_non_owner_absent() {
         let server = test_server();
+        let (hn, hv) = auth(&server, "ghostseeker").await;
         // No upload at all — claim for an unknown user.
         let resp: Value = server
             .post("/_matrix/client/v3/keys/claim")
+            .add_header(hn, hv)
             .json(&json!({
                 "one_time_keys": {
                     "@ghost:localhost": {
@@ -900,5 +904,37 @@ mod tests {
 
         // And the honest path works.
         cross_signing_upload(&server, &hn, &hv, "alice", keys).await;
+    }
+
+    #[tokio::test]
+    async fn a_claim_without_a_token_takes_nothing() {
+        let server = test_server();
+        let (hn, hv) = auth(&server, "erin").await;
+        server
+            .post("/_matrix/client/v3/keys/upload")
+            .add_header(hn.clone(), hv.clone())
+            .json(&json!({ "one_time_keys": { "curve25519:ONLY": { "key": "EEEE" } } }))
+            .await
+            .assert_status_ok();
+        let who: Value = server
+            .get("/_matrix/client/v3/account/whoami")
+            .add_header(hn.clone(), hv.clone())
+            .await
+            .json();
+        let (user, device) = (who["user_id"].as_str().unwrap(), who["device_id"].as_str().unwrap());
+        let claim = json!({ "one_time_keys": { user: { device: "curve25519" } } });
+
+        server
+            .post("/_matrix/client/v3/keys/claim")
+            .json(&claim)
+            .await
+            .assert_status_unauthorized();
+        let taken: Value = server
+            .post("/_matrix/client/v3/keys/claim")
+            .add_header(hn, hv)
+            .json(&claim)
+            .await
+            .json();
+        assert!(taken["one_time_keys"][user][device]["curve25519:ONLY"].is_object(), "{taken}");
     }
 }

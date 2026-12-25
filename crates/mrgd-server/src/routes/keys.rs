@@ -857,7 +857,7 @@ const CLAIM_FETCH_TIMEOUT_MS: u64 = 800;
 //            Response shape: {"one_time_keys": {user_id: {device_id: {"alg:key_id": key}}}}
 //            Key absent in response means no OTK was available anywhere (client must escalate).
 //   input:  JSON body {"one_time_keys": {user_id: {device_id: "algorithm"}}}
-//           (no auth required for claim — public operation in Matrix spec)
+//           Requires an access token, like the other key endpoints.
 //   output: JSON {"one_time_keys": {user_id: {device_id: {"alg:key_id": key_value}}}}
 //           (absent entries mean no OTK available for that (user,device,algorithm))
 //   sideEffects: removes one key per (user,device,algorithm) from device_otks —
@@ -865,8 +865,10 @@ const CLAIM_FETCH_TIMEOUT_MS: u64 = 800;
 // post_keys_claim:end
 pub async fn post_keys_claim(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     body: Option<Json<Value>>,
-) -> Json<Value> {
+) -> Result<Json<Value>, HsError> {
+    authenticate(&headers, &state)?;
     let body = body.map(|b| b.0).unwrap_or_else(|| json!({}));
 
     // result shape: {user_id: {device_id: {"alg:key_id": key}}}
@@ -874,7 +876,7 @@ pub async fn post_keys_claim(
 
     let requested = match body.get("one_time_keys").and_then(|v| v.as_object()) {
         Some(m) => m.clone(),
-        None => return Json(json!({ "one_time_keys": {} })),
+        None => return Ok(Json(json!({ "one_time_keys": {} }))),
     };
 
     #[cfg_attr(not(feature = "cluster"), allow(unused_mut, unused_variables))]
@@ -920,5 +922,5 @@ pub async fn post_keys_claim(
         }
     }
 
-    Json(json!({ "one_time_keys": Value::Object(outer) }))
+    Ok(Json(json!({ "one_time_keys": Value::Object(outer) })))
 }

@@ -305,7 +305,7 @@ fn device_keys_and_otks_survive_restart_inner(
     // returns the key OR when keys/query shows the OTK count dropped to 1; while
     // the count is still 2 the claim did not take and is retried.
     let claimed = common::retry::retry_until(|| {
-        if let Some(raw) = post(port, "/_matrix/client/v3/keys/claim", &claim_body, None) {
+        if let Some(raw) = post(port, "/_matrix/client/v3/keys/claim", &claim_body, Some(&token)) {
             let cl = body_json(&raw);
             if cl["one_time_keys"][&user_id][&device_id].as_object().is_some_and(|m| m.len() == 1) {
                 return Some(cl);
