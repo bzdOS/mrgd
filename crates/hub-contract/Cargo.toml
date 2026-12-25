@@ -1,6 +1,6 @@
 [package]
 name = "hub-contract"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Contract between the hub plugin and the runtime host: card data format, room identity, seed values and the projection/sink traits. No policy, no I/O."
 

@@ -7,7 +7,7 @@ exclude = ["crates/couplingd", "crates/hubd-queue-repl"]
 
 [package]
 name = "mrgd"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 
 # ONE program (matrix-hs): no auto-discovered bins/examples/benches. The

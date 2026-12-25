@@ -354,7 +354,7 @@ checksum = "72f5acc6cb2ba439de613abc23857ec3d78374d8ed5ac84e9d11336e87da8649"
 
 [[package]]
 name = "bus"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "bytemuck"
@@ -1682,7 +1682,7 @@ checksum = "df3b46402a9d5adb4c86a0cf463f42e19994e3ee891101b1841f30a545cb49a9"
 
 [[package]]
 name = "hub-contract"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64",
  "bus",
@@ -1693,7 +1693,7 @@ dependencies = [
 
 [[package]]
 name = "hub-rooms"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "hub-contract",
  "serde",
@@ -2515,7 +2515,7 @@ dependencies = [
 
 [[package]]
 name = "mrgd"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "argon2",
  "axum",
@@ -2552,7 +2552,7 @@ dependencies = [
 
 [[package]]
 name = "mrgd-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64",
  "chacha20poly1305",
@@ -2571,7 +2571,7 @@ dependencies = [
 
 [[package]]
 name = "mrgd-repl"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "argon2",
  "axum",
@@ -2597,7 +2597,7 @@ dependencies = [
 
 [[package]]
 name = "mrgd-server"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "argon2",
  "axum",
@@ -3537,7 +3537,7 @@ checksum = "afab94fb28594581f62d981211a9a4d53cc8130bbcbbb89a0440d9b8e81a7746"
 
 [[package]]
 name = "runtime"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "axum",
  "axum-test",
@@ -4423,7 +4423,7 @@ dependencies = [
 
 [[package]]
 name = "test-dir"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "thiserror"
