@@ -937,4 +937,47 @@ mod tests {
             .json();
         assert!(taken["one_time_keys"][user][device]["curve25519:ONLY"].is_object(), "{taken}");
     }
+
+    #[tokio::test]
+    async fn signatures_are_taken_only_in_the_callers_name() {
+        let server = test_server();
+        let (an, av) = auth(&server, "alice").await;
+        let (mn, mv) = auth(&server, "mallory").await;
+        let master = json!({
+            "user_id": "@alice:localhost", "usage": ["master"],
+            "keys": {"ed25519:MPUB": "MPUB"}
+        });
+        cross_signing_upload(&server, &an, &av, "alice", json!({ "master_key": master })).await;
+        let signed = |by: Value| {
+            let mut key = master.clone();
+            key["signatures"] = by;
+            json!({ "@alice:localhost": { "MPUB": key } })
+        };
+        let upload = "/_matrix/client/v3/keys/signatures/upload";
+        server
+            .post(upload)
+            .add_header(an.clone(), av.clone())
+            .json(&signed(json!({"@alice:localhost": {"ed25519:D": "by-alice"}})))
+            .await
+            .assert_status_ok();
+        server
+            .post(upload)
+            .add_header(mn, mv)
+            .json(&signed(json!({
+                "@alice:localhost": {"ed25519:D": "forged"},
+                "@mallory:localhost": {"ed25519:U": "by-mallory"}
+            })))
+            .await
+            .assert_status_ok();
+
+        let query: Value = server
+            .post("/_matrix/client/v3/keys/query")
+            .add_header(an, av)
+            .json(&json!({"device_keys": {"@alice:localhost": []}}))
+            .await
+            .json();
+        let signatures = &query["master_keys"]["@alice:localhost"]["signatures"];
+        assert_eq!(signatures["@alice:localhost"]["ed25519:D"], "by-alice", "{signatures}");
+        assert_eq!(signatures["@mallory:localhost"]["ed25519:U"], "by-mallory", "{signatures}");
+    }
 }
