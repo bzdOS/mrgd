@@ -208,4 +208,39 @@ mod tests {
 
         send_message(&server, &auth, &room_id, "t2", "three").await;
     }
+
+    #[tokio::test]
+    async fn a_redacted_event_past_the_timeline_cap_stays_redacted() {
+        let state = AppState::with_server_name_and_caps("localhost".to_string(), 2, 0, 0, 0);
+        let server = TestServer::new(router(state));
+        let auth = register_and_bearer(&server, "frank").await;
+        let room_id = create_room(&server, &auth, "capredact").await;
+        let first: Value = server
+            .put(&format!("/_matrix/client/v3/rooms/{room_id}/send/m.room.message/first"))
+            .add_header(auth.0.clone(), auth.1.clone())
+            .json(&json!({ "msgtype": "m.text", "body": "gone" }))
+            .await
+            .json();
+        let target = first["event_id"].as_str().expect("event_id");
+        server
+            .put(&format!("/_matrix/client/v3/rooms/{room_id}/redact/{target}/r1"))
+            .add_header(auth.0.clone(), auth.1.clone())
+            .json(&json!({}))
+            .await
+            .assert_status_ok();
+        for i in 0..3 {
+            send_message(&server, &auth, &room_id, &format!("more{i}"), "later").await;
+        }
+
+        let page: Value = server
+            .get(&format!("/_matrix/client/v3/rooms/{room_id}/messages?dir=b&limit=20"))
+            .add_header(auth.0.clone(), auth.1.clone())
+            .await
+            .json();
+        let old = page["chunk"]
+            .as_array()
+            .and_then(|c| c.iter().find(|e| e["event_id"] == target))
+            .expect("the dropped event is still listed");
+        assert_eq!(old["content"], json!({}), "{old}");
+    }
 }

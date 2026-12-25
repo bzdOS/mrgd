@@ -1259,7 +1259,8 @@ pub async fn get_room_messages(
         let tail: Vec<Value> = messages.map(render).collect();
         drop(rt);
         let first = tail.first().and_then(|ev| ev.get("event_id")).and_then(Value::as_str);
-        let mut all = state.dropped_head_events(&room_id, first);
+        let head = state.dropped_head_events(&room_id, first);
+        let mut all: Vec<Value> = head.iter().map(|ev| state.apply_redaction(ev)).collect();
         all.extend(tail);
         let (low, high) = range(all.len());
         (all[low..high].to_vec(), low, high, all.len())
