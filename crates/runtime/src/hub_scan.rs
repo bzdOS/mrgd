@@ -92,7 +92,7 @@ fn index_file<T: Send + Sync>(
     {
         return Some(Arc::clone(old));
     }
-    let mut file = File::open(path).ok()?;
+    let mut file = crate::hub_write::open(path).ok()?;
     let grown =
         old.filter(|o| len >= o.consumed && seam_hash(&mut file, o.consumed) == Some(o.seam));
     let (mut chunks, mut at) = grown.map_or((Vec::new(), 0), |o| (o.chunks.clone(), o.consumed));
@@ -139,7 +139,7 @@ fn index_file<T: Send + Sync>(
 
 // CONTRACT: The `<prefix>*<suffix>` files of the hub root, sorted by name.
 fn log_files(dir: &Path, prefix: &str, suffix: &str) -> Vec<PathBuf> {
-    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+    let mut files: Vec<PathBuf> = crate::hub_write::read_dir(dir)
         .into_iter()
         .flatten()
         .flatten()
@@ -606,7 +606,7 @@ pub(crate) fn tasks(dir: &Path) -> Arc<Folded> {
 // CONTRACT: The line a span points at, parsed; None when the file has changed
 // under it.
 pub(crate) fn line_at(path: &Path, span: Span) -> Option<Value> {
-    let mut file = File::open(path).ok()?;
+    let mut file = crate::hub_write::open(path).ok()?;
     file.seek(SeekFrom::Start(span.offset)).ok()?;
     let mut buf = vec![0; span.len as usize];
     file.read_exact(&mut buf).ok()?;

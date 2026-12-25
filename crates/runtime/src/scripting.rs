@@ -591,7 +591,7 @@ fn load_scripts_into(lua: &Lua, dir: &str) -> mlua::Result<()> {
     if root.join("manifest.toml").is_file() {
         return load_package(lua, root);
     }
-    let Ok(entries) = std::fs::read_dir(root) else {
+    let Ok(entries) = crate::hub_write::read_dir(root) else {
         return Ok(());
     };
     // Name order: a later script replaces a hook of the same name, and the
@@ -604,7 +604,7 @@ fn load_scripts_into(lua: &Lua, dir: &str) -> mlua::Result<()> {
                 load_package(lua, &path)?;
             }
         } else if path.extension().and_then(|e| e.to_str()) == Some("lua") {
-            if let Ok(src) = std::fs::read_to_string(&path) {
+            if let Ok(src) = crate::hub_write::read_to_string(&path) {
                 // exec registers top-level `function on_*` in _G.
                 lua.load(&src).set_name(path.to_string_lossy()).exec()?;
             }
@@ -626,7 +626,7 @@ fn load_scripts_into(lua: &Lua, dir: &str) -> mlua::Result<()> {
 // load_package:end
 #[cfg(feature = "scripting")]
 fn load_package(lua: &Lua, pkg: &Path) -> mlua::Result<()> {
-    let Ok(text) = std::fs::read_to_string(pkg.join("manifest.toml")) else {
+    let Ok(text) = crate::hub_write::read_to_string(pkg.join("manifest.toml")) else {
         return Ok(());
     };
     let manifest = match parse_manifest(&text) {
@@ -643,7 +643,7 @@ fn load_package(lua: &Lua, pkg: &Path) -> mlua::Result<()> {
     match manifest.entry {
         EntryPoint::LuaModule { module } => {
             let src_path = pkg.join(format!("{module}.lua"));
-            if let Ok(src) = std::fs::read_to_string(&src_path) {
+            if let Ok(src) = crate::hub_write::read_to_string(&src_path) {
                 lua.load(&src).set_name(src_path.to_string_lossy()).exec()?;
             }
         }
@@ -938,7 +938,7 @@ const WIDGET_ROLE_KEYWORDS: [&str; 10] = [
 // vocab_parser:end
 #[cfg(feature = "scripting")]
 fn read_widgets_vocab(path: &Path) -> Vec<(String, String)> {
-    std::fs::read_to_string(path)
+    crate::hub_write::read_to_string(path)
         .map(|text| parse_widgets_vocab(&text))
         .unwrap_or_default()
 }
@@ -989,7 +989,7 @@ fn hub_dir_path(hub: &Arc<RwLock<Option<PathBuf>>>) -> Option<PathBuf> {
 #[cfg(feature = "scripting")]
 fn lines_of(path: &Path) -> impl Iterator<Item = String> {
     use std::io::BufRead;
-    std::fs::File::open(path)
+    crate::hub_write::open(path)
         .into_iter()
         .flat_map(|f| std::io::BufReader::new(f).lines().map_while(Result::ok))
 }
@@ -1006,7 +1006,7 @@ fn lines_of(path: &Path) -> impl Iterator<Item = String> {
 #[cfg(feature = "scripting")]
 pub(crate) fn read_project_rooms(dir: &Path) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(dir.join("projects")) {
+    if let Ok(rd) = crate::hub_write::read_dir(dir.join("projects")) {
         for ent in rd.flatten() {
             let path = ent.path();
             if path.extension().and_then(|x| x.to_str()) != Some("md") {
@@ -1053,7 +1053,7 @@ fn project_laws(dir: &Path, slug: &str) -> Vec<String> {
 // project, bounded so the package stays under the client limit.
 #[cfg(feature = "scripting")]
 fn all_laws(dir: &Path) -> Vec<String> {
-    let mut slugs: Vec<String> = std::fs::read_dir(dir.join("projects"))
+    let mut slugs: Vec<String> = crate::hub_write::read_dir(dir.join("projects"))
         .into_iter()
         .flatten()
         .flatten()

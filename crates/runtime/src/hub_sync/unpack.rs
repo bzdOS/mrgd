@@ -70,7 +70,7 @@ fn remove_cut(repo: &Repository, tip: Oid) {
         if entry.kind() == Some(ObjectType::Blob) {
             if let (Ok(name), Ok(blob)) = (entry.name(), repo.find_blob(entry.id())) {
                 let path = root.join(format!("{dir}{name}"));
-                let cut = std::fs::read(&path).is_ok_and(|there| {
+                let cut = crate::hub_write::read(&path).is_ok_and(|there| {
                     there.len() < blob.content().len() && blob.content().starts_with(&there)
                 });
                 if cut {

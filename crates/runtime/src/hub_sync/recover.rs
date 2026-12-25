@@ -273,7 +273,7 @@ pub(crate) fn settle(repo: &Repository) -> Result<(), String> {
 //   sideEffects: rewrites or removes the file
 // put_back:end
 fn put_back(file: &Path, head: Option<Vec<u8>>, wanted: Option<Vec<u8>>) -> std::io::Result<()> {
-    let now = match std::fs::read(file) {
+    let now = match crate::hub_write::read(file) {
         Ok(now) => Some(now),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e),
@@ -329,6 +329,7 @@ fn undo_cut_checkout(hub_dir: &Path, alone: bool) -> Result<(), String> {
     };
     let git = |e: git2::Error| e.message().to_string();
     let repo = Repository::open(hub_dir).map_err(git)?;
+    crate::git_sync::no_links(&repo)?;
     // An unreadable marker was itself cut off: the checkout had not begun.
     if let Ok(target) = Oid::from_str(text.trim()) {
         if let Ok(target) = repo.find_tree(target) {
@@ -369,7 +370,7 @@ fn cut_short(repo: &Repository, path: &Path, wanted: Oid) -> bool {
     if wanted.is_zero() {
         return false;
     }
-    match std::fs::read(path) {
+    match crate::hub_write::read(path) {
         Ok(there) => repo.find_blob(wanted).is_ok_and(|blob| {
             there.len() < blob.content().len() && blob.content().starts_with(&there)
         }),

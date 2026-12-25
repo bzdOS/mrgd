@@ -177,7 +177,7 @@ impl Members {
             Scope::Project(slug) => slug,
             Scope::Nothing => return Members(Some(HashSet::new())),
         };
-        let aliases: Map<String, Value> = std::fs::read(dir.join("project-aliases.json"))
+        let aliases: Map<String, Value> = crate::hub_write::read(dir.join("project-aliases.json"))
             .ok()
             .and_then(|t| serde_json::from_slice(&t).ok())
             .unwrap_or_default();
@@ -388,7 +388,7 @@ pub(crate) fn presence(dir: &Path, within: Option<Duration>) -> Vec<Value> {
         }
     }
     let json_files = |d: &Path, prefix: &str| {
-        let mut files: Vec<PathBuf> = std::fs::read_dir(d)
+        let mut files: Vec<PathBuf> = crate::hub_write::read_dir(d)
             .into_iter()
             .flatten()
             .flatten()
@@ -406,14 +406,14 @@ pub(crate) fn presence(dir: &Path, within: Option<Duration>) -> Vec<Value> {
     files.extend(json_files(dir, "presence."));
     let mut rows = Vec::new();
     for file in files {
-        if let Some(v) = std::fs::read_to_string(file)
+        if let Some(v) = crate::hub_write::read_to_string(file)
             .ok()
             .and_then(|t| serde_json::from_str::<Value>(t.trim()).ok())
         {
             take(&mut rows, v);
         }
     }
-    if let Ok(text) = std::fs::read_to_string(dir.join("presence.jsonl")) {
+    if let Ok(text) = crate::hub_write::read_to_string(dir.join("presence.jsonl")) {
         for line in text.lines() {
             if let Ok(v) = serde_json::from_str::<Value>(line.trim()) {
                 take(&mut rows, v);

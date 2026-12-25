@@ -577,7 +577,7 @@ pub const PROJECT_LIVE_SECS: u64 = 14 * 86_400;
 // live_project_slugs:end
 pub fn live_project_slugs(hub_dir: &Path, keep: &HashSet<String>) -> HashSet<String> {
     let mut live: HashSet<String> = HashSet::new();
-    if let Ok(rd) = std::fs::read_dir(hub_dir.join("projects")) {
+    if let Ok(rd) = crate::hub_write::read_dir(hub_dir.join("projects")) {
         for e in rd.flatten() {
             let name = e.file_name();
             let Some(name) = name.to_str() else { continue };
@@ -621,7 +621,7 @@ pub fn project_room_registry_path(state_dir: &Path) -> PathBuf {
 // load_project_room_registry:end
 pub fn load_project_room_registry(state_dir: &Path) -> HashMap<String, String> {
     let path = project_room_registry_path(state_dir);
-    let Ok(text) = std::fs::read_to_string(&path) else {
+    let Ok(text) = crate::hub_write::read_to_string(&path) else {
         return HashMap::new();
     };
     serde_json::from_str(&text).unwrap_or_default()
@@ -874,7 +874,7 @@ fn decisions_from_lookup(get: &dyn Fn(&str) -> Option<String>) -> bool {
 fn card_targets(cfg: &HubReplicConfig) -> Vec<String> {
     let mut out = Vec::new();
     for dir in ["projects", "resources"] {
-        if let Ok(rd) = std::fs::read_dir(cfg.hub_dir.join(dir)) {
+        if let Ok(rd) = crate::hub_write::read_dir(cfg.hub_dir.join(dir)) {
             for e in rd.flatten() {
                 if e.path().extension().and_then(|x| x.to_str()) == Some("md") {
                     if let Ok(rel) = e.path().strip_prefix(&cfg.hub_dir) {
@@ -916,7 +916,7 @@ struct CardState {
 }
 
 fn read_off(state_dir: &Path, name: &str) -> u64 {
-    std::fs::read_to_string(state_dir.join(format!("hubrep-{name}.offset")))
+    crate::hub_write::read_to_string(state_dir.join(format!("hubrep-{name}.offset")))
         .ok()
         .and_then(|s| s.trim().parse().ok())
         .unwrap_or(0)
@@ -932,7 +932,7 @@ fn card_state_path(state_dir: &Path) -> PathBuf {
 }
 
 fn load_card_mem(state_dir: &Path) -> CardMem {
-    match std::fs::read_to_string(card_state_path(state_dir)) {
+    match crate::hub_write::read_to_string(card_state_path(state_dir)) {
         Ok(s) => serde_json::from_str::<HashMap<String, CardState>>(&s)
             .map(|cards| CardMem { cards, dirty: false })
             .unwrap_or_default(),
@@ -988,7 +988,7 @@ fn section_state_path(state_dir: &Path) -> PathBuf {
 }
 
 fn load_section_mem(state_dir: &Path) -> SectionMem {
-    match std::fs::read_to_string(section_state_path(state_dir)) {
+    match crate::hub_write::read_to_string(section_state_path(state_dir)) {
         Ok(s) => serde_json::from_str(&s)
             .map(|cards| SectionMem { cards, dirty: false })
             .unwrap_or_default(),
@@ -1040,7 +1040,7 @@ fn task_state_path(state_dir: &Path) -> PathBuf {
 }
 
 fn load_task_mem(state_dir: &Path) -> TaskMem {
-    match std::fs::read_to_string(task_state_path(state_dir)) {
+    match crate::hub_write::read_to_string(task_state_path(state_dir)) {
         Ok(s) => serde_json::from_str(&s)
             .map(|tasks| TaskMem { tasks, dirty: false })
             .unwrap_or_default(),
@@ -1086,7 +1086,7 @@ fn journal_state_path(state_dir: &Path) -> PathBuf {
 }
 
 fn load_journal_mem(state_dir: &Path) -> JournalMem {
-    match std::fs::read_to_string(journal_state_path(state_dir)) {
+    match crate::hub_write::read_to_string(journal_state_path(state_dir)) {
         Ok(s) => serde_json::from_str(&s)
             .map(|files| JournalMem { files, dirty: false })
             .unwrap_or_default(),
@@ -1597,14 +1597,14 @@ mod task_state_v3_guard {
             reg.status = d.status;
         }
         materialise_for_test(&hub, &c).await;
-        let text = std::fs::read_to_string(dir.join(rel)).unwrap();
+        let text = crate::hub_write::read_to_string(dir.join(rel)).unwrap();
         assert!(
             text.starts_with(&format!("{l1}\n{l2}\n")),
             "published lines stay in order: {text:?}"
         );
         assert!(text.contains(local), "unpublished edit must survive a rebuild: {text:?}");
         let regs: Value = serde_json::from_str(
-            &std::fs::read_to_string(dir.join(".mxstate/hubrep-tasks.json")).unwrap(),
+            &crate::hub_write::read_to_string(dir.join(".mxstate/hubrep-tasks.json")).unwrap(),
         )
         .unwrap();
         assert_eq!(
@@ -1750,14 +1750,14 @@ mod journal_state_v3_guard {
             off += line.len() as u64 + 1;
         }
         materialise_for_test(&hub, &c).await;
-        let text = std::fs::read_to_string(dir.join(rel)).unwrap();
+        let text = crate::hub_write::read_to_string(dir.join(rel)).unwrap();
         assert_eq!(
             text,
             format!("{l1}\n{l2}\n{local}\n"),
             "the unpublished tail is never truncated"
         );
         let regs: Value = serde_json::from_str(
-            &std::fs::read_to_string(dir.join(".mxstate/hubrep-journal.json")).unwrap(),
+            &crate::hub_write::read_to_string(dir.join(".mxstate/hubrep-journal.json")).unwrap(),
         )
         .unwrap();
         assert_eq!(
@@ -1805,7 +1805,7 @@ mod journal_state_v3_guard {
         materialise_for_test(&hub, &c).await;
         for (rel, line) in [(task_rel, task), (journal_rel, note)] {
             assert_eq!(
-                std::fs::read_to_string(dir.join(rel)).unwrap(),
+                crate::hub_write::read_to_string(dir.join(rel)).unwrap(),
                 format!("{line}\n"),
                 "{rel}"
             );
@@ -2885,7 +2885,7 @@ async fn ingest_task_events(
     if size == off {
         return;
     }
-    let Ok(text) = std::fs::read_to_string(&path) else { return };
+    let Ok(text) = crate::hub_write::read_to_string(&path) else { return };
     let start = off as usize;
     if start > text.len() || !text.is_char_boundary(start) {
         write_off(&cfg.state_dir, rel, 0);
@@ -2949,7 +2949,7 @@ async fn ingest_cards(
 ) {
     let mut changed = false;
     for rel in card_targets(cfg) {
-        let Ok(bytes) = std::fs::read(cfg.hub_dir.join(&rel)) else { continue };
+        let Ok(bytes) = crate::hub_write::read(cfg.hub_dir.join(&rel)) else { continue };
         let hash = sha256_hex(&bytes);
         if mem.cards.get(&rel).is_some_and(|cs| cs.hash == hash) {
             // Unchanged since we last shipped/applied it.
@@ -3792,7 +3792,7 @@ impl RoomSink for AppRoomSink<'_> {
         // = dir present but the card is missing/empty (slug fallback).
         let dir = self.hub_dir?;
         let p = dir.join("projects").join(format!("{slug}.md"));
-        Some(std::fs::read_to_string(&p).unwrap_or_default())
+        Some(crate::hub_write::read_to_string(&p).unwrap_or_default())
     }
 
     fn seed_room(&self, room_id: &str, events: Vec<StateEvent>) {
@@ -4010,7 +4010,7 @@ fn front_matter_pairs(text: &str) -> Vec<(String, String)> {
 // head_role_map:end
 pub fn head_role_map(hub_dir: &Path) -> HashMap<String, String> {
     let mut by_project: HashMap<String, Vec<(String, String)>> = HashMap::new();
-    let Ok(rd) = std::fs::read_dir(hub_dir.join("resources")) else {
+    let Ok(rd) = crate::hub_write::read_dir(hub_dir.join("resources")) else {
         return HashMap::new();
     };
     for e in rd.flatten() {
@@ -4021,7 +4021,7 @@ pub fn head_role_map(hub_dir: &Path) -> HashMap<String, String> {
         let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
-        let Ok(text) = std::fs::read_to_string(&path) else {
+        let Ok(text) = crate::hub_write::read_to_string(&path) else {
             continue;
         };
         let fm = front_matter_pairs(&text);
@@ -4089,7 +4089,7 @@ pub fn head_role_map(hub_dir: &Path) -> HashMap<String, String> {
 // fleet_roles:end
 pub fn fleet_roles(hub_dir: &Path) -> HashSet<String> {
     let mut out = HashSet::new();
-    let Ok(rd) = std::fs::read_dir(hub_dir.join("resources")) else {
+    let Ok(rd) = crate::hub_write::read_dir(hub_dir.join("resources")) else {
         return out;
     };
     for e in rd.flatten() {
@@ -4097,7 +4097,7 @@ pub fn fleet_roles(hub_dir: &Path) -> HashSet<String> {
         if path.extension().and_then(|x| x.to_str()) != Some("md") {
             continue;
         }
-        let Ok(text) = std::fs::read_to_string(&path) else {
+        let Ok(text) = crate::hub_write::read_to_string(&path) else {
             continue;
         };
         let fm = front_matter_pairs(&text);
@@ -4146,7 +4146,7 @@ pub struct RoleDisplay {
 // role_display_map:end
 pub fn role_display_map(hub_dir: &Path) -> HashMap<String, RoleDisplay> {
     let mut out = HashMap::new();
-    let Ok(rd) = std::fs::read_dir(hub_dir.join("resources")) else {
+    let Ok(rd) = crate::hub_write::read_dir(hub_dir.join("resources")) else {
         return out;
     };
     for e in rd.flatten() {
@@ -4157,7 +4157,7 @@ pub fn role_display_map(hub_dir: &Path) -> HashMap<String, RoleDisplay> {
         let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
-        let Ok(text) = std::fs::read_to_string(&path) else {
+        let Ok(text) = crate::hub_write::read_to_string(&path) else {
             continue;
         };
         let fm = front_matter_pairs(&text);
@@ -4518,7 +4518,7 @@ pub fn send_project_messages(
 
         let cursor = cfg.state_dir.join(format!("sent-{}.ids", role_slug(slug)));
         if !sent.contains_key(slug) {
-            match std::fs::read_to_string(&cursor) {
+            match crate::hub_write::read_to_string(&cursor) {
                 Ok(t) => {
                     sent.insert(slug.to_string(), t.lines().map(str::to_string).collect());
                 }
@@ -4743,7 +4743,7 @@ impl JournalCursors {
     }
 
     fn load(state_dir: &Path) -> Self {
-        let Ok(s) = std::fs::read_to_string(JournalCursors::path(state_dir)) else {
+        let Ok(s) = crate::hub_write::read_to_string(JournalCursors::path(state_dir)) else {
             return JournalCursors::default();
         };
         if let Ok(f) = serde_json::from_str::<JournalCursorsFile>(&s) {
@@ -4924,7 +4924,7 @@ fn task_roots_path(state_dir: &Path) -> PathBuf {
 //   sideEffects: none
 // task_roots_load:end
 fn task_roots_load(state_dir: &Path) -> TaskRoots {
-    match std::fs::read_to_string(task_roots_path(state_dir)) {
+    match crate::hub_write::read_to_string(task_roots_path(state_dir)) {
         Ok(s) => serde_json::from_str(&s)
             .map(|map| TaskRoots { map })
             .unwrap_or_default(),
@@ -5382,7 +5382,7 @@ impl NoticeWatermark {
     //   sideEffects: reads hubrep-notice-watermark.json; no write
     // NoticeWatermark::load:end
     fn load(state_dir: &Path) -> Self {
-        match std::fs::read_to_string(Self::path(state_dir)) {
+        match crate::hub_write::read_to_string(Self::path(state_dir)) {
             Ok(s) => serde_json::from_str::<HashMap<String, NoticeMark>>(&s)
                 .map(|map| NoticeWatermark { map, dirty: false })
                 .unwrap_or_default(),
@@ -6716,7 +6716,7 @@ async fn ingest_journal(
     let mut files: Vec<(String, u64)> = Vec::new();
     if mirror {
         live_projects = curate_project_rooms(host, cfg, operators);
-        if let Ok(rd) = std::fs::read_dir(&cfg.hub_dir) {
+        if let Ok(rd) = crate::hub_write::read_dir(&cfg.hub_dir) {
             for e in rd.flatten() {
                 let name = e.file_name();
                 let Some(name) = name.to_str() else { continue };
@@ -6758,7 +6758,7 @@ async fn ingest_journal(
         let path = cfg.hub_dir.join(&name);
         let Ok(meta) = std::fs::metadata(&path) else { continue };
         let size = meta.len();
-        let Ok(text) = std::fs::read_to_string(&path) else { continue };
+        let Ok(text) = crate::hub_write::read_to_string(&path) else { continue };
         let mut off = match cursors.get(ino) {
             Some(o) => o,
             None => {
@@ -7442,7 +7442,7 @@ fn conflict_project(path: &str, hub_dir: &Path) -> Option<String> {
         return Some(role_slug(slug));
     }
     if path.starts_with("resources/") && path.ends_with(".md") {
-        let text = std::fs::read_to_string(hub_dir.join(path)).unwrap_or_default();
+        let text = crate::hub_write::read_to_string(hub_dir.join(path)).unwrap_or_default();
         let project = front_matter_pairs(&text)
             .into_iter()
             .find(|(k, _)| k == "project")
@@ -7478,7 +7478,7 @@ async fn notify_conflicts(host: &dyn HubHost, cfg: &HubReplicConfig, events: &[V
         return;
     }
     let seen_path = cfg.state_dir.join("hubrep-conflicts.seen");
-    let mut seen: HashSet<String> = std::fs::read_to_string(&seen_path)
+    let mut seen: HashSet<String> = crate::hub_write::read_to_string(&seen_path)
         .map(|s| s.lines().map(str::to_string).collect())
         .unwrap_or_default();
     let mut heads: Option<HashMap<String, String>> = None;
@@ -7597,7 +7597,7 @@ fn apply_section_state(
     for (id, h) in state_events {
         let Some(rel) = sanitize_rel_path(&h.path) else { continue };
         let Some(heading) = h.section.clone() else { continue };
-        let disk = std::fs::read_to_string(cfg.hub_dir.join(&rel)).unwrap_or_default();
+        let disk = crate::hub_write::read_to_string(cfg.hub_dir.join(&rel)).unwrap_or_default();
         let path_regs = smem.cards.entry(rel.clone()).or_insert_with(|| {
             split_card_sections(&disk)
                 .into_iter()
@@ -7670,7 +7670,7 @@ fn apply_section_state(
                 path_regs.get(h).map(|r| r.gone || r.body != *t).unwrap_or(true)
             }) || path_regs.iter().any(|(h, r)| !r.gone && !headings.contains(h));
             let path = cfg.hub_dir.join(&rel);
-            let current = std::fs::read_to_string(&path).unwrap_or_default();
+            let current = crate::hub_write::read_to_string(&path).unwrap_or_default();
             if assembled != current {
                 if crate::hub_write::replace(&path, &assembled).is_ok() && !local_kept {
                     mem.cards.insert(
@@ -7800,7 +7800,7 @@ fn apply_task_events(
             continue;
         }
         let path = cfg.hub_dir.join(&rel);
-        let disk = std::fs::read_to_string(&path).unwrap_or_default();
+        let disk = crate::hub_write::read_to_string(&path).unwrap_or_default();
         if disk == assembled {
             continue;
         }
@@ -7900,7 +7900,7 @@ fn apply_journal_events(
             continue; // a register already holds a higher version
         }
         let path = cfg.hub_dir.join(&rel);
-        let disk = std::fs::read_to_string(&path).unwrap_or_default();
+        let disk = crate::hub_write::read_to_string(&path).unwrap_or_default();
         if disk == assembled || disk.starts_with(&assembled) {
             // In sync, or a local tail the room does not carry yet: the tail
             // is never truncated, ingest ships it as new lines.
@@ -7949,7 +7949,7 @@ async fn notify_state_conflicts(host: &dyn HubHost, cfg: &HubReplicConfig, confl
         return;
     }
     let seen_path = cfg.state_dir.join("hubrep-conflicts.seen");
-    let mut seen: HashSet<String> = std::fs::read_to_string(&seen_path)
+    let mut seen: HashSet<String> = crate::hub_write::read_to_string(&seen_path)
         .map(|s| s.lines().map(str::to_string).collect())
         .unwrap_or_default();
     for c in conflicts {
@@ -8093,7 +8093,7 @@ async fn materialise(
         return;
     }
     let cursor_path = cfg.state_dir.join("hubrep-cursor");
-    let last = std::fs::read_to_string(&cursor_path).ok().map(|s| s.trim().to_string());
+    let last = crate::hub_write::read_to_string(&cursor_path).ok().map(|s| s.trim().to_string());
 
     // Resolve cursor position in the room (index of the event AFTER it).
     let start_idx = match &last {
@@ -8152,7 +8152,7 @@ async fn materialise(
                 "section" => {
                     let Some(heading) = h.section.clone() else { continue };
                     if !content.contains_key(&rel) {
-                        let text = std::fs::read_to_string(cfg.hub_dir.join(&rel)).unwrap_or_default();
+                        let text = crate::hub_write::read_to_string(cfg.hub_dir.join(&rel)).unwrap_or_default();
                         content.insert(rel.clone(), text);
                     }
                     let path_regs = regs.entry(rel.clone()).or_insert_with(|| {
@@ -8232,7 +8232,7 @@ async fn materialise(
         // branch that forked below our cursor sorts BEFORE it: `skip(start_idx)`
         // would never apply it. Track applied ids instead (migration: no file ⇒
         // everything up to the cursor counts as applied).
-        let applied: HashSet<String> = match std::fs::read_to_string(&applied_path) {
+        let applied: HashSet<String> = match crate::hub_write::read_to_string(&applied_path) {
             Ok(s) => s.lines().map(str::to_string).collect(),
             Err(_) => events.iter().take(start_idx).filter_map(&ev_id).collect(),
         };
@@ -8254,7 +8254,7 @@ async fn materialise(
             if h.kind == "section" {
                 let Some(rel) = sanitize_rel_path(&h.path) else { continue };
                 let Some(heading) = h.section.clone() else { continue };
-                let disk = std::fs::read_to_string(cfg.hub_dir.join(&rel)).unwrap_or_default();
+                let disk = crate::hub_write::read_to_string(cfg.hub_dir.join(&rel)).unwrap_or_default();
                 let path_regs = smem.cards.entry(rel.clone()).or_insert_with(|| {
                     split_card_sections(&disk)
                         .into_iter()
@@ -8352,7 +8352,7 @@ async fn materialise(
                 })
                 || path_regs.iter().any(|(h, r)| !r.gone && !headings.contains(h));
             let path = cfg.hub_dir.join(&rel);
-            let current = std::fs::read_to_string(&path).unwrap_or_default();
+            let current = crate::hub_write::read_to_string(&path).unwrap_or_default();
             if assembled == current {
                 continue;
             }
@@ -8380,7 +8380,7 @@ async fn materialise(
     // just the count, so a replacement with equal size is not missed.
     let all_ids: Vec<String> = events.iter().filter_map(&ev_id).collect();
     let all_set: HashSet<String> = all_ids.iter().cloned().collect();
-    let existing_set: Option<HashSet<String>> = std::fs::read_to_string(&applied_path)
+    let existing_set: Option<HashSet<String>> = crate::hub_write::read_to_string(&applied_path)
         .ok()
         .map(|s| s.lines().map(|l| l.to_string()).collect());
     let need_write = rebuild || existing_set.as_ref() != Some(&all_set);
@@ -8528,7 +8528,7 @@ pub fn spawn_with(host: Arc<dyn HubHost>, cfg: HubReplicConfig) -> bool {
         // loaded once at start like the other state_dir cursors: a restart must
         // not re-file a decision that is already in the journal.
         let mut decisions_seen: HashSet<String> = if cfg.decisions {
-            std::fs::read_to_string(cfg.state_dir.join("hubrep-decisions.seen"))
+            crate::hub_write::read_to_string(cfg.state_dir.join("hubrep-decisions.seen"))
                 .map(|s| s.lines().map(str::to_string).collect())
                 .unwrap_or_default()
         } else {
@@ -8538,7 +8538,7 @@ pub fn spawn_with(host: Arc<dyn HubHost>, cfg: HubReplicConfig) -> bool {
         // at start like decisions_seen: a restart must not re-file a reply that
         // is already in the journal.
         let mut replies_seen: HashSet<String> = if cfg.decisions {
-            std::fs::read_to_string(cfg.state_dir.join("hubrep-replies.seen"))
+            crate::hub_write::read_to_string(cfg.state_dir.join("hubrep-replies.seen"))
                 .map(|s| s.lines().map(str::to_string).collect())
                 .unwrap_or_default()
         } else {
@@ -8547,7 +8547,7 @@ pub fn spawn_with(host: Arc<dyn HubHost>, cfg: HubReplicConfig) -> bool {
         // Plugin-outbox write keys already filed (see apply_plugin_outbox):
         // loaded once at start so a redelivered write cannot duplicate a line.
         let mut outbox_seen: HashSet<String> = if cfg.decisions {
-            std::fs::read_to_string(cfg.state_dir.join("hubrep-outbox.seen"))
+            crate::hub_write::read_to_string(cfg.state_dir.join("hubrep-outbox.seen"))
                 .map(|s| s.lines().map(str::to_string).collect())
                 .unwrap_or_default()
         } else {

@@ -5,13 +5,16 @@
 //          under it is created, changed or removed. The mode is read here and
 //          nowhere else. It belongs to a hub directory, not to the process: a
 //          writable hub beside a sealed one is written as usual. One exception,
-//          also here: append_owner_record.
+//          also here: append_owner_record. A hub is a repository other people
+//          write to, so a symbolic link inside it is never followed: every read
+//          and write of a hub file goes through here and refuses one.
 // INTENT: A write that fails (a full disk) changes nothing: an appended line is
 //          in the file whole or not at all, a replaced file keeps the old
 //          content until the new one is on disk.
 // DEPENDENCIES: std only.
 // PUBLIC_API: ENV_READONLY, requested, seal, check, is_sealed, write, append,
-//          replace, append_owner_record, create_dir_all, remove_file, remove_dir_all
+//          replace, append_owner_record, create_dir_all, remove_file, remove_dir_all,
+//          hold, plain, open, read, read_to_string, read_dir
 // END_AI_HEADER
 
 //! Writes outside a sealed directory pass through unchanged, so callers do not
@@ -35,6 +38,10 @@ const HUB_VARS: [&str; 2] = ["MATRIX_HS_HUBD_HUB_DIR", "MATRIX_HS_HUBD_QUEUES_DI
 /// process environment.
 static SEALED: RwLock<Vec<PathBuf>> = RwLock::new(Vec::new());
 
+/// Hub directories in which no symbolic link is followed, besides the ones the
+/// environment names.
+static HELD: RwLock<Vec<PathBuf>> = RwLock::new(Vec::new());
+
 // requested:start
 //   purpose: Whether the lookup asks for a read-only hub (exactly "1").
 //   input:  env lookup
@@ -57,6 +64,85 @@ pub fn seal(dir: &Path) {
     if !sealed.contains(&dir) {
         sealed.push(dir);
     }
+}
+
+// hold:start
+//   purpose: Follow no symbolic link below `dir` for the rest of the process.
+//            The directory itself may be one, or lie behind one.
+//   input:  hub directory, existing or not
+//   output: none
+//   sideEffects: remembers the directory, as given and resolved
+// hold:end
+pub fn hold(dir: &Path) {
+    let resolved = resolve_lenient(dir);
+    let mut held = HELD.write().unwrap_or_else(|e| e.into_inner());
+    for dir in [dir.to_path_buf(), resolved] {
+        if !held.contains(&dir) {
+            held.push(dir);
+        }
+    }
+}
+
+// plain:start
+//   purpose: Refuse a path that reaches its file through a symbolic link below
+//            a hub directory, the file itself included.
+//   input:  path, existing or not
+//   output: Ok, or PermissionDenied naming the link
+//   sideEffects: reads the environment and the file system
+// plain:end
+pub fn plain(path: &Path) -> io::Result<()> {
+    let below = |root: &Path| {
+        let Ok(rest) = path.strip_prefix(root) else {
+            return Ok(());
+        };
+        let mut at = root.to_path_buf();
+        for part in rest.components() {
+            at.push(part);
+            match std::fs::symlink_metadata(&at) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("a symbolic link in the hub is not followed: {}", at.display()),
+                    ));
+                }
+                Ok(_) => {}
+                // Nothing further down exists.
+                Err(_) => break,
+            }
+        }
+        Ok(())
+    };
+    for key in HUB_VARS {
+        if let Some(dir) = std::env::var_os(key).filter(|dir| !dir.is_empty()) {
+            below(Path::new(&dir))?;
+        }
+    }
+    let held = HELD.read().unwrap_or_else(|e| e.into_inner());
+    held.iter().try_for_each(|root| below(root))
+}
+
+// CONTRACT: std::fs::File::open for a hub file.
+pub(crate) fn open(path: impl AsRef<Path>) -> io::Result<std::fs::File> {
+    plain(path.as_ref())?;
+    std::fs::File::open(path)
+}
+
+// CONTRACT: std::fs::read for a hub file.
+pub(crate) fn read(path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
+    plain(path.as_ref())?;
+    std::fs::read(path)
+}
+
+// CONTRACT: std::fs::read_to_string for a hub file.
+pub(crate) fn read_to_string(path: impl AsRef<Path>) -> io::Result<String> {
+    plain(path.as_ref())?;
+    std::fs::read_to_string(path)
+}
+
+// CONTRACT: std::fs::read_dir for a hub directory.
+pub(crate) fn read_dir(path: impl AsRef<Path>) -> io::Result<std::fs::ReadDir> {
+    plain(path.as_ref())?;
+    std::fs::read_dir(path)
 }
 
 // is_sealed:start
@@ -95,6 +181,7 @@ pub fn is_sealed(path: &Path) -> bool {
 //   sideEffects: none
 // check:end
 pub fn check(path: &Path) -> io::Result<()> {
+    plain(path)?;
     if is_sealed(path) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -131,6 +218,7 @@ pub fn append_owner_record(
         ));
     }
     let journal = hub_dir.join(format!("journal.{node}.jsonl"));
+    plain(&journal)?;
     if !owner_switch {
         check(&journal)?;
     }

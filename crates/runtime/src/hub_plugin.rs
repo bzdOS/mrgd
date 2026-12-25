@@ -174,7 +174,7 @@ fn read_package(hub: &Path) -> Result<Option<Package>, String> {
             return Err(format!("{name} is not a regular file"));
         }
         let mut text = String::new();
-        std::fs::File::open(&path)
+        crate::hub_write::open(&path)
             .map_err(fail)?
             .take(limit + 1)
             .read_to_string(&mut text)
@@ -346,7 +346,7 @@ fn demote(thread: &std::thread::JoinHandle<()>) {
 
 // CONTRACT: The packages that overran on this device, by hash.
 fn overran_before(hub: &Path) -> HashSet<String> {
-    std::fs::read_to_string(hub.join(OVERRAN_FILE))
+    crate::hub_write::read_to_string(hub.join(OVERRAN_FILE))
         .unwrap_or_default()
         .lines()
         .map(str::to_string)

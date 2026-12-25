@@ -260,7 +260,8 @@ fn a_package_cannot_be_a_link_oversized_or_ask_for_more() {
     repo.push();
     let plugin = sync(&hub);
     assert_eq!(plugin["from"], "app", "{plugin}");
-    assert!(reason(&plugin).contains("regular file"), "{plugin}");
+    // The link arrives as a plain file holding its target, which is not Lua.
+    assert!(reason(&plugin).contains("version 2"), "{plugin}");
 
     std::fs::remove_file(&module).expect("remove");
     repo.package(&version("1"), &second());

@@ -18,6 +18,7 @@ mod hub_fold_random_test;
 mod hub_fold_test;
 mod hub_git_test;
 mod hub_invite_test;
+mod hub_link_test;
 mod hub_peer_test;
 mod hub_plugin_test;
 mod hub_project_reply_test;

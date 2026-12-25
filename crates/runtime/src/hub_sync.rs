@@ -151,6 +151,8 @@ impl HubSync {
     // HubSync::with_bare:end
     pub fn with_bare(hub_dir: impl Into<PathBuf>, bare_dir: Option<PathBuf>) -> Self {
         let hub_dir = hub_dir.into();
+        // Filled from a repository: its links are not followed.
+        crate::hub_write::hold(&hub_dir);
         #[cfg(feature = "hub-git")]
         let left_failed = remote::unfinished(&hub_dir);
         #[cfg(not(feature = "hub-git"))]

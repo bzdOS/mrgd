@@ -108,6 +108,8 @@ impl HubNode {
             return Err(format!("hub: bad node name {node:?}").into());
         }
         let fail = |e: std::io::Error| Error::io(dir, e);
+        // The directory is filled from a repository: its links are not followed.
+        crate::hub_write::hold(dir);
         crate::hub_write::create_dir_all(&dir.join("projects")).map_err(fail)?;
         // Before anything reads or writes the repository.
         #[cfg(feature = "hub-git")]

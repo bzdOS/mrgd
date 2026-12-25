@@ -107,7 +107,7 @@ fn card(text: &str) -> Option<Card> {
 // CONTRACT: Every readable card of resources/, by slug. Links, directories,
 // oversized and non-UTF-8 files are left out.
 fn cards(dir: &Path) -> BTreeMap<String, Card> {
-    let Ok(entries) = std::fs::read_dir(dir.join("resources")) else {
+    let Ok(entries) = crate::hub_write::read_dir(dir.join("resources")) else {
         return BTreeMap::new();
     };
     entries
@@ -120,7 +120,7 @@ fn cards(dir: &Path) -> BTreeMap<String, Card> {
             }
             let slug = name(path.file_stem()?.to_str()?);
             let mut text = String::new();
-            let file = std::fs::File::open(&path).ok()?;
+            let file = crate::hub_write::open(&path).ok()?;
             file.take(CARD_MAX_BYTES + 1).read_to_string(&mut text).ok()?;
             if slug.is_empty() || text.len() as u64 > CARD_MAX_BYTES {
                 return None;

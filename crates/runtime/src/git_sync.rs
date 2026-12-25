@@ -65,10 +65,39 @@ fn git_error(what: &str) -> impl Fn(git2::Error) -> String + '_ {
 //   purpose: Open exactly the repository at `dir` (no upward discovery).
 //   input:  worktree or bare directory
 //   output: Repository
-//   sideEffects: none
+//   sideEffects: the first time, writes core.symlinks into the repository's
+//            own configuration
 // open:end
 pub(crate) fn open(dir: &Path) -> Result<Repository, String> {
-    Repository::open(dir).map_err(|e| format!("git open {}: {}", dir.display(), e.message()))
+    let repo = Repository::open(dir)
+        .map_err(|e| format!("git open {}: {}", dir.display(), e.message()))?;
+    no_links(&repo)?;
+    Ok(repo)
+}
+
+// no_links:start
+//   purpose: Make every checkout of this repository write a symbolic link as a
+//            plain file holding its target: what others push never becomes a
+//            link on this device. Set before the handle is used, libgit2 keeps
+//            what it has read.
+//   input:  repository just opened or created
+//   output: Ok, or why the setting could not be written
+//   sideEffects: writes .git/config unless it says so already or is sealed
+// no_links:end
+pub(crate) fn no_links(repo: &Repository) -> Result<(), String> {
+    if repo.is_bare() || crate::hub_write::is_sealed(repo.path()) {
+        return Ok(());
+    }
+    let mut config = repo.config().map_err(git_error("config"))?;
+    let local = config
+        .open_level(git2::ConfigLevel::Local)
+        .and_then(|local| local.get_bool("core.symlinks"));
+    if matches!(local, Ok(false)) {
+        return Ok(());
+    }
+    config
+        .set_bool("core.symlinks", false)
+        .map_err(git_error("config core.symlinks"))
 }
 
 // init:start
@@ -80,7 +109,8 @@ pub(crate) fn open(dir: &Path) -> Result<Repository, String> {
 // init:end
 pub(crate) fn init(dir: &Path) -> Result<(), String> {
     crate::hub_write::check(dir).map_err(|e| e.to_string())?;
-    Repository::init(dir).map(|_| ()).map_err(git_error("init"))
+    let repo = Repository::init(dir).map_err(git_error("init"))?;
+    no_links(&repo)
 }
 
 // init_bare:start
@@ -426,6 +456,89 @@ pub(crate) fn push(remote: &str, branch: &str, cwd: &Path) -> Result<(), String>
     refused.map_or(Ok(()), Err)
 }
 
+// checkout_safely:start
+//   purpose: A safe checkout of `target` over HEAD that also moves past links.
+//            A link is on disk as a plain file, which libgit2 takes for a local
+//            change of the link's kind and refuses to update: such a file, when
+//            it still holds what HEAD says, is removed and written apart.
+//   input:  repository, the commit or tree to take
+//   output: Ok, or the library's refusal for any other local change
+//   sideEffects: the worktree and the index
+// checkout_safely:end
+fn checkout_safely(repo: &Repository, target: &git2::Object<'_>) -> Result<(), git2::Error> {
+    let mut checkout = CheckoutBuilder::new();
+    checkout.safe();
+    let (Some(root), Ok(head)) = (repo.workdir(), repo.head().and_then(|h| h.peel_to_tree()))
+    else {
+        return repo.checkout_tree(target, Some(&mut checkout));
+    };
+    let tree = target.peel_to_tree()?;
+    let diff = repo.diff_tree_to_tree(Some(&head), Some(&tree), None)?;
+    let (mut links, mut rest) = (Vec::new(), Vec::new());
+    for delta in diff.deltas() {
+        let old = delta.old_file();
+        let Some(path) = old.path().or_else(|| delta.new_file().path()) else {
+            continue;
+        };
+        let file = root.join(path);
+        let held = old.mode() == git2::FileMode::Link
+            && std::fs::symlink_metadata(&file).is_ok_and(|m| m.is_file())
+            && Oid::hash_file(ObjectType::Blob, &file).is_ok_and(|id| id == old.id());
+        if held {
+            links.push((path, file));
+        } else {
+            rest.push(path);
+        }
+    }
+    if links.is_empty() {
+        return repo.checkout_tree(target, Some(&mut checkout));
+    }
+    let failed = |file: &Path, e: std::io::Error| {
+        git2::Error::from_str(&format!("{}: {e}", file.display()))
+    };
+    for (_, file) in &links {
+        std::fs::remove_file(file).map_err(|e| failed(file, e))?;
+    }
+    // An empty path list would mean every path.
+    if !rest.is_empty() {
+        checkout.disable_pathspec_match(true);
+        for path in rest {
+            checkout.path(path);
+        }
+        repo.checkout_tree(target, Some(&mut checkout))?;
+    }
+    // libgit2 does not write a path whose kind changes and whose file is gone:
+    // these are written here, at paths it had checked out itself.
+    let mut index = repo.index()?;
+    index.read(true)?;
+    for (path, file) in &links {
+        index.remove_path(path)?;
+        let Ok(entry) = tree.get_path(path) else {
+            continue;
+        };
+        if entry.kind() != Some(ObjectType::Blob) {
+            continue;
+        }
+        let blob = repo.find_blob(entry.id())?;
+        std::fs::write(file, blob.content()).map_err(|e| failed(file, e))?;
+        index.add(&git2::IndexEntry {
+            ctime: git2::IndexTime::new(0, 0),
+            mtime: git2::IndexTime::new(0, 0),
+            dev: 0,
+            ino: 0,
+            mode: entry.filemode() as u32,
+            uid: 0,
+            gid: 0,
+            file_size: blob.size() as u32,
+            id: entry.id(),
+            flags: 0,
+            flags_extended: 0,
+            path: path.as_os_str().as_encoded_bytes().to_vec(),
+        })?;
+    }
+    index.write()
+}
+
 // head_oid:start
 //   purpose: Commit HEAD points at.
 //   input:  dir
@@ -468,10 +581,8 @@ pub(crate) fn fast_forward(dir: &Path, target: Oid) -> Result<(), String> {
     let commit = repo
         .find_commit(target)
         .map_err(git_error("fast-forward"))?;
-    let mut checkout = CheckoutBuilder::new();
-    checkout.safe();
     crate::hub_sync::recover::checkout_marked(&repo, commit.tree_id(), || {
-        repo.checkout_tree(commit.as_object(), Some(&mut checkout))
+        checkout_safely(&repo, commit.as_object())
             .map_err(git_error("fast-forward"))?;
         let mut branch = repo.head().map_err(git_error("fast-forward"))?;
         branch
@@ -560,11 +671,9 @@ pub(crate) fn merge(
         .write_tree_to(&repo)
         .map_err(git_error("merge tree"))?;
     let tree = repo.find_tree(tree_id).map_err(git_error("merge tree"))?;
-    let mut checkout = CheckoutBuilder::new();
-    checkout.safe();
     let who = Signature::now(name, email).map_err(git_error("signature"))?;
     crate::hub_sync::recover::checkout_marked(&repo, tree_id, || {
-        repo.checkout_tree(tree.as_object(), Some(&mut checkout))
+        checkout_safely(&repo, tree.as_object())
             .map_err(git_error("merge checkout"))?;
         repo.commit(
             Some("HEAD"),
