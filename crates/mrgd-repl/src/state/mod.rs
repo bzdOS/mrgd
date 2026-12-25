@@ -4848,12 +4848,13 @@ impl AppState {
     //            the current receipts recorded for `room_id`:
     //            {event_id: {receipt_type: {user_id: {"ts": ts_ms}}}} — the shape
     //            the Matrix spec requires (grouped by event_id, then receipt type).
-    //   input:  room_id
-    //   output: Some(Value::Object(...)) if any receipts exist for the room;
-    //           None if the room has no receipts yet or the lock is poisoned
+    //   input:  room_id; viewer — the user the content is built for: an
+    //           m.read.private receipt is shown to its author only
+    //   output: Some(Value::Object(...)) if the viewer has receipts to see;
+    //           None otherwise or if the lock is poisoned
     //   sideEffects: none
     // AppState::receipt_event_content:end
-    pub fn receipt_event_content(&self, room_id: &str) -> Option<Value> {
+    pub fn receipt_event_content(&self, room_id: &str, viewer: &str) -> Option<Value> {
         let guard = self.ephemeral.receipts.lock().ok()?;
         let room_map = guard.get(room_id)?;
         if room_map.is_empty() {
@@ -4867,11 +4868,17 @@ impl AppState {
         for (key, (receipt_type, event_id, ts)) in room_map.iter() {
             // key is "user_id\0receipt_type"; recover user_id (the part before \0).
             let user_id = key.split('\u{0}').next().unwrap_or(key.as_str());
+            if receipt_type == "m.read.private" && user_id != viewer {
+                continue;
+            }
             let by_type = by_event.entry(event_id.clone()).or_default();
             let by_user = by_type.entry(receipt_type.clone()).or_default();
             by_user.insert(user_id.to_string(), json!({ "ts": ts }));
         }
 
+        if by_event.is_empty() {
+            return None;
+        }
         let mut content = serde_json::Map::new();
         for (event_id, by_type) in by_event {
             let mut type_obj = serde_json::Map::new();

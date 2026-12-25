@@ -19,6 +19,7 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
+use crate::routes::room_state::require_joined_room;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
@@ -135,7 +136,7 @@ pub async fn post_sliding_sync(
     let caller_user_id = Some(caller.0.as_str());
     let (rooms_map, room_count) =
         build_rooms(&state, &specs, timeline_limit, initial, caller_user_id)?;
-    let (typing_rooms, receipts_rooms) = build_ephemeral_extensions(&state)?;
+    let (typing_rooms, receipts_rooms) = build_ephemeral_extensions(&state, &caller.0)?;
 
     let mut lists_resp = Map::new();
     if let Some(lists) = lists_req {
@@ -204,7 +205,7 @@ pub async fn post_sliding_sync(
 //   sideEffects: none (read-only; briefly locks state.rooms to enumerate room_ids)
 // build_ephemeral_extensions:end
 type EphemeralExt = (Map<String, Value>, Map<String, Value>);
-fn build_ephemeral_extensions(state: &Arc<AppState>) -> Result<EphemeralExt, HsError> {
+fn build_ephemeral_extensions(state: &Arc<AppState>, viewer: &str) -> Result<EphemeralExt, HsError> {
     let room_ids: Vec<String> = {
         let guard = state
             .rooms
@@ -216,12 +217,13 @@ fn build_ephemeral_extensions(state: &Arc<AppState>) -> Result<EphemeralExt, HsE
     let mut typing_rooms = Map::new();
     let mut receipts_rooms = Map::new();
 
-    for room_id in &room_ids {
+    // Typing and receipts of the rooms the caller is joined to.
+    for room_id in room_ids.iter().filter(|r| require_joined_room(state, r, viewer).is_ok()) {
         let typing_ids = state.typing_user_ids(room_id);
         if !typing_ids.is_empty() {
             typing_rooms.insert(room_id.clone(), json!({ "user_ids": typing_ids }));
         }
-        if let Some(content) = state.receipt_event_content(room_id) {
+        if let Some(content) = state.receipt_event_content(room_id, viewer) {
             receipts_rooms.insert(
                 room_id.clone(),
                 json!({

@@ -177,4 +177,95 @@ mod tests {
             );
         }
     }
+
+    async fn account(server: &TestServer, name: &str) -> (HeaderName, HeaderValue) {
+        let ch: Value = server
+            .post("/_matrix/client/v3/register")
+            .json(&json!({ "username": name, "password": "secret" }))
+            .await
+            .json();
+        let reg: Value = server
+            .post("/_matrix/client/v3/register")
+            .json(&json!({ "username": name, "password": "secret",
+                "auth": { "type": "m.login.dummy", "session": ch["session"] } }))
+            .await
+            .json();
+        let token = reg["access_token"].as_str().expect("token");
+        let hv = HeaderValue::from_str(&format!("Bearer {token}")).unwrap();
+        (HeaderName::from_static("authorization"), hv)
+    }
+
+    #[tokio::test]
+    async fn typing_and_receipts_stay_inside_the_room() {
+        let server = test_server();
+        let alice = account(&server, "alice").await;
+        let bob = account(&server, "bob").await;
+        let cr: Value = server
+            .post("/_matrix/client/v3/createRoom")
+            .add_header(alice.0.clone(), alice.1.clone())
+            .json(&json!({ "room_alias_name": "quiet" }))
+            .await
+            .json();
+        let room = cr["room_id"].as_str().expect("room_id").to_string();
+        let sent: Value = server
+            .put(&format!("/_matrix/client/v3/rooms/{room}/send/m.room.message/t1"))
+            .add_header(alice.0.clone(), alice.1.clone())
+            .json(&json!({ "msgtype": "m.text", "body": "hi" }))
+            .await
+            .json();
+        let event = sent["event_id"].as_str().expect("event_id");
+        for kind in ["m.read", "m.read.private"] {
+            server
+                .post(&format!("/_matrix/client/v3/rooms/{room}/receipt/{kind}/{event}"))
+                .add_header(alice.0.clone(), alice.1.clone())
+                .json(&json!({}))
+                .await
+                .assert_status_ok();
+        }
+        server
+            .put(&format!("/_matrix/client/v3/rooms/{room}/typing/@alice:localhost"))
+            .add_header(alice.0.clone(), alice.1.clone())
+            .json(&json!({ "typing": true, "timeout": 30000 }))
+            .await
+            .assert_status_ok();
+
+        let slide = "/_matrix/client/unstable/org.matrix.simplified_msc3575/sync";
+        let outside: Value = server
+            .post(slide)
+            .add_header(bob.0.clone(), bob.1.clone())
+            .json(&json!({}))
+            .await
+            .json();
+        assert!(!outside.to_string().contains(&room), "{outside}");
+
+        server
+            .post(&format!("/_matrix/client/v3/rooms/{room}/invite"))
+            .add_header(alice.0.clone(), alice.1.clone())
+            .json(&json!({ "user_id": "@bob:localhost" }))
+            .await
+            .assert_status_ok();
+        server
+            .post(&format!("/_matrix/client/v3/join/{room}"))
+            .add_header(bob.0.clone(), bob.1.clone())
+            .json(&json!({}))
+            .await
+            .assert_status_ok();
+        for (who, private_seen) in [(&bob, false), (&alice, true)] {
+            let sliding: Value = server
+                .post(slide)
+                .add_header(who.0.clone(), who.1.clone())
+                .json(&json!({}))
+                .await
+                .json();
+            let classic: Value = server
+                .get("/_matrix/client/v3/sync")
+                .add_header(who.0.clone(), who.1.clone())
+                .await
+                .json();
+            for body in [sliding.to_string(), classic.to_string()] {
+                assert!(body.contains("\"m.read\""), "{body}");
+                assert_eq!(body.contains("m.read.private"), private_seen, "{body}");
+            }
+        }
+    }
 }
