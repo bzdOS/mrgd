@@ -9,6 +9,20 @@ Changes of behaviour:
   named. Name them before you update, comma separated, as full user ids:
   `MATRIX_HS_HUBD_OPERATORS=@alice:example.org,@bob:example.org`, then restart
   the node.
+- A node drops old events only by its own limit
+  (`MATRIX_HS_ROOMLOG_MAX_EVENTS`); what a peer dropped no longer removes them
+  here.
+- `/messages` returns at most 1000 events per page.
+- `keys/claim` needs an access token.
+- `keys/signatures/upload` takes only the sender's own signatures.
+- `createRoom` for a room that exists is refused (`M_ROOM_IN_USE`) unless its
+  creator asks.
+- A `device_id` with `|`, with control characters or longer than 255 bytes is
+  refused.
+- Thumbnails are never larger than the original, nor than 2048 pixels a side.
+- Links in the hub repository are not followed.
+- A hub package writes only in the actions its built-in plugin declares as
+  writing.
 
 ## 0.1.2
 
