@@ -4,8 +4,8 @@
 //          hands over ("built-in" below), or a newer one the hub itself carries
 //          in plugins/hub/ and replication brings. A package from the hub is foreign code: the sandbox, size
 //          limits, no links, rights not wider than the built-in's, writes only
-//          inside an action it declares as writing, and a deadline on a thread
-//          of its own. A package that overran is remembered on this device and
+//          inside an action the built-in declares as writing, and a deadline on
+//          a thread of its own. A package that overran is remembered on this device and
 //          not run again. Anything wrong with it leaves a working plugin in place.
 // INTENT: The view and the actions of the hub change without a new build.
 // DEPENDENCIES: crate::scripting, crate::manifest, crate::sandbox, crate::hub,
@@ -23,7 +23,7 @@ use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex, MutexGuard, RwLock};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 const MANIFEST_LIMIT: u64 = 64 * 1024;
@@ -74,8 +74,8 @@ struct Loaded {
     hash: String,
     /// Open only while an action that may write runs.
     gate: Arc<AtomicBool>,
-    /// The actions a package from the hub declares with `"writes": true`; the
-    /// built-in writes in any action.
+    /// The actions a package from the hub may write in: those the built-in
+    /// declares with `"writes": true`. The built-in writes in any action.
     writes: HashSet<String>,
     /// One entry into the state at a time, so a view never sees the open gate.
     running: Mutex<()>,
@@ -120,6 +120,9 @@ pub(crate) struct Plugin {
     natives: Natives,
     built_in: Manifest,
     embedded: Arc<Loaded>,
+    /// The writing actions of the built-in, read from its view when a package
+    /// from the hub first needs them.
+    declared: OnceLock<HashSet<String>>,
     state: RwLock<State>,
     reloading: Mutex<()>,
     /// Processor microseconds the hub's packages have used on their threads.
@@ -267,7 +270,8 @@ fn writing_actions(view: &str) -> HashSet<String> {
 //   purpose: A fresh state with the package in it; one from the hub is proven
 //            by drawing the view of the whole hub.
 //   input:  manifest, its text with module and vocabulary, hub directory, host
-//           primitives, where the package is from, its hash
+//           primitives, its hash, and for a package from the hub the actions it
+//           may write in (None for the built-in)
 //   output: the loaded plugin, or why its code failed
 //   sideEffects: runs the package's code with the write gate shut
 // load:end
@@ -276,9 +280,10 @@ fn load(
     text: (&str, &str, &str),
     hub: &Path,
     natives: &Natives,
-    from_hub: bool,
+    may_write: Option<HashSet<String>>,
     hash: String,
 ) -> Result<Loaded, String> {
+    let from_hub = may_write.is_some();
     let (manifest_text, module, vocab) = text;
     let scripting = Scripting::default();
     let gate = Arc::new(AtomicBool::new(false));
@@ -307,8 +312,9 @@ fn load(
         running: Mutex::new(()),
         dead: AtomicBool::new(false),
     };
-    if from_hub {
-        loaded.writes = writing_actions(&view_of(&loaded, WHOLE_HUB)?);
+    if let Some(may_write) = may_write {
+        view_of(&loaded, WHOLE_HUB)?;
+        loaded.writes = may_write;
     }
     Ok(loaded)
 }
@@ -463,7 +469,7 @@ impl Plugin {
     ) -> Result<Plugin, String> {
         let built_in = parse_manifest(manifest).map_err(|e| e.to_string())?;
         let text = (manifest, module, vocab);
-        let embedded = Arc::new(load(&built_in, text, dir, &natives, false, String::new())?);
+        let embedded = Arc::new(load(&built_in, text, dir, &natives, None, String::new())?);
         Ok(Plugin {
             dir: dir.to_path_buf(),
             natives,
@@ -474,6 +480,7 @@ impl Plugin {
                 condemned: overran_before(dir),
             }),
             embedded,
+            declared: OnceLock::new(),
             reloading: Mutex::new(()),
             spent: AtomicU64::new(0),
         })
@@ -548,10 +555,14 @@ impl Plugin {
         if condemned {
             return self.refuse(format!("version {version} ran past the time limit"));
         }
+        let may_write = match self.writing_of_built_in() {
+            Ok(actions) => actions,
+            Err(why) => return self.refuse(format!("version {version}: {why}")),
+        };
         let (dir, natives, theirs) = (self.dir.clone(), self.natives.clone(), hash.clone());
         let loaded = within(&self.spent, move || {
             let text = (&*package.manifest, &*package.module, &*package.vocab);
-            load(&manifest, text, &dir, &natives, true, theirs)
+            load(&manifest, text, &dir, &natives, Some(may_write), theirs)
         });
         match loaded {
             Ok(loaded) => self.set(|s| {
@@ -566,6 +577,20 @@ impl Plugin {
                     "the hub's package: version {version} ran past the time limit"
                 ));
             }),
+        }
+    }
+
+    // CONTRACT: The actions the built-in declares as writing, or why its view
+    // cannot be read; a package from the hub does not extend them.
+    fn writing_of_built_in(&self) -> Result<HashSet<String>, String> {
+        if let Some(actions) = self.declared.get() {
+            return Ok(actions.clone());
+        }
+        let view = enter(&self.spent, &self.embedded, false, |l| view_of(l, WHOLE_HUB));
+        match view {
+            Ok(view) => Ok(self.declared.get_or_init(|| writing_actions(&view)).clone()),
+            Err(Stopped::Failed(why)) => Err(format!("the built-in view: {why}")),
+            Err(Stopped::Overran) => Err("the built-in view overran".into()),
         }
     }
 
@@ -616,7 +641,7 @@ impl Plugin {
 
     // Plugin::call:start
     //   purpose: One action of the running plugin; a package from the hub writes
-    //            only if its view declares the action as writing. An action that
+    //            only in an action the built-in declares as writing. An action that
     //            overran is not repeated elsewhere: it may have written already.
     //   input:  action id, arguments
     //   output: the answer, or why the action failed
