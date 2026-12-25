@@ -313,6 +313,9 @@ fn load(
     let _ = git_sync::refresh_index(hub.dir);
     *writer.write().unwrap_or_else(|e| e.into_inner()) = link.node.clone();
     git_sync::add_remote(hub.dir, REMOTE, &link.url)?;
+    git_sync::open_to_write(hub.dir)?
+        .reference(remote::TAKEN, main, true, "taken")
+        .map_err(failed("join"))?;
     Ok(())
 }
 
@@ -334,7 +337,7 @@ fn download(hub: &Hub, link: &Link, joining: &mut Joining) -> Result<Oid, HubErr
     // What is known so far is written as soon as bytes come: a killed process
     // leaves it.
     let seen = Mutex::new(joining.clone());
-    let taken = |received: u64| {
+    let taken = |received: u64, indexing: bool| {
         let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
         if received > 0 && !seen.answered {
             seen.answered = true;
@@ -346,7 +349,7 @@ fn download(hub: &Hub, link: &Link, joining: &mut Joining) -> Result<Oid, HubErr
         remote::show(
             hub.dir,
             Load {
-                phase: "download",
+                phase: if indexing { "unpack" } else { "download" },
                 received,
                 ..Load::default()
             },

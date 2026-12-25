@@ -33,7 +33,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use super::seal::{self, StoreKey};
-use super::{join, space, ssh};
+use super::{join, pack, space, ssh};
 use crate::hub_error::{kind, HubError};
 use crate::{git_sync, hub_write};
 
@@ -48,6 +48,8 @@ const EXCHANGE: &str = "exchange.json";
 /// presence.<node>.json).
 pub(super) const EXCLUDE: &str = ".mxstate/\npresence/\n";
 const IDLE: Duration = Duration::from_secs(60);
+/// The last main this device has taken in: HEAD holds it.
+pub(super) const TAKEN: &str = "refs/mrgd/taken";
 
 /// The commit of a hub the repository side refused. It is not offered again
 /// until the hub has another one or the process starts anew.
@@ -351,7 +353,7 @@ pub(super) fn fetch_main(
     link: &Link,
     identity: Option<ssh::Identity>,
     depth: i32,
-    taken: &(dyn Fn(u64) -> bool + Sync),
+    taken: &(dyn Fn(u64, bool) -> bool + Sync),
 ) -> (Result<Tips, HubError>, ssh::Heard) {
     // A download that would fill the disk is given up while there is room.
     let full = AtomicBool::new(false);
@@ -366,7 +368,10 @@ pub(super) fn fetch_main(
                 checked.store(received + (1 << 20), Ordering::Relaxed);
                 full.store(space::require(hub_dir, 0).is_err(), Ordering::Relaxed);
             }
-            !full.load(Ordering::Relaxed) && taken(received)
+            // Everything is here; what is left is this device's own work.
+            let indexing = progress.total_objects() > 0
+                && progress.received_objects() == progress.total_objects();
+            !full.load(Ordering::Relaxed) && taken(received, indexing)
         });
         let mut options = git2::FetchOptions::new();
         options.remote_callbacks(callbacks);
@@ -509,23 +514,48 @@ fn commit(hub_dir: &Path, node: &str) -> Result<bool, String> {
     )
 }
 
+// CONTRACT: The last main taken in. A hub from before the mark has the tracking
+// ref, which counts only when HEAD holds it.
+fn anchor(repo: &git2::Repository) -> Option<Oid> {
+    if let Ok(oid) = repo.refname_to_id(TAKEN) {
+        return Some(oid);
+    }
+    let seen = repo
+        .refname_to_id(&format!("refs/remotes/{REMOTE}/{BRANCH}"))
+        .ok()?;
+    let head = repo.head().ok()?.target()?;
+    (head == seen || repo.graph_descendant_of(head, seen).unwrap_or(false)).then_some(seen)
+}
+
 // take:start
 //   purpose: Bring main into the local branch: nothing, a fast-forward or a
-//            merge. Everything local is committed.
-//   input:  hub directory, node, main
+//            merge. Everything local is committed. A shallow hub (`apart`: the
+//            last main taken in and what was sent) has no history to ask: main
+//            is taken as it is when nothing here is newer than what was taken,
+//            else merged against the files of what was taken.
+//   input:  hub directory, node, main, apart
 //   output: paths where main's version replaced a local change
 //   sideEffects: moves the branch and the worktree
 // take:end
-fn take(hub_dir: &Path, node: &str, theirs: Oid) -> Result<Vec<String>, HubError> {
+fn take(
+    hub_dir: &Path,
+    node: &str,
+    theirs: Oid,
+    apart: Option<(Oid, Option<Oid>)>,
+) -> Result<Vec<String>, HubError> {
     let local = git_sync::head_oid(hub_dir)?;
-    if local == theirs {
+    if local == theirs || apart.is_some_and(|(seen, _)| seen == theirs) {
         return Ok(Vec::new());
     }
-    let (ahead, behind) = git_sync::ahead_behind(hub_dir, local, theirs)?;
+    let (ahead, behind) = match apart {
+        Some((seen, _)) => (usize::from(local != seen), 1),
+        None => git_sync::ahead_behind(hub_dir, local, theirs)?,
+    };
     if behind == 0 {
         return Ok(Vec::new());
     }
-    space::require_checkout(&git_sync::open(hub_dir)?, Some(local), theirs)?;
+    let repo = git_sync::open(hub_dir)?;
+    space::require_checkout(&repo, Some(local), theirs)?;
     if ahead == 0 {
         git_sync::fast_forward(hub_dir, theirs)?;
         return Ok(Vec::new());
@@ -533,6 +563,7 @@ fn take(hub_dir: &Path, node: &str, theirs: Oid) -> Result<Vec<String>, HubError
     Ok(git_sync::merge(
         hub_dir,
         theirs,
+        apart,
         node,
         &format!("{node}@local"),
     )?)
@@ -582,14 +613,32 @@ fn exchange(
         let _writers = lock(files);
         commit(hub_dir, &link.node)?;
     }
-    let load = Load {
-        phase: "download",
-        ..Load::default()
+    let (seen, shallow) = {
+        let repo = git_sync::open(hub_dir)?;
+        (anchor(&repo), repo.is_shallow())
     };
-    let (fetched, _) = fetch_main(hub_dir, link, identity.clone(), 0, &|received| {
-        show(hub_dir, Load { received, ..load });
-        true
-    });
+    // One commit deep on a shallow hub: asked for all that is missing, a merge
+    // made elsewhere of a branch older than the boundary sends the server down
+    // to the first commit, and any depth above one reaches as far back as the
+    // merges do.
+    let (fetched, _) = fetch_main(
+        hub_dir,
+        link,
+        identity.clone(),
+        i32::from(shallow),
+        &|received, indexing| {
+            let phase = if indexing { "unpack" } else { "download" };
+            show(
+                hub_dir,
+                Load {
+                    phase,
+                    received,
+                    ..Load::default()
+                },
+            );
+            true
+        },
+    );
     shown_done(hub_dir);
     let (main, there) = fetched.map_err(proven)?;
     let main =
@@ -597,11 +646,26 @@ fn exchange(
     let (lost, head) = {
         let _writers = lock(files);
         commit(hub_dir, &link.node)?;
-        let lost = take(hub_dir, &link.node, main)?;
+        let apart = seen.filter(|_| shallow).map(|seen| (seen, there));
+        let lost = take(hub_dir, &link.node, main, apart)?;
+        git_sync::open_to_write(hub_dir)?
+            .reference(TAKEN, main, true, "taken")
+            .map_err(failed("sync"))?;
+        // Every exchange brings a pack of its own.
+        pack::tidy(hub_dir)?;
         (lost, git_sync::head_oid(hub_dir)?)
     };
     let repo = git_sync::open_to_write(hub_dir)?;
     let tracking = node_tracking(link);
+    // A head that is main has nothing of this device's to send, and a push of
+    // it may cost the whole tree: libgit2 leaves out only what the server
+    // names, and main may have moved on by then.
+    if head == main {
+        repo.reference(&tracking, head, true, "fetch")
+            .map_err(failed("sync"))?;
+        record(hub_dir, link, head, None)?;
+        return Ok(lost);
+    }
     match there {
         Some(oid) if repo.find_commit(oid).is_ok() => {
             repo.reference(&tracking, oid, true, "fetch")
