@@ -276,6 +276,9 @@ pub struct RoomLog {
     /// (merges by max), which is what keeps garbage collection convergent — see
     /// collect_below.
     collected_depth: u64,
+    /// Depth at or below which a peer has collected. Only for ordering: the
+    /// missing ancestors there hold nothing back. It removes and refuses nothing.
+    peer_collected_depth: u64,
     /// Deepest event the RAM window has dropped (0 = none). Like collected_depth
     /// for ordering — those events are on disk, not missing — but local only.
     trimmed_depth: u64,
@@ -502,6 +505,12 @@ impl RoomLog {
         self.trim_to_ram_window();
     }
 
+    // CONTRACT: How far down the history may be gone, as told to a peer: what this
+    // node collected, or what it knows a peer did.
+    pub fn gone_depth(&self) -> u64 {
+        self.collected_depth.max(self.peer_collected_depth)
+    }
+
     // RoomLog::delta:start
     //   purpose: Produce a full-state delta (all PDUs in this log).
     //            Recipients call apply_delta; applying the same delta twice is
@@ -513,7 +522,7 @@ impl RoomLog {
     pub fn delta(&self) -> RoomLogDelta {
         RoomLogDelta {
             pdus: self.events.values().cloned().collect(),
-            collected_depth: self.collected_depth,
+            collected_depth: self.gone_depth(),
         }
     }
 
@@ -532,14 +541,14 @@ impl RoomLog {
     pub fn delta_signed(&self) -> RoomLogDelta {
         RoomLogDelta {
             pdus: self.events.values().filter(|p| p.is_signed()).cloned().collect(),
-            collected_depth: self.collected_depth,
+            collected_depth: self.gone_depth(),
         }
     }
 
     // CONTRACT: Are the events under this one dropped on purpose (collected, or
     // out of the RAM window), so that their absence hides nothing?
     fn parents_gone(&self, pdu: &Pdu) -> bool {
-        let horizon = self.collected_depth.max(self.trimmed_depth);
+        let horizon = self.gone_depth().max(self.trimmed_depth);
         horizon > 0 && pdu.depth <= horizon + 1
     }
 
@@ -596,7 +605,7 @@ impl RoomLog {
                 queue.extend(pdu.prev_events.iter().map(String::as_str));
             }
         }
-        RoomLogDelta { pdus, collected_depth: self.collected_depth }
+        RoomLogDelta { pdus, collected_depth: self.gone_depth() }
     }
 
     // RoomLog::tip:start
@@ -687,13 +696,14 @@ impl RoomLog {
         key_store: &NodeKeyStore,
     ) -> (usize, usize) {
         let mut accepted = 0usize;
+        // The lowest depth among the verified events of this delta.
+        let mut lowest: Option<u64> = None;
         let mut rejected = 0usize;
         // sweep-alloc: `alloc` is what this function allocates on the way in, `walked` the
         // PDU bytes it inspects — the input gauge for the site. Counted, not changed.
         let mut alloc: u64 = 0;
         let mut walked: u64 = 0;
         let mut tally = RejectTally::default();
-        self.collect_below(delta.collected_depth);
         for pdu in &delta.pdus {
             walked += pdu_heap_bytes(pdu);
             // Already garbage-collected here: not an error, and NOT counted as a
@@ -791,6 +801,14 @@ impl RoomLog {
                 alloc += pdu_heap_bytes(pdu);
             }
             accepted += 1;
+            lowest = Some(lowest.map_or(pdu.depth, |d| d.min(pdu.depth)));
+        }
+        // The peer's watermark is unsigned: it counts only next to events whose
+        // signatures hold, only below them, and only for ordering. What to drop
+        // is this node's own decision (collect_below).
+        if let Some(lowest) = lowest {
+            let gone = delta.collected_depth.min(lowest.saturating_sub(1));
+            self.peer_collected_depth = self.peer_collected_depth.max(gone);
         }
         tally.flush();
         self.trim_to_ram_window();
@@ -2220,6 +2238,56 @@ mod tests {
         assert_eq!(log.collect_below(3), 0, "a shallower cut is a no-op");
         assert_eq!(log.collected_depth(), 6);
         assert_eq!(log.len(), 4);
+    }
+
+    // Signed events of one chain, depths `from..=to`.
+    fn signed_chain(signer: &crate::substrate::node_auth::NodeSigner, from: u64, to: u64) -> Vec<Pdu> {
+        let mut prev = vec!["$gone".to_string()];
+        (from..=to)
+            .map(|d| {
+                let pdu = Pdu::signed(
+                    "!r:s".to_string(),
+                    format!("@u:{}", signer.node_id),
+                    "m.room.message".to_string(),
+                    format!("signed {d}").into_bytes(),
+                    prev.clone(),
+                    d,
+                    2000 + d,
+                    signer,
+                );
+                prev = vec![pdu.event_id.clone()];
+                pdu
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_peers_watermark_removes_and_refuses_nothing() {
+        use crate::substrate::node_auth::NodeSigner;
+        let signer = NodeSigner::from_seed([70u8; 32], "node-w".to_string());
+        let store = NodeKeyStore::new();
+        store.insert(&signer.node_id, signer.verifying_key_bytes());
+        let mut log = gc_chain(10);
+        for pdus in [Vec::new(), signed_chain(&signer, 50, 52)] {
+            log.apply_delta_verified(&RoomLogDelta { pdus, collected_depth: u64::MAX }, &store);
+        }
+        assert_eq!((log.len(), log.collected_depth()), (13, 0));
+        log.add(gc_chain(11).ordered()[10].clone());
+        assert_eq!(log.len(), 14, "a later event is still taken");
+    }
+
+    #[test]
+    fn a_collected_history_of_a_peer_is_still_shown() {
+        use crate::substrate::node_auth::NodeSigner;
+        let signer = NodeSigner::from_seed([71u8; 32], "node-w".to_string());
+        let store = NodeKeyStore::new();
+        store.insert(&signer.node_id, signer.verifying_key_bytes());
+        let mut log = RoomLog::new();
+        let delta = RoomLogDelta { pdus: signed_chain(&signer, 101, 104), collected_depth: 100 };
+        log.apply_delta_verified(&delta, &store);
+        assert_eq!(log.ordered().len(), 4);
+        assert!(log.missing_prevs().is_empty());
+        assert_eq!(log.delta().collected_depth, 100, "passed on to the next node");
     }
 
     // gc:forward_references_still_defer:start
