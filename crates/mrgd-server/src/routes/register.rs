@@ -433,6 +433,16 @@ pub async fn post_register(
         }
     };
 
+    if username == mrgd_repl::state::authority::BRIDGE_LOCALPART {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "errcode": "M_EXCLUSIVE",
+                "error":   format!("the username '{username}' is reserved"),
+            })),
+        )
+            .into_response();
+    }
     if !is_valid_username(username) {
         return (
             StatusCode::BAD_REQUEST,

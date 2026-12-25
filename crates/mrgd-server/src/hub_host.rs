@@ -220,7 +220,7 @@ impl HubHost for HubState {
     }
 
     fn apply_state_event(&self, event: HubStateEvent) -> Result<bool, String> {
-        self.state.apply_remote_state_event(crate::state::StateEvent {
+        self.state.apply_host_state(crate::state::StateEvent {
             event_type: event.event_type,
             state_key: event.state_key,
             sender: event.sender,

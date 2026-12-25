@@ -422,8 +422,16 @@ mod tests {
 
         // ...but managing your OWN membership has to keep working, or a remote join
         // could never land: a joining user is at users_default, under state_default.
+        // The room says who may join: here anyone.
+        let mut public = pl_room();
+        public.push(pl_ev(
+            "m.room.join_rules",
+            "",
+            "@alice:node-a",
+            json!({ "join_rule": "public" }),
+        ));
         assert!(
-            may(&pl_ev(
+            AppState::may_set_state(&public, &pl_ev(
                 "m.room.member",
                 "@nobody:node-b",
                 "@nobody:node-b",

@@ -967,15 +967,14 @@ pub(crate) async fn drain_cluster_deltas(state: &Arc<AppState>) -> Result<(), Hs
         // signer_node, or it is rejected and never enters the log.
         let new_pdus: Vec<crate::routes::sync::ClusterPdu>;
         {
-            let mut rooms = state
+            // The RoomLog is locked per delta: permitted_delta reads it too.
+            let before: std::collections::HashSet<String> = state
                 .rooms
                 .lock()
-                .map_err(|e| HsError::Internal(e.to_string()))?;
-            let log = rooms.entry(room_id.clone()).or_default();
-            log.set_ram_window(state.roomlog_ram_window);
-
-            let before: std::collections::HashSet<String> =
-                log.ordered().iter().map(|p| p.event_id.clone()).collect();
+                .map_err(|e| HsError::Internal(e.to_string()))?
+                .get(room_id)
+                .map(|log| log.ordered().iter().map(|p| p.event_id.clone()).collect())
+                .unwrap_or_default();
 
             let mut total_accepted = 0usize;
             let mut total_rejected = 0usize;
@@ -1025,6 +1024,12 @@ pub(crate) async fn drain_cluster_deltas(state: &Arc<AppState>) -> Result<(), Hs
                     total_rejected += 1;
                     continue;
                 };
+                // Judged and added under one gate.
+                let _gate = state.room_gate.lock().unwrap_or_else(|e| e.into_inner());
+                let delta = state.permitted_delta(room_id, &delta);
+                let mut rooms = state.lock_rooms();
+                let log = rooms.entry(room_id.clone()).or_default();
+                log.set_ram_window(state.roomlog_ram_window);
                 let (accepted, rejected) = log.apply_delta_verified(&delta, &state.key_store);
                 if accepted > 0 || rejected > 0 {
                     mrgd_core::wall_eprintln!(
@@ -1053,7 +1058,8 @@ pub(crate) async fn drain_cluster_deltas(state: &Arc<AppState>) -> Result<(), Hs
                 }
             }
 
-            let after = log.ordered();
+            let mut rooms = state.lock_rooms();
+            let after = rooms.entry(room_id.clone()).or_default().ordered();
             let timeline = state
                 .room_timeline
                 .lock()

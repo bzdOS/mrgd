@@ -1059,6 +1059,11 @@ pub fn merge_catchup_delta(
     // Ensure room structures exist.
     state.ensure_room_state(room_id);
 
+    // Judged and added under one gate, let go once the log has them.
+    let gate = state.room_gate.lock().unwrap_or_else(|e| e.into_inner());
+    let permitted = state.permitted_delta(room_id, delta);
+    let delta: &crate::substrate::matrix_events::RoomLogDelta = &permitted;
+
     // Candidates first: the PDUs of this delta that the local log does not hold YET.
     // Membership is answered by the log's own grow-only map (O(1)), so the steady-state
     // sweep — where the peer re-sends what we already have — allocates nothing at all here,
@@ -1110,6 +1115,7 @@ pub fn merge_catchup_delta(
             let (_accepted, rejected) = log.apply_delta_verified(delta, &state.key_store);
             rejected
         };
+        drop(gate);
 
         // Re-check presence AFTER verification: a PDU that failed signature/sender-binding
         // is in neither the log nor the timeline and must not surface.
@@ -1245,7 +1251,7 @@ pub fn merge_catchup_delta(
             };
             let ev_type = ev.event_type.clone();
             let ev_key = ev.state_key.clone();
-            match state.apply_remote_state_event(ev) {
+            match state.apply_caught_up_state(ev) {
                 Ok(true) => mrgd_core::wall_eprintln!(
                     "[matrix-hs] catch-up state projection: applied {ev_type}/{ev_key} in {room_id}"
                 ),
@@ -1417,7 +1423,7 @@ pub fn merge_state_catchup(
             "[matrix-hs] state catch-up candidate room={room_id} {}/{} ts={} id={}",
             ev.event_type, ev.state_key, ev.origin_server_ts, ev.event_id
         );
-        match state.apply_remote_state_event(ev) {
+        match state.apply_caught_up_state(ev) {
             Ok(true) => applied += 1,
             Ok(false) => skipped += 1,
             Err(e) => {

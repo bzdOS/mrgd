@@ -56,7 +56,7 @@ use crate::{
     auth::authenticate,
     error::HsError,
     routes::rooms::state_event_to_json,
-    state::{AppState, StateEvent},
+    state::{AppState, Source, StateError, StateEvent},
 };
 use axum::{
     extract::{Path, Query, State},
@@ -173,24 +173,7 @@ pub(crate) fn add_member_state_event(
         origin_server_ts: ts,
     };
 
-    {
-        let mut rs = state
-            .room_state
-            .lock()
-            .map_err(|e| HsError::Internal(e.to_string()))?;
-        let room_vec = rs.entry(room_id.to_string()).or_default();
-        // Remove existing member event for this user.
-        room_vec.retain(|ev| !(ev.event_type == "m.room.member" && ev.state_key == user_id));
-        room_vec.push(new_ev.clone());
-    }
-
-    {
-        let ev_json = state_event_to_json(&new_ev);
-        // Persist the member state event to the room journal (best-effort).
-        // Timeline BEFORE journal: an event is visible no later than it is durable.
-        state.append_room_timeline(room_id, ev_json.clone());
-        let _ = state.persist_room_event(room_id, &ev_json);
-    }
+    write_local(state, &new_ev)?;
 
     state.notify.notify_waiters();
     Ok(new_ev)
@@ -603,80 +586,17 @@ fn require_caller_joined(
     }
 }
 
-// power_level_of / named_threshold:start
-//   purpose: Read a user's power_levels level, and a named action threshold
-//            ("kick"/"ban", default 50 for both, matching Matrix's own
-//            defaults) — the two pieces require_outranks needs and this
-//            module previously had no equivalent of at all.
-//   input:  events — the room's state; user_id, or field name + default
-//   output: the level / threshold (0 / the given default if unknown)
-//   sideEffects: none
-// power_level_of / named_threshold:end
-fn power_level_of(events: &[StateEvent], user_id: &str) -> i64 {
-    events
-        .iter()
-        .find(|ev| ev.event_type == "m.room.power_levels")
-        .and_then(|pl| {
-            pl.content
-                .get("users")
-                .and_then(|u| u.get(user_id))
-                .and_then(|v| v.as_i64())
-                .or_else(|| pl.content.get("users_default").and_then(|v| v.as_i64()))
-        })
-        .unwrap_or(0)
+// CONTRACT: A state event a user of this node asked for: judged by the room's
+// rules (mrgd_repl::state::authority) and written. 403 names the rule.
+pub(crate) fn write_local(state: &Arc<AppState>, ev: &StateEvent) -> Result<(), HsError> {
+    let invited = ev.event_type == "m.room.member" && user_has_invite(state, &ev.room_id, &ev.state_key);
+    state.write_state(ev, Source::Client { invited }).map_err(state_error)
 }
 
-fn named_threshold(events: &[StateEvent], field: &str, default: i64) -> i64 {
-    events
-        .iter()
-        .find(|ev| ev.event_type == "m.room.power_levels")
-        .and_then(|pl| pl.content.get(field))
-        .and_then(|v| v.as_i64())
-        .unwrap_or(default)
-}
-
-// require_outranks:start
-//   purpose: May `sender` kick/ban `target` in this room? require_caller_joined's
-//            own doc comment used to say plainly "a misbehaving-but-joined member
-//            can currently kick/ban anyone" — this closes that gap. `sender` must
-//            reach power_levels' named "kick"/"ban" threshold (default 50, Matrix's
-//            own default) AND strictly outrank `target`'s own level — the same
-//            "reach the threshold and outrank" shape real Matrix uses, so two
-//            equal-power members can never kick/ban each other and a low-power
-//            member can never touch the room's admins. No "power_levels not known
-//            -> allow" exemption: power_level_of already reads 0 for both sides
-//            when no power_levels event exists, so the outrank half (0 > 0) is
-//            false and this refuses by construction — deliberately the opposite
-//            default from, say, invite, because an unauthenticated ability to
-//            remove a member is a materially worse failure mode than a room the
-//            server cannot yet police.
-//   input:  state, room_id; action — "kick" or "ban" (the power_levels field name);
-//           sender, target — user_ids
-//   output: Result<(), HsError> — Forbidden if sender may not do this to target
-//   sideEffects: none (read-only lock of room_state)
-// require_outranks:end
-fn require_outranks(
-    state: &Arc<AppState>,
-    room_id: &str,
-    action: &str,
-    sender: &str,
-    target: &str,
-) -> Result<(), HsError> {
-    let rs = state
-        .room_state
-        .lock()
-        .map_err(|e| HsError::Internal(e.to_string()))?;
-    let events: &[StateEvent] = rs.get(room_id).map(Vec::as_slice).unwrap_or(&[]);
-    let sender_level = power_level_of(events, sender);
-    let target_level = power_level_of(events, target);
-    let required = named_threshold(events, action, 50);
-    if sender_level >= required && sender_level > target_level {
-        Ok(())
-    } else {
-        Err(HsError::Forbidden(format!(
-            "{sender} does not outrank {target} in {room_id} (needs >= {required} \
-             and > {target_level}, has {sender_level})"
-        )))
+pub(crate) fn state_error(e: StateError) -> HsError {
+    match e {
+        StateError::Denied(why) => HsError::Forbidden(why),
+        StateError::Internal(why) => HsError::Internal(why),
     }
 }
 
@@ -791,7 +711,6 @@ pub async fn post_kick_room(
     let room_id = state.resolve_room_id(&room_id);
     require_room_exists(&state, &room_id)?;
     require_caller_joined(&state, &room_id, &caller)?;
-    require_outranks(&state, &room_id, "kick", &caller, &body.user_id)?;
     if body.user_id.trim().is_empty() {
         return Err(HsError::BadRequest("missing user_id".to_string()));
     }
@@ -829,7 +748,6 @@ pub async fn post_ban_room(
     let room_id = state.resolve_room_id(&room_id);
     require_room_exists(&state, &room_id)?;
     require_caller_joined(&state, &room_id, &caller)?;
-    require_outranks(&state, &room_id, "ban", &caller, &body.user_id)?;
     if body.user_id.trim().is_empty() {
         return Err(HsError::BadRequest("missing user_id".to_string()));
     }
@@ -1417,23 +1335,7 @@ pub async fn put_room_state_event(
         origin_server_ts: ts,
     };
 
-    {
-        let mut rs = state
-            .room_state
-            .lock()
-            .map_err(|e| HsError::Internal(e.to_string()))?;
-        let room_vec = rs.entry(room_id.clone()).or_default();
-        room_vec.retain(|ev| !(ev.event_type == event_type && ev.state_key == state_key));
-        room_vec.push(new_ev.clone());
-    }
-
-    {
-        let ev_json = state_event_to_json(&new_ev);
-        // Persist the state event to the room journal (best-effort).
-        // Timeline BEFORE journal (see the member-event site above).
-        state.append_room_timeline(&room_id, ev_json.clone());
-        let _ = state.persist_room_event(&room_id, &ev_json);
-    }
+    write_local(&state, &new_ev)?;
 
     state.notify.notify_waiters();
 

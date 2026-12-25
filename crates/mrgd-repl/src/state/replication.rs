@@ -119,72 +119,25 @@ impl AppState {
     }
 
     pub fn may_set_state(current: &[StateEvent], ev: &StateEvent) -> bool {
-        let Some(pl) = current
-            .iter()
-            .find(|e| e.event_type == "m.room.power_levels" && e.state_key.is_empty())
-        else {
-            // No power_levels known for this room yet, so there is nothing to judge
-            // against. Refusing here would make rooms unreplicable — a room's own
-            // power_levels event would be the first thing turned away.
-            return true;
-        };
-        let c = &pl.content;
-        let level_of = |user: &str| -> i64 {
-            c.get("users")
-                .and_then(|u| u.get(user))
-                .and_then(|v| v.as_i64())
-                .or_else(|| c.get("users_default").and_then(|v| v.as_i64()))
-                .unwrap_or(0)
-        };
-        let sender_level = level_of(&ev.sender);
-
-        // Managing your OWN membership is self-service. Without this a remote join
-        // could never land: a joining user sits at users_default (0), far under
-        // state_default (50). Acting on someone ELSE's membership falls through to
-        // the ordinary check below.
-        if ev.event_type == "m.room.member" && ev.state_key == ev.sender {
-            return true;
-        }
-
-        let required = c
-            .get("events")
-            .and_then(|e| e.get(&ev.event_type))
-            .and_then(|v| v.as_i64())
-            .or_else(|| c.get("state_default").and_then(|v| v.as_i64()))
-            .unwrap_or(50);
-        if sender_level < required {
-            return false;
-        }
-
-        // Escalation. The level check above only stops a low-power sender from
-        // editing state; this is what stops one from promoting itself first and then
-        // editing everything legitimately.
-        if ev.event_type == "m.room.power_levels" && ev.state_key.is_empty() {
-            let grants_above_self = ev
-                .content
-                .get("users")
-                .and_then(|u| u.as_object())
-                .map(|users| {
-                    users
-                        .values()
-                        .any(|lvl| lvl.as_i64().unwrap_or(0) > sender_level)
-                })
-                .unwrap_or(false);
-            let default_above_self = ev
-                .content
-                .get("users_default")
-                .and_then(|v| v.as_i64())
-                .is_some_and(|d| d > sender_level);
-            if grants_above_self || default_above_self {
-                return false;
-            }
-        }
-
-        true
+        super::authority::check_state(current, ev, super::authority::Source::Peer).is_ok()
     }
 
     // CONTRACT: Apply a remote room-state event by LWW on (origin_server_ts, event_id); observes the peer clock first. Full contract: the AppState::apply_remote_state_event block above (before may_set_state).
     pub fn apply_remote_state_event(&self, ev: StateEvent) -> Result<bool, String> {
+        self.apply_state_from(ev, super::authority::Source::Peer)
+    }
+
+    // CONTRACT: As apply_remote_state_event, for an event of a catch-up answer.
+    pub fn apply_caught_up_state(&self, ev: StateEvent) -> Result<bool, String> {
+        self.apply_state_from(ev, super::authority::Source::Snapshot)
+    }
+
+    // CONTRACT: As apply_remote_state_event, for this node's own hub bridge.
+    pub fn apply_host_state(&self, ev: StateEvent) -> Result<bool, String> {
+        self.apply_state_from(ev, super::authority::Source::Host)
+    }
+
+    fn apply_state_from(&self, ev: StateEvent, source: super::authority::Source) -> Result<bool, String> {
         // A set-aside room takes no state: neither a seed nor a peer's.
         // Nor does a room take anything while the disk takes nothing.
         if self.room_set_aside(&ev.room_id) || self.flush_unwritten().is_err() {
@@ -195,17 +148,17 @@ impl AppState {
         // ordered after theirs even if our own wall clock lags.
         self.hlc_observe(ev.origin_server_ts);
 
-        let winner_json = {
+        let _gate = self.room_gate.lock().unwrap_or_else(|e| e.into_inner());
+        {
             let mut rs = self.room_state.lock().map_err(|e| e.to_string())?;
             let room_vec = rs.entry(ev.room_id.clone()).or_default();
 
             // Authorise BEFORE the LWW compare. Winning on timestamp is not
             // permission: a node that may not set this state must not set it however
             // recent its clock claims to be.
-            if !Self::may_set_state(room_vec, &ev) {
+            if let Err(why) = super::authority::check_state(room_vec, &ev, source) {
                 mrgd_core::wall_eprintln!(
-                    "[matrix-hs] DENY state {} (state_key {:?}) in {} from {}: \
-                     insufficient power level",
+                    "[matrix-hs] DENY state {} (state_key {:?}) in {} from {}: {why}",
                     ev.event_type, ev.state_key, ev.room_id, ev.sender
                 );
                 return Ok(false);
@@ -247,26 +200,8 @@ impl AppState {
                 return Ok(false);
             }
 
-            room_vec.retain(|e| !(e.event_type == ev.event_type && e.state_key == ev.state_key));
-            room_vec.push(ev.clone());
-
-            json!({
-                "event_id":         ev.event_id.clone(),
-                "type":             ev.event_type.clone(),
-                "state_key":        ev.state_key.clone(),
-                "sender":           ev.sender.clone(),
-                "room_id":          ev.room_id.clone(),
-                "origin_server_ts": ev.origin_server_ts,
-                "content":          ev.content.clone()
-            })
-        };
-
-        {
-            // Timeline BEFORE journal: visible no later than it is durable.
-            self.append_room_timeline(&ev.room_id, winner_json.clone());
-            let _ = self.persist_room_event(&ev.room_id, &winner_json); // queued
         }
-
+        self.commit_state(&ev)?;
         Ok(true)
     }
 }

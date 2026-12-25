@@ -62,6 +62,8 @@ mod rename_test;
 mod replay_growth_test;
 mod report_event_test;
 mod retry_shutdown_test;
+mod room_authority_guard_test;
+mod room_authority_test;
 mod room_gap_test;
 mod room_keys_test;
 mod room_timeline_budget_test;

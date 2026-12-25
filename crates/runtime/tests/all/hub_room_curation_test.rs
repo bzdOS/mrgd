@@ -612,7 +612,7 @@ mod room_curation_tests {
         );
 
         state
-            .apply_remote_state_event(mrgd::state::StateEvent {
+            .apply_host_state(mrgd::state::StateEvent {
                 event_type: "m.room.member".to_string(),
                 state_key: "@owner:hubtest".to_string(),
                 sender: "@owner:hubtest".to_string(),

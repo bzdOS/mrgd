@@ -1741,7 +1741,7 @@ pub fn harden_room(state: &Arc<AppState>, room_id: &str) -> bool {
             room_id: room_id.to_string(),
             origin_server_ts: PRIVATE_TS,
         };
-        match state.apply_remote_state_event(ev) {
+        match state.apply_host_state(ev) {
             Ok(true) => changed = true,
             Ok(false) => {}
             Err(e) => mrgd_core::wall_eprintln!("[matrix-hs] hubd-bridge: harden {room_id} {ty}: {e}"),
@@ -1834,7 +1834,7 @@ pub fn invite_operators(
             room_id: room_id.to_string(),
             origin_server_ts: if join { OPERATOR_JOIN_TS } else { PRIVATE_TS },
         };
-        if let Err(e) = state.apply_remote_state_event(ev) {
+        if let Err(e) = state.apply_host_state(ev) {
             mrgd_core::wall_eprintln!("[matrix-hs] hubd-bridge: invite operator {user} to {room_id}: {e}");
         }
     }
@@ -1878,7 +1878,7 @@ pub fn accept_operator_invites(state: &Arc<AppState>, user_id: &str, operators: 
             room_id: room_id.clone(),
             origin_server_ts: OPERATOR_JOIN_TS,
         };
-        if let Err(e) = state.apply_remote_state_event(ev) {
+        if let Err(e) = state.apply_host_state(ev) {
             mrgd_core::wall_eprintln!("[matrix-hs] hubd-bridge: operator auto-join {user_id} to {room_id}: {e}");
         }
     }
@@ -1917,7 +1917,7 @@ pub async fn ensure_queue_room(state: &Arc<AppState>, role: &str) -> String {
 
     if !already {
         for ev in queue_state_events(role) {
-            if let Err(e) = state.apply_remote_state_event(ev) {
+            if let Err(e) = state.apply_host_state(ev) {
                 mrgd_core::wall_eprintln!("[matrix-hs] hubd-bridge: seed state for {role}: {e}");
             }
         }

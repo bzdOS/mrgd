@@ -103,6 +103,7 @@
 // PUBLIC_API: AppState, StateEvent, UserRecord, ClusterConfig (cluster only)
 // END_AI_HEADER
 
+pub mod authority;
 mod node_keys;
 pub mod sent_txns;
 mod pushers;
@@ -112,6 +113,7 @@ mod timeline;
 
 use node_keys::build_signer;
 pub use pushers::PusherRecord;
+pub use authority::{check_message, check_state, level_of, redacted_id, Source, StateError};
 pub use timeline::RoomTimeline;
 use roomlog::{redactions_max_entries_from_env, roomlog_max_events_from_env, roomlog_ram_window_from_env};
 use crate::persist::PersistCtx;
@@ -2476,6 +2478,8 @@ pub struct AppState {
     /// What keeps a position valid across a restart, see stream_log.
     pub stream: crate::stream_log::StreamLog,
     pub account_journal: crate::account_journal::AccountJournal,
+    /// Held while a change of a room is judged and applied, see authority.
+    pub room_gate: Mutex<()>,
 
     /// Hybrid logical clock, in milliseconds, used as `origin_server_ts` for state
     /// events and therefore as the LWW ordering key. Seeded from the wall clock and
@@ -2874,6 +2878,7 @@ impl Default for AppState {
             stream_pos: Arc::new(AtomicU64::new(0)),
             stream: Default::default(),
             account_journal: Default::default(),
+            room_gate: Default::default(),
             hlc: Arc::new(AtomicU64::new(0)),
             notify: Arc::new(tokio::sync::Notify::new()),
             room_timeline: Mutex::new(HashMap::new()),
@@ -2987,6 +2992,7 @@ impl AppState {
             stream_pos: Arc::new(AtomicU64::new(0)),
             stream: Default::default(),
             account_journal: Default::default(),
+            room_gate: Default::default(),
             hlc: Arc::new(AtomicU64::new(0)),
             notify: Arc::new(tokio::sync::Notify::new()),
             room_timeline: Mutex::new(HashMap::new()),
@@ -3055,6 +3061,7 @@ impl AppState {
             stream_pos: Arc::new(AtomicU64::new(0)),
             stream: Default::default(),
             account_journal: Default::default(),
+            room_gate: Default::default(),
             hlc: Arc::new(AtomicU64::new(0)),
             notify: Arc::new(tokio::sync::Notify::new()),
             room_timeline: Mutex::new(HashMap::new()),
@@ -3143,6 +3150,7 @@ impl AppState {
             stream_pos: Arc::new(AtomicU64::new(0)),
             stream: Default::default(),
             account_journal: Default::default(),
+            room_gate: Default::default(),
             hlc: Arc::new(AtomicU64::new(0)),
             notify: Arc::new(tokio::sync::Notify::new()),
             room_timeline: Mutex::new(HashMap::new()),

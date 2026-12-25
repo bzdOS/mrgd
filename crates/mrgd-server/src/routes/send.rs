@@ -193,6 +193,13 @@ pub async fn insert_pdu(
     let delta_bytes: Vec<u8>;
 
     {
+        // Judged and added under one gate.
+        let _gate = state.room_gate.lock().unwrap_or_else(|e| e.into_inner());
+        let parsed: Value = serde_json::from_slice(&content).unwrap_or(Value::Null);
+        let target = mrgd_repl::state::redacted_id(&event_type, &parsed, &extra_fields);
+        state
+            .check_local_message(room_id, &sender, &event_type, target)
+            .map_err(HsError::Forbidden)?;
         let mut rooms = state
             .rooms
             .lock()

@@ -58,6 +58,8 @@ pub struct CreateRoomRequest {
     /// Spec creation_content: extra keys merged into m.room.create — the
     /// minimal passthrough a space client needs ("type": "m.space").
     pub creation_content: Option<Value>,
+    /// Spec: keys that replace those of the default power_levels.
+    pub power_level_content_override: Option<Value>,
 }
 
 // make_state_event_id:start
@@ -268,7 +270,8 @@ pub async fn post_create_room(
         "room_version": "10"
     });
     if let Some(extra) = body.creation_content.as_ref().and_then(|v| v.as_object()) {
-        for (k, v) in extra {
+        // The creator is who asked, whatever the client writes here.
+        for (k, v) in extra.iter().filter(|(k, _)| *k != "creator") {
             create_content[k] = v.clone();
         }
     }
@@ -301,17 +304,7 @@ pub async fn post_create_room(
         event_type: "m.room.power_levels".to_string(),
         state_key: "".to_string(),
         sender: caller_user.clone(),
-        content: json!({
-            "users": { &caller_user: 100 },
-            "users_default": 0,
-            "events": {},
-            "events_default": 0,
-            "state_default": 50,
-            "ban": 50,
-            "kick": 50,
-            "redact": 50,
-            "invite": 50
-        }),
+        content: initial_power_levels(&body, &caller_user),
         event_id: make_state_event_id("m.room.power_levels", &room_id, ""),
         room_id: room_id.clone(),
         origin_server_ts: ts_base + 2,
@@ -396,6 +389,9 @@ pub async fn post_create_room(
             let Some(ev_type) = entry.get("type").and_then(Value::as_str) else {
                 continue;
             };
+            if ev_type == "m.room.create" {
+                return Err(HsError::Forbidden("m.room.create is the server's to write".to_string()));
+            }
             let state_key = entry.get("state_key").and_then(Value::as_str).unwrap_or("");
             let content = entry.get("content").cloned().unwrap_or_else(|| json!({}));
 
@@ -428,31 +424,9 @@ pub async fn post_create_room(
     // this is a genuinely new room — createRoom is idempotent on an existing
     // room_id) so the cluster publish loop below only broadcasts real writes, never
     // a no-op re-create.
-    let events_to_publish: Vec<StateEvent> = {
-        let mut rs = state
-            .room_state
-            .lock()
-            .map_err(|e| HsError::Internal(e.to_string()))?;
-        let room_vec = rs.entry(room_id.clone()).or_default();
-
-        // Avoid duplicate state events if room was already created (idempotent).
-        if room_vec.is_empty() {
-            let published = state_events.clone();
-            room_vec.extend(state_events);
-            drop(rs); // release room_state before timeline appends
-                      // Append each initial state event to room_timeline (retention-capped
-                      // via the centralized helper) and persist it.
-            for ev in &published {
-                let ev_json = state_event_to_json(ev);
-                // Timeline BEFORE journal: visible no later than it is durable.
-                state.append_room_timeline(&room_id, ev_json.clone());
-                let _ = state.persist_room_event(&room_id, &ev_json);
-            }
-            published
-        } else {
-            Vec::new()
-        }
-    };
+    let events_to_publish = state
+        .create_room_state(&room_id, &caller_user, state_events)
+        .map_err(crate::routes::room_state::state_error)?;
 
     // Cluster: publish each initial state event over the room's ZenohCrdtSink so
     // other nodes converge on this room's create/member/power_levels/... state (see
@@ -514,6 +488,28 @@ pub async fn post_create_room(
     state.notify.notify_waiters();
 
     Ok(Json(json!({ "room_id": room_id })))
+}
+
+// CONTRACT: The power_levels of a new room, the client's overrides on top. The
+// creator has 100; in a trusted_private_chat the invited are its equals.
+fn initial_power_levels(body: &CreateRoomRequest, creator: &str) -> Value {
+    let mut users = serde_json::Map::new();
+    if body.preset.as_deref() == Some("trusted_private_chat") {
+        for user in body.invite.iter().flatten().filter(|u| !u.trim().is_empty()) {
+            users.insert(user.clone(), json!(100));
+        }
+    }
+    users.insert(creator.to_string(), json!(100));
+    let mut levels = json!({
+        "users": users, "users_default": 0, "events": {}, "events_default": 0,
+        "state_default": 50, "ban": 50, "kick": 50, "redact": 50, "invite": 50
+    });
+    if let Some(Value::Object(given)) = &body.power_level_content_override {
+        for (key, value) in given {
+            levels[key] = value.clone();
+        }
+    }
+    levels
 }
 
 // state_event_to_json:start
