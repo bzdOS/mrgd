@@ -1098,6 +1098,9 @@ pub async fn get_joined_members(
     Ok(Json(json!({ "joined": Value::Object(joined) })))
 }
 
+// The most messages one /messages page carries; the rest is reached by `end`.
+const MESSAGES_PAGE_MAX: usize = 1000;
+
 // MessagesParams:start
 //   purpose: Query parameters for GET /rooms/{roomId}/messages.
 //   input:  query string from client
@@ -1222,7 +1225,7 @@ pub async fn get_room_messages(
     }
 
     let backwards = params.dir.as_deref() != Some("f");
-    let limit = params.limit.unwrap_or(10).max(1);
+    let limit = params.limit.unwrap_or(10).clamp(1, MESSAGES_PAGE_MAX);
     let from = parse_messages_token(&params.from);
     // The page's place among `total` messages, oldest first.
     let range = |total: usize| {
@@ -1231,7 +1234,7 @@ pub async fn get_room_messages(
             (end.saturating_sub(limit), end)
         } else {
             let start = from.unwrap_or(0).min(total);
-            (start, (start + limit).min(total))
+            (start, start.saturating_add(limit).min(total))
         }
     };
 

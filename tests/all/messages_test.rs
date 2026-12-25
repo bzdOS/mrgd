@@ -187,4 +187,25 @@ mod tests {
         );
         assert_eq!(chunk[0]["content"]["body"].as_str(), Some("only message"));
     }
+
+    #[tokio::test]
+    async fn an_oversized_page_limit_is_cut_to_a_page() {
+        let server = test_server();
+        let auth = register_and_bearer(&server, "erin").await;
+        let room_id = create_room(&server, &auth, "bigpage").await;
+        send_message(&server, &auth, &room_id, "t0", "one").await;
+        send_message(&server, &auth, &room_id, "t1", "two").await;
+
+        let page: Value = server
+            .get(&format!(
+                "/_matrix/client/v3/rooms/{room_id}/messages?dir=f&from=t1&limit={}",
+                u64::MAX
+            ))
+            .add_header(auth.0.clone(), auth.1.clone())
+            .await
+            .json();
+        assert_eq!(page["chunk"].as_array().map(Vec::len), Some(1), "{page}");
+
+        send_message(&server, &auth, &room_id, "t2", "three").await;
+    }
 }
