@@ -1963,9 +1963,7 @@ pub fn replay_non_rooms_from_dir(
 
     // ── 3. Aliases journal ───────────────────────────────────────────────────
     let aliases_path = data_dir.join("aliases.jsonl");
-    if aliases_path.exists() {
-        replay_aliases(state, &aliases_path);
-    }
+    replay_aliases(state, &aliases_path)?;
 
     // ── 4. Media blobs ───────────────────────────────────────────────────────
     let media_dir = data_dir.join("media");
@@ -1980,13 +1978,9 @@ pub fn replay_non_rooms_from_dir(
     // version is simply dropped, mirroring how a live delete_room_key_version
     // eagerly clears that version's room_key_data).
     let versions_path = data_dir.join("room_key_versions.jsonl");
-    if versions_path.exists() {
-        replay_room_key_versions(state, &versions_path);
-    }
+    replay_room_key_versions(state, &versions_path)?;
     let data_path = data_dir.join("room_key_data.jsonl");
-    if data_path.exists() {
-        replay_room_key_data(state, &data_path);
-    }
+    replay_room_key_data(state, &data_path)?;
 
     // ── 6. To-device queue journal ───────────────────────────────────────────────
     // replay_to_device populates to_device_queue with undelivered messages that
@@ -2000,13 +1994,9 @@ pub fn replay_non_rooms_from_dir(
     // Before the listener opens (replay_from_dir runs in build_state), so a
     // keys/query arriving right after start already sees the restored devices.
     let dk_path = data_dir.join("e2ee_device_keys.jsonl");
-    if dk_path.exists() {
-        replay_device_keys(state, &dk_path);
-    }
+    replay_device_keys(state, &dk_path)?;
     let otk_path = data_dir.join("e2ee_device_otks.jsonl");
-    if otk_path.exists() {
-        replay_device_otks(state, &otk_path);
-    }
+    replay_device_otks(state, &otk_path)?;
 
     // ── 8. Revoked device tokens ────────────────────────────────────────────
     // A logout that did not survive a restart made every client log in again
@@ -2111,21 +2101,16 @@ fn replay_to_device(state: &std::sync::Arc<AppState>, path: &Path) -> Result<(),
 //   output: none (errors logged to stderr per line)
 //   sideEffects: mutates state.e2ee.room_key_versions, room_key_backup_seq,
 //                room_key_current_version
-fn replay_room_key_versions(state: &std::sync::Arc<AppState>, path: &Path) {
-    let file = match File::open(path) {
-        Ok(f) => f,
-        Err(e) => {
-            eprintln!("matrix-hs replay: open {}: {e}", path.display());
-            return;
-        }
-    };
-    let reader = BufReader::new(file);
+fn replay_room_key_versions(state: &std::sync::Arc<AppState>, path: &Path) -> Result<(), String> {
+    let bytes = read_journal_file(path)?;
+    let reader = BufReader::new(bytes.as_slice());
     for (line_no, line_result) in journal_lines(reader).enumerate() {
         let line = match line_result {
             Ok(l) => l,
             Err(e) => {
                 eprintln!(
-                    "matrix-hs replay: room_key_versions line {}: {e}",
+                    "matrix-hs replay: {} line {}: {e}",
+                    path.display(),
                     line_no + 1
                 );
                 continue;
@@ -2139,7 +2124,8 @@ fn replay_room_key_versions(state: &std::sync::Arc<AppState>, path: &Path) {
             Ok(v) => v,
             Err(e) => {
                 eprintln!(
-                    "matrix-hs replay: room_key_versions parse line {}: {e}",
+                    "matrix-hs replay: {} line {}: {e}",
+                    path.display(),
                     line_no + 1
                 );
                 continue;
@@ -2215,6 +2201,7 @@ fn replay_room_key_versions(state: &std::sync::Arc<AppState>, path: &Path) {
             }
         }
     }
+    Ok(())
 }
 // replay_room_key_versions:end
 
@@ -2231,20 +2218,15 @@ fn replay_room_key_versions(state: &std::sync::Arc<AppState>, path: &Path) {
 //           path — room_key_data.jsonl path
 //   output: none (errors logged to stderr per line)
 //   sideEffects: mutates state.e2ee.room_key_data; bumps room_key_versions[..].etag
-fn replay_room_key_data(state: &std::sync::Arc<AppState>, path: &Path) {
-    let file = match File::open(path) {
-        Ok(f) => f,
-        Err(e) => {
-            eprintln!("matrix-hs replay: open {}: {e}", path.display());
-            return;
-        }
-    };
-    let reader = BufReader::new(file);
+fn replay_room_key_data(state: &std::sync::Arc<AppState>, path: &Path) -> Result<(), String> {
+    let bytes = read_journal_file(path)?;
+    let reader = BufReader::new(bytes.as_slice());
     for (line_no, line_result) in journal_lines(reader).enumerate() {
         let line = match line_result {
             Ok(l) => l,
             Err(e) => {
-                eprintln!("matrix-hs replay: room_key_data line {}: {e}", line_no + 1);
+                eprintln!("matrix-hs replay: {} line {}: {e}",
+                    path.display(), line_no + 1);
                 continue;
             }
         };
@@ -2256,7 +2238,8 @@ fn replay_room_key_data(state: &std::sync::Arc<AppState>, path: &Path) {
             Ok(v) => v,
             Err(e) => {
                 eprintln!(
-                    "matrix-hs replay: room_key_data parse line {}: {e}",
+                    "matrix-hs replay: {} line {}: {e}",
+                    path.display(),
                     line_no + 1
                 );
                 continue;
@@ -2353,6 +2336,7 @@ fn replay_room_key_data(state: &std::sync::Arc<AppState>, path: &Path) {
             }
         }
     }
+    Ok(())
 }
 // replay_room_key_data:end
 
@@ -2371,15 +2355,16 @@ fn replay_room_key_data(state: &std::sync::Arc<AppState>, path: &Path) {
 //   output: none
 //   sideEffects: populates state.e2ee.device_keys and state.devices
 // replay_device_keys:end
-fn replay_device_keys(state: &std::sync::Arc<AppState>, path: &Path) {
-    let text = match fs::read_to_string(path) {
-        Ok(t) => t,
-        Err(e) => {
-            eprintln!("matrix-hs replay: read {}: {e}", path.display());
-            return;
-        }
-    };
-    for (line_no, line) in text.lines().enumerate() {
+fn replay_device_keys(state: &std::sync::Arc<AppState>, path: &Path) -> Result<(), String> {
+    let bytes = read_journal_file(path)?;
+    for (line_no, line) in journal_lines(bytes.as_slice()).enumerate() {
+        let line = match line {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("matrix-hs replay: {} line {}: {e}", path.display(), line_no + 1);
+                continue;
+            }
+        };
         let line = line.trim();
         if line.is_empty() {
             continue;
@@ -2388,7 +2373,8 @@ fn replay_device_keys(state: &std::sync::Arc<AppState>, path: &Path) {
             Ok(v) => v,
             Err(e) => {
                 eprintln!(
-                    "matrix-hs replay: device_keys parse line {}: {e}",
+                    "matrix-hs replay: {} line {}: {e}",
+                    path.display(),
                     line_no + 1
                 );
                 continue;
@@ -2428,6 +2414,7 @@ fn replay_device_keys(state: &std::sync::Arc<AppState>, path: &Path) {
             }
         }
     }
+    Ok(())
 }
 
 // replay_device_otks:start
@@ -2442,15 +2429,16 @@ fn replay_device_keys(state: &std::sync::Arc<AppState>, path: &Path) {
 //   output: none
 //   sideEffects: populates state.e2ee.device_otks
 // replay_device_otks:end
-fn replay_device_otks(state: &std::sync::Arc<AppState>, path: &Path) {
-    let text = match fs::read_to_string(path) {
-        Ok(t) => t,
-        Err(e) => {
-            eprintln!("matrix-hs replay: read {}: {e}", path.display());
-            return;
-        }
-    };
-    for (line_no, line) in text.lines().enumerate() {
+fn replay_device_otks(state: &std::sync::Arc<AppState>, path: &Path) -> Result<(), String> {
+    let bytes = read_journal_file(path)?;
+    for (line_no, line) in journal_lines(bytes.as_slice()).enumerate() {
+        let line = match line {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("matrix-hs replay: {} line {}: {e}", path.display(), line_no + 1);
+                continue;
+            }
+        };
         let line = line.trim();
         if line.is_empty() {
             continue;
@@ -2459,7 +2447,8 @@ fn replay_device_otks(state: &std::sync::Arc<AppState>, path: &Path) {
             Ok(v) => v,
             Err(e) => {
                 eprintln!(
-                    "matrix-hs replay: device_otks parse line {}: {e}",
+                    "matrix-hs replay: {} line {}: {e}",
+                    path.display(),
                     line_no + 1
                 );
                 continue;
@@ -2486,6 +2475,7 @@ fn replay_device_otks(state: &std::sync::Arc<AppState>, path: &Path) {
             }
         }
     }
+    Ok(())
 }
 
 // replay_revoked_devices:start
@@ -2512,7 +2502,8 @@ fn replay_revoked_devices(state: &std::sync::Arc<AppState>, path: &Path) -> Resu
             Ok(v) => v,
             Err(e) => {
                 eprintln!(
-                    "matrix-hs replay: revoked_devices parse line {}: {e}",
+                    "matrix-hs replay: {} line {}: {e}",
+                    path.display(),
                     line_no + 1
                 );
                 continue;
@@ -2606,9 +2597,17 @@ fn replay_media(state: &std::sync::Arc<AppState>, media_dir: &Path) {
             continue; // sidecar — loaded alongside its blob below, not its own entry.
         }
 
+        // One file that cannot be read does not stop the server; it is named.
+        if let Err(e) = File::open(&path) {
+            eprintln!("matrix-hs replay: media {}: {e}", path.display());
+        }
         let ct_path = media_dir.join(format!("{file_name}.ct"));
-        let content_type =
-            fs::read_to_string(&ct_path).unwrap_or_else(|_| "application/octet-stream".to_string());
+        let content_type = fs::read_to_string(&ct_path).unwrap_or_else(|e| {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                eprintln!("matrix-hs replay: media type {}: {e}", ct_path.display());
+            }
+            "application/octet-stream".to_string()
+        });
 
         if let Ok(mut media) = state.media.media.lock() {
             media.insert(
@@ -3464,7 +3463,8 @@ fn replay_accounts(state: &std::sync::Arc<AppState>, path: &Path) -> Result<(), 
         let rec: Value = match serde_json::from_slice(line) {
             Ok(v) => v,
             Err(e) => {
-                eprintln!("matrix-hs replay: accounts parse line {}: {e}", line_no + 1);
+                eprintln!("matrix-hs replay: {} line {}: {e}",
+                    path.display(), line_no + 1);
                 continue;
             }
         };
@@ -3524,9 +3524,12 @@ fn replay_accounts(state: &std::sync::Arc<AppState>, path: &Path) -> Result<(), 
 // replay_account_state:end
 fn replay_account_state(state: &std::sync::Arc<AppState>, path: &Path) -> Result<(), String> {
     let bytes = read_journal_file(path)?;
-    for line in bytes.split(|&b| b == b'\n').filter(|l| !l.trim_ascii().is_empty()) {
+    for (line_no, line) in bytes.split(|&b| b == b'\n').enumerate() {
+        if line.trim_ascii().is_empty() {
+            continue;
+        }
         let Ok(rec) = serde_json::from_slice::<Value>(line.trim_ascii()) else {
-            eprintln!("matrix-hs replay: {}: unreadable line", path.display());
+            eprintln!("matrix-hs replay: {}: unreadable line {}", path.display(), line_no + 1);
             continue;
         };
         let Some(localpart) = rec.get("localpart").and_then(Value::as_str) else {
@@ -3549,20 +3552,15 @@ fn replay_account_state(state: &std::sync::Arc<AppState>, path: &Path) -> Result
 //   input:  state — Arc<AppState>; path — aliases.jsonl path
 //   output: none (errors logged to stderr)
 //   sideEffects: mutates state.aliases
-fn replay_aliases(state: &std::sync::Arc<AppState>, path: &Path) {
-    let file = match File::open(path) {
-        Ok(f) => f,
-        Err(e) => {
-            eprintln!("matrix-hs replay: open aliases {}: {e}", path.display());
-            return;
-        }
-    };
-    let reader = BufReader::new(file);
+fn replay_aliases(state: &std::sync::Arc<AppState>, path: &Path) -> Result<(), String> {
+    let bytes = read_journal_file(path)?;
+    let reader = BufReader::new(bytes.as_slice());
     for (line_no, line_result) in journal_lines(reader).enumerate() {
         let line = match line_result {
             Ok(l) => l,
             Err(e) => {
-                eprintln!("matrix-hs replay: aliases line {}: {e}", line_no + 1);
+                eprintln!("matrix-hs replay: {} line {}: {e}",
+                    path.display(), line_no + 1);
                 continue;
             }
         };
@@ -3573,7 +3571,8 @@ fn replay_aliases(state: &std::sync::Arc<AppState>, path: &Path) {
         let rec: Value = match serde_json::from_str(line) {
             Ok(v) => v,
             Err(e) => {
-                eprintln!("matrix-hs replay: aliases parse line {}: {e}", line_no + 1);
+                eprintln!("matrix-hs replay: {} line {}: {e}",
+                    path.display(), line_no + 1);
                 continue;
             }
         };
@@ -3589,6 +3588,7 @@ fn replay_aliases(state: &std::sync::Arc<AppState>, path: &Path) {
             aliases.insert(alias, room_id);
         }
     }
+    Ok(())
 }
 // replay_aliases:end
 

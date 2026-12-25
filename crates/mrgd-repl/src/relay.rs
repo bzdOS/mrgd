@@ -733,21 +733,9 @@ impl RelayStore {
             if kept.is_empty() {
                 let _ = std::fs::remove_file(&path);
             } else {
-                let tmp = path.with_extension("jsonl.purge.tmp");
-                let write = (|| -> Result<(), Box<dyn std::error::Error>> {
-                    use std::io::Write;
-                    let mut f = std::fs::File::create(&tmp)?;
-                    for line in &kept {
-                        writeln!(f, "{line}")?;
-                    }
-                    f.flush()?;
-                    f.sync_data()?;
-                    drop(f);
-                    std::fs::rename(&tmp, &path)?;
-                    Ok(())
-                })();
-                if write.is_err() {
-                    let _ = std::fs::remove_file(&tmp);
+                let text: String = kept.iter().map(|line| format!("{line}\n")).collect();
+                if let Err(e) = mrgd_core::durable::replace_file(&path, text.as_bytes(), false) {
+                    mrgd_core::wall_eprintln!("[matrix-hs] relay: rewrite {}: {e}", path.display());
                 }
             }
         }
@@ -1026,19 +1014,9 @@ impl InviteMailbox {
             if kept.is_empty() {
                 let _ = std::fs::remove_file(&path);
             } else {
-                let tmp = path.with_extension("jsonl.tmp");
-                if let Ok(mut f) = std::fs::OpenOptions::new()
-                    .create(true)
-                    .write(true)
-                    .truncate(true)
-                    .open(&tmp)
-                {
-                    use std::io::Write;
-                    for k in &kept {
-                        let _ = writeln!(f, "{k}");
-                    }
-                    let _ = f.sync_data();
-                    let _ = std::fs::rename(&tmp, &path);
+                let text: String = kept.iter().map(|line| format!("{line}\n")).collect();
+                if let Err(e) = mrgd_core::durable::replace_file(&path, text.as_bytes(), false) {
+                    mrgd_core::wall_eprintln!("[matrix-hs] relay: rewrite {}: {e}", path.display());
                 }
             }
         }

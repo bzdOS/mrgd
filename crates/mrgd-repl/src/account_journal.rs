@@ -83,7 +83,7 @@ impl AppState {
         let mut lines: Vec<Option<(Vec<u8>, Value)>> = Vec::new();
         let mut last: HashMap<String, usize> = HashMap::new();
         {
-            for line in bytes.split(|&b| b == b'\n') {
+            for (line_no, line) in bytes.split(|&b| b == b'\n').enumerate() {
                 if line.trim_ascii().is_empty() {
                     continue;
                 }
@@ -94,7 +94,7 @@ impl AppState {
                     let what = if rec["deactivated"] == true { "gone" } else { "epoch" };
                     Some(format!("{what} {who}"))
                 } else {
-                    mrgd_core::wall_eprintln!("[matrix-hs] replay: {}: unreadable line", path.display());
+                    mrgd_core::wall_eprintln!("[matrix-hs] replay: {}: unreadable line {}", path.display(), line_no + 1);
                     None
                 };
                 if let Some(earlier) = key.and_then(|key| last.insert(key, lines.len())) {

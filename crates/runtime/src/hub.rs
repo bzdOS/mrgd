@@ -4825,10 +4825,8 @@ impl JournalCursors {
             // (the fixture's parse then fails); a crash mid-write also left a
             // cursor file that loaded as the default and re-shipped the window.
             let path = JournalCursors::path(state_dir);
-            let tmp = path.with_extension("tmp");
-            if let Err(e) = std::fs::write(&tmp, s).and_then(|()| std::fs::rename(&tmp, &path)) {
+            if let Err(e) = mrgd_core::durable::replace_file(&path, s.as_bytes(), false) {
                 mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: save journal cursors {}: {e}", path.display());
-                let _ = std::fs::remove_file(&tmp);
             }
         }
         // dirty stays set: a failed write must retry next tick
@@ -8390,15 +8388,8 @@ async fn materialise(
         if let Err(e) = std::fs::create_dir_all(&cfg.state_dir) {
             mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: create host dir {}: {e}", cfg.state_dir.display());
         } else {
-            let tmp = applied_path.with_extension("tmp");
-            match std::fs::write(&tmp, all_ids.join("\n")) {
-                Ok(()) => {
-                    if let Err(e) = std::fs::rename(&tmp, &applied_path) {
-                        mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: rename applied {}: {e}", applied_path.display());
-                        let _ = std::fs::remove_file(&tmp);
-                    }
-                }
-                Err(e) => mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: write applied {}: {e}", applied_path.display()),
+            if let Err(e) = mrgd_core::durable::replace_file(&applied_path, all_ids.join("\n").as_bytes(), false) {
+                mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: write applied {}: {e}", applied_path.display());
             }
         }
     }
@@ -8411,15 +8402,8 @@ async fn materialise(
         if let Err(e) = std::fs::create_dir_all(&cfg.state_dir) {
             mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: create host dir {}: {e}", cfg.state_dir.display());
         } else {
-            let tmp = cursor_path.with_extension("tmp");
-            match std::fs::write(&tmp, id) {
-                Ok(()) => {
-                    if let Err(e) = std::fs::rename(&tmp, &cursor_path) {
-                        mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: rename cursor {}: {e}", cursor_path.display());
-                        let _ = std::fs::remove_file(&tmp);
-                    }
-                }
-                Err(e) => mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: write cursor {}: {e}", cursor_path.display()),
+            if let Err(e) = mrgd_core::durable::replace_file(&cursor_path, id.as_bytes(), false) {
+                mrgd_core::wall_eprintln!("[matrix-hs] hub-replic: write cursor {}: {e}", cursor_path.display());
             }
         }
     }

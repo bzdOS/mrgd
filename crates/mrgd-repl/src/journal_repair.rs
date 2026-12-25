@@ -92,14 +92,29 @@ pub fn mend_tail(path: &Path) -> io::Result<()> {
         torn.write_all(&tail)?;
         torn.write_all(b"\n")?;
         torn.sync_data()?;
+        let line = 1 + newlines_before(&mut file, start)?;
         file.set_len(start)?;
         eprintln!(
-            "matrix-hs replay: {}: cut an unfinished line of {} bytes, kept in .torn",
+            "matrix-hs replay: {}: cut unfinished line {line} of {} bytes, kept in .torn",
             path.display(),
             tail.len()
         );
     }
     file.sync_data()
+}
+
+// CONTRACT: The number of newlines in the first `end` bytes of the file.
+fn newlines_before(file: &mut fs::File, end: u64) -> io::Result<usize> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut block = [0u8; 4096];
+    let (mut left, mut count) = (end, 0);
+    while left > 0 {
+        let size = left.min(block.len() as u64) as usize;
+        file.read_exact(&mut block[..size])?;
+        count += block[..size].iter().filter(|b| **b == b'\n').count();
+        left -= size as u64;
+    }
+    Ok(count)
 }
 
 // CONTRACT: The lines of a journal, ending after an error that reading further

@@ -1211,7 +1211,8 @@ async fn build_state(
             }
             // Design section 5, restart: pending invites come back with the journals, so
             // an invite received before this restart still puts its room in the set.
-            mrgd::node_invite::restore_pending_invites(&state, dir);
+            mrgd::node_invite::restore_pending_invites(&state, dir)
+                .map_err(|e| format!("replay failed: {e}"))?;
             // Compaction rewrites journals, so it must not run while the background
             // room replay still reads them: only the one-pass path compacts now; the
             // streaming path compacts after its replay task finishes.

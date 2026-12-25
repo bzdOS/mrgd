@@ -352,6 +352,47 @@ fn the_account_journal_survives_a_torn_line_and_lists_older_logins() {
     assert_eq!(server.ok("GET", &data("m.two"), Some(&a.token), None), json!({"n": 2}));
 }
 
+// CONTRACT: Run the server on the data until it ends or 20 s pass (then kill
+// it) or it answers: how it ended (None: it was up) and what it said. It cannot read `path` if that has no
+// permissions.
+fn start_without(server: &Server, path: &std::path::Path) -> (Option<std::process::ExitStatus>, String) {
+    use std::os::unix::fs::PermissionsExt;
+
+    // Root reads it all the same: the server is then started without that right.
+    let mut command = if std::fs::File::open(path).is_ok() && std::fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o777 == 0) {
+        let mut c = std::process::Command::new("setpriv");
+        c.arg("--bounding-set=-dac_override,-dac_read_search").arg(common::matrix_hs_bin());
+        c
+    } else {
+        std::process::Command::new(common::matrix_hs_bin())
+    };
+    let mut child = command
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("MATRIX_HS_LISTEN", format!("127.0.0.1:{}", server.port))
+        .env("MATRIX_HS_DATA_DIR", &*server.dir)
+        .env("MATRIX_HS_TOKEN_SECRET", "sync-exact-test-secret-0123456789")
+        .env("MATRIX_HS_CATCHUP_PEER_WAIT_MS", "0")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn");
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("wait") {
+            break Some(status);
+        }
+        // Answering means it started.
+        if std::time::Instant::now() > end || http(server.port, "GET", &format!("{C}/joined_rooms"), None, None).is_some() {
+            break None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    let _ = child.kill();
+    let said = std::io::read_to_string(child.stderr.take().expect("stderr")).expect("read");
+    (status, said)
+}
+
 // A journal that is there and cannot be read stops the start and is left as it
 // is: starting without it would open revoked sessions, and rewriting it from
 // what was read would erase them for good.
@@ -371,48 +412,51 @@ fn a_journal_that_cannot_be_read_stops_the_start_and_is_not_rewritten() {
     let pusher = json!({"pushkey": "k", "app_id": "a", "kind": "http", "app_display_name": "A",
                         "device_display_name": "D", "lang": "en", "data": {"url": "http://127.0.0.1:1/_matrix/push/v1/notify"}});
     server.ok("POST", &format!("{C}/pushers/set"), Some(&a.token), Some(&pusher));
+    let keys = json!({"device_keys": {"user_id": a.id, "device_id": a.device, "algorithms": [], "keys": {}, "signatures": {}},
+                      "one_time_keys": {"signed_curve25519:AAAA": {"key": "k", "signatures": {}}}});
+    server.ok("POST", &format!("{C}/keys/upload"), Some(&a.token), Some(&keys));
+    let backup = json!({"algorithm": "m.megolm_backup.v1.curve25519-aes-sha2", "auth_data": {}});
+    let version = server.ok("POST", &format!("{C}/room_keys/version"), Some(&a.token), Some(&backup))["version"]
+        .as_str().expect("version").to_string();
+    let session = json!({"first_message_index": 0, "forwarded_count": 0, "is_verified": false, "session_data": {}});
+    server.ok("PUT", &format!("{C}/room_keys/keys/!r:x/s1?version={version}"), Some(&a.token), Some(&session));
+    server.ok("POST", &format!("{C}/createRoom"), Some(&a.token), Some(&json!({"room_alias_name": "kept"})));
     server.stop(false);
+    // Invites come from another node: an empty set of them is written here.
+    std::fs::write(server.dir.join("pending_invites.json"), "{}").expect("invites");
 
-    for name in ["account_state.jsonl", "accounts.jsonl", "revoked_devices.jsonl", "to_device.jsonl", "stream.jsonl", "pushers.json"] {
+    for name in ["account_state.jsonl", "accounts.jsonl", "revoked_devices.jsonl", "to_device.jsonl", "stream.jsonl",
+                 "pushers.json", "e2ee_device_keys.jsonl", "e2ee_device_otks.jsonl", "room_key_versions.jsonl",
+                 "room_key_data.jsonl", "aliases.jsonl", "pending_invites.json"] {
         let path = server.dir.join(name);
         let before = std::fs::read(&path).expect(name);
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).expect("chmod");
-        // Root reads it all the same: the server is then started without that right.
-        let mut command = if std::fs::File::open(&path).is_ok() {
-            let mut c = std::process::Command::new("setpriv");
-            c.arg("--bounding-set=-dac_override,-dac_read_search").arg(common::matrix_hs_bin());
-            c
-        } else {
-            std::process::Command::new(common::matrix_hs_bin())
-        };
-        let mut child = command
-            .env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-            .env("MATRIX_HS_LISTEN", format!("127.0.0.1:{}", server.port))
-            .env("MATRIX_HS_DATA_DIR", &*server.dir)
-            .env("MATRIX_HS_TOKEN_SECRET", "sync-exact-test-secret-0123456789")
-            .env("MATRIX_HS_CATCHUP_PEER_WAIT_MS", "0")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .expect("spawn");
-        let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        let status = loop {
-            if let Some(status) = child.try_wait().expect("wait") {
-                break Some(status);
-            }
-            if std::time::Instant::now() > end {
-                break None;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        };
-        let _ = child.kill();
-        let said = std::io::read_to_string(child.stderr.take().expect("stderr")).expect("read");
+        let (status, said) = start_without(&server, &path);
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
         assert!(status.is_some_and(|s| !s.success()), "{name}: the server started without it: {said}");
         assert!(said.contains(name), "{name} is not named: {said}");
         assert_eq!(std::fs::read(&path).expect(name), before, "{name} was changed");
     }
+    // Neither is a half-written set of invites taken for none.
+    let path = server.dir.join("pending_invites.json");
+    std::fs::write(&path, "{\"!r:x\":").expect("invites");
+    let (status, said) = start_without(&server, &path);
+    assert!(status.is_some_and(|s| !s.success()), "the server started with half the invites: {said}");
+    assert!(said.contains("pending_invites.json"), "not named: {said}");
+    std::fs::remove_file(&path).expect("remove");
+
+    // An unfinished line is what a killed server leaves: it starts, and says
+    // which line of which file without repeating what was in it.
+    let path = server.dir.join("aliases.jsonl");
+    let mut journal = std::fs::read(&path).expect("aliases");
+    let lines = journal.iter().filter(|b| **b == b'\n').count();
+    journal.extend_from_slice(b"{\"alias\":\"#private-name");
+    std::fs::write(&path, &journal).expect("torn");
+    let (status, said) = start_without(&server, &path);
+    assert!(status.is_none(), "a torn line stopped the server: {said}");
+    assert!(said.contains(&format!("aliases.jsonl: cut unfinished line {}", lines + 1)), "{said}");
+    assert!(!said.contains("private-name"), "the line is repeated in the log: {said}");
+
     server.start();
     let (status, got) = http(server.port, "GET", &format!("{C}/account/whoami"), Some(&out), None).expect("answer");
     assert_eq!(status, 401, "the signed-out session stays out: {got}");

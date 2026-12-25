@@ -734,8 +734,7 @@ fn first_load(served: &Served, branch: &str) -> Result<(git_sync::Pack, std::fs:
     std::fs::write(&limits, PACK_LIMITS).map_err(io)?;
     let pack = git_sync::pack_into(&served.hub, &branch, &[], Some(&limits), &mut out)?
         .ok_or_else(|| "pack: nothing to send".to_string())?;
-    out.flush().map_err(io)?;
-    drop(out);
+    out.into_inner().map_err(|e| io(e.into_error()))?.sync_all().map_err(io)?;
     stage("pack built");
     let ready = dir.join(name(pack.tip));
     std::fs::rename(&next, &ready).map_err(io)?;

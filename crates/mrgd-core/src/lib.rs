@@ -10,6 +10,7 @@ pub mod carriers;
 pub mod cluster_env;
 pub mod catchup_policy;
 pub mod cluster_psk_required;
+pub mod durable;
 pub mod requery_backoff;
 pub mod substrate;
 pub mod startup_gate;

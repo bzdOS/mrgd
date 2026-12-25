@@ -482,22 +482,15 @@ fn persist_pending_invites(state: &Arc<AppState>) -> Result<(), String> {
     let Some(dir) = state.persist.data_dir.as_ref() else {
         return Ok(());
     };
-    let snapshot = match state.pending_invites.lock() {
-        Ok(map) => serde_json::to_vec(&*map).map_err(|e| e.to_string())?,
-        Err(e) => return Err(e.to_string()),
-    };
+    // Held over the write: an older snapshot must not replace a newer file.
+    let map = state.pending_invites.lock().map_err(|e| e.to_string())?;
     let path = dir.join("pending_invites.json");
-    if snapshot == b"{}" {
+    if map.is_empty() {
         let _ = std::fs::remove_file(&path);
         return Ok(());
     }
-    std::fs::write(&path, &snapshot).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    }
-    Ok(())
+    let snapshot = serde_json::to_vec(&*map).map_err(|e| e.to_string())?;
+    mrgd_core::durable::replace_file(&path, &snapshot, true).map_err(|e| e.to_string())
 }
 
 // restore_pending_invites:start
@@ -505,23 +498,17 @@ fn persist_pending_invites(state: &Arc<AppState>) -> Result<(), String> {
 //            arrived before a restart still puts the room in this node's set (design
 //            section 5, restart step 2).
 //   input:  state, data dir
-//   output: none (a missing file is normal, a malformed one is one log line)
+//   output: Err naming the file when it cannot be read or parsed; a missing one is normal
 //   sideEffects: registers the room secret (sidecar + maps) and fills pending_invites
 // restore_pending_invites:end
-pub fn restore_pending_invites(state: &Arc<AppState>, dir: &std::path::Path) {
+pub fn restore_pending_invites(state: &Arc<AppState>, dir: &std::path::Path) -> Result<(), String> {
     let path = dir.join("pending_invites.json");
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(_) => return,
-    };
-    let map: std::collections::HashMap<String, PendingInvite> = match serde_json::from_slice(&bytes)
-    {
-        Ok(map) => map,
-        Err(e) => {
-            invite_log(&format!("pending_invites.json unreadable: {e}"));
-            return;
-        }
-    };
+    let bytes = crate::persist::read_journal_file(&path)?;
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    let map: std::collections::HashMap<String, PendingInvite> =
+        serde_json::from_slice(&bytes).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let mut restored = 0usize;
     for (room_id, invite) in map {
         if invite.room_secret.len() != 32 || !state::is_local_user(state, &invite.invited_user)
@@ -544,6 +531,7 @@ pub fn restore_pending_invites(state: &Arc<AppState>, dir: &std::path::Path) {
     if restored > 0 {
         invite_log(&format!("restored {restored} pending invite(s) after replay"));
     }
+    Ok(())
 }
 
 // has_local_member:start

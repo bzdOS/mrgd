@@ -38,6 +38,11 @@
 - Deactivating an account now lasts: it survives a restart, ends every session,
   keeps the name taken and asks for the password.
 - Tokens revoked by logging out everywhere stay revoked after a restart.
+- A data file that exists but cannot be read now stops the start, naming the
+  file: the server no longer runs without the accounts, keys, key backup,
+  aliases or invites in it, or writes over them. An unreadable media file only
+  gets a log line.
+- State files are replaced only after the new content is written and synced.
 - Plugins can read the hub's resource cards with `hub_resources`: names, kinds
   and the links between them.
 - The status of a joined hub says how it is reached: `"transport"` is `"disk"`
