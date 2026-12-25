@@ -1271,6 +1271,7 @@ pub fn merge_catchup_delta(
     }
 
     // Add new PDUs to room_timeline and optionally persist them.
+    state.merge_point("append");
     let mut rt = match state.room_timeline.lock() {
         Ok(g) => g,
         Err(e) => {
@@ -1285,7 +1286,13 @@ pub fn merge_catchup_delta(
     // deadlock.
     let mut arrived_redactions: Vec<(String, serde_json::Value)> = Vec::new();
 
+    let mut appended = false;
     for pdu in &new_pdus {
+        // The other pass was here first: nothing of this one is written.
+        if timeline_vec.has_message(&pdu.event_id) {
+            continue;
+        }
+        appended = true;
         let pos = state.event_pos(room_id, &pdu.event_id);
         crate::sweep_alloc::add(
             crate::sweep_alloc::Site::JsonContentParse,
@@ -1317,9 +1324,6 @@ pub fn merge_catchup_delta(
             pdu.depth,
             &pdu.content,
         );
-        if timeline_vec.has_message(&pdu.event_id) {
-            continue;
-        }
         // Persist new event to journal (best-effort), after its meta.
         let _ = state.persist_room_event(room_id, &ev);
         let mut entry = crate::state::TimelineEntry::from_json(ev);
@@ -1332,7 +1336,9 @@ pub fn merge_catchup_delta(
     timeline_vec.trim_to(cap);
 
     // Notify any waiters (long-poll sync).
-    state.notify.notify_waiters();
+    if appended {
+        state.notify.notify_waiters();
+    }
 
     drop(rt);
 

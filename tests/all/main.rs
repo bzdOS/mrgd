@@ -86,6 +86,7 @@ mod sync_longpoll_budget_test;
 mod sync_timeline_limit_test;
 mod test_layout_test;
 mod timeline_limited_signal_test;
+mod timeline_once_test;
 mod two_pool_demo_test;
 mod user_directory_test;
 mod voip_test;

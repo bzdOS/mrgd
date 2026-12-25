@@ -975,6 +975,7 @@ pub(crate) async fn drain_cluster_deltas(state: &Arc<AppState>) -> Result<(), Hs
                 .get(room_id)
                 .map(|log| log.ordered().iter().map(|p| p.event_id.clone()).collect())
                 .unwrap_or_default();
+            state.merge_point("snapshot");
 
             let mut total_accepted = 0usize;
             let mut total_rejected = 0usize;
@@ -1096,13 +1097,18 @@ pub(crate) async fn drain_cluster_deltas(state: &Arc<AppState>) -> Result<(), Hs
         // in the other order underneath this lock would risk a deadlock.
         let mut arrived_redactions: Vec<(String, Value)> = Vec::new();
         if !new_pdus.is_empty() {
-            any_new = true;
+            state.merge_point("append");
             let mut rt = state
                 .room_timeline
                 .lock()
                 .map_err(|e| HsError::Internal(e.to_string()))?;
             let timeline_vec = rt.entry(room_id.clone()).or_default();
             for pdu in &new_pdus {
+                // The other pass was here first: nothing of this one is written.
+                if timeline_vec.has_message(&pdu.event_id) {
+                    continue;
+                }
+                any_new = true;
                 let pos = state.event_pos(&room_id, &pdu.event_id);
                 let content_val: Value =
                     serde_json::from_slice(&pdu.content).unwrap_or_else(|_| json!({}));
@@ -1130,9 +1136,6 @@ pub(crate) async fn drain_cluster_deltas(state: &Arc<AppState>) -> Result<(), Hs
                     pdu.depth,
                     &pdu.content,
                 );
-                if timeline_vec.has_message(&pdu.event_id) {
-                    continue;
-                }
                 // Persist remote PDU to the room journal (best-effort), after its meta.
                 let _ = state.persist_room_event(&pdu.room_id, &ev);
                 let mut entry = mrgd_repl::state::TimelineEntry::from_json(ev);

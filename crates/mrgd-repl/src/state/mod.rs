@@ -2478,6 +2478,10 @@ pub struct AppState {
     /// What keeps a position valid across a restart, see stream_log.
     pub stream: crate::stream_log::StreamLog,
     pub account_journal: crate::account_journal::AccountJournal,
+    /// Called where two replication passes can cross: "snapshot" (a pass has
+    /// noted what the room held) and "append" (before it writes the timeline).
+    /// Set by tests to make them cross; unset otherwise.
+    pub merge_hook: std::sync::OnceLock<Box<dyn Fn(&str) + Send + Sync>>,
     /// One per room, held while a change of it is judged and applied, see authority.
     pub room_gates: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 
@@ -2879,6 +2883,7 @@ impl Default for AppState {
             stream: Default::default(),
             account_journal: Default::default(),
             room_gates: Default::default(),
+            merge_hook: Default::default(),
             hlc: Arc::new(AtomicU64::new(0)),
             notify: Arc::new(tokio::sync::Notify::new()),
             room_timeline: Mutex::new(HashMap::new()),
@@ -2993,6 +2998,7 @@ impl AppState {
             stream: Default::default(),
             account_journal: Default::default(),
             room_gates: Default::default(),
+            merge_hook: Default::default(),
             hlc: Arc::new(AtomicU64::new(0)),
             notify: Arc::new(tokio::sync::Notify::new()),
             room_timeline: Mutex::new(HashMap::new()),
@@ -3062,6 +3068,7 @@ impl AppState {
             stream: Default::default(),
             account_journal: Default::default(),
             room_gates: Default::default(),
+            merge_hook: Default::default(),
             hlc: Arc::new(AtomicU64::new(0)),
             notify: Arc::new(tokio::sync::Notify::new()),
             room_timeline: Mutex::new(HashMap::new()),
@@ -3151,6 +3158,7 @@ impl AppState {
             stream: Default::default(),
             account_journal: Default::default(),
             room_gates: Default::default(),
+            merge_hook: Default::default(),
             hlc: Arc::new(AtomicU64::new(0)),
             notify: Arc::new(tokio::sync::Notify::new()),
             room_timeline: Mutex::new(HashMap::new()),

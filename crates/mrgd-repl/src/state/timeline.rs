@@ -50,6 +50,15 @@ impl<'a> IntoIterator for &'a RoomTimeline {
     }
 }
 
+impl crate::state::AppState {
+    // CONTRACT: Tell merge_hook that a replication pass has reached `at`.
+    pub fn merge_point(&self, at: &str) {
+        if let Some(hook) = self.merge_hook.get() {
+            hook(at);
+        }
+    }
+}
+
 impl RoomTimeline {
     pub fn contains(&self, event_id: &str) -> bool {
         self.ids.contains_key(event_id)
