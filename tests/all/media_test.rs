@@ -433,4 +433,39 @@ mod tests {
         let served = state.get_media("m1").unwrap();
         assert_eq!(served.bytes.as_ref(), &[1, 2, 3]);
     }
+
+    #[tokio::test]
+    async fn a_thumbnail_is_never_larger_than_its_image() {
+        let server = test_server();
+        let ch: serde_json::Value = server
+            .post("/_matrix/client/v3/register")
+            .json(&json!({ "username": "thumb", "password": "pw" }))
+            .await
+            .json();
+        let reg: serde_json::Value = server
+            .post("/_matrix/client/v3/register")
+            .json(&json!({ "username": "thumb", "password": "pw",
+                "auth": { "type": "m.login.dummy", "session": ch["session"] } }))
+            .await
+            .json();
+        let bearer = format!("Bearer {}", reg["access_token"].as_str().expect("token"));
+        let up: serde_json::Value = server
+            .post("/_matrix/media/v3/upload")
+            .add_header(HeaderName::from_static("authorization"), HeaderValue::from_str(&bearer).unwrap())
+            .add_header(HeaderName::from_static("content-type"), HeaderValue::from_static("image/png"))
+            .bytes(sample_png().into())
+            .await
+            .json();
+        let media = up["content_uri"].as_str().expect("content_uri").trim_start_matches("mxc://").to_string();
+        for (query, size) in [
+            ("width=4000&height=4000&method=scale", (32, 24)),
+            ("width=4000&height=4000&method=crop", (24, 24)),
+            ("width=64&height=16&method=crop", (32, 8)),
+        ] {
+            let got = server.get(&format!("/_matrix/media/v3/thumbnail/{media}?{query}")).await;
+            got.assert_status_ok();
+            let img = image::load_from_memory(got.as_bytes()).expect("image");
+            assert_eq!((img.width(), img.height()), size, "{query}");
+        }
+    }
 }

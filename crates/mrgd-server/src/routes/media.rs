@@ -226,9 +226,8 @@ fn default_method() -> String {
 //   input:  Path(server_name, media_id); Query(ThumbnailParams)
 //   output: 200 with body = re-encoded PNG bytes, Content-Type: image/png;
 //           404 M_NOT_FOUND if media_id unknown; 400 M_BAD_JSON if decode fails
-//   sideEffects: none (read-only; CPU-bound decode/resize/encode runs on the async
-//                request task — acceptable at this milestone's scale, no thread-pool
-//                offload)
+//   sideEffects: none (read-only; decode/resize/encode runs on the blocking pool,
+//                bounded by thumbnail_png)
 // get_thumbnail:end
 pub async fn get_thumbnail(
     State(state): State<Arc<AppState>>,
@@ -237,27 +236,55 @@ pub async fn get_thumbnail(
 ) -> Result<Response, HsError> {
     let entry = resolve_media(&state, &server_name, &media_id).await?;
 
-    let img = image::load_from_memory(entry.bytes.as_ref())
-        .map_err(|e| HsError::BadRequest(format!("cannot decode media as an image: {e}")))?;
+    // Decoding and resizing take CPU: off the request workers.
+    let out = tokio::task::spawn_blocking(move || {
+        thumbnail_png(entry.bytes.as_ref(), params.width, params.height, params.method == "crop")
+    })
+    .await
+    .map_err(|e| HsError::Internal(format!("thumbnail task failed: {e}")))??;
 
-    let width = params.width.max(1);
-    let height = params.height.max(1);
+    Ok(bytes_response("image/png", out))
+}
 
-    let resized = if params.method == "crop" {
-        img.resize_to_fill(width, height, image::imageops::FilterType::Lanczos3)
+// The largest side of a thumbnail, and of an image one is made from.
+const THUMBNAIL_SIDE_MAX: u32 = 2048;
+const THUMBNAIL_SOURCE_SIDE_MAX: u32 = 16_384;
+const THUMBNAIL_DECODE_BYTES_MAX: u64 = 256 * 1024 * 1024;
+
+// CONTRACT: A PNG of `bytes` no larger than the asked box, THUMBNAIL_SIDE_MAX or
+// the image itself; `crop` fills the box's shape, otherwise the image fits in it.
+fn thumbnail_png(bytes: &[u8], width: u32, height: u32, crop: bool) -> Result<Vec<u8>, HsError> {
+    let undecodable = |e: String| HsError::BadRequest(format!("cannot decode media as an image: {e}"));
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| undecodable(e.to_string()))?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(THUMBNAIL_SOURCE_SIDE_MAX);
+    limits.max_image_height = Some(THUMBNAIL_SOURCE_SIDE_MAX);
+    limits.max_alloc = Some(THUMBNAIL_DECODE_BYTES_MAX);
+    reader.limits(limits);
+    let img = reader.decode().map_err(|e| undecodable(e.to_string()))?;
+
+    let width = width.clamp(1, THUMBNAIL_SIDE_MAX);
+    let height = height.clamp(1, THUMBNAIL_SIDE_MAX);
+    // Never larger than the source: the box shrinks, keeping its shape.
+    let fit = (f64::from(img.width()) / f64::from(width))
+        .min(f64::from(img.height()) / f64::from(height))
+        .min(1.0);
+    let resized = if crop {
+        let side = |v: u32| ((f64::from(v) * fit).round() as u32).max(1);
+        img.resize_to_fill(side(width), side(height), image::imageops::FilterType::Lanczos3)
+    } else if width >= img.width() && height >= img.height() {
+        img
     } else {
         img.resize(width, height, image::imageops::FilterType::Lanczos3)
     };
 
     let mut out: Vec<u8> = Vec::new();
-    {
-        let mut cursor = std::io::Cursor::new(&mut out);
-        resized
-            .write_to(&mut cursor, image::ImageFormat::Png)
-            .map_err(|e| HsError::Internal(format!("thumbnail encode failed: {e}")))?;
-    }
-
-    Ok(bytes_response("image/png", out))
+    resized
+        .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+        .map_err(|e| HsError::Internal(format!("thumbnail encode failed: {e}")))?;
+    Ok(out)
 }
 
 // get_config:start
