@@ -2,7 +2,7 @@
 // MODULE: matrix-hs/src/routes/hub_state.rs
 // PURPOSE: GET /_mrgd/hub_state — the semantic state of the hub as JSON:
 //          tasks (id/status), the journal, the role queues and the ✅/❌
-//          decisions. Read-only, Bearer access token required. The model and
+//          decisions. Read-only, for operators (see require_operator). The model and
 //          its deterministic field order live in the hub-rooms crate; this
 //          module is ONLY the I/O wrapper: it reads the hub mirror the hubd
 //          bridge already reads (MATRIX_HS_HUBD_HUB_DIR: tasks/journal jsonl
@@ -87,6 +87,19 @@ fn read_hub_mirror(dir: &Path) -> HubStateInput {
     input
 }
 
+// CONTRACT: Every /_mrgd/* route is for operators: a valid token whose user is
+// on the operator list (MATRIX_HS_HUBD_OPERATORS). No list, no access.
+pub(crate) fn require_operator(headers: &HeaderMap, state: &AppState) -> Result<(), HsError> {
+    let (user_id, _device_id) = authenticate(headers, state)?;
+    let operators = state
+        .hub_operators_override()
+        .unwrap_or_else(crate::hubd_bridge::operators_from_env);
+    if !operators.contains(&user_id) {
+        return Err(HsError::Forbidden("the hub is for its operators".to_string()));
+    }
+    Ok(())
+}
+
 // get_hub_state:start
 //   purpose: Serve the hub state: authenticate the Bearer token, read the
 //            configured hub mirror and answer with the hub-rooms model as
@@ -100,7 +113,7 @@ pub async fn get_hub_state(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, HsError> {
-    let (_user_id, _device_id) = authenticate(&headers, &state)?;
+    require_operator(&headers, &state)?;
     let Some(dir) = state.hub_dir() else {
         return Ok(Json(build_hub_state(&HubStateInput::default()).to_json()));
     };

@@ -140,6 +140,7 @@ mod tests {
 
         let state = AppState::new();
         state.set_hub_dir(Some(hub.clone()));
+        state.set_hub_operators(vec!["@tester:localhost".to_string()]);
         let token = auth::sign_token(&state.token_secret, "@tester:localhost", "DEV1", 0);
         let server = TestServer::new(router(state.clone()));
         let probe = TestServer::new(router(state.clone()));

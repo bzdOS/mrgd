@@ -456,6 +456,11 @@ fn start_room_drivers(state: std::sync::Arc<AppState>) {
     // and remote rooms back into per-host files. No-op unless
     // MATRIX_HS_HUBD_QUEUES_DIR is set — see src/hubd_bridge.rs.
     mrgd::hubd_bridge::spawn(state.clone());
+    if state.hub_dir().is_some() && mrgd::hubd_bridge::operators_from_env().is_empty() {
+        mrgd_core::wall_eprintln!(
+            "[matrix-hs] hub: MATRIX_HS_HUBD_OPERATORS names nobody, so /_mrgd/* is closed"
+        );
+    }
 
     // APNs push gateway: accept the Matrix Push Gateway POST and forward it to
     // APNs (one .p8 key from config, privacy-filtered payload). No-op unless

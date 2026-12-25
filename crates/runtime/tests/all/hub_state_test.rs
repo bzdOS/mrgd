@@ -116,6 +116,7 @@ mod tests {
         let dir = hub_copy("golden");
         let state = AppState::new();
         state.set_hub_dir(Some(dir.clone()));
+        state.set_hub_operators(vec!["@tester:localhost".to_string()]);
         let token = auth::sign_token(&state.token_secret, "@tester:localhost", "DEV1", 0);
         let server = TestServer::new(router(state));
         let response = server
@@ -192,7 +193,9 @@ mod tests {
         let before = snapshot(&dir);
         let state = AppState::new();
         state.set_hub_dir(Some(dir.clone()));
+        state.set_hub_operators(vec!["@tester:localhost".to_string()]);
         let token = auth::sign_token(&state.token_secret, "@tester:localhost", "DEV1", 0);
+        let state_secret = state.token_secret.clone();
         let server = TestServer::new(router(state));
 
         let refused = server.get("/_mrgd/hub_state").await;
@@ -208,6 +211,18 @@ mod tests {
             )
             .await;
         ok.assert_status_ok();
+
+        let other = auth::sign_token(&state_secret, "@other:localhost", "DEV2", 0);
+        for method_path in ["/_mrgd/hub_state", "/_mrgd/hub_sync"] {
+            server
+                .get(method_path)
+                .add_header(
+                    HeaderName::from_static("authorization"),
+                    HeaderValue::from_str(&format!("Bearer {other}")).unwrap(),
+                )
+                .await
+                .assert_status_forbidden();
+        }
         assert_eq!(snapshot(&dir), before, "the endpoint wrote into the hub copy");
         let _ = std::fs::remove_dir_all(&dir);
     }

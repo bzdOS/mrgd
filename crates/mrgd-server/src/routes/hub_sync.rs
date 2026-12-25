@@ -27,7 +27,7 @@ use axum::http::HeaderMap;
 use axum::Json;
 use serde_json::{json, Value};
 
-use crate::auth::authenticate;
+use crate::routes::hub_state::require_operator;
 use crate::error::HsError;
 use crate::state::AppState;
 use runtime::hub_sync::HubSyncStatus;
@@ -77,7 +77,7 @@ pub async fn get_hub_sync(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, HsError> {
-    let (_user_id, _device_id) = authenticate(&headers, &state)?;
+    require_operator(&headers, &state)?;
     refuse_read_only(&state)?;
     let status = state
         .hub_sync()
@@ -111,7 +111,7 @@ pub async fn post_hub_sync(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, HsError> {
-    let (_user_id, _device_id) = authenticate(&headers, &state)?;
+    require_operator(&headers, &state)?;
     refuse_read_only(&state)?;
     let Some(sync) = state.hub_sync() else {
         return Ok(Json(status_json(HubSyncStatus::Offline)));

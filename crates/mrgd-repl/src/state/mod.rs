@@ -470,6 +470,19 @@ impl AppState {
         self.hub_dir.lock().ok().and_then(|dir| dir.clone())
     }
 
+    // CONTRACT: The operators set on this state, if any; None leaves the list to
+    // MATRIX_HS_HUBD_OPERATORS.
+    pub fn hub_operators_override(&self) -> Option<Vec<String>> {
+        self.hub_operators.lock().ok().and_then(|list| list.clone())
+    }
+
+    // CONTRACT: Name the operators on this state (tests, embedders).
+    pub fn set_hub_operators(&self, operators: Vec<String>) {
+        if let Ok(mut slot) = self.hub_operators.lock() {
+            *slot = Some(operators);
+        }
+    }
+
     // AppState::set_hub_dir:start
     //   purpose: Point this state at a hub mirror (tests, or a node that
     //            discovered the directory after construction).
@@ -2726,6 +2739,9 @@ pub struct AppState {
     /// with the empty state. Set explicitly by tests; default reads the env.
     pub hub_dir: Mutex<Option<PathBuf>>,
 
+    /// Who may use /_mrgd/*, when set here instead of the environment.
+    pub hub_operators: Mutex<Option<Vec<String>>>,
+
     /// The one replication handle for `hub_dir`, shared by the node's
     /// background sync loop and the client-facing /_mrgd/hub_sync surface:
     /// an in-flight sync started by either is visible to both. Created on
@@ -2921,6 +2937,7 @@ impl Default for AppState {
             scripting: runtime::scripting::Scripting::default(),
             hub_dir: Mutex::new(hub_dir_from_env()),
             hub_sync: Mutex::new(None),
+            hub_operators: Mutex::new(None),
             timeline_max_events: timeline_max_events_from_env(),
             roomlog_max_events: roomlog_max_events_from_env(),
             roomlog_ram_window: roomlog_ram_window_from_env(),
@@ -3037,6 +3054,7 @@ impl AppState {
             scripting: runtime::scripting::Scripting::default(),
             hub_dir: Mutex::new(None),
             hub_sync: Mutex::new(None),
+            hub_operators: Mutex::new(None),
             timeline_max_events,
             roomlog_max_events,
             roomlog_ram_window,
@@ -3106,6 +3124,7 @@ impl AppState {
             scripting: runtime::scripting::Scripting::default(),
             hub_dir: Mutex::new(hub_dir_from_env()),
             hub_sync: Mutex::new(None),
+            hub_operators: Mutex::new(None),
             timeline_max_events: timeline_max_events_from_env(),
             roomlog_max_events: roomlog_max_events_from_env(),
             roomlog_ram_window: roomlog_ram_window_from_env(),
@@ -3200,6 +3219,7 @@ impl AppState {
             scripting: runtime::scripting::Scripting::default(),
             hub_dir: Mutex::new(hub_dir_from_env()),
             hub_sync: Mutex::new(None),
+            hub_operators: Mutex::new(None),
             timeline_max_events: timeline_max_events_from_env(),
             roomlog_max_events: roomlog_max_events_from_env(),
             roomlog_ram_window: roomlog_ram_window_from_env(),

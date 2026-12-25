@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.3
+
+Changes of behaviour:
+
+- Nodes with a hub mirror (`MATRIX_HS_HUBD_HUB_DIR`): `/_mrgd/hub_state` and
+  `/_mrgd/hub_sync` answer operators only, and are closed while no operator is
+  named. Name them before you update, comma separated, as full user ids:
+  `MATRIX_HS_HUBD_OPERATORS=@alice:example.org,@bob:example.org`, then restart
+  the node.
+
 ## 0.1.2
 
 **Update at once.** This is a security fix for 0.1.0 and 0.1.1: the permission
