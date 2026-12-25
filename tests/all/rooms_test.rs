@@ -313,4 +313,46 @@ mod tests {
             "plain create must carry no type; got {state_ev}"
         );
     }
+
+    #[tokio::test]
+    async fn create_room_leaves_an_existing_room_alone() {
+        let dir = test_dir::TestDir::new(format!("mrgd-rooms-taken-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("rooms")).expect("data dir");
+        let state = AppState::with_data_dir(dir.to_path_buf());
+        let server = TestServer::new(router(state.clone()));
+        let owner = register_and_bearer(&server, "owner").await;
+        let other = register_and_bearer(&server, "other").await;
+        let create = |auth: &(axum::http::HeaderName, axum::http::HeaderValue)| {
+            server
+                .post("/_matrix/client/v3/createRoom")
+                .add_header(auth.0.clone(), auth.1.clone())
+                .json(&json!({ "room_alias_name": "taken", "name": "mine" }))
+        };
+        let made: Value = create(&owner).await.json();
+        let room = made["room_id"].as_str().expect("room_id").to_string();
+        let secrets = || -> Vec<Vec<u8>> {
+            let mut all: Vec<_> = std::fs::read_dir(dir.join("rooms"))
+                .expect("rooms")
+                .flatten()
+                .filter(|e| e.path().extension().is_some_and(|x| x == "secret"))
+                .map(|e| std::fs::read(e.path()).expect("secret"))
+                .collect();
+            all.sort();
+            all
+        };
+        let before = secrets();
+        assert_eq!(before.len(), 1);
+
+        let refused = create(&other).await;
+        refused.assert_status_bad_request();
+        assert_eq!(refused.json::<Value>()["errcode"], "M_ROOM_IN_USE");
+        // Also once the alias is gone: the room itself is still there.
+        state.aliases.lock().expect("aliases").clear();
+        create(&other).await.assert_status_bad_request();
+        assert!(state.aliases.lock().expect("aliases").is_empty(), "{room}");
+        // The creator may ask again and gets the alias back; nothing else changes.
+        create(&owner).await.assert_status_ok();
+        assert_eq!(state.aliases.lock().expect("aliases").len(), 1);
+        assert_eq!(secrets(), before, "the room secret was rewritten");
+    }
 }

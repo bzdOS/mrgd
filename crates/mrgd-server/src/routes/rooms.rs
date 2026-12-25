@@ -162,6 +162,19 @@ pub async fn post_create_room(
         }
     }
 
+    // An alias that names another room is refused before anything is claimed or
+    // written.
+    if let Some(alias_name) = body.room_alias_name.as_deref() {
+        let full_alias = format!("#{alias_name}:{server}");
+        let aliases = state
+            .aliases
+            .lock()
+            .map_err(|e| HsError::Internal(e.to_string()))?;
+        if aliases.get(&full_alias).is_some_and(|held| *held != room_id) {
+            return Err(HsError::RoomInUse(format!("room alias {full_alias} is already taken")));
+        }
+    }
+
     if let (Some(ref alias_name), Some(ref store)) = (
         body.room_alias_name.as_deref(),
         state.barrier_store.as_ref(),
@@ -223,43 +236,6 @@ pub async fn post_create_room(
     // Hybrid clock, not the raw wall clock: these timestamps are the LWW ordering
     // key, and must be comparable with the ones later edits carry.
     let ts_base = state.hlc_now();
-
-    // E3b selective replication: a freshly created room gets a per-room secret.
-    let room_secret: Vec<u8> = (0..32).map(|_| rand::random::<u8>()).collect();
-    {
-        let mut rs = state.room_secrets.lock().map_err(|e| HsError::Internal(e.to_string()))?;
-        rs.entry(room_id.clone()).or_insert_with(|| room_secret.clone());
-    }
-    // selective_secret_persist:start
-    //   purpose: Persist the room secret beside the room journal (0600 sidecar), so a
-    //            restart resubscribes the per-room key before the first catch-up pass
-    //            (docs/selective-replication.md section 5).
-    //   input:  state (data dir), room_id, secret
-    //   output: none (best-effort; failure only logged)
-    //   sideEffects: writes <data_dir>/rooms/<sanitized>.secret
-    // selective_secret_persist:end
-    if let Some(dir) = state.persist.data_dir.as_ref() {
-        let path = dir.join("rooms").join(format!(
-            "{}.secret",
-            crate::persist::sanitize_filename(&room_id)
-        ));
-        if let Err(e) = std::fs::write(&path, &room_secret) {
-            mrgd_core::wall_eprintln!("[matrix-hs] selective: secret sidecar for {room_id}: {e}");
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-        }
-    }
-    #[cfg(feature = "cluster")]
-    if let Some(cluster) = state.cluster.as_ref() {
-        cluster.set_room_secret(&room_id, room_secret.clone());
-        // (в) populate the selective set (open the per-room sink) in the same flow as
-        // createRoom, before any invite is published, so the invite member event is
-        // stored/served on the new layout instead of being dropped by the gate.
-        let _ = cluster.ensure_subscribed(&room_id).await;
-    }
 
     let mut state_events: Vec<StateEvent> = Vec::new();
 
@@ -419,14 +395,57 @@ pub async fn post_create_room(
         }
     }
 
-    // Write state events into room_state and room_timeline.
-    // events_to_publish snapshots the events actually applied (only non-empty when
-    // this is a genuinely new room — createRoom is idempotent on an existing
-    // room_id) so the cluster publish loop below only broadcasts real writes, never
-    // a no-op re-create.
+    // Write state events into room_state and room_timeline; none for a room that
+    // has state already.
     let events_to_publish = state
         .create_room_state(&room_id, &caller_user, state_events)
         .map_err(crate::routes::room_state::state_error)?;
+
+    // A room that was there already takes nothing from this request. Its creator
+    // may ask again (to finish an alias the disk did not take); nobody else may.
+    let made_now = !events_to_publish.is_empty();
+    if !made_now && !created_by(&state, &room_id, &caller_user)? {
+        return Err(HsError::RoomInUse(format!("room {room_id} already exists")));
+    }
+
+    if made_now {
+        // E3b selective replication: a freshly created room gets a per-room secret.
+        let room_secret: Vec<u8> = (0..32).map(|_| rand::random::<u8>()).collect();
+        {
+            let mut rs = state.room_secrets.lock().map_err(|e| HsError::Internal(e.to_string()))?;
+            rs.entry(room_id.clone()).or_insert_with(|| room_secret.clone());
+        }
+        // selective_secret_persist:start
+        //   purpose: Persist the room secret beside the room journal (0600 sidecar), so a
+        //            restart resubscribes the per-room key before the first catch-up pass
+        //            (docs/selective-replication.md section 5).
+        //   input:  state (data dir), room_id, secret
+        //   output: none (best-effort; failure only logged)
+        //   sideEffects: writes <data_dir>/rooms/<sanitized>.secret
+        // selective_secret_persist:end
+        if let Some(dir) = state.persist.data_dir.as_ref() {
+            let path = dir.join("rooms").join(format!(
+                "{}.secret",
+                crate::persist::sanitize_filename(&room_id)
+            ));
+            if let Err(e) = std::fs::write(&path, &room_secret) {
+                mrgd_core::wall_eprintln!("[matrix-hs] selective: secret sidecar for {room_id}: {e}");
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            }
+        }
+        #[cfg(feature = "cluster")]
+        if let Some(cluster) = state.cluster.as_ref() {
+            cluster.set_room_secret(&room_id, room_secret.clone());
+            // (в) populate the selective set (open the per-room sink) in the same flow as
+            // createRoom, before any invite is published, so the invite member event is
+            // stored/served on the new layout instead of being dropped by the gate.
+            let _ = cluster.ensure_subscribed(&room_id).await;
+        }
+    }
 
     // Cluster: publish each initial state event over the room's ZenohCrdtSink so
     // other nodes converge on this room's create/member/power_levels/... state (see
@@ -440,30 +459,26 @@ pub async fn post_create_room(
     // each listed user_id (mirrors POST .../invite's own add_member_state_event
     // call — same underlying membership write path, so these events cluster-
     // replicate and appear in /sync identically to a post-creation invite).
-    // Gated on events_to_publish being non-empty (a genuinely new room, matching
-    // createRoom's own idempotency guard above) — a re-create of an existing
-    // room_id does not re-invite. The creator is skipped even if listed (already
-    // joined via the m.room.member event above).
-    if !events_to_publish.is_empty() {
-        if let Some(ref invitees) = body.invite {
-            for user_id in invitees {
-                if user_id.trim().is_empty() || *user_id == caller_user {
-                    continue;
-                }
-                #[cfg_attr(not(feature = "cluster"), allow(unused_variables))]
-                let ev = crate::routes::room_state::add_member_state_event(
-                    &state,
-                    &room_id,
-                    user_id,
-                    "invite",
-                    &caller_user,
-                    None,
-                )?;
-                #[cfg(feature = "cluster")]
-                crate::routes::room_state::publish_state_event(&state, &ev).await?;
-                #[cfg(feature = "cluster")]
-                crate::node_invite::deliver_invite(&state, &ev, user_id);
+    // The creator is skipped even if listed (already joined via the
+    // m.room.member event above).
+    if let Some(invitees) = body.invite.as_ref().filter(|_| made_now) {
+        for user_id in invitees {
+            if user_id.trim().is_empty() || *user_id == caller_user {
+                continue;
             }
+            #[cfg_attr(not(feature = "cluster"), allow(unused_variables))]
+            let ev = crate::routes::room_state::add_member_state_event(
+                &state,
+                &room_id,
+                user_id,
+                "invite",
+                &caller_user,
+                None,
+            )?;
+            #[cfg(feature = "cluster")]
+            crate::routes::room_state::publish_state_event(&state, &ev).await?;
+            #[cfg(feature = "cluster")]
+            crate::node_invite::deliver_invite(&state, &ev, user_id);
         }
     }
 
@@ -488,6 +503,24 @@ pub async fn post_create_room(
     state.notify.notify_waiters();
 
     Ok(Json(json!({ "room_id": room_id })))
+}
+
+// CONTRACT: Is `user` the creator of the room and still joined to it.
+fn created_by(state: &AppState, room_id: &str, user: &str) -> Result<bool, HsError> {
+    let rooms = state
+        .room_state
+        .lock()
+        .map_err(|e| HsError::Internal(e.to_string()))?;
+    let events = rooms.get(room_id).map(Vec::as_slice).unwrap_or(&[]);
+    let created = events
+        .iter()
+        .any(|e| e.event_type == "m.room.create" && e.sender == user);
+    let joined = events.iter().any(|e| {
+        e.event_type == "m.room.member"
+            && e.state_key == user
+            && e.content.get("membership").and_then(Value::as_str) == Some("join")
+    });
+    Ok(created && joined)
 }
 
 // CONTRACT: The power_levels of a new room, the client's overrides on top. The
