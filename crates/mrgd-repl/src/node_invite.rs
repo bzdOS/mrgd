@@ -498,7 +498,10 @@ fn persist_pending_invites(state: &Arc<AppState>) -> Result<(), String> {
 //            arrived before a restart still puts the room in this node's set (design
 //            section 5, restart step 2).
 //   input:  state, data dir
-//   output: Err naming the file when it cannot be read or parsed; a missing one is normal
+//   output: Err naming the file when it cannot be read; a missing one is normal. One
+//           that does not parse is renamed to pending_invites.json.damaged: 0.1.0 wrote
+//           it in place, so half a file is what its crash leaves, and an invite can
+//           be sent again
 //   sideEffects: registers the room secret (sidecar + maps) and fills pending_invites
 // restore_pending_invites:end
 pub fn restore_pending_invites(state: &Arc<AppState>, dir: &std::path::Path) -> Result<(), String> {
@@ -507,8 +510,21 @@ pub fn restore_pending_invites(state: &Arc<AppState>, dir: &std::path::Path) -> 
     if bytes.is_empty() {
         return Ok(());
     }
-    let map: std::collections::HashMap<String, PendingInvite> =
-        serde_json::from_slice(&bytes).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let map: std::collections::HashMap<String, PendingInvite> = match serde_json::from_slice(&bytes) {
+        Ok(map) => map,
+        Err(e) => {
+            let aside = dir.join("pending_invites.json.damaged");
+            std::fs::rename(&path, &aside).map_err(|e| format!("cannot set aside {}: {e}", path.display()))?;
+            // Not the parser's message: it may repeat what was in the file.
+            invite_log(&format!(
+                "{} does not parse (line {}), kept as {}; starting without pending invites",
+                path.display(),
+                e.line(),
+                aside.display()
+            ));
+            return Ok(());
+        }
+    };
     let mut restored = 0usize;
     for (room_id, invite) in map {
         if invite.room_secret.len() != 32 || !state::is_local_user(state, &invite.invited_user)

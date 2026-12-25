@@ -437,13 +437,15 @@ fn a_journal_that_cannot_be_read_stops_the_start_and_is_not_rewritten() {
         assert!(said.contains(name), "{name} is not named: {said}");
         assert_eq!(std::fs::read(&path).expect(name), before, "{name} was changed");
     }
-    // Neither is a half-written set of invites taken for none.
+    // Half a set of invites, as a crash of 0.1.0 left it, is set aside.
     let path = server.dir.join("pending_invites.json");
     std::fs::write(&path, "{\"!r:x\":").expect("invites");
     let (status, said) = start_without(&server, &path);
-    assert!(status.is_some_and(|s| !s.success()), "the server started with half the invites: {said}");
-    assert!(said.contains("pending_invites.json"), "not named: {said}");
-    std::fs::remove_file(&path).expect("remove");
+    assert!(status.is_none(), "half a set of invites stopped the server: {said}");
+    assert!(said.contains("pending_invites.json.damaged"), "not named: {said}");
+    assert!(!said.contains("!r:x"), "the file is repeated in the log: {said}");
+    assert!(!path.exists(), "left in place");
+    assert_eq!(std::fs::read(server.dir.join("pending_invites.json.damaged")).expect("kept"), b"{\"!r:x\":");
 
     // An unfinished line is what a killed server leaves: it starts, and says
     // which line of which file without repeating what was in it.
