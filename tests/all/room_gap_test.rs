@@ -216,6 +216,7 @@ async fn a_peer_that_comes_back_later_is_asked_again() {
         .json(&serde_json::json!({ "type": "m.login.password", "user": "u", "password": "pw" }))
         .await
         .json();
+    b.set_hub_operators(vec![session["user_id"].as_str().expect("user id").to_string()]);
     let status: serde_json::Value = server
         .get("/_mrgd/hub_sync")
         .authorization_bearer(session["access_token"].as_str().expect("token"))
