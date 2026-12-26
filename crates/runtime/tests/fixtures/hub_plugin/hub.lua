@@ -156,7 +156,8 @@ function ACTIONS.task_set(args)
 end
 
 function ACTIONS.task_list(args)
-    local cards = hub_task_cards(named(args) or ALL)
+    -- args.extra: the fields unknown to the core that the cards carry
+    local cards = hub_task_cards(named(args) or ALL, args.extra)
     local items = {}
     for _, c in ipairs(cards.items) do
         if args.status == nil or (args.status == "closed") == (c.closed and true or false) then

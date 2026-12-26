@@ -60,9 +60,11 @@ Changes of behaviour:
   and puts small pack files together.
 - A hub restored from a copy, or joined again under its name, is taken by the
   repository again instead of being refused for good.
-- For plugin authors: a task card carries the fields the core does not know
-  under `extra`, within bounds, while the task is open, and `review` while a
-  project has not yet agreed.
+- For plugin authors: `hub_task_cards(room, {"stage", "branch"})` and
+  `hub_task_card(id, keys)` put the named fields the core does not know under
+  `extra` while the task is open; without keys a card has none. Within bounds,
+  what was written last stays. A card also carries `review` while a project has
+  not yet agreed.
 
 ## 0.1.2
 

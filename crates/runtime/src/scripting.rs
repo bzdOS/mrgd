@@ -743,13 +743,18 @@ fn register_hub_surface(
     })?;
     globals.set("hub_tasks", tasks)?;
 
-    // CONTRACT: hub_task_cards(room|slug) -> { total, items = {card...} }: the
-    // tasks folded from their events, bounded (see hub_view::task_cards).
+    // CONTRACT: hub_task_cards(room|slug, keys?) -> { total, items = {card...} }:
+    // the tasks folded from their events, bounded (see hub_view::task_cards).
+    // `keys` names the fields unknown to the core that a card carries in
+    // `extra`; without it a card has none.
     let h = Arc::clone(&hub);
-    let cards = lua.create_function(move |lua, arg: String| {
+    let cards = lua.create_function(move |lua, (arg, keys): (String, Option<Vec<String>>)| {
         let out = lua.create_table()?;
         let cards = match hub_dir_path(&h) {
-            Some(dir) => hub_view::task_cards(&dir, &hub_view::scope_of(&arg, true)),
+            Some(dir) => {
+                let scope = hub_view::scope_of(&arg, true);
+                hub_view::task_cards(&dir, &scope, &keys.unwrap_or_default())
+            },
             None => hub_view::Kanban::default(),
         };
         out.set("total", cards.total)?;

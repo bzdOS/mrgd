@@ -267,19 +267,23 @@ fn value_bytes(v: &Value) -> usize {
     v.to_string().len()
 }
 
-// CONTRACT: Set one unknown key of a task, the latest value winning. A null takes
-// the key away, and so does a value that no longer fits: an older one would be a
-// lie.
+// CONTRACT: Set one unknown key of a task; a null takes it away. What was
+// written last stays: the keys stand in the order they were written, and the
+// ones written longest ago make room. Events reach this in time order.
 fn keep(extra: &mut Vec<(Box<str>, Value)>, key: &str, value: &Value) {
     extra.retain(|(k, _)| &**k != key);
-    if value.is_null() || extra.len() >= EXTRA_KEYS_MAX {
+    if value.is_null() {
         return;
     }
-    let size = value_bytes(value);
-    let held: usize = extra.iter().map(|(k, v)| k.len() + value_bytes(v)).sum();
-    if held + key.len() + size <= EXTRA_TOTAL_BYTES_MAX {
-        extra.push((key.into(), value.clone()));
+    extra.push((key.into(), value.clone()));
+    let bytes = |(k, v): &(Box<str>, Value)| k.len() + value_bytes(v);
+    let mut held: usize = extra.iter().map(bytes).sum();
+    let mut old = 0;
+    while extra.len() - old > EXTRA_KEYS_MAX || held > EXTRA_TOTAL_BYTES_MAX {
+        held -= bytes(&extra[old]);
+        old += 1;
     }
+    extra.drain(..old);
 }
 
 impl Fields {
@@ -309,28 +313,37 @@ impl Fields {
         // A flat line is an event and a task at once: its other keys are the
         // event's own.
         if of_task {
-            // What one line may hold: twice what a task keeps.
-            let mut held = 0;
-            for (key, value) in v.as_object().into_iter().flatten() {
-                if KNOWN_FIELDS.contains(&key.as_str())
-                    || key.len() > EXTRA_KEY_BYTES_MAX
-                    || self.extra.len() >= 2 * EXTRA_KEYS_MAX
-                {
-                    continue;
-                }
-                let size = value_bytes(value);
-                // the null stays: it is what takes the key away, and so does a
-                // value too large to keep
-                let kept = if value.is_null() || size > EXTRA_VALUE_BYTES_MAX {
-                    Value::Null
-                } else if held + size <= 2 * EXTRA_TOTAL_BYTES_MAX {
-                    held += size;
-                    without_nulls(value)
-                } else {
-                    continue;
-                };
-                self.extra.push((key.as_str().into(), kept));
+            // The keys of one line are written at once: the larger go first, so
+            // they are the first to make room.
+            let mut said: Vec<(usize, &String, &Value)> = v
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter(|(k, _)| {
+                    !KNOWN_FIELDS.contains(&k.as_str()) && k.len() <= EXTRA_KEY_BYTES_MAX
+                })
+                .map(|(k, v)| (value_bytes(v), k, v))
+                .collect();
+            said.sort_by_key(|(size, key, _)| (*size, *key));
+            // What one line may hold: twice what a task keeps. A null, or a
+            // value too large to keep, takes the key away.
+            let gone = |(size, _, v): &(usize, &String, &Value)| {
+                v.is_null() || *size > EXTRA_VALUE_BYTES_MAX
+            };
+            let removed = said.iter().filter(|s| gone(s)).take(2 * EXTRA_KEYS_MAX);
+            for (_, key, _) in removed {
+                self.extra.push((key.as_str().into(), Value::Null));
             }
+            let mut held = 0;
+            let mut fit = Vec::new();
+            for (size, key, value) in said.iter().filter(|s| !gone(s)).take(2 * EXTRA_KEYS_MAX) {
+                if held + size > 2 * EXTRA_TOTAL_BYTES_MAX {
+                    break;
+                }
+                held += size;
+                fit.push((key.as_str().into(), without_nulls(value)));
+            }
+            self.extra.extend(fit.into_iter().rev());
         }
     }
 

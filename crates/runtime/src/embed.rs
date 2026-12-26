@@ -533,9 +533,12 @@ fn register_writes(
     globals.set("hub_write_presence", presence)?;
 
     let d = dir.to_path_buf();
-    let card = lua.create_function(move |lua, id: String| match hub_view::task_card(&d, &id) {
-        Some(card) => json_to_lua(lua, &card),
-        None => Ok(LuaValue::Nil),
+    // hub_task_card(id, keys?): `keys` as for hub_task_cards.
+    let card = lua.create_function(move |lua, (id, keys): (String, Option<Vec<String>>)| {
+        match hub_view::task_card(&d, &id, &keys.unwrap_or_default()) {
+            Some(card) => json_to_lua(lua, &card),
+            None => Ok(LuaValue::Nil),
+        }
     })?;
     globals.set("hub_task_card", card)
 }

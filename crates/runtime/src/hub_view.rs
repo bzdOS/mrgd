@@ -139,7 +139,7 @@ impl Card<'_> {
         }
     }
 
-    fn to_value(&self) -> Value {
+    fn to_value(&self, wanted: &[String]) -> Value {
         let title = [&self.fields.title, &self.fields.text]
             .into_iter()
             .flatten()
@@ -167,14 +167,15 @@ impl Card<'_> {
             out.insert("updated".into(), json!(at));
         }
         if !self.closed() {
-            if !self.fields.extra.is_empty() {
-                let mut extra = Value::Object(
-                    self.fields
-                        .extra
-                        .iter()
-                        .map(|(k, v)| (k.to_string(), v.clone()))
-                        .collect(),
-                );
+            let extra: Map<String, Value> = self
+                .fields
+                .extra
+                .iter()
+                .filter(|(k, _)| wanted.iter().any(|w| **w == **k))
+                .map(|(k, v)| (k.to_string(), v.clone()))
+                .collect();
+            if !extra.is_empty() {
+                let mut extra = Value::Object(extra);
                 scrub_event(&mut extra);
                 out.insert("extra".into(), extra);
             }
@@ -291,7 +292,7 @@ pub(crate) struct Kanban {
 
 // CONTRACT: Open cards: blocked and in progress, then high priority, then the
 // rest, freshest first within each; then the most recently closed.
-pub(crate) fn task_cards(dir: &Path, scope: &Scope) -> Kanban {
+pub(crate) fn task_cards(dir: &Path, scope: &Scope, wanted: &[String]) -> Kanban {
     if matches!(scope, Scope::Nothing) {
         return Kanban::default();
     }
@@ -324,7 +325,7 @@ pub(crate) fn task_cards(dir: &Path, scope: &Scope) -> Kanban {
         items: open
             .iter()
             .chain(&closed)
-            .map(|(c, _)| c.to_value())
+            .map(|(c, _)| c.to_value(wanted))
             .collect(),
     }
 }
@@ -376,7 +377,7 @@ pub(crate) fn activity(dir: &Path, slugs: &[String]) -> Vec<(usize, Option<u64>)
 }
 
 // CONTRACT: The folded card of one task, however old or closed; None if unknown.
-pub(crate) fn task_card(dir: &Path, id: &str) -> Option<Value> {
+pub(crate) fn task_card(dir: &Path, id: &str, wanted: &[String]) -> Option<Value> {
     let folded = hub_scan::tasks(dir);
     let task = folded.tasks.get(id)?;
     Some(
@@ -386,7 +387,7 @@ pub(crate) fn task_card(dir: &Path, id: &str) -> Option<Value> {
             review: &task.review,
             last: &task.last,
         }
-        .to_value(),
+        .to_value(wanted),
     )
 }
 
