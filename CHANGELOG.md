@@ -2,6 +2,9 @@
 
 ## 0.1.3
 
+**Update.** This is a security release. Nodes of one cluster still trust each
+other: do not share a cluster with a node you do not control.
+
 Changes of behaviour:
 
 - Nodes with a hub mirror (`MATRIX_HS_HUBD_HUB_DIR`): `/_mrgd/hub_state` and
@@ -9,20 +12,35 @@ Changes of behaviour:
   named. Name them before you update, comma separated, as full user ids:
   `MATRIX_HS_HUBD_OPERATORS=@alice:example.org,@bob:example.org`, then restart
   the node.
+- A redaction applies to events of the room it is sent to, and `/messages` shows
+  it in older history too.
+- Typing notices and read receipts come only from rooms the user has joined; a
+  private read receipt goes to its author only.
+- `/messages` returns at most 1000 events per page.
+- `createRoom` for a room that exists is refused (`M_ROOM_IN_USE`) unless its
+  creator asks, and so is a room alias that is taken.
+- `keys/claim` needs an access token.
+- `keys/signatures/upload` takes only the sender's own signatures.
+- A `device_id` with `|`, with control characters or longer than 255 bytes is
+  refused. A session whose `device_id` has `|` has to log in again.
+- Thumbnails are never larger than the original, nor than 2048 pixels a side.
+  An image over 16384 pixels a side, or one that needs more than 256 MiB to
+  decode, gets no thumbnail.
+- An event from another node goes only into the room it belongs to.
 - A node drops old events only by its own limit
   (`MATRIX_HS_ROOMLOG_MAX_EVENTS`); what a peer dropped no longer removes them
   here.
-- `/messages` returns at most 1000 events per page.
-- `keys/claim` needs an access token.
-- `keys/signatures/upload` takes only the sender's own signatures.
-- `createRoom` for a room that exists is refused (`M_ROOM_IN_USE`) unless its
-  creator asks.
-- A `device_id` with `|`, with control characters or longer than 255 bytes is
-  refused.
-- Thumbnails are never larger than the original, nor than 2048 pixels a side.
+- Files with room secrets are created readable by their owner only and are
+  replaced whole.
+- Long or unusual names are handled without errors, and a request that fails
+  inside the server no longer breaks the ones after it.
 - Links in the hub repository are not followed.
 - A hub package writes only in the actions its built-in plugin declares as
   writing.
+- A hub first loaded without its history now takes one commit in each exchange
+  and puts small pack files together.
+- A hub restored from a copy, or joined again under its name, is taken by the
+  repository again instead of being refused for good.
 
 ## 0.1.2
 
