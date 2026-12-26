@@ -22,12 +22,11 @@
 //          Auth posture (deliberately simple, per task scope):
 //            - Upload: REQUIRES a valid signed Bearer token (extract_caller, reused
 //              from routes/keys.rs) — an unauthenticated client cannot mint mxc:// ids.
-//            - Download / thumbnail / config: UNAUTHENTICATED. The Matrix spec's
-//              authenticated-media MSC (client/v1/media requiring a token) is not
-//              enforced here; both the legacy and v1 paths are open reads. This is a
-//              deliberate simplification (see task instructions) — real deployments
-//              serving private media would need to add the same extract_caller check
-//              used for upload to the v1 download/thumbnail handlers.
+//            - Download / thumbnail / config: a token under client/v1/media, as the
+//              spec asks; the legacy media/v3 paths stay open reads.
+//
+//          What is served never runs in a browser as a page of this server: no
+//          sniffing, a sandbox, and a download unless the type is in INLINE_TYPES.
 //
 //          Storage design:
 //            AppState.media.media: media_id -> MediaEntry (content_type + bytes + owner_node),
@@ -236,8 +235,11 @@ pub async fn get_thumbnail(
 ) -> Result<Response, HsError> {
     let entry = resolve_media(&state, &server_name, &media_id).await?;
 
-    // Decoding and resizing take CPU: off the request workers.
+    // Decoding takes CPU and memory: a few at a time, off the request workers.
+    // The permit goes with the work, which outlives a request given up.
+    let permit = DECODES.acquire().await.map_err(|e| HsError::Internal(e.to_string()))?;
     let out = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         thumbnail_png(entry.bytes.as_ref(), params.width, params.height, params.method == "crop")
     })
     .await
@@ -250,14 +252,31 @@ pub async fn get_thumbnail(
 const THUMBNAIL_SIDE_MAX: u32 = 2048;
 const THUMBNAIL_SOURCE_SIDE_MAX: u32 = 16_384;
 const THUMBNAIL_DECODE_BYTES_MAX: u64 = 256 * 1024 * 1024;
+// A larger source is not decoded at all. A 48-megapixel photo is within both.
+const THUMBNAIL_SOURCE_BYTES_MAX: usize = 32 * 1024 * 1024;
+const THUMBNAIL_SOURCE_PIXELS_MAX: u64 = 50_000_000;
+const DECODES_MAX: usize = 2;
+static DECODES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(DECODES_MAX);
 
 // CONTRACT: A PNG of `bytes` no larger than the asked box, THUMBNAIL_SIDE_MAX or
 // the image itself; `crop` fills the box's shape, otherwise the image fits in it.
 fn thumbnail_png(bytes: &[u8], width: u32, height: u32, crop: bool) -> Result<Vec<u8>, HsError> {
     let undecodable = |e: String| HsError::BadRequest(format!("cannot decode media as an image: {e}"));
-    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
-        .with_guessed_format()
-        .map_err(|e| undecodable(e.to_string()))?;
+    let too_large = || HsError::TooLarge("the image is too large for a thumbnail".to_string());
+    if bytes.len() > THUMBNAIL_SOURCE_BYTES_MAX {
+        return Err(too_large());
+    }
+    let open = || {
+        image::ImageReader::new(std::io::Cursor::new(bytes))
+            .with_guessed_format()
+            .map_err(|e| undecodable(e.to_string()))
+    };
+    // The header says the size before anything is decoded.
+    let (w, h) = open()?.into_dimensions().map_err(|e| undecodable(e.to_string()))?;
+    if u64::from(w) * u64::from(h) > THUMBNAIL_SOURCE_PIXELS_MAX {
+        return Err(too_large());
+    }
+    let mut reader = open()?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(THUMBNAIL_SOURCE_SIDE_MAX);
     limits.max_image_height = Some(THUMBNAIL_SOURCE_SIDE_MAX);
@@ -300,18 +319,64 @@ pub async fn get_config(State(state): State<Arc<AppState>>) -> Json<Value> {
     Json(json!({ "m.upload.size": state.max_media_upload_bytes() }))
 }
 
+// CONTRACT: The client/v1/media mounts: get_download, get_thumbnail and
+// get_config for a caller with a token.
+pub async fn get_download_v1(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    path: Path<(String, String)>,
+) -> Result<Response, HsError> {
+    authenticate(&headers, &state)?;
+    get_download(State(state), path).await
+}
+
+pub async fn get_thumbnail_v1(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    path: Path<(String, String)>,
+    params: Query<ThumbnailParams>,
+) -> Result<Response, HsError> {
+    authenticate(&headers, &state)?;
+    get_thumbnail(State(state), path, params).await
+}
+
+pub async fn get_config_v1(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, HsError> {
+    authenticate(&headers, &state)?;
+    Ok(get_config(State(state)).await)
+}
+
+// Types a browser only shows or plays. SVG and HTML are not among them: they run.
+const INLINE_TYPES: &[&str] = &[
+    "image/png", "image/jpeg", "image/gif", "image/webp", "image/avif", "image/bmp",
+    "video/mp4", "video/webm", "video/ogg", "video/quicktime",
+    "audio/mpeg", "audio/ogg", "audio/mp4", "audio/aac", "audio/wav", "audio/flac", "audio/webm",
+];
+
 // bytes_response:start
 //   purpose: Build a 200 OK axum Response with an arbitrary Content-Type and a raw
-//            byte body. Shared by get_download and get_thumbnail so both binary
+//            byte body that a browser does not run. Shared by get_download and get_thumbnail so both binary
 //            responses are constructed identically.
 //   input:  content_type — value for the Content-Type header; bytes — response body
 //   output: axum::response::Response
 //   sideEffects: none
 // bytes_response:end
 fn bytes_response(content_type: &str, bytes: Vec<u8>) -> Response {
+    let kind = content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    let disposition = match INLINE_TYPES.contains(&kind.as_str()) {
+        true => "inline",
+        false => "attachment",
+    };
     (
         StatusCode::OK,
-        [(header::CONTENT_TYPE, content_type.to_string())],
+        [
+            (header::CONTENT_TYPE, content_type.to_string()),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+            (header::CONTENT_SECURITY_POLICY, "sandbox; default-src 'none'".to_string()),
+            (header::CONTENT_DISPOSITION, disposition.to_string()),
+        ],
         bytes,
     )
         .into_response()
@@ -389,6 +454,26 @@ pub(crate) async fn fetch_media_cross_node(
 
 #[cfg(test)]
 mod seam_test {
+    #[tokio::test]
+    async fn a_thumbnail_waits_for_a_free_decoder() {
+        let state = crate::state::AppState::new();
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(4, 4).write_to(&mut png, image::ImageFormat::Png).expect("png");
+        state.store_media("m", "image/png", png.into_inner()).expect("store");
+        let ask = || {
+            super::get_thumbnail(
+                axum::extract::State(state.clone()),
+                axum::extract::Path(("s".to_string(), "m".to_string())),
+                axum::extract::Query(super::ThumbnailParams { width: 2, height: 2, method: "scale".into() }),
+            )
+        };
+        let held = super::DECODES.acquire_many(super::DECODES_MAX as u32).await.expect("permits");
+        let wait = std::time::Duration::from_millis(300);
+        assert!(tokio::time::timeout(wait, ask()).await.is_err(), "decoded past the limit");
+        drop(held);
+        assert!(ask().await.is_ok());
+    }
+
     use super::*;
 
     // media_seam_is_local_only_without_cluster:start

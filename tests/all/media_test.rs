@@ -144,15 +144,64 @@ mod tests {
             .expect("valid header string");
         assert_eq!(ct, "application/x-test-blob");
 
-        // Also reachable via the authenticated client/v1 path (unauthenticated read,
-        // per this module's simplified auth posture).
-        let dl_v1 = server
-            .get(&format!(
-                "/_matrix/client/v1/media/download/{server_name}/{media_id}"
-            ))
-            .await;
+        // Also reachable via the client/v1 path, with a token.
+        let v1 = format!("/_matrix/client/v1/media/download/{server_name}/{media_id}");
+        for open in [v1.clone(), v1.replace("download", "thumbnail"), "/_matrix/client/v1/media/config".into()] {
+            let refused = server.get(&open).expect_failure().await;
+            refused.assert_status(axum::http::StatusCode::UNAUTHORIZED);
+        }
+        let dl_v1 = server.get(&v1).add_header(hn.clone(), hv.clone()).await;
         dl_v1.assert_status_ok();
         assert_eq!(dl_v1.as_bytes().to_vec(), payload);
+    }
+
+    #[tokio::test]
+    async fn what_is_served_does_not_run_in_a_browser() {
+        let server = test_server();
+        let (hn, hv) = auth(&server, "served").await;
+        for (sent, disposition) in [
+            ("text/html", "attachment"),
+            ("image/svg+xml", "attachment"),
+            ("application/pdf", "attachment"),
+            ("image/png", "inline"),
+            ("Video/MP4; codecs=avc1", "inline"),
+            ("audio/ogg", "inline"),
+        ] {
+            let up: serde_json::Value = server
+                .post("/_matrix/media/v3/upload")
+                .add_header(hn.clone(), hv.clone())
+                .content_type(sent)
+                .bytes(axum::body::Bytes::from_static(b"<script>1</script>"))
+                .await
+                .json();
+            let media = up["content_uri"].as_str().expect("content_uri").trim_start_matches("mxc://");
+            let got = server.get(&format!("/_matrix/media/v3/download/{media}")).await;
+            let header = |name: &str| got.header(name).to_str().expect("header").to_string();
+            assert_eq!(header("content-disposition"), disposition, "{sent}");
+            assert_eq!(header("x-content-type-options"), "nosniff");
+            assert!(header("content-security-policy").contains("sandbox"));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_image_of_too_many_pixels_is_not_decoded() {
+        let server = test_server();
+        let (hn, hv) = auth(&server, "pixels").await;
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_luma8(10_000, 5_001)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .expect("png");
+        let up: serde_json::Value = server
+            .post("/_matrix/media/v3/upload")
+            .add_header(hn, hv)
+            .content_type("image/png")
+            .bytes(png.into_inner().into())
+            .await
+            .json();
+        let media = up["content_uri"].as_str().expect("content_uri").trim_start_matches("mxc://");
+        let path = format!("/_matrix/media/v3/thumbnail/{media}?width=8&height=8");
+        let got = server.get(&path).expect_failure().await;
+        got.assert_status(axum::http::StatusCode::PAYLOAD_TOO_LARGE);
     }
 
     // upload_requires_auth:start
@@ -271,7 +320,8 @@ mod tests {
         assert_eq!(size, AppState::new().max_media_upload_bytes());
 
         // Also reachable via the client/v1 media config mount.
-        let resp_v1 = server.get("/_matrix/client/v1/media/config").await;
+        let (hn, hv) = auth(&server, "conf").await;
+        let resp_v1 = server.get("/_matrix/client/v1/media/config").add_header(hn, hv).await;
         resp_v1.assert_status_ok();
         let body_v1: serde_json::Value = resp_v1.json();
         assert_eq!(

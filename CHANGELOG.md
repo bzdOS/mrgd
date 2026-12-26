@@ -39,6 +39,12 @@ Changes of behaviour:
 - Links in the hub repository are not followed, neither when it is written nor
   when it is read.
 - Deeply nested JSON is refused. Libraries with known flaws are updated.
+- A downloaded file never runs in a browser as a page of the server: only
+  pictures, video and sound are shown in place, the rest is saved.
+- `/_matrix/client/v1/media` asks for a token, as the specification says. The
+  old `/_matrix/media/v3` addresses work as before.
+- A few thumbnails are made at a time, and none of an image over 32 MiB or
+  50 megapixels.
 - A hub repository whose files have other than ordinary names (`..`, a slash or
   a backslash in a name, a spelling of `.git`) is refused as a whole, and
   nothing on disk is changed. A project slug must be such a name too.

@@ -217,15 +217,15 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route(
             "/_matrix/client/v1/media/download/{server_name}/{media_id}",
-            get(routes::media::get_download),
+            get(routes::media::get_download_v1),
         )
         .route(
             "/_matrix/client/v1/media/thumbnail/{server_name}/{media_id}",
-            get(routes::media::get_thumbnail),
+            get(routes::media::get_thumbnail_v1),
         )
         .route(
             "/_matrix/client/v1/media/config",
-            get(routes::media::get_config),
+            get(routes::media::get_config_v1),
         )
         .route(
             "/_matrix/media/v3/upload",
