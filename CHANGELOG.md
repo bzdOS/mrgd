@@ -37,6 +37,9 @@ Changes of behaviour:
 - Long or unusual names are handled without errors, and a request that fails
   inside the server no longer breaks the ones after it.
 - Links in the hub repository are not followed.
+- A hub repository whose files have other than ordinary names (`..`, a slash or
+  a backslash in a name, a spelling of `.git`) is refused as a whole, and
+  nothing on disk is changed. A project slug must be such a name too.
 - A hub package writes only in the actions its built-in plugin declares as
   writing.
 - A hub first loaded without its history now takes one commit in each exchange

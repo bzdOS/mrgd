@@ -14,7 +14,7 @@
 // DEPENDENCIES: std only.
 // PUBLIC_API: ENV_READONLY, requested, seal, check, is_sealed, write, append,
 //          replace, append_owner_record, create_dir_all, remove_file, remove_dir_all,
-//          hold, plain, open, read, read_to_string, read_dir
+//          hold, plain, safe_name, join_tree, open, read, read_to_string, read_dir
 // END_AI_HEADER
 
 //! Writes outside a sealed directory pass through unchanged, so callers do not
@@ -91,10 +91,22 @@ pub fn hold(dir: &Path) {
 //   sideEffects: reads the environment and the file system
 // plain:end
 pub fn plain(path: &Path) -> io::Result<()> {
-    let below = |root: &Path| {
+    let climbs = |rest: &Path| {
+        if !rest.components().any(|part| part == std::path::Component::ParentDir) {
+            return Ok(());
+        }
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("\"..\" in a path of the hub is refused: {}", path.display()),
+        ))
+    };
+    let mut inside = false;
+    let mut below = |root: &Path| {
         let Ok(rest) = path.strip_prefix(root) else {
             return Ok(());
         };
+        inside = true;
+        climbs(rest)?;
         let mut at = root.to_path_buf();
         for part in rest.components() {
             at.push(part);
@@ -118,29 +130,72 @@ pub fn plain(path: &Path) -> io::Result<()> {
         }
     }
     let held = HELD.read().unwrap_or_else(|e| e.into_inner());
-    held.iter().try_for_each(|root| below(root))
+    held.iter().try_for_each(|root| below(root))?;
+    // Outside every hub known here nothing says where the root ends.
+    if inside {
+        return Ok(());
+    }
+    climbs(path)
+}
+
+// CONTRACT: Whether `name` is one ordinary file name of a hub: not empty, no
+// separator or drive letter, not "." or "..", and no spelling of ".git" that
+// NTFS or HFS+ would take for it.
+pub fn safe_name(name: &str) -> bool {
+    if name.contains(['/', '\\', '\0']) {
+        return false;
+    }
+    if let [letter, b':', ..] = name.as_bytes() {
+        if letter.is_ascii_alphabetic() {
+            return false;
+        }
+    }
+    // HFS+ skips these when it compares names.
+    let seen: String = name
+        .chars()
+        .filter(|c| !matches!(c, '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{206a}'..='\u{206f}' | '\u{feff}'))
+        .collect();
+    // NTFS: a stream name, trailing dots and spaces are not part of the name.
+    let stem = seen.split(':').next().unwrap_or("").trim_end_matches(['.', ' ']);
+    !stem.is_empty() && !stem.eq_ignore_ascii_case(".git") && !stem.eq_ignore_ascii_case("git~1")
+}
+
+// CONTRACT: The one way a path is made from a name a repository gave: `relative`
+// with "/" between safe names, below `root`.
+pub fn join_tree(root: &Path, relative: &str) -> io::Result<PathBuf> {
+    let mut path = root.to_path_buf();
+    for name in relative.split('/') {
+        if !safe_name(name) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("unsafe file name in the hub: {relative:?}"),
+            ));
+        }
+        path.push(name);
+    }
+    Ok(path)
 }
 
 // CONTRACT: std::fs::File::open for a hub file.
-pub(crate) fn open(path: impl AsRef<Path>) -> io::Result<std::fs::File> {
+pub fn open(path: impl AsRef<Path>) -> io::Result<std::fs::File> {
     plain(path.as_ref())?;
     std::fs::File::open(path)
 }
 
 // CONTRACT: std::fs::read for a hub file.
-pub(crate) fn read(path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
+pub fn read(path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
     plain(path.as_ref())?;
     std::fs::read(path)
 }
 
 // CONTRACT: std::fs::read_to_string for a hub file.
-pub(crate) fn read_to_string(path: impl AsRef<Path>) -> io::Result<String> {
+pub fn read_to_string(path: impl AsRef<Path>) -> io::Result<String> {
     plain(path.as_ref())?;
     std::fs::read_to_string(path)
 }
 
 // CONTRACT: std::fs::read_dir for a hub directory.
-pub(crate) fn read_dir(path: impl AsRef<Path>) -> io::Result<std::fs::ReadDir> {
+pub fn read_dir(path: impl AsRef<Path>) -> io::Result<std::fs::ReadDir> {
     plain(path.as_ref())?;
     std::fs::read_dir(path)
 }

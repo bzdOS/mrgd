@@ -1570,6 +1570,7 @@ pub fn join(hub_dir: &Path, node_id: &str, invite_json: &str) -> Result<(), HubE
     crate::hub_write::write(&info.join("exclude"), ".mxstate/\n")
         .map_err(|e| format!("{}: {e}", info.display()))?;
     let repo = git_sync::open(hub_dir)?;
+    git_sync::check_names(&repo, tip).map_err(|why| HubError::new(kind::REFUSED, why))?;
     #[cfg(feature = "hub-git")]
     super::space::require_checkout(&repo, None, tip)?;
     super::unpack::checkout_first(&repo, &branch, tip, &|_, _| ())?;

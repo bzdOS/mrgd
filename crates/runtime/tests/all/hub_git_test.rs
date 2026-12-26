@@ -1030,3 +1030,38 @@ fn asking_after_an_exchange_reads_no_unchanged_file() {
     assert!(details.get("unsent").is_none(), "{details:?}");
     assert!(read < 1_000_000, "{read} bytes read for the state");
 }
+
+#[test]
+fn a_repository_with_an_unsafe_file_name_is_refused_at_the_first_load_and_later() {
+    let server = Server::start("names", 1000);
+    let work = server.dir.join("work");
+    // git itself makes no such tree: it is written as bytes.
+    let poison = || {
+        let blob = run("git", &work, &["rev-parse", "HEAD:projects/alpha.md"]);
+        let mut data = b"100644 ../victim\0".to_vec();
+        data.extend((0..20).map(|i| u8::from_str_radix(&blob[2 * i..2 * i + 2], 16).expect("hex")));
+        std::fs::write(server.dir.join("tree.raw"), data).expect("tree");
+        let tree = run("git", &work, &["hash-object", "-t", "tree", "-w", "--literally", "../tree.raw"]);
+        let commit = run("git", &work, &["commit-tree", &tree, "-p", "HEAD", "-m", "poison"]);
+        run("git", &work, &["push", "-q", "origin", &format!("{commit}:refs/heads/main")]);
+    };
+    let good = server.git(&["rev-parse", "main"]);
+    std::fs::write(server.dir.join("victim"), "kept\n").expect("victim");
+    let kept = || std::fs::read_to_string(server.dir.join("victim")).ok();
+
+    poison();
+    let (a, a_dir) = server.device("a");
+    let error = a.join(&server.record(A).to_string()).expect_err("refused");
+    assert!(error.to_string().contains("unsafe file name"), "{error}");
+    assert!(!a_dir.join("projects/alpha.md").exists(), "nothing is written");
+    assert_eq!(kept().as_deref(), Some("kept\n"));
+
+    server.git(&["update-ref", "refs/heads/main", &good]);
+    let (b, b_dir) = server.device("b");
+    join(&b, &server.record(B));
+    poison();
+    let error = b.sync().expect_err("refused");
+    assert!(error.to_string().contains("unsafe file name"), "{error}");
+    assert_eq!(std::fs::read_to_string(b_dir.join("projects/alpha.md")).unwrap(), "# Alpha\n");
+    assert_eq!(kept().as_deref(), Some("kept\n"));
+}

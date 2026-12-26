@@ -481,13 +481,14 @@ fn prepare(
 //   output: Ok
 //   sideEffects: the worktree, the branch, .mxstate
 // check_out:end
-fn check_out(
+pub(super) fn check_out(
     hub_dir: &Path,
     node: &str,
     main: Oid,
     written: &dyn Fn(usize, usize),
 ) -> Result<(), HubError> {
     let repo = git_sync::open(hub_dir)?;
+    git_sync::check_names(&repo, main).map_err(|why| HubError::new(kind::REFUSED, why))?;
     let state = hub_dir.join(".mxstate");
     hub_write::create_dir_all(&state).map_err(at(&state))?;
     let marker = state.join(CHECKING_OUT);
@@ -524,7 +525,9 @@ fn remove_tree_files(repo: &Repository, hub_dir: &Path, main: Oid) -> Result<(),
     tree.walk(TreeWalkMode::PreOrder, |dir, entry| {
         if entry.kind() != Some(ObjectType::Tree) {
             if let Ok(name) = entry.name() {
-                let _ = hub_write::remove_file(&hub_dir.join(format!("{dir}{name}")));
+                if let Ok(file) = hub_write::join_tree(hub_dir, &format!("{dir}{name}")) {
+                    let _ = hub_write::remove_file(&file);
+                }
             }
         }
         TreeWalkResult::Ok

@@ -14,7 +14,7 @@
 
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
-use std::path::{Component, Path};
+use std::path::Path;
 
 use git2::build::CheckoutBuilder;
 use git2::{IndexEntry, IndexTime, ObjectType, Oid, Repository, TreeWalkMode, TreeWalkResult};
@@ -45,6 +45,7 @@ pub(crate) fn checkout_first(
     tip: Oid,
     written: &dyn Fn(usize, usize),
 ) -> Result<(), String> {
+    crate::git_sync::check_names(repo, tip)?;
     if let Err(e) = checkout(repo, tip, LARGE, written) {
         // A file cut short would stand in the way of every later try.
         remove_cut(repo, tip);
@@ -69,7 +70,9 @@ fn remove_cut(repo: &Repository, tip: Oid) {
     let _ = tree.walk(TreeWalkMode::PreOrder, |dir, entry| {
         if entry.kind() == Some(ObjectType::Blob) {
             if let (Ok(name), Ok(blob)) = (entry.name(), repo.find_blob(entry.id())) {
-                let path = root.join(format!("{dir}{name}"));
+                let Ok(path) = crate::hub_write::join_tree(root, &format!("{dir}{name}")) else {
+                    return TreeWalkResult::Ok;
+                };
                 let cut = crate::hub_write::read(&path).is_ok_and(|there| {
                     there.len() < blob.content().len() && blob.content().starts_with(&there)
                 });
@@ -214,13 +217,7 @@ fn index_entry(meta: &std::fs::Metadata, file: &Large) -> IndexEntry {
 fn write_large(repo: &Repository, root: &Path, file: &Large) -> Result<std::fs::Metadata, String> {
     let io = |e: std::io::Error| failed(format!("{}: {e}", file.path));
     let relative = Path::new(&file.path);
-    let inside = relative
-        .components()
-        .all(|part| matches!(part, Component::Normal(name) if !name.eq_ignore_ascii_case(".git")));
-    if !inside {
-        return Err(failed(format!("unsafe path {}", file.path)));
-    }
-    let target = root.join(relative);
+    let target = crate::hub_write::join_tree(root, &file.path).map_err(io)?;
     let mut dir = root.to_path_buf();
     for part in relative.parent().into_iter().flat_map(Path::components) {
         dir.push(part);
@@ -345,6 +342,19 @@ fn unpack_whole(git_dir: &Path, id: Oid, out: &mut impl Write) -> Result<bool, S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_large_file_is_not_written_under_a_name_of_the_git_directory() {
+        let base = test_dir::TestDir::new(format!("hub-unpack-names-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let repo = Repository::init(&base).unwrap();
+        let id = repo.blob(b"content").unwrap();
+        for path in ["git~1/x", ".git./x", ".g\u{200c}it/x", "../x", "a\\b"] {
+            let file = Large { path: path.to_string(), id, mode: 0o100644 };
+            assert!(write_large(&repo, &base, &file).is_err(), "{path}");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn large_files_are_streamed_and_the_worktree_is_clean() {

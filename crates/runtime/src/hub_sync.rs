@@ -40,6 +40,8 @@ pub mod peer;
 pub(crate) mod recover;
 #[cfg(feature = "hub-git")]
 pub(crate) mod join;
+#[cfg(all(test, unix, feature = "hub-git"))]
+mod names_test;
 #[cfg(feature = "hub-git")]
 pub(crate) mod remote;
 #[cfg(feature = "hub-git")]

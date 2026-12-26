@@ -397,6 +397,18 @@ pub(super) fn fetch_main(
             false => not_reached(message, &heard),
         }
     });
+    // Before anything is written from it.
+    let result = result.and_then(|tips| {
+        let refused = |why: String| HubError::new(kind::REFUSED, why);
+        let repo = git_sync::open(hub_dir).map_err(refused)?;
+        for tip in [tips.0, tips.1].into_iter().flatten() {
+            // A tip the refspec did not ask for is not here.
+            if repo.find_commit(tip).is_ok() {
+                git_sync::check_names(&repo, tip).map_err(refused)?;
+            }
+        }
+        Ok(tips)
+    });
     (result, heard)
 }
 

@@ -26,11 +26,11 @@ use crate::hub_error::HubError;
 use crate::hub_write;
 
 /// Holds the target tree of a checkout that has not finished.
-const MARKER: &str = "mrgd-checkout";
+pub(super) const MARKER: &str = "mrgd-checkout";
 /// Not empty while a process is writing the repository.
 const WRITING: &str = "mrgd-writing";
 /// The marker of a checkout that answered with an error.
-const FAILED: &str = "mrgd-checkout-failed";
+pub(super) const FAILED: &str = "mrgd-checkout-failed";
 
 /// The owner lock, released when its node goes. Closing the file is not
 /// enough: a process another thread is starting holds a copy of the descriptor
@@ -245,7 +245,9 @@ pub(crate) fn settle(repo: &Repository) -> Result<(), String> {
     let git = |e: git2::Error| fail(e.message().to_string());
     let root = repo.workdir().ok_or_else(|| fail("no worktree".into()))?;
     let target = Oid::from_str(text.trim()).and_then(|id| repo.find_tree(id));
-    if let Ok(target) = target {
+    // Nothing is touched by the names of a tree that is refused.
+    let target = target.ok().filter(|t| crate::git_sync::check_names(repo, t.id()).is_ok());
+    if let Some(target) = target {
         let head = repo.head().and_then(|h| h.peel_to_tree()).map_err(git)?;
         let diff = repo
             .diff_tree_to_tree(Some(&head), Some(&target), None)
@@ -259,7 +261,9 @@ pub(crate) fn settle(repo: &Repository) -> Result<(), String> {
                 let blob = repo.find_blob(entry.id()).ok()?;
                 Some(blob.content().to_vec())
             };
-            put_back(&root.join(path), content(&head), content(&target))
+            let below = path.to_str().ok_or_else(|| fail("a path that is not text".into()))?;
+            let file = hub_write::join_tree(root, below).map_err(|e| fail(e.to_string()))?;
+            put_back(&file, content(&head), content(&target))
                 .map_err(|e| fail(format!("{}: {e}", path.display())))?;
         }
     }
@@ -322,7 +326,7 @@ fn put_back(file: &Path, head: Option<Vec<u8>>, wanted: Option<Vec<u8>>) -> std:
 // a change of this hub. The only writer (`alone`) puts back every path of the
 // checkout; elsewhere only what is missing or holds a beginning of what was
 // being written, since anything else there was written by someone since.
-fn undo_cut_checkout(hub_dir: &Path, alone: bool) -> Result<(), String> {
+pub(super) fn undo_cut_checkout(hub_dir: &Path, alone: bool) -> Result<(), String> {
     let marker = hub_dir.join(".git").join(MARKER);
     let Ok(text) = std::fs::read_to_string(&marker) else {
         return Ok(());
@@ -332,7 +336,8 @@ fn undo_cut_checkout(hub_dir: &Path, alone: bool) -> Result<(), String> {
     crate::git_sync::no_links(&repo)?;
     // An unreadable marker was itself cut off: the checkout had not begun.
     if let Ok(target) = Oid::from_str(text.trim()) {
-        if let Ok(target) = repo.find_tree(target) {
+        let checked = crate::git_sync::check_names(&repo, target).is_ok();
+        if let (true, Ok(target)) = (checked, repo.find_tree(target)) {
             let head = repo.head().and_then(|h| h.peel_to_tree()).map_err(git)?;
             let diff = repo
                 .diff_tree_to_tree(Some(&head), Some(&target), None)
@@ -344,13 +349,16 @@ fn undo_cut_checkout(hub_dir: &Path, alone: bool) -> Result<(), String> {
                 let Some(path) = delta.new_file().path().or(delta.old_file().path()) else {
                     continue;
                 };
-                if !alone && !cut_short(&repo, &hub_dir.join(path), delta.new_file().id()) {
+                let Some(file) = path.to_str().and_then(|below| hub_write::join_tree(hub_dir, below).ok()) else {
+                    continue;
+                };
+                if !alone && !cut_short(&repo, &file, delta.new_file().id()) {
                     continue;
                 }
                 if head.get_path(path).is_ok() {
                     back.path(path);
                     any = true;
-                } else if let Err(e) = hub_write::remove_file(&hub_dir.join(path)) {
+                } else if let Err(e) = hub_write::remove_file(&file) {
                     if e.kind() != std::io::ErrorKind::NotFound {
                         return Err(format!("{}: {e}", path.display()));
                     }
