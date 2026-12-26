@@ -96,7 +96,7 @@ Things to know before exposing it:
 - Set `MATRIX_HS_SERVER_NAME` before creating users; changing it later
   invalidates them. The API is plain HTTP, so put a TLS reverse proxy in front.
 - A room keeps 10000 events by default (`MATRIX_HS_ROOMLOG_MAX_EVENTS`, `0`
-  turns the limit off). The cut is irreversible and replicates to peers.
+  turns the limit off). The cut is irreversible; each node cuts by its own limit.
 - A node configured to talk to peers refuses to start without
   `MATRIX_HS_KEYS_PSK`, the same value on every node. The binary does not read
   `MATRIX_HS_KEYS_PSK_FILE`; the FreeBSD rc.d script loads it into the variable.

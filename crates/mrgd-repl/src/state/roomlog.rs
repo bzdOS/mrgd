@@ -80,9 +80,9 @@ impl AppState {
     //            No-op when the cap is 0 (the default) or the log is under it, so this
     //            is cheap enough to call after every insert.
     //
-    //            IRREVERSIBLE and CLUSTER-WIDE: the watermark propagates on the next
-    //            delta and every peer adopts it. This is deletion, not trimming — a
-    //            client can no longer page back past it anywhere in the cluster.
+    //            IRREVERSIBLE on this node: this is deletion, not trimming. Peers
+    //            learn the watermark from the next delta, for ordering only, and
+    //            cut by their own limit.
     //
     //            Hysteresis: a run starts only once the log is more than
     //            roomlog_gc_slack(cap) events past the cap. A room sitting exactly at

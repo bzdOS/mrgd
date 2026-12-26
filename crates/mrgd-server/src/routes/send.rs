@@ -290,8 +290,8 @@ pub async fn insert_pdu(
         {
             delta_bytes = crate::substrate::matrix_events::delta_to_bytes(&crate::substrate::matrix_events::RoomLogDelta {
                 pdus: vec![pdu.clone()],
-                // Carry this room's GC watermark on every send, so peers adopt it
-                // from ordinary traffic instead of waiting for a catch-up pass.
+                // Carry this room's GC watermark on every send, so peers stop
+                // waiting for what is below it without a catch-up pass.
                 collected_depth: log.gone_depth(),
             });
         }
