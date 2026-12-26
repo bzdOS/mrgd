@@ -44,12 +44,15 @@ pub(crate) fn scope_of(arg: &str, bare_slug: bool) -> Scope {
     if arg == hub_room_id() {
         return Scope::All;
     }
-    match project_slug_from_room_id(arg) {
-        Some(slug) => Scope::Project(slug.to_string()),
-        None if bare_slug && !arg.is_empty() && !arg.starts_with('!') => {
-            Scope::Project(arg.to_string())
-        }
-        None => Scope::Nothing,
+    let slug = match project_slug_from_room_id(arg) {
+        Some(slug) => slug,
+        None if bare_slug && !arg.starts_with('!') => arg,
+        None => return Scope::Nothing,
+    };
+    // The slug names a file under projects/.
+    match crate::hub_write::safe_name(slug) {
+        true => Scope::Project(slug.to_string()),
+        false => Scope::Nothing,
     }
 }
 
@@ -459,4 +462,19 @@ pub(crate) fn presence(dir: &Path, within: Option<Duration>) -> Vec<Value> {
     rows.truncate(PEOPLE_MAX);
     rows.iter_mut().for_each(scrub);
     rows
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+
+    #[test]
+    fn a_slug_that_is_not_a_file_name_is_no_project() {
+        let room = |slug: &str| crate::hub::project_room_id(slug);
+        for slug in ["../outside", "..", "a/b", "a\\b", ".git"] {
+            assert!(matches!(scope_of(slug, true), Scope::Nothing), "{slug}");
+            assert!(matches!(scope_of(&room(slug), false), Scope::Nothing), "{slug}");
+        }
+        assert!(matches!(scope_of("alpha.v2", true), Scope::Project(s) if s == "alpha.v2"));
+    }
 }
