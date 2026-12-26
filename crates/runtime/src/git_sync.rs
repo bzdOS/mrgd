@@ -466,7 +466,7 @@ pub(crate) fn push(remote: &str, branch: &str, cwd: &Path) -> Result<(), String>
 //   output: Ok, or the library's refusal for any other local change
 //   sideEffects: the worktree and the index
 // checkout_safely:end
-fn checkout_safely(repo: &Repository, target: &git2::Object<'_>) -> Result<(), git2::Error> {
+pub(crate) fn checkout_safely(repo: &Repository, target: &git2::Object<'_>) -> Result<(), git2::Error> {
     let mut checkout = CheckoutBuilder::new();
     checkout.safe();
     let (Some(root), Ok(head)) = (repo.workdir(), repo.head().and_then(|h| h.peel_to_tree()))

@@ -353,6 +353,7 @@ pub(super) fn fetch_main(
     link: &Link,
     identity: Option<ssh::Identity>,
     depth: i32,
+    refspec: &str,
     taken: &(dyn Fn(u64, bool) -> bool + Sync),
 ) -> (Result<Tips, HubError>, ssh::Heard) {
     // A download that would fill the disk is given up while there is room.
@@ -379,9 +380,8 @@ pub(super) fn fetch_main(
         if depth > 0 {
             options.depth(depth);
         }
-        let refspec = format!("+refs/heads/{BRANCH}:refs/remotes/{REMOTE}/{BRANCH}");
         remote
-            .fetch(&[refspec.as_str()], Some(&mut options), None)
+            .fetch(&[refspec], Some(&mut options), None)
             .map_err(failed("fetch"))?;
         let heads = remote.list().map_err(failed("fetch"))?;
         let find = |name: String| heads.iter().find(|h| h.name() == name).map(|h| h.oid());
@@ -527,6 +527,104 @@ fn anchor(repo: &git2::Repository) -> Option<Oid> {
     (head == seen || repo.graph_descendant_of(head, seen).unwrap_or(false)).then_some(seen)
 }
 
+/// The refspec that brings main.
+pub(super) fn main_refspec() -> String {
+    format!("+refs/heads/{BRANCH}:refs/remotes/{REMOTE}/{BRANCH}")
+}
+
+// adopt:start
+//   purpose: The repository took a commit of this device that is not here (the
+//            hub was put back from a copy, or joined again): it takes nothing
+//            that does not come after it. Make HEAD descend from it; a log of this
+//            device with lines only there is written as the accepted one with
+//            the lines made here after it, so what the repository has already
+//            taken stays the beginning. Lines moved into another log (a month)
+//            are not written twice.
+//   input:  hub directory, node, the accepted commit (fetched, one deep)
+//   output: Ok
+//   sideEffects: a merge commit, the branch and the worktree
+// adopt:end
+fn adopt(hub_dir: &Path, node: &str, accepted: Oid) -> Result<(), String> {
+    let repo = git_sync::open_to_write(hub_dir)?;
+    let head = repo
+        .head()
+        .and_then(|h| h.peel_to_commit())
+        .map_err(failed("sync"))?;
+    let accepted = repo.find_commit(accepted).map_err(failed("sync"))?;
+    let tree = head.tree().map_err(failed("sync"))?;
+    let marks = [format!(".{node}."), format!(".{node}-")];
+    let logs = |of: &git2::Tree<'_>| -> Result<Vec<(String, Vec<u8>)>, String> {
+        let mut found = Vec::new();
+        of.walk(git2::TreeWalkMode::PreOrder, |dir, entry| {
+            let name = entry.name().unwrap_or_default();
+            let path = format!("{dir}{name}");
+            if path.ends_with(".jsonl") && marks.iter().any(|mark| path.contains(mark)) {
+                if let Ok(blob) = repo.find_blob(entry.id()) {
+                    found.push((path, blob.content().to_vec()));
+                }
+            }
+            git2::TreeWalkResult::Ok
+        })
+        .map_err(failed("sync"))?;
+        Ok(found)
+    };
+    let lines = |data: &'_ [u8]| -> Vec<Vec<u8>> {
+        data.split(|byte| *byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .map(<[u8]>::to_vec)
+            .collect()
+    };
+    let here = logs(&tree)?;
+    let mut updates = git2::build::TreeUpdateBuilder::new();
+    for (path, data) in logs(&accepted.tree().map_err(failed("sync"))?)? {
+        let same: Vec<Vec<u8>> = here
+            .iter()
+            .filter(|(other, _)| *other == path)
+            .flat_map(|(_, data)| lines(data))
+            .collect();
+        let moved: std::collections::HashSet<Vec<u8>> = here
+            .iter()
+            .filter(|(other, _)| *other != path)
+            .flat_map(|(_, data)| lines(data))
+            .collect();
+        let mut kept: Vec<Vec<u8>> = lines(&data)
+            .into_iter()
+            .filter(|line| !moved.contains(line))
+            .collect();
+        let known: std::collections::HashSet<Vec<u8>> = kept.iter().cloned().collect();
+        let had: std::collections::HashSet<&Vec<u8>> = same.iter().collect();
+        if kept.iter().all(|line| had.contains(line)) {
+            continue;
+        }
+        kept.extend(same.iter().filter(|line| !known.contains(*line)).cloned());
+        let mut content = kept.join(&b'\n');
+        content.push(b'\n');
+        let blob = repo.blob(&content).map_err(failed("sync"))?;
+        updates.upsert(path, blob, git2::FileMode::Blob);
+    }
+    let id = updates
+        .create_updated(&repo, &tree)
+        .map_err(failed("sync"))?;
+    let joined = repo.find_tree(id).map_err(failed("sync"))?;
+    let who = git2::Signature::now(node, &format!("{node}@local")).map_err(failed("sync"))?;
+    crate::hub_sync::recover::checkout_marked(&repo, id, || {
+        git_sync::checkout_safely(&repo, joined.as_object()).map_err(failed("sync"))?;
+        let made = repo
+            .commit(
+                None,
+                &who,
+                &who,
+                "merge: what the hub took from this node\n",
+                &joined,
+                &[&accepted, &head],
+            )
+            .map_err(failed("sync"))?;
+        let mut branch = repo.head().map_err(failed("sync"))?;
+        branch.set_target(made, "merge").map_err(failed("sync"))?;
+        Ok(())
+    })
+}
+
 // take:start
 //   purpose: Bring main into the local branch: nothing, a fast-forward or a
 //            merge. Everything local is committed. A shallow hub (`apart`: the
@@ -626,6 +724,7 @@ fn exchange(
         link,
         identity.clone(),
         i32::from(shallow),
+        &main_refspec(),
         &|received, indexing| {
             let phase = if indexing { "unpack" } else { "download" };
             show(
@@ -643,6 +742,21 @@ fn exchange(
     let (main, there) = fetched.map_err(proven)?;
     let main =
         main.ok_or_else(|| HubError::new(kind::REFUSED, "hub sync: the repository has no main"))?;
+    let missing = there.filter(|accepted| {
+        git_sync::open(hub_dir).is_ok_and(|repo| repo.find_commit(*accepted).is_err())
+    });
+    if missing.is_some() {
+        let refspec = format!("+refs/nodes/{}:refs/mrgd/accepted", link.node);
+        let (fetched, _) = fetch_main(
+            hub_dir,
+            link,
+            identity.clone(),
+            i32::from(shallow),
+            &refspec,
+            &|_, _| true,
+        );
+        fetched.map_err(proven)?;
+    }
     let (lost, head) = {
         let _writers = lock(files);
         commit(hub_dir, &link.node)?;
@@ -651,6 +765,9 @@ fn exchange(
         git_sync::open_to_write(hub_dir)?
             .reference(TAKEN, main, true, "taken")
             .map_err(failed("sync"))?;
+        if let Some(accepted) = missing {
+            adopt(hub_dir, &link.node, accepted)?;
+        }
         // Every exchange brings a pack of its own.
         pack::tidy(hub_dir)?;
         (lost, git_sync::head_oid(hub_dir)?)
@@ -660,7 +777,7 @@ fn exchange(
     // A head that is main has nothing of this device's to send, and a push of
     // it may cost the whole tree: libgit2 leaves out only what the server
     // names, and main may have moved on by then.
-    if head == main {
+    if head == main && missing.is_none() {
         repo.reference(&tracking, head, true, "fetch")
             .map_err(failed("sync"))?;
         record(hub_dir, link, head, None)?;

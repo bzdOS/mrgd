@@ -364,3 +364,107 @@ fn a_device_with_nothing_of_its_own_sends_nothing() {
         );
     }
 }
+
+fn copy_of(from: &Path, to: &Path) {
+    let _ = std::fs::remove_dir_all(to);
+    run("cp", from.parent().unwrap(), &["-a", from.to_str().unwrap(), to.to_str().unwrap()]);
+}
+
+/// Two records pushed, then the hub put back as it was after the first one.
+fn put_back_from_a_copy(name: &str, main_took_the_second: bool) {
+    let server = Server::start(name, 1000);
+    let (a, a_dir) = server.device("a");
+    join(&a, &server.record(A));
+    add(&a, "one");
+    synced(&a);
+    server.merge_devices();
+    synced(&a);
+    drop(a);
+    let copy = server.dir.join("copy");
+    copy_of(&a_dir, &copy);
+    let a = HubNode::open(&a_dir, "phone", crate::fixture::package()).expect("open");
+    add(&a, "two");
+    synced(&a);
+    if main_took_the_second {
+        server.merge_devices();
+    }
+    drop(a);
+    copy_of(&copy, &a_dir);
+    let a = HubNode::open(&a_dir, "phone", crate::fixture::package()).expect("open");
+    // the app syncs as soon as the hub opens; a record made before that would
+    // take the number of the record the copy does not have
+    synced(&a);
+    add(&a, "three");
+    synced(&a);
+    let status = parsed::<()>(Ok(a.status()));
+    assert!(status.get("unsent").is_none(), "{status}");
+    converges(&server, &a, &a_dir, &["one", "three", "two"]);
+    let lines = own_lines(&server, "tasks.");
+    for title in ["one", "two", "three"] {
+        let found = lines.iter().filter(|l| l.contains(&format!("\"{title}\""))).count();
+        assert_eq!(found, 1, "{title}: {lines:#?}");
+    }
+    let commits = commits_here(&a_dir);
+    assert!(commits < 12, "{commits}");
+}
+
+#[test]
+fn a_hub_put_back_from_a_copy_sends_again() {
+    put_back_from_a_copy("restored", false);
+}
+
+#[test]
+fn a_hub_put_back_from_a_copy_of_a_taken_record_sends_again() {
+    put_back_from_a_copy("restoredtaken", true);
+}
+
+#[test]
+fn a_record_made_before_the_first_sync_of_a_copy_loses_no_line() {
+    let server = Server::start("restoredearly", 1000);
+    let (a, a_dir) = server.device("a");
+    join(&a, &server.record(A));
+    add(&a, "one");
+    synced(&a);
+    server.merge_devices();
+    synced(&a);
+    drop(a);
+    let copy = server.dir.join("copy");
+    copy_of(&a_dir, &copy);
+    let a = HubNode::open(&a_dir, "phone", crate::fixture::package()).expect("open");
+    add(&a, "two");
+    synced(&a);
+    server.merge_devices();
+    drop(a);
+    copy_of(&copy, &a_dir);
+    let a = HubNode::open(&a_dir, "phone", crate::fixture::package()).expect("open");
+    add(&a, "three");
+    synced(&a);
+    server.merge_devices();
+    let lines = own_lines(&server, "tasks.");
+    // main's lines stay where they are, the new one goes after them
+    exactly_once(&lines, &["one", "two", "three"]);
+}
+
+#[test]
+fn what_was_accepted_stays_before_what_a_copy_added() {
+    let server = Server::start("restoredorder", 1000);
+    let (a, a_dir) = server.device("a");
+    join(&a, &server.record(A));
+    add(&a, "one");
+    synced(&a);
+    server.merge_devices();
+    synced(&a);
+    drop(a);
+    let copy = server.dir.join("copy");
+    copy_of(&a_dir, &copy);
+    let a = HubNode::open(&a_dir, "phone", crate::fixture::package()).expect("open");
+    add(&a, "two");
+    synced(&a);
+    drop(a);
+    copy_of(&copy, &a_dir);
+    let a = HubNode::open(&a_dir, "phone", crate::fixture::package()).expect("open");
+    add(&a, "three");
+    synced(&a);
+    server.merge_devices();
+    exactly_once(&own_lines(&server, "tasks."), &["one", "two", "three"]);
+}

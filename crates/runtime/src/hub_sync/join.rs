@@ -356,7 +356,14 @@ fn download(hub: &Hub, link: &Link, joining: &mut Joining) -> Result<Oid, HubErr
         );
         !hub.stop.load(Ordering::SeqCst)
     };
-    let (fetched, heard) = remote::fetch_main(hub.dir, link, identity, depth, &taken);
+    let (fetched, heard) = remote::fetch_main(
+        hub.dir,
+        link,
+        identity,
+        depth,
+        &remote::main_refspec(),
+        &taken,
+    );
     *joining = seen.into_inner().unwrap_or_else(|e| e.into_inner());
     joining.answered |= heard.answered;
 
