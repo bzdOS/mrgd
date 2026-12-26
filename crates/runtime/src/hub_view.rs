@@ -12,7 +12,7 @@
 // END_AI_HEADER
 
 use crate::hub::{hub_room_id, project_slug_from_room_id, redact_secrets};
-use crate::hub_scan::{self, Fields, Stamp};
+use crate::hub_scan::{self, Fields, Review, Stamp};
 use serde_json::{json, Map, Value};
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
@@ -99,6 +99,7 @@ fn scrub_event(v: &mut Value) -> bool {
 struct Card<'a> {
     id: &'a str,
     fields: &'a Fields,
+    review: &'a Review,
     last: &'a Stamp,
 }
 
@@ -164,6 +165,35 @@ impl Card<'_> {
         out.insert("status".into(), json!(self.status()));
         if let Some(at) = self.updated() {
             out.insert("updated".into(), json!(at));
+        }
+        if !self.closed() {
+            if !self.fields.extra.is_empty() {
+                let mut extra = Value::Object(
+                    self.fields
+                        .extra
+                        .iter()
+                        .map(|(k, v)| (k.to_string(), v.clone()))
+                        .collect(),
+                );
+                scrub_event(&mut extra);
+                out.insert("extra".into(), extra);
+            }
+            // only while a project has not agreed
+            if self.review.iter().any(|(_, said)| *said != Some(true)) {
+                let marks: Vec<Value> = self
+                    .review
+                    .iter()
+                    .map(|(project, said)| {
+                        let said = match said {
+                            Some(true) => "agree",
+                            Some(false) => "object",
+                            None => "pending",
+                        };
+                        json!({"project": &**project, "said": said})
+                    })
+                    .collect();
+                out.insert("review".into(), Value::Array(marks));
+            }
         }
         Value::Object(out)
     }
@@ -276,6 +306,7 @@ pub(crate) fn task_cards(dir: &Path, scope: &Scope) -> Kanban {
                 Card {
                     id,
                     fields: &t.fields,
+                    review: &t.review,
                     last: &t.last,
                 },
                 t.seq,
@@ -308,6 +339,7 @@ pub(crate) fn activity(dir: &Path, slugs: &[String]) -> Vec<(usize, Option<u64>)
         let card = Card {
             id,
             fields: &t.fields,
+            review: &t.review,
             last: &t.last,
         };
         if let Some(project) = t.fields.project.as_deref().filter(|_| !card.closed()) {
@@ -351,6 +383,7 @@ pub(crate) fn task_card(dir: &Path, id: &str) -> Option<Value> {
         Card {
             id,
             fields: &task.fields,
+            review: &task.review,
             last: &task.last,
         }
         .to_value(),

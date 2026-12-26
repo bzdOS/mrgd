@@ -217,6 +217,69 @@ pub(crate) struct Fields {
     pub(crate) assignee: Option<Box<str>>,
     pub(crate) depends_on: Option<Vec<String>>,
     pub(crate) status: Option<Box<str>>,
+    /// What else the task object said, kept as it came and not read here; a
+    /// null takes the key away.
+    pub(crate) extra: Vec<(Box<str>, Value)>,
+}
+
+// The bounds of what a task keeps beyond the known fields: a foreign writer must
+// not grow the fold.
+const EXTRA_KEYS_MAX: usize = 32;
+const EXTRA_KEY_BYTES_MAX: usize = 64;
+const EXTRA_VALUE_BYTES_MAX: usize = 1024;
+const EXTRA_TOTAL_BYTES_MAX: usize = 4096;
+
+// Fields read by name, and the two that name the task and its hold.
+const KNOWN_FIELDS: [&str; 10] = [
+    "id",
+    "project",
+    "title",
+    "text",
+    "importance",
+    "assignee",
+    "depends_on",
+    "status",
+    "review",
+    "node",
+];
+
+// CONTRACT: A value without the nulls inside it: a card holds none.
+fn without_nulls(v: &Value) -> Value {
+    match v {
+        Value::Object(o) => Value::Object(
+            o.iter()
+                .filter(|(_, v)| !v.is_null())
+                .map(|(k, v)| (k.clone(), without_nulls(v)))
+                .collect(),
+        ),
+        Value::Array(a) => Value::Array(
+            a.iter()
+                .filter(|v| !v.is_null())
+                .map(without_nulls)
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+// CONTRACT: Bytes of one kept value as it is written.
+fn value_bytes(v: &Value) -> usize {
+    v.to_string().len()
+}
+
+// CONTRACT: Set one unknown key of a task, the latest value winning. A null takes
+// the key away, and so does a value that no longer fits: an older one would be a
+// lie.
+fn keep(extra: &mut Vec<(Box<str>, Value)>, key: &str, value: &Value) {
+    extra.retain(|(k, _)| &**k != key);
+    if value.is_null() || extra.len() >= EXTRA_KEYS_MAX {
+        return;
+    }
+    let size = value_bytes(value);
+    let held: usize = extra.iter().map(|(k, v)| k.len() + value_bytes(v)).sum();
+    if held + key.len() + size <= EXTRA_TOTAL_BYTES_MAX {
+        extra.push((key.into(), value.clone()));
+    }
 }
 
 impl Fields {
@@ -243,6 +306,32 @@ impl Fields {
             let list = deps.as_array().map(Vec::as_slice).unwrap_or_default();
             self.depends_on = Some(list.iter().filter_map(|d| id_text(Some(d))).collect());
         }
+        // A flat line is an event and a task at once: its other keys are the
+        // event's own.
+        if of_task {
+            // What one line may hold: twice what a task keeps.
+            let mut held = 0;
+            for (key, value) in v.as_object().into_iter().flatten() {
+                if KNOWN_FIELDS.contains(&key.as_str())
+                    || key.len() > EXTRA_KEY_BYTES_MAX
+                    || self.extra.len() >= 2 * EXTRA_KEYS_MAX
+                {
+                    continue;
+                }
+                let size = value_bytes(value);
+                // the null stays: it is what takes the key away, and so does a
+                // value too large to keep
+                let kept = if value.is_null() || size > EXTRA_VALUE_BYTES_MAX {
+                    Value::Null
+                } else if held + size <= 2 * EXTRA_TOTAL_BYTES_MAX {
+                    held += size;
+                    without_nulls(value)
+                } else {
+                    continue;
+                };
+                self.extra.push((key.as_str().into(), kept));
+            }
+        }
     }
 
     fn apply(&mut self, patch: &Fields) {
@@ -250,6 +339,9 @@ impl Fields {
             ($($f:ident),*) => { $( if patch.$f.is_some() { self.$f = patch.$f.clone(); } )* };
         }
         over!(project, title, text, importance, assignee, depends_on, status);
+        for (key, value) in &patch.extra {
+            keep(&mut self.extra, key, value);
+        }
     }
 }
 
@@ -283,6 +375,8 @@ pub(crate) fn stamp_ms(ts: &str) -> u64 {
 
 // CONTRACT: One task event as the fold reads it.
 struct Event {
+    /// What the event says about the task's review.
+    pub(crate) review: Option<Round>,
     at: u64,
     ts: Box<str>,
     kind: Kind,
@@ -324,7 +418,13 @@ fn parse_event(v: Value) -> Option<Event> {
         "reopen" => Some(false),
         _ => None,
     };
+    let review = match kind {
+        Kind::Add => task.and_then(|t| t.get("review")).map(need_of),
+        Kind::Note if ev == "review" => v.get("r").and_then(Round::of),
+        _ => None,
+    };
     Some(Event {
+        review,
         at: at_ms(&v),
         ts: v
             .get("ts")
@@ -346,9 +446,64 @@ fn parse_event(v: Value) -> Option<Event> {
     })
 }
 
+// CONTRACT: One step of a task's cross-project review.
+pub(crate) enum Round {
+    /// A round opens and names the projects that must rule; none for a task
+    /// that is not held.
+    Need(Vec<Box<str>>),
+    /// One project's word: agreed or not.
+    Verdict(Box<str>, bool),
+}
+
+/// Who must rule on a task and what each said, in the round that is open.
+pub(crate) type Review = Vec<(Box<str>, Option<bool>)>;
+
+const REVIEW_PROJECTS_MAX: usize = 32;
+
+// CONTRACT: The record of a round as a `need` writes it, in an event or in the
+// task object of an `add`.
+fn need_of(r: &Value) -> Round {
+    let exempt = r.get("exempt").and_then(Value::as_bool) == Some(true);
+    let need = r.get("need").and_then(Value::as_array).filter(|_| !exempt);
+    Round::Need(
+        need.into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|p| p.len() <= EXTRA_KEY_BYTES_MAX)
+            .take(REVIEW_PROJECTS_MAX)
+            .map(Box::from)
+            .collect(),
+    )
+}
+
+impl Round {
+    fn of(r: &Value) -> Option<Round> {
+        match r.get("kind").and_then(Value::as_str)? {
+            "need" => Some(need_of(r)),
+            "verdict" => Some(Round::Verdict(
+                r.get("project")?.as_str()?.into(),
+                r.get("verdict").and_then(Value::as_str) == Some("agree"),
+            )),
+            _ => None,
+        }
+    }
+
+    fn apply(&self, review: &mut Review) {
+        match self {
+            Round::Need(need) => *review = need.iter().map(|p| (p.clone(), None)).collect(),
+            Round::Verdict(project, agreed) => {
+                if let Some(said) = review.iter_mut().find(|(p, _)| p == project) {
+                    said.1 = Some(*agreed);
+                }
+            }
+        }
+    }
+}
+
 // CONTRACT: One task after the fold; `seq` grows with its last event.
 pub(crate) struct Task {
     pub(crate) fields: Fields,
+    pub(crate) review: Review,
     pub(crate) seq: usize,
     /// The latest place in time order among the events applied to the task.
     pub(crate) last: Stamp,
@@ -508,7 +663,22 @@ fn fold(
                 let mut fields = ev.fields.as_deref().cloned().unwrap_or_default();
                 fields.status.get_or_insert_with(|| "open".into());
                 let last = Stamp::default();
-                tasks.insert(id.clone(), Task { fields, seq, last });
+                let mut review = Review::new();
+                if let Some(round) = &ev.review {
+                    round.apply(&mut review);
+                }
+                for (key, value) in std::mem::take(&mut fields.extra) {
+                    keep(&mut fields.extra, &key, &value);
+                }
+                tasks.insert(
+                    id.clone(),
+                    Task {
+                        fields,
+                        review,
+                        seq,
+                        last,
+                    },
+                );
                 used.insert(id.clone());
                 remap.insert(key, id.clone());
                 top = top.max(id.parse().unwrap_or(0));
@@ -530,13 +700,25 @@ fn fold(
                 }
                 id
             }
-            Kind::Note => remapped(),
+            Kind::Note => {
+                let id = remapped();
+                if let (Some(round), Some(task)) = (&ev.review, tasks.get_mut(&id)) {
+                    round.apply(&mut task.review);
+                }
+                id
+            }
             Kind::Flat => {
                 let task = tasks.entry(ev.id.clone()).or_insert_with(|| {
                     let mut fields = Fields::default();
                     fields.status = Some("open".into());
                     let last = Stamp::default();
-                    Task { fields, seq, last }
+                    let review = Review::new();
+                    Task {
+                        fields,
+                        review,
+                        seq,
+                        last,
+                    }
                 });
                 if let Some(f) = &ev.fields {
                     task.fields.apply(f);

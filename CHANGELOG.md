@@ -60,6 +60,9 @@ Changes of behaviour:
   and puts small pack files together.
 - A hub restored from a copy, or joined again under its name, is taken by the
   repository again instead of being refused for good.
+- For plugin authors: a task card carries the fields the core does not know
+  under `extra`, within bounds, while the task is open, and `review` while a
+  project has not yet agreed.
 
 ## 0.1.2
 
