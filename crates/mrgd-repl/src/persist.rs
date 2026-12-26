@@ -159,13 +159,15 @@ impl PersistCtx {
             // Best-effort: create directory structure.  Errors are printed but not fatal.
             // What is here is closed to other accounts, and so is what older
             // versions left.
-            let made = mrgd_core::durable::create_private_dir(&dir.join("rooms"))
-                .and_then(|()| mrgd_core::durable::close_to_others(dir));
-            if let Err(e) = made {
+            if let Err(e) = mrgd_core::durable::create_private_dir(&dir.join("rooms")) {
                 eprintln!(
                     "matrix-hs persist: private directory {}: {e}",
                     dir.display()
                 );
+            }
+            // One that cannot be closed is said, and the node starts.
+            if let Err(e) = mrgd_core::durable::close_to_others(dir) {
+                eprintln!("matrix-hs persist: {}: {e}", dir.display());
             }
         }
         PersistCtx { data_dir, unwritten: Default::default(), behind: Default::default() }

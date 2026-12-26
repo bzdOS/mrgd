@@ -1,13 +1,33 @@
 use super::*;
 
+// The signing key kept in `dir`, made there on the first start. The directory
+// comes first: nothing else has made it yet.
+fn load_node_key(dir: &Path, node_id: &str) -> Result<NodeSigner, String> {
+    mrgd_core::durable::create_private_dir(dir)
+        .map_err(|e| e.to_string())
+        .and_then(|()| NodeSigner::load_or_generate(dir, node_id.to_string()))
+        .map_err(|e| {
+            format!(
+                "the node's signing key cannot be kept in the data directory {}: {e}",
+                dir.display()
+            )
+        })
+}
+
+// CONTRACT: The node can keep its signing key in `dir`; asked at start, so that
+// the answer is an error message and not a node that changes keys.
+pub fn ensure_node_key(dir: &Path, node_id: &str) -> Result<(), String> {
+    load_node_key(dir, node_id).map(drop)
+}
+
 // build_signer:start
 //   purpose: Construct this node's NodeSigner plus a NodeKeyStore pre-seeded with the
 //            node's own pubkey (a node always TOFU-trusts its own key — inserted here so
 //            self-signed PDUs verify locally without any network round-trip).
 //            When data_dir is Some: the ed25519 seed is persisted to
-//            <data_dir>/node_ed25519.key via NodeSigner::load_or_generate — survives
-//            restarts.  On load/generate failure (e.g. unwritable dir), falls back to a
-//            fresh RANDOM key via NodeSigner::generate() and logs why.
+//            <data_dir>/node_ed25519.key (ensure_node_key) — survives restarts.  A key
+//            that cannot be read or kept stops the start: peers that learnt one key
+//            refuse events signed with the next one.
 //            When data_dir is None (in-memory AppState variants — new()/with_server_name()/
 //            tests): uses NodeSigner::generate() — a random unforgeable key, NOT persisted
 //            across restarts (acceptable: these variants have no durable state to protect).
@@ -17,22 +37,13 @@ use super::*;
 //           persistence directory (mirrors PersistCtx::new's data_dir)
 //   output: (Arc<NodeSigner>, Arc<NodeKeyStore>) — key_store already contains node_id's
 //           own pubkey
-//   sideEffects: may create/read <data_dir>/node_ed25519.key; writes to stderr if
-//                load_or_generate fails (then falls back, does not panic)
+//   sideEffects: may create <data_dir> and <data_dir>/node_ed25519.key; panics
+//                when the key cannot be read or written there
 // build_signer:end
 pub(crate) fn build_signer(node_id: &str, data_dir: Option<&Path>) -> (Arc<NodeSigner>, Arc<NodeKeyStore>) {
     let signer = match data_dir {
-        Some(dir) => match NodeSigner::load_or_generate(dir, node_id.to_string()) {
-            Ok(s) => s,
-            Err(e) => {
-                mrgd_core::wall_eprintln!(
-                    "[matrix-hs] NodeSigner::load_or_generate({}) failed: {e} — \
-                     falling back to a random ephemeral key for node_id={node_id:?}",
-                    dir.display()
-                );
-                NodeSigner::generate(node_id.to_string())
-            }
-        },
+        // A server asks ensure_node_key first and reports; this is for who did not.
+        Some(dir) => load_node_key(dir, node_id).unwrap_or_else(|e| panic!("{e}")),
         None => NodeSigner::generate(node_id.to_string()),
     };
     // Trust anchor (internal-task). With MATRIX_HS_NODE_KEYS set, the set of nodes is fixed

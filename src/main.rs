@@ -695,6 +695,11 @@ async fn build_state(
     registration: RegistrationGate,
 ) -> Result<std::sync::Arc<AppState>, Box<dyn std::error::Error + Send + Sync>> {
     let data_dir: Option<PathBuf> = std::env::var("MATRIX_HS_DATA_DIR").ok().map(PathBuf::from);
+    if let Some(dir) = data_dir.as_deref() {
+        let server_name =
+            std::env::var("MATRIX_HS_SERVER_NAME").unwrap_or_else(|_| "localhost".to_string());
+        mrgd::state::ensure_node_key(dir, &server_name)?;
+    }
 
     #[cfg(feature = "cluster")]
     {

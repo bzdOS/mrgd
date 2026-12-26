@@ -98,6 +98,14 @@ pub unsafe extern "C" fn mrgd_embed_start(
             Err(_) => return 0,
         }
     };
+    if let Some(dir) = &data_dir {
+        let server_name =
+            std::env::var("MATRIX_HS_SERVER_NAME").unwrap_or_else(|_| "localhost".to_string());
+        if let Err(e) = crate::state::ensure_node_key(dir, &server_name) {
+            eprintln!("[embed] {e}");
+            return 0;
+        }
+    }
     let rt = match tokio::runtime::Runtime::new() {
         Ok(rt) => rt,
         Err(_) => return 0,

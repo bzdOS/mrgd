@@ -1128,9 +1128,10 @@ pub struct RelayRuntime {
 
 impl RelayRuntime {
     pub fn open(data_dir: PathBuf, cfg: RelayConfig) -> Result<Arc<Self>, String> {
-        mrgd_core::durable::create_private_dir(&data_dir)
-            .and_then(|()| mrgd_core::durable::close_to_others(&data_dir))
-            .map_err(|e| format!("relay data dir: {e}"))?;
+        mrgd_core::durable::create_private_dir(&data_dir).map_err(|e| format!("relay data dir: {e}"))?;
+        if let Err(e) = mrgd_core::durable::close_to_others(&data_dir) {
+            eprintln!("relay data dir {}: {e}", data_dir.display());
+        }
         let store = RelayStore::open(data_dir.clone(), cfg.clone())?;
         let mailbox = InviteMailbox::open(&data_dir, cfg.clone())?;
         let acl = AclTable::open(&data_dir)?;

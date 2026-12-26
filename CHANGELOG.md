@@ -47,6 +47,9 @@ Changes of behaviour:
   50 megapixels.
 - Journals and data directories are for the server's own account only
   (directories 0700, files 0600); what is already there is closed at start.
+  What cannot be closed is counted in the log and does not stop the start.
+- A first start without the data directory keeps its signing key; a node that
+  cannot keep the key does not start, instead of taking a new one.
 - A push gateway is dialled only over http or https, without following
   redirects, and not at a loopback, private or link-local address. A gateway of
   your own at such an address is named in `MATRIX_HS_PUSH_ALLOW_HOSTS`

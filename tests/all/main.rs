@@ -43,6 +43,7 @@ mod keys_cluster_test;
 mod keys_test;
 mod hub_reads_test;
 mod data_dir_modes_test;
+mod first_start_test;
 mod lock_poison_test;
 mod locked_json_test;
 mod secret_files_test;

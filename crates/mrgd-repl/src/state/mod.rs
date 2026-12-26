@@ -112,6 +112,7 @@ mod roomlog;
 mod timeline;
 
 use node_keys::build_signer;
+pub use node_keys::ensure_node_key;
 pub use pushers::PusherRecord;
 pub use authority::{check_message, check_state, level_of, redacted_id, Source, StateError};
 pub use timeline::RoomTimeline;
