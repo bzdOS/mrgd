@@ -534,8 +534,11 @@ pub(super) fn main_refspec() -> String {
 // adopt:start
 //   purpose: The repository took a commit of this device that is not here (the
 //            hub was put back from a copy, or joined again): it takes nothing
-//            that does not come after it. Make HEAD descend from it, adding the
-//            lines of this device's logs that only it still holds.
+//            that does not come after it. Make HEAD descend from it; a log of this
+//            device with lines only there is written as the accepted one with
+//            the lines made here after it, so what the repository has already
+//            taken stays the beginning. Lines moved into another log (a month)
+//            are not written twice.
 //   input:  hub directory, node, the accepted commit (fetched, one deep)
 //   output: Ok
 //   sideEffects: a merge commit, the branch and the worktree
@@ -571,29 +574,30 @@ fn adopt(hub_dir: &Path, node: &str, accepted: Oid) -> Result<(), String> {
             .collect()
     };
     let here = logs(&tree)?;
-    let known: std::collections::HashSet<Vec<u8>> =
-        here.iter().flat_map(|(_, data)| lines(data)).collect();
     let mut updates = git2::build::TreeUpdateBuilder::new();
     for (path, data) in logs(&accepted.tree().map_err(failed("sync"))?)? {
-        let missing: Vec<Vec<u8>> = lines(&data)
-            .into_iter()
-            .filter(|line| !known.contains(line))
+        let same: Vec<Vec<u8>> = here
+            .iter()
+            .filter(|(other, _)| *other == path)
+            .flat_map(|(_, data)| lines(data))
             .collect();
-        if missing.is_empty() {
+        let moved: std::collections::HashSet<Vec<u8>> = here
+            .iter()
+            .filter(|(other, _)| *other != path)
+            .flat_map(|(_, data)| lines(data))
+            .collect();
+        let mut kept: Vec<Vec<u8>> = lines(&data)
+            .into_iter()
+            .filter(|line| !moved.contains(line))
+            .collect();
+        let known: std::collections::HashSet<Vec<u8>> = kept.iter().cloned().collect();
+        let had: std::collections::HashSet<&Vec<u8>> = same.iter().collect();
+        if kept.iter().all(|line| had.contains(line)) {
             continue;
         }
-        let mut content = here
-            .iter()
-            .find(|(here, _)| *here == path)
-            .map(|(_, data)| data.clone())
-            .unwrap_or_default();
-        for line in missing {
-            if content.last().is_some_and(|byte| *byte != b'\n') {
-                content.push(b'\n');
-            }
-            content.extend_from_slice(&line);
-            content.push(b'\n');
-        }
+        kept.extend(same.iter().filter(|line| !known.contains(*line)).cloned());
+        let mut content = kept.join(&b'\n');
+        content.push(b'\n');
         let blob = repo.blob(&content).map_err(failed("sync"))?;
         updates.upsert(path, blob, git2::FileMode::Blob);
     }

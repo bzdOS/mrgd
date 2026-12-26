@@ -444,3 +444,27 @@ fn a_record_made_before_the_first_sync_of_a_copy_loses_no_line() {
     // main's lines stay where they are, the new one goes after them
     exactly_once(&lines, &["one", "two", "three"]);
 }
+
+#[test]
+fn what_was_accepted_stays_before_what_a_copy_added() {
+    let server = Server::start("restoredorder", 1000);
+    let (a, a_dir) = server.device("a");
+    join(&a, &server.record(A));
+    add(&a, "one");
+    synced(&a);
+    server.merge_devices();
+    synced(&a);
+    drop(a);
+    let copy = server.dir.join("copy");
+    copy_of(&a_dir, &copy);
+    let a = HubNode::open(&a_dir, "phone", crate::fixture::package()).expect("open");
+    add(&a, "two");
+    synced(&a);
+    drop(a);
+    copy_of(&copy, &a_dir);
+    let a = HubNode::open(&a_dir, "phone", crate::fixture::package()).expect("open");
+    add(&a, "three");
+    synced(&a);
+    server.merge_devices();
+    exactly_once(&own_lines(&server, "tasks."), &["one", "two", "three"]);
+}
