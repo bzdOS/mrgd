@@ -144,13 +144,13 @@ mod tests {
             .expect("valid header string");
         assert_eq!(ct, "application/x-test-blob");
 
-        // Also reachable via the client/v1 path, with a token.
+        // Also reachable via the client/v1 path, without a token: players of
+        // released clients send none. The same protective headers go with it.
         let v1 = format!("/_matrix/client/v1/media/download/{server_name}/{media_id}");
-        for open in [v1.clone(), v1.replace("download", "thumbnail"), "/_matrix/client/v1/media/config".into()] {
-            let refused = server.get(&open).expect_failure().await;
-            refused.assert_status(axum::http::StatusCode::UNAUTHORIZED);
-        }
-        let dl_v1 = server.get(&v1).add_header(hn.clone(), hv.clone()).await;
+        let dl_v1 = server.get(&v1).await;
+        assert_eq!(dl_v1.header("content-disposition").to_str().expect("header"), "attachment");
+        assert_eq!(dl_v1.header("x-content-type-options").to_str().expect("header"), "nosniff");
+        assert!(dl_v1.header("content-security-policy").to_str().expect("header").contains("sandbox"));
         dl_v1.assert_status_ok();
         assert_eq!(dl_v1.as_bytes().to_vec(), payload);
     }
@@ -166,6 +166,13 @@ mod tests {
             ("image/png", "inline"),
             ("Video/MP4; codecs=avc1", "inline"),
             ("audio/ogg", "inline"),
+            ("audio/x-m4a", "inline"),
+            ("audio/m4a", "inline"),
+            ("audio/x-wav", "inline"),
+            ("audio/opus", "inline"),
+            ("application/ogg", "inline"),
+            ("video/x-matroska", "inline"),
+            ("video/3gpp", "inline"),
         ] {
             let up: serde_json::Value = server
                 .post("/_matrix/media/v3/upload")
@@ -320,8 +327,7 @@ mod tests {
         assert_eq!(size, AppState::new().max_media_upload_bytes());
 
         // Also reachable via the client/v1 media config mount.
-        let (hn, hv) = auth(&server, "conf").await;
-        let resp_v1 = server.get("/_matrix/client/v1/media/config").add_header(hn, hv).await;
+        let resp_v1 = server.get("/_matrix/client/v1/media/config").await;
         resp_v1.assert_status_ok();
         let body_v1: serde_json::Value = resp_v1.json();
         assert_eq!(

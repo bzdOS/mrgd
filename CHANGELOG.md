@@ -41,8 +41,8 @@ Changes of behaviour:
 - Deeply nested JSON is refused. Libraries with known flaws are updated.
 - A downloaded file never runs in a browser as a page of the server: only
   pictures, video and sound are shown in place, the rest is saved.
-- `/_matrix/client/v1/media` asks for a token, as the specification says. The
-  old `/_matrix/media/v3` addresses work as before.
+- Reading media needs no token yet, under `/_matrix/client/v1/media` too:
+  players of released clients send none. It will be asked for later.
 - A few thumbnails are made at a time, and none of an image over 32 MiB or
   50 megapixels.
 - Journals and data directories are for the server's own account only

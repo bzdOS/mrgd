@@ -22,8 +22,11 @@
 //          Auth posture (deliberately simple, per task scope):
 //            - Upload: REQUIRES a valid signed Bearer token (extract_caller, reused
 //              from routes/keys.rs) — an unauthenticated client cannot mint mxc:// ids.
-//            - Download / thumbnail / config: a token under client/v1/media, as the
-//              spec asks; the legacy media/v3 paths stay open reads.
+//            - Download / thumbnail / config: UNAUTHENTICATED under both prefixes.
+//              The spec asks for a token under client/v1/media, but released
+//              BareChat (0.7.0) hands that URL to its audio and video players,
+//              which send none. The requirement comes back once clients have
+//              moved on; until then whoever knows a media id can read it.
 //
 //          What is served never runs in a browser as a page of this server: no
 //          sniffing, a sandbox, and a download unless the type is in INLINE_TYPES.
@@ -319,40 +322,14 @@ pub async fn get_config(State(state): State<Arc<AppState>>) -> Json<Value> {
     Json(json!({ "m.upload.size": state.max_media_upload_bytes() }))
 }
 
-// CONTRACT: The client/v1/media mounts: get_download, get_thumbnail and
-// get_config for a caller with a token.
-pub async fn get_download_v1(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    path: Path<(String, String)>,
-) -> Result<Response, HsError> {
-    authenticate(&headers, &state)?;
-    get_download(State(state), path).await
-}
-
-pub async fn get_thumbnail_v1(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    path: Path<(String, String)>,
-    params: Query<ThumbnailParams>,
-) -> Result<Response, HsError> {
-    authenticate(&headers, &state)?;
-    get_thumbnail(State(state), path, params).await
-}
-
-pub async fn get_config_v1(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-) -> Result<Json<Value>, HsError> {
-    authenticate(&headers, &state)?;
-    Ok(get_config(State(state)).await)
-}
-
 // Types a browser only shows or plays. SVG and HTML are not among them: they run.
 const INLINE_TYPES: &[&str] = &[
     "image/png", "image/jpeg", "image/gif", "image/webp", "image/avif", "image/bmp",
-    "video/mp4", "video/webm", "video/ogg", "video/quicktime",
-    "audio/mpeg", "audio/ogg", "audio/mp4", "audio/aac", "audio/wav", "audio/flac", "audio/webm",
+    "image/heic", "image/heif",
+    "video/mp4", "video/webm", "video/ogg", "video/quicktime", "video/3gpp", "video/x-matroska",
+    "video/x-msvideo", "application/ogg",
+    "audio/mpeg", "audio/ogg", "audio/opus", "audio/mp4", "audio/m4a", "audio/x-m4a", "audio/aac",
+    "audio/wav", "audio/x-wav", "audio/flac", "audio/webm",
 ];
 
 // bytes_response:start
