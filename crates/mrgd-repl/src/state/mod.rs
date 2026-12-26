@@ -477,6 +477,22 @@ impl AppState {
         self.hub_operators.lock().ok().and_then(|list| list.clone())
     }
 
+    // CONTRACT: The push gateways allowed at a private address: "host" or
+    // "host:port" (tests, embedders; otherwise MATRIX_HS_PUSH_ALLOW_HOSTS).
+    pub fn set_push_allow_hosts(&self, hosts: Vec<String>) {
+        if let Ok(mut slot) = self.push.allow_hosts.lock() {
+            *slot = Some(hosts);
+        }
+    }
+
+    pub fn push_allow_hosts(&self) -> Vec<String> {
+        let set = self.push.allow_hosts.lock().ok().and_then(|hosts| hosts.clone());
+        set.unwrap_or_else(|| {
+            let env = std::env::var("MATRIX_HS_PUSH_ALLOW_HOSTS").unwrap_or_default();
+            env.split(',').map(str::trim).filter(|h| !h.is_empty()).map(str::to_string).collect()
+        })
+    }
+
     // CONTRACT: Name the operators on this state (tests, embedders).
     pub fn set_hub_operators(&self, operators: Vec<String>) {
         if let Ok(mut slot) = self.hub_operators.lock() {
@@ -2375,6 +2391,9 @@ pub struct PushState {
     /// routes/push.rs::dispatch_push to decide who/where to POST message
     /// notifications. Node-local only — NOT persisted, NOT cluster-replicated.
     pub pushers: Mutex<HashMap<(String, String, String), PusherRecord>>,
+    /// Gateways that may be at a private address, when set here instead of
+    /// MATRIX_HS_PUSH_ALLOW_HOSTS.
+    pub allow_hosts: Mutex<Option<Vec<String>>>,
 }
 
 // AccountData:start

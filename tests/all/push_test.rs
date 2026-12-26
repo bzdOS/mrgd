@@ -232,6 +232,69 @@ mod tests {
         )
     }
 
+    // One message from one user to a room where the other has a pusher at `url`.
+    async fn send_to_a_pusher(allow: &[&str], url: &str) {
+        let state = AppState::new();
+        state.set_push_allow_hosts(allow.iter().map(|h| h.to_string()).collect());
+        let server = TestServer::new(mrgd::router(state));
+        let (alice_name, alice_val) = register_and_bearer(&server, "alice").await;
+        let (bob_name, bob_val) = register_and_bearer(&server, "bob").await;
+        server
+            .post("/_matrix/client/v3/pushers/set")
+            .add_header(bob_name.clone(), bob_val.clone())
+            .json(&json!({ "app_id": "a", "pushkey": "k", "kind": "http", "app_display_name": "A",
+                "device_display_name": "D", "lang": "en", "data": { "url": url } }))
+            .await
+            .assert_status_ok();
+        let room_id = server
+            .post("/_matrix/client/v3/createRoom")
+            .add_header(alice_name.clone(), alice_val.clone())
+            .json(&json!({ "preset": "public_chat" }))
+            .await
+            .json::<Value>()["room_id"]
+            .as_str()
+            .expect("room_id")
+            .to_string();
+        server
+            .post(&format!("/_matrix/client/v3/join/{room_id}"))
+            .add_header(bob_name, bob_val)
+            .json(&json!({}))
+            .await
+            .assert_status_ok();
+        server
+            .put(&format!("/_matrix/client/v3/rooms/{room_id}/send/m.room.message/t"))
+            .add_header(alice_name, alice_val)
+            .json(&json!({ "msgtype": "m.text", "body": "hi" }))
+            .await
+            .assert_status_ok();
+    }
+
+    #[tokio::test]
+    async fn a_private_gateway_is_dialled_only_when_allowed() {
+        let (url, received, arrived) = start_mock_gateway().await;
+        send_to_a_pusher(&[], &url).await;
+        let waited = tokio::time::timeout(std::time::Duration::from_secs(2), arrived.notified()).await;
+        assert!(waited.is_err(), "{:?}", received.lock().expect("lock"));
+    }
+
+    #[tokio::test]
+    async fn a_redirect_from_a_gateway_is_not_followed() {
+        let (url, received, arrived) = start_mock_gateway().await;
+        let app = axum::Router::new().route(
+            "/notify",
+            axum::routing::post(move || {
+                let url = url.clone();
+                async move { axum::response::Redirect::temporary(&url) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let first = format!("http://{}/notify", listener.local_addr().expect("address"));
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        send_to_a_pusher(&["127.0.0.1"], &first).await;
+        let waited = tokio::time::timeout(std::time::Duration::from_secs(2), arrived.notified()).await;
+        assert!(waited.is_err(), "{:?}", received.lock().expect("lock"));
+    }
+
     // dispatch_posts_to_mock_gateway:start
     //   purpose: End-to-end proof of the push dispatch path: alice sends a message
     //            in a room bob has joined; bob has a pusher registered pointing at a
@@ -241,7 +304,9 @@ mod tests {
     // dispatch_posts_to_mock_gateway:end
     #[tokio::test]
     async fn dispatch_posts_to_mock_gateway() {
-        let server = test_server();
+        let state = AppState::new();
+        state.set_push_allow_hosts(vec!["127.0.0.1".to_string()]);
+        let server = TestServer::new(mrgd::router(state));
         let (alice_name, alice_val) = register_and_bearer(&server, "alice").await;
         let (bob_name, bob_val) = register_and_bearer(&server, "bob").await;
 

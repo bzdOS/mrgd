@@ -36,13 +36,18 @@
 //          The external gateway itself (e.g. sygnal, translating this call into an
 //          APNs/FCM push) is explicitly NOT this module's concern — data.url is
 //          whatever the client registered, and this module is only responsible for
-//          making the documented Push Gateway API call to it.
+//          making the documented Push Gateway API call to it. The URL is the
+//          client's word: only http(s), no redirects, and no address inside the
+//          server's own networks unless MATRIX_HS_PUSH_ALLOW_HOSTS names it.
 // DEPENDENCIES: axum (via caller), reqwest, serde_json, AppState, tokio::spawn
 // PUBLIC_API: dispatch_push
 // END_AI_HEADER
 
 use serde_json::{json, Value};
+#[cfg(feature = "http-client")]
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+#[cfg(feature = "http-client")]
 use std::time::Duration;
 
 use crate::state::AppState;
@@ -120,20 +125,13 @@ pub fn dispatch_push(
             // /send request path. Errors are logged and swallowed; a dead gateway
             // must never panic or back-pressure message sending.
             #[cfg(feature = "http-client")]
+            let allowed = state.push_allow_hosts();
+            #[cfg(feature = "http-client")]
             tokio::spawn(async move {
-                // no_proxy(): a gateway URL is dialled directly. This also sidesteps a
-                // host-specific gotcha (documented in this deployment's operating
-                // notes) where an ambient http_proxy/https_proxy env cannot route to
-                // loopback/LAN targets — relevant for locally co-located gateways and
-                // for tests that point data.url at a mock server on 127.0.0.1.
-                let client = match reqwest::Client::builder()
-                    .timeout(Duration::from_secs(5))
-                    .no_proxy()
-                    .build()
-                {
+                let client = match gateway_client(&url, &allowed).await {
                     Ok(c) => c,
                     Err(e) => {
-                        mrgd_core::wall_eprintln!("[matrix-hs] push dispatch: reqwest client build failed: {e}");
+                        mrgd_core::wall_eprintln!("[matrix-hs] push dispatch: gateway {url:?} not dialled: {e}");
                         return;
                     }
                 };
@@ -156,5 +154,102 @@ pub fn dispatch_push(
                 let _ = (&url, &notification);
             }
         }
+    }
+}
+
+// CONTRACT: Whether `address` is one a stranger on the internet could mean: not
+// this machine, not a private, shared or link-local network.
+#[cfg(feature = "http-client")]
+fn is_public(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
+            !(v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_documentation()
+                || a == 0
+                || a >= 240
+                || (a == 100 && (64..128).contains(&b))
+                || (a == 192 && b == 0 && c == 0)
+                || (a == 198 && (b == 18 || b == 19)))
+        }
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            let v4_in = |high: u16, low: u16| {
+                is_public(IpAddr::V4(std::net::Ipv4Addr::from(u32::from(high) << 16 | u32::from(low))))
+            };
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_public(IpAddr::V4(v4));
+            }
+            // NAT64 and 6to4 carry the IPv4 address that is reached.
+            if s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+                return v4_in(s[6], s[7]);
+            }
+            if s[0] == 0x2002 {
+                return v4_in(s[1], s[2]);
+            }
+            // What is left of the internet is 2000::/3.
+            s[0] & 0xe000 == 0x2000
+        }
+    }
+}
+
+// CONTRACT: A client that reaches the gateway of `url` and nothing else: no
+// proxy, no redirect, and the addresses that were checked are the ones dialled.
+#[cfg(feature = "http-client")]
+async fn gateway_client(url: &str, allowed: &[String]) -> Result<reqwest::Client, String> {
+    let url = reqwest::Url::parse(url).map_err(|e| e.to_string())?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("the scheme is neither http nor https".to_string());
+    }
+    let host = url.host_str().ok_or("no host")?;
+    let port = url.port_or_known_default().ok_or("no port")?;
+    let mut builder = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none());
+    let with_port = format!("{host}:{port}");
+    if !allowed.iter().any(|a| a.eq_ignore_ascii_case(host) || a.eq_ignore_ascii_case(&with_port)) {
+        let name = host.trim_start_matches('[').trim_end_matches(']');
+        let found: Vec<SocketAddr> = tokio::time::timeout(Duration::from_secs(5), tokio::net::lookup_host((name, port)))
+            .await
+            .map_err(|_| "the name did not resolve in time".to_string())?
+            .map_err(|e| e.to_string())?
+            .collect();
+        if found.is_empty() || !found.iter().all(|a| is_public(a.ip())) {
+            return Err("a private address; MATRIX_HS_PUSH_ALLOW_HOSTS names the ones allowed".to_string());
+        }
+        builder = builder.resolve_to_addrs(host, &found);
+    }
+    builder.build().map_err(|e| e.to_string())
+}
+
+#[cfg(all(test, feature = "http-client"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inner_addresses_are_not_public() {
+        for inner in [
+            "127.0.0.1", "10.1.2.3", "172.16.0.1", "169.254.169.254", "100.100.1.1",
+            "0.0.0.0", "255.255.255.255", "::1", "::", "fe80::1", "fd00::1", "::ffff:127.0.0.1",
+            "64:ff9b::7f00:1", "2002:0a00:0001::1",
+        ] {
+            assert!(!is_public(inner.parse().expect("address")), "{inner}");
+        }
+        for outer in ["1.1.1.1", "93.184.216.34", "2606:4700::1111", "::ffff:8.8.8.8"] {
+            assert!(is_public(outer.parse().expect("address")), "{outer}");
+        }
+    }
+
+    #[tokio::test]
+    async fn only_http_reaches_out() {
+        for url in ["file:///etc/passwd", "gopher://example.com/", "nothing", "http://[::1]:1/x", "http://localhost:1/x"] {
+            assert!(gateway_client(url, &[]).await.is_err(), "{url}");
+        }
+        assert!(gateway_client("http://localhost:1/x", &["localhost:1".to_string()]).await.is_ok());
+        assert!(gateway_client("http://localhost:2/x", &["localhost:1".to_string()]).await.is_err());
     }
 }

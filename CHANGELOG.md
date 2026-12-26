@@ -47,6 +47,10 @@ Changes of behaviour:
   50 megapixels.
 - Journals and data directories are for the server's own account only
   (directories 0700, files 0600); what is already there is closed at start.
+- A push gateway is dialled only over http or https, without following
+  redirects, and not at a loopback, private or link-local address. A gateway of
+  your own at such an address is named in `MATRIX_HS_PUSH_ALLOW_HOSTS`
+  (`host` or `host:port`, comma-separated).
 - A hub repository whose files have other than ordinary names (`..`, a slash or
   a backslash in a name, a spelling of `.git`) is refused as a whole, and
   nothing on disk is changed. A project slug must be such a name too.
