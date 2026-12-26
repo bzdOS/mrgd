@@ -2,8 +2,10 @@
 
 ## 0.1.3
 
-**Update.** This is a security release. Nodes of one cluster still trust each
-other: do not share a cluster with a node you do not control.
+**This is a security fix: update at once.**
+
+Nodes of one cluster still trust each other: do not share a cluster with a node
+you do not control.
 
 Changes of behaviour:
 
