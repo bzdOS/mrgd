@@ -45,6 +45,8 @@ Changes of behaviour:
   old `/_matrix/media/v3` addresses work as before.
 - A few thumbnails are made at a time, and none of an image over 32 MiB or
   50 megapixels.
+- Journals and data directories are for the server's own account only
+  (directories 0700, files 0600); what is already there is closed at start.
 - A hub repository whose files have other than ordinary names (`..`, a slash or
   a backslash in a name, a spelling of `.git`) is refused as a whole, and
   nothing on disk is changed. A project slug must be such a name too.

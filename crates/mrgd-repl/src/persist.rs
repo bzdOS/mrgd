@@ -157,9 +157,13 @@ impl PersistCtx {
     pub fn new(data_dir: Option<PathBuf>) -> Self {
         if let Some(ref dir) = data_dir {
             // Best-effort: create directory structure.  Errors are printed but not fatal.
-            if let Err(e) = fs::create_dir_all(dir.join("rooms")) {
+            // What is here is closed to other accounts, and so is what older
+            // versions left.
+            let made = mrgd_core::durable::create_private_dir(&dir.join("rooms"))
+                .and_then(|()| mrgd_core::durable::close_to_others(dir));
+            if let Err(e) = made {
                 eprintln!(
-                    "matrix-hs persist: create_dir_all {}/rooms: {e}",
+                    "matrix-hs persist: private directory {}: {e}",
                     dir.display()
                 );
             }
@@ -264,7 +268,7 @@ fn write_line(path: &Path, line: &str, force_sync: bool) -> Result<(), String> {
                     Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
                     _ => {}
                 }
-                v.insert(OpenOptions::new().create(true).append(true).open(path)?)
+                v.insert(mrgd_core::durable::owner_only(OpenOptions::new().create(true).append(true)).open(path)?)
             }
         };
         // Durability policy. Default: fsync every line (the journal is the ONLY
@@ -667,7 +671,7 @@ fn dedup_journal_file(path: &Path) {
         if !dropped {
             return Ok(());
         }
-        let mut tmp = File::create(&tmp_path)?;
+        let mut tmp = mrgd_core::durable::owner_only(OpenOptions::new().write(true).create(true).truncate(true)).open(&tmp_path)?;
         tmp.write_all(&kept)?;
         tmp.sync_data()?;
         drop(tmp);
@@ -802,7 +806,7 @@ pub fn compact_room_pdumeta_above(dir: &Path, room_id: &str, event_ids_kept: &Ha
             return Ok(());
         }
 
-        let mut tmp = File::create(&tmp_path)?;
+        let mut tmp = mrgd_core::durable::owner_only(OpenOptions::new().write(true).create(true).truncate(true)).open(&tmp_path)?;
         for line in &lines {
             tmp.write_all(line.as_bytes())?;
         }
@@ -839,9 +843,9 @@ pub fn persist_room_gc(dir: &Path, room_id: &str, depth: u64) {
         .join("rooms")
         .join(format!("{}.gc", sanitize_filename(room_id)));
     if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
+        let _ = mrgd_core::durable::create_private_dir(parent);
     }
-    if let Err(e) = mrgd_core::durable::replace_file(&path, depth.to_string().as_bytes(), false) {
+    if let Err(e) = mrgd_core::durable::replace_file(&path, depth.to_string().as_bytes(), true) {
         eprintln!("matrix-hs persist_room_gc {room_id}: {e}");
     }
 }
@@ -975,7 +979,7 @@ pub fn prune_room_journal(dir: &Path, room_id: &str, event_ids_kept: &HashSet<St
             }
         }
 
-        let mut tmp = File::create(&tmp_path)?;
+        let mut tmp = mrgd_core::durable::owner_only(OpenOptions::new().write(true).create(true).truncate(true)).open(&tmp_path)?;
         for line in &lines {
             tmp.write_all(line.as_bytes())?;
         }
@@ -1071,7 +1075,7 @@ pub fn compact_to_device_journal(dir: &Path, keep_msg_ids: &HashSet<String>) {
             return Ok(());
         }
 
-        let mut tmp = File::create(&tmp_path)?;
+        let mut tmp = mrgd_core::durable::owner_only(OpenOptions::new().write(true).create(true).truncate(true)).open(&tmp_path)?;
         for line in &kept {
             tmp.write_all(line.as_bytes())?;
             tmp.write_all(b"\n")?;
@@ -1459,11 +1463,11 @@ impl AppState {
         let media_dir = dir.join("media");
         let filename = sanitize_filename(media_id);
         let blob_path = media_dir.join(&filename);
-        let written = fs::create_dir_all(&media_dir)
-            .and_then(|()| mrgd_core::durable::replace_file(&blob_path, bytes, false))
+        let written = mrgd_core::durable::create_private_dir(&media_dir)
+            .and_then(|()| mrgd_core::durable::replace_file(&blob_path, bytes, true))
             .and_then(|()| {
                 let ct_path = media_dir.join(format!("{filename}.ct"));
-                mrgd_core::durable::replace_file(&ct_path, content_type.as_bytes(), false)
+                mrgd_core::durable::replace_file(&ct_path, content_type.as_bytes(), true)
             });
         written.map_err(|e| {
             let _ = fs::remove_file(&blob_path);

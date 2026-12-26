@@ -355,7 +355,7 @@ impl AclTable {
     pub fn apply(&self, keys: &NodeKeyStore, acl: &AclRecord) -> Result<(), String> {
         verify_acl(keys, acl)?;
         let body = serde_json::to_string(&acl.zids).map_err(|_| REASON_ACL_BAD_SIG.to_string())?;
-        std::fs::write(self.acl_path(&acl.room_hash), format!("{body}\n"))
+        mrgd_core::durable::replace_file(&self.acl_path(&acl.room_hash), format!("{body}\n").as_bytes(), true)
             .map_err(|e| format!("acl write: {e}"))?;
         self.map
             .lock()
@@ -602,9 +602,7 @@ impl RelayStore {
         }
         let path = self.room_path(&env.room_hash);
         use std::io::Write;
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
+        let mut f = mrgd_core::durable::owner_only(std::fs::OpenOptions::new().create(true).append(true))
             .open(&path)
             .map_err(|e| format!("relay write: {e}"))?;
         writeln!(f, "{record}").map_err(|e| format!("relay write: {e}"))?;
@@ -735,7 +733,7 @@ impl RelayStore {
                 let _ = std::fs::remove_file(&path);
             } else {
                 let text: String = kept.iter().map(|line| format!("{line}\n")).collect();
-                if let Err(e) = mrgd_core::durable::replace_file(&path, text.as_bytes(), false) {
+                if let Err(e) = mrgd_core::durable::replace_file(&path, text.as_bytes(), true) {
                     mrgd_core::wall_eprintln!("[matrix-hs] relay: rewrite {}: {e}", path.display());
                 }
             }
@@ -924,9 +922,7 @@ impl InviteMailbox {
         }
         use std::io::Write;
         let path = self.node_path(node_hash);
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
+        let mut f = mrgd_core::durable::owner_only(std::fs::OpenOptions::new().create(true).append(true))
             .open(&path)
             .map_err(|e| format!("invite mailbox write: {e}"))?;
         writeln!(f, "{record}").map_err(|e| format!("invite mailbox write: {e}"))?;
@@ -1016,7 +1012,7 @@ impl InviteMailbox {
                 let _ = std::fs::remove_file(&path);
             } else {
                 let text: String = kept.iter().map(|line| format!("{line}\n")).collect();
-                if let Err(e) = mrgd_core::durable::replace_file(&path, text.as_bytes(), false) {
+                if let Err(e) = mrgd_core::durable::replace_file(&path, text.as_bytes(), true) {
                     mrgd_core::wall_eprintln!("[matrix-hs] relay: rewrite {}: {e}", path.display());
                 }
             }
@@ -1132,6 +1128,9 @@ pub struct RelayRuntime {
 
 impl RelayRuntime {
     pub fn open(data_dir: PathBuf, cfg: RelayConfig) -> Result<Arc<Self>, String> {
+        mrgd_core::durable::create_private_dir(&data_dir)
+            .and_then(|()| mrgd_core::durable::close_to_others(&data_dir))
+            .map_err(|e| format!("relay data dir: {e}"))?;
         let store = RelayStore::open(data_dir.clone(), cfg.clone())?;
         let mailbox = InviteMailbox::open(&data_dir, cfg.clone())?;
         let acl = AclTable::open(&data_dir)?;

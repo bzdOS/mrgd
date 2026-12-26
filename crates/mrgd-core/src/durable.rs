@@ -5,6 +5,48 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+// CONTRACT: A file these options create is readable and writable by its owner
+// only (unix).
+pub fn owner_only(options: &mut OpenOptions) -> &mut OpenOptions {
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(options, 0o600);
+    options
+}
+
+// CONTRACT: The directory and any missing parent, for their owner only (unix).
+pub fn create_private_dir(path: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(path)
+}
+
+// CONTRACT: Nothing in `dir`, nor `dir` itself, is left open to the group or to
+// others (unix). The owner's own bits stay; no link below `dir` is followed.
+pub fn close_to_others(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = fs::metadata(dir)?;
+        let mode = meta.permissions().mode();
+        if mode & 0o077 != 0 {
+            fs::set_permissions(dir, fs::Permissions::from_mode(mode & !0o077))?;
+        }
+        if meta.is_dir() {
+            for entry in fs::read_dir(dir)? {
+                let entry = entry?;
+                if !entry.file_type()?.is_symlink() {
+                    close_to_others(&entry.path())?;
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
 // CONTRACT: The file is the old content or the whole new one: the new one is
 // written beside it and synced, and takes its name only after both succeeded.
 // `owner_only` creates it 0600 (unix). On an error the old file stays and
@@ -25,12 +67,9 @@ pub fn replace_file(path: &Path, content: &[u8], owner_only: bool) -> io::Result
 fn write_synced(path: &Path, content: &[u8], owner_only: bool) -> io::Result<()> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
-    #[cfg(unix)]
     if owner_only {
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        self::owner_only(&mut options);
     }
-    #[cfg(not(unix))]
-    let _ = owner_only;
     let mut file: File = options.open(path)?;
     file.write_all(content)?;
     file.sync_all()
