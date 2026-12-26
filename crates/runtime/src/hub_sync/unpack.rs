@@ -304,15 +304,15 @@ fn offset_of(index: &[u8], id: Oid) -> Option<u64> {
 fn unpack_whole(git_dir: &Path, id: Oid, out: &mut impl Write) -> Result<bool, String> {
     let io = |e: std::io::Error| failed(format!("pack: {e}"));
     let packs = git_dir.join("objects").join("pack");
-    for entry in std::fs::read_dir(&packs).map_err(io)?.flatten() {
+    for entry in crate::hub_write::read_dir(&packs).map_err(io)?.flatten() {
         let path = entry.path();
         if path.extension().is_none_or(|e| e != "idx") {
             continue;
         }
-        let Some(offset) = offset_of(&std::fs::read(&path).map_err(io)?, id) else {
+        let Some(offset) = offset_of(&crate::hub_write::read(&path).map_err(io)?, id) else {
             continue;
         };
-        let mut pack = File::open(path.with_extension("pack")).map_err(io)?;
+        let mut pack = crate::hub_write::open(path.with_extension("pack")).map_err(io)?;
         pack.seek(SeekFrom::Start(offset)).map_err(io)?;
         let mut pack = BufReader::new(pack);
         let mut byte = [0u8];

@@ -136,7 +136,7 @@ pub(super) fn noted<T>(
     let path = state_dir(hub_dir).join(EXCHANGE);
     // A failure that never heard the server says nothing about the key: a
     // revocation heard before stands.
-    let revoked = std::fs::read_to_string(&path)
+    let revoked = crate::hub_write::read_to_string(&path)
         .ok()
         .filter(|record| field_of(record, "kind") == Some(kind::REVOKED.into()));
     hub_write::write(&path, "{}").map_err(at(&path))?;
@@ -211,7 +211,7 @@ pub(super) fn state_dir(hub_dir: &Path) -> PathBuf {
 //   sideEffects: none
 // link:end
 pub(super) fn link(hub_dir: &Path) -> Option<Link> {
-    let text = std::fs::read_to_string(state_dir(hub_dir).join("link.json")).ok()?;
+    let text = crate::hub_write::read_to_string(state_dir(hub_dir).join("link.json")).ok()?;
     let repo = git_sync::open(hub_dir).ok()?;
     repo.find_remote(REMOTE).ok()?;
     serde_json::from_str(&text).ok()

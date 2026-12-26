@@ -308,7 +308,7 @@ impl BridgeConfig {
             .or_else(|| get("HUBD_QUEUE_NODE_ID"))
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| {
-                std::fs::read_to_string("/etc/hostname")
+                runtime::hub_write::read_to_string("/etc/hostname")
                     .map(|s| s.trim().to_string())
                     .ok()
                     .filter(|s| !s.is_empty())
@@ -386,7 +386,7 @@ fn extend_keep(live: &mut HashSet<String>, keep: &HashSet<String>) {
 // live_queue_roles:end
 pub fn live_queue_roles(queues_dir: &Path, keep: &HashSet<String>) -> HashSet<String> {
     let mut live: HashSet<String> = HashSet::new();
-    if let Ok(rd) = std::fs::read_dir(queues_dir) {
+    if let Ok(rd) = runtime::hub_write::read_dir(queues_dir) {
         for e in rd.flatten() {
             let name = e.file_name();
             let Some(name) = name.to_str() else { continue };
@@ -421,7 +421,7 @@ pub fn live_queue_roles(queues_dir: &Path, keep: &HashSet<String>) -> HashSet<St
 pub fn live_project_slugs(hub_dir: &Path, keep: &HashSet<String>) -> HashSet<String> {
     let mut live: HashSet<String> = HashSet::new();
     let dir = hub_dir.join("projects");
-    if let Ok(rd) = std::fs::read_dir(&dir) {
+    if let Ok(rd) = runtime::hub_write::read_dir(&dir) {
         for e in rd.flatten() {
             let name = e.file_name();
             let Some(name) = name.to_str() else { continue };
@@ -462,7 +462,7 @@ pub fn project_room_registry_path(state_dir: &Path) -> PathBuf {
 // load_project_room_registry:end
 pub fn load_project_room_registry(state_dir: &Path) -> HashMap<String, String> {
     let path = project_room_registry_path(state_dir);
-    let Ok(text) = std::fs::read_to_string(&path) else {
+    let Ok(text) = runtime::hub_write::read_to_string(&path) else {
         return HashMap::new();
     };
     serde_json::from_str(&text).unwrap_or_default()
@@ -630,7 +630,7 @@ pub fn prune_dead_rooms_seen(
     let qfile = sanitize_filename(&qprefix);
     let pfile = sanitize_filename(&pprefix);
 
-    let Ok(rd) = std::fs::read_dir(data_dir.join("rooms")) else {
+    let Ok(rd) = runtime::hub_write::read_dir(data_dir.join("rooms")) else {
         return Ok(counts); // no rooms persisted — nothing to prune
     };
     for entry in rd.flatten() {
@@ -649,7 +649,7 @@ pub fn prune_dead_rooms_seen(
         let (len, mtime) = (meta.len(), meta.modified().ok());
         let fresh = seen.get(&path).is_some_and(|v| v.len == len && v.mtime == mtime);
         if !fresh {
-            let text = std::fs::read_to_string(&path)?;
+            let text = runtime::hub_write::read_to_string(&path)?;
             counts.journal_opens += 1;
             counts.journal_read_bytes += text.len() as u64;
             let mut room_id: Option<String> = None;
@@ -850,7 +850,7 @@ pub fn join_rooms_of_user(
     join_of: &str,
 ) -> std::io::Result<JoinCounts> {
     let mut counts = JoinCounts::default();
-    let Ok(rd) = std::fs::read_dir(data_dir.join("rooms")) else {
+    let Ok(rd) = runtime::hub_write::read_dir(data_dir.join("rooms")) else {
         return Ok(counts); // no rooms persisted — nothing to join
     };
     for entry in rd.flatten() {
@@ -859,7 +859,7 @@ pub fn join_rooms_of_user(
         if !fname.ends_with(".jsonl") || fname.ends_with(".pdumeta.jsonl") {
             continue;
         }
-        let text = std::fs::read_to_string(entry.path())?;
+        let text = runtime::hub_write::read_to_string(entry.path())?;
         let events: Vec<Value> = text
             .lines()
             .filter(|l| !l.trim().is_empty())
@@ -1413,7 +1413,7 @@ pub(crate) fn render_react_block(b: &Block) -> String {
 
 /// Owner-reaction spool cursor tracking — persisted across restarts.
 fn read_react_offset(state_dir: &Path, file: &str) -> u64 {
-    std::fs::read_to_string(state_dir.join(format!("{file}.react.offset")))
+    runtime::hub_write::read_to_string(state_dir.join(format!("{file}.react.offset")))
         .ok()
         .and_then(|s| s.trim().parse().ok())
         .unwrap_or(0)
@@ -1636,7 +1636,7 @@ pub async fn process_owner_reactions(
                 }
                 if off >= size && size > 0 {
                     // File exists but is smaller than expected — recalculate.
-                    if let Ok(existing_text) = std::fs::read_to_string(&spool_path) {
+                    if let Ok(existing_text) = runtime::hub_write::read_to_string(&spool_path) {
                         let existing_blocks = parse_react_blocks(&existing_text);
                         let new_size = existing_blocks.iter()
                             .map(|b| render_react_block(b).len() as u64)
@@ -1969,7 +1969,7 @@ pub async fn ensure_queue_room(state: &Arc<AppState>, role: &str) -> String {
 //   sideEffects: write_offset creates state_dir and writes a file
 // read_offset / write_offset:end
 fn read_offset(state_dir: &Path, file: &str) -> u64 {
-    std::fs::read_to_string(state_dir.join(format!("{file}.offset")))
+    runtime::hub_write::read_to_string(state_dir.join(format!("{file}.offset")))
         .ok()
         .and_then(|s| s.trim().parse().ok())
         .unwrap_or(0)
@@ -1996,7 +1996,7 @@ fn write_offset(state_dir: &Path, file: &str, off: u64) {
 // discover_roles:end
 fn discover_roles(state: &Arc<AppState>, cfg: &BridgeConfig) -> Vec<String> {
     let mut roles: Vec<String> = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(&cfg.queues_dir) {
+    if let Ok(rd) = runtime::hub_write::read_dir(&cfg.queues_dir) {
         for entry in rd.flatten() {
             if let Some(name) = entry.file_name().to_str() {
                 if let Some(role) = role_from_file_name(name) {
@@ -2139,7 +2139,7 @@ pub async fn ingest_role(
         return 0;
     }
 
-    let Ok(text) = std::fs::read_to_string(&path) else {
+    let Ok(text) = runtime::hub_write::read_to_string(&path) else {
         return 0;
     };
     // Byte offset into a &str: only slice on a char boundary, else a multi-byte
@@ -2300,7 +2300,7 @@ pub fn materialize_role(
         let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         let have = match counts.get(&path) {
             Some((cached_len, cached)) if *cached_len == len => *cached,
-            _ => std::fs::read_to_string(&path)
+            _ => runtime::hub_write::read_to_string(&path)
                 .map(|t| parse_blocks(&t).len())
                 .unwrap_or(0),
         };
@@ -2417,7 +2417,7 @@ pub fn send_role(
 
     let cursor = cfg.state_dir.join(format!("sent-{}.ids", role_slug(role)));
     if !sent.contains_key(role) {
-        match std::fs::read_to_string(&cursor) {
+        match runtime::hub_write::read_to_string(&cursor) {
             Ok(t) => {
                 sent.insert(role.to_string(), t.lines().map(str::to_string).collect());
             }
@@ -2519,6 +2519,11 @@ pub fn spawn(state: Arc<AppState>) -> bool {
 //   purpose: spawn() over an explicit config — test / programmatic entry point.
 // spawn_with:end
 pub fn spawn_with(state: Arc<AppState>, cfg: BridgeConfig) -> bool {
+    // Others write into the hub: no link in it is read.
+    runtime::hub_write::hold(&cfg.queues_dir);
+    if let Some(dir) = cfg.hub_dir.as_ref() {
+        runtime::hub_write::hold(dir);
+    }
     mrgd_core::wall_eprintln!(
         "[matrix-hs] hubd-bridge: watching {} as node '{}' (poll {} ms){}",
         cfg.queues_dir.display(),
@@ -2660,7 +2665,7 @@ pub fn node_name() -> String {
         .ok()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| {
-            std::fs::read_to_string("/etc/hostname")
+            runtime::hub_write::read_to_string("/etc/hostname")
                 .map(|s| s.trim().to_string())
                 .ok()
                 .filter(|s| !s.is_empty())

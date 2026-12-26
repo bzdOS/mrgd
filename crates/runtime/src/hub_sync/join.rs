@@ -75,7 +75,7 @@ struct Joining {
 }
 
 fn saved(hub_dir: &Path) -> Joining {
-    std::fs::read_to_string(state_dir(hub_dir).join(RECORD))
+    crate::hub_write::read_to_string(state_dir(hub_dir).join(RECORD))
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default()
@@ -101,7 +101,7 @@ fn pause(attempt: u32) -> u64 {
 }
 
 fn stored_link(hub_dir: &Path) -> Option<Link> {
-    let text = std::fs::read_to_string(state_dir(hub_dir).join("link.json")).ok()?;
+    let text = crate::hub_write::read_to_string(state_dir(hub_dir).join("link.json")).ok()?;
     serde_json::from_str(&text).ok()
 }
 
@@ -542,7 +542,7 @@ fn files_of(dir: &Path) -> Result<Vec<String>, HubError> {
     let mut left = vec![String::new()];
     while let Some(prefix) = left.pop() {
         let path = dir.join(&prefix);
-        let entries = match std::fs::read_dir(&path) {
+        let entries = match crate::hub_write::read_dir(&path) {
             Ok(entries) => entries,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return Err(at(&path)(e)),
@@ -584,7 +584,7 @@ fn named_for(relative: &str, node: &str) -> String {
 //   sideEffects: writes the target
 // move_record:end
 fn move_record(source: &Path, target: &Path) -> Result<(), HubError> {
-    let content = std::fs::read(source).map_err(at(source))?;
+    let content = crate::hub_write::read(source).map_err(at(source))?;
     if let Some(parent) = target.parent() {
         hub_write::create_dir_all(parent).map_err(at(parent))?;
     }
@@ -602,7 +602,7 @@ fn set_aside(hub_dir: &Path, held: &Path, node: &str) -> Result<(), HubError> {
         let placeholder = [PLACEHOLDER_CARD, PLACEHOLDER_IGNORE]
             .iter()
             .any(|(name, text)| {
-                relative == *name && std::fs::read_to_string(&source).is_ok_and(|t| t == *text)
+                relative == *name && crate::hub_write::read_to_string(&source).is_ok_and(|t| t == *text)
             });
         if placeholder {
             hub_write::remove_file(&source).map_err(at(&source))?;

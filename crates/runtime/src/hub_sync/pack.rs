@@ -58,7 +58,7 @@ pub(super) fn tidy(hub_dir: &Path) -> Result<(), String> {
 
 // CONTRACT: The indexes of the small packs nobody asked to keep.
 fn small_packs(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
-    let entries = match std::fs::read_dir(dir) {
+    let entries = match crate::hub_write::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e),
@@ -80,7 +80,7 @@ fn small_packs(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
 // CONTRACT: The object names of a version 2 pack index: 8 bytes of header, 256
 // counts of four bytes (the last is the number of objects), then the names.
 fn ids(index: &Path) -> Result<Vec<Oid>, String> {
-    let bytes = std::fs::read(index).map_err(|e| e.to_string())?;
+    let bytes = crate::hub_write::read(index).map_err(|e| e.to_string())?;
     let table = 8 + 256 * 4;
     if bytes.len() < table || bytes[..8] != [0xff, b't', b'O', b'c', 0, 0, 0, 2] {
         return Err("not a pack index".to_owned());

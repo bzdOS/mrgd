@@ -139,7 +139,7 @@ pub(crate) fn writing(repo: &Repository) -> Result<Writing, String> {
 // CONTRACT: Lock files and half-received packs under `git`; with `since`, only
 // those made at that time or later.
 fn clear(git: &Path, since: Option<SystemTime>) -> std::io::Result<()> {
-    for entry in std::fs::read_dir(git)? {
+    for entry in crate::hub_write::read_dir(git)? {
         let path = entry?.path();
         if path.is_file() && path.extension().is_some_and(|e| e == "lock") {
             remove_left(&path, since)?;
@@ -160,7 +160,7 @@ fn remove_left(path: &Path, since: Option<SystemTime>) -> std::io::Result<()> {
 }
 
 fn remove_locks(dir: &Path, since: Option<SystemTime>) -> std::io::Result<()> {
-    let entries = match std::fs::read_dir(dir) {
+    let entries = match crate::hub_write::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
@@ -179,7 +179,7 @@ fn remove_locks(dir: &Path, since: Option<SystemTime>) -> std::io::Result<()> {
 // CONTRACT: The half-received pack of a killed fetch is never read and never
 // removed by libgit2; it is as large as what had arrived.
 fn remove_cut_packs(dir: &Path, since: Option<SystemTime>) -> std::io::Result<()> {
-    let entries = match std::fs::read_dir(dir) {
+    let entries = match crate::hub_write::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
@@ -236,7 +236,7 @@ pub(crate) fn checkout_marked<T>(
 // settle:end
 pub(crate) fn settle(repo: &Repository) -> Result<(), String> {
     let marker = repo.path().join(FAILED);
-    let text = match std::fs::read_to_string(&marker) {
+    let text = match crate::hub_write::read_to_string(&marker) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(format!("hub: {}: {e}", marker.display())),
@@ -328,7 +328,7 @@ fn put_back(file: &Path, head: Option<Vec<u8>>, wanted: Option<Vec<u8>>) -> std:
 // being written, since anything else there was written by someone since.
 pub(super) fn undo_cut_checkout(hub_dir: &Path, alone: bool) -> Result<(), String> {
     let marker = hub_dir.join(".git").join(MARKER);
-    let Ok(text) = std::fs::read_to_string(&marker) else {
+    let Ok(text) = crate::hub_write::read_to_string(&marker) else {
         return Ok(());
     };
     let git = |e: git2::Error| e.message().to_string();

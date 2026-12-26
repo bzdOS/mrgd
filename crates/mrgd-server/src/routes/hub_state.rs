@@ -33,7 +33,7 @@ use crate::state::AppState;
 //   sideEffects: reads the file
 // read_lines:end
 fn read_lines(path: &Path) -> Vec<String> {
-    std::fs::read_to_string(path)
+    runtime::hub_write::read_to_string(path)
         .map(|text| text.lines().map(str::to_string).collect())
         .unwrap_or_default()
 }
@@ -49,7 +49,7 @@ fn read_lines(path: &Path) -> Vec<String> {
 // read_hub_mirror:end
 fn read_hub_mirror(dir: &Path) -> HubStateInput {
     let mut input = HubStateInput::default();
-    let mut names: Vec<String> = std::fs::read_dir(dir)
+    let mut names: Vec<String> = runtime::hub_write::read_dir(dir)
         .map(|entries| {
             entries
                 .flatten()
@@ -68,7 +68,7 @@ fn read_hub_mirror(dir: &Path) -> HubStateInput {
         }
     }
     let queues = dir.join("queues");
-    let mut queue_names: Vec<String> = std::fs::read_dir(&queues)
+    let mut queue_names: Vec<String> = runtime::hub_write::read_dir(&queues)
         .map(|entries| {
             entries
                 .flatten()
@@ -80,7 +80,7 @@ fn read_hub_mirror(dir: &Path) -> HubStateInput {
         .unwrap_or_default();
     queue_names.sort();
     for name in queue_names {
-        if let Ok(text) = std::fs::read_to_string(queues.join(&name)) {
+        if let Ok(text) = runtime::hub_write::read_to_string(queues.join(&name)) {
             input.queue_files.push((name, text));
         }
     }
@@ -117,6 +117,8 @@ pub async fn get_hub_state(
     let Some(dir) = state.hub_dir() else {
         return Ok(Json(build_hub_state(&HubStateInput::default()).to_json()));
     };
+    // Others write into the hub: no link in it is read.
+    runtime::hub_write::hold(&dir);
     let input = tokio::task::spawn_blocking(move || read_hub_mirror(&dir))
         .await
         .map_err(|e| HsError::Internal(format!("hub state read: {e}")))?;

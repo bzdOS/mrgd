@@ -73,7 +73,7 @@ pub(crate) fn write(path: &Path, store_key: Option<&StoreKey>, key: &str) -> Res
 //   sideEffects: replaces the file
 // adopt:end
 pub(crate) fn adopt(path: &Path, store_key: &StoreKey) -> Result<(), HubError> {
-    let plain = match std::fs::read(path) {
+    let plain = match crate::hub_write::read(path) {
         Ok(stored) if stored.starts_with(MAGIC) => return Ok(()),
         Ok(plain) => plain,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
@@ -99,7 +99,7 @@ pub(crate) fn adopt(path: &Path, store_key: &StoreKey) -> Result<(), HubError> {
 //   sideEffects: none
 // read:end
 pub(crate) fn read(path: &Path, store_key: Option<&StoreKey>) -> Result<String, HubError> {
-    let stored = std::fs::read(path).map_err(at(path))?;
+    let stored = crate::hub_write::read(path).map_err(at(path))?;
     let plain = match stored.strip_prefix(MAGIC) {
         None => stored,
         Some(rest) => {
@@ -127,7 +127,7 @@ pub(crate) fn read(path: &Path, store_key: Option<&StoreKey>) -> Result<String, 
 
 /// How the key lies on disk: "plain", "sealed", or None when there is none.
 pub(crate) fn storage(path: &Path) -> Option<&'static str> {
-    let stored = std::fs::read(path).ok()?;
+    let stored = crate::hub_write::read(path).ok()?;
     Some(match stored.starts_with(MAGIC) {
         true => "sealed",
         false => "plain",

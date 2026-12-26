@@ -35,7 +35,7 @@ pub(crate) fn ensure_hub_git(hub_dir: &Path) -> Result<(), String> {
     let gitignore = hub_dir.join(".gitignore");
     // A hub received from another node keeps its own file list: the exclusion
     // then lives in the repository's local excludes, not in a new commit.
-    let excluded = std::fs::read_to_string(hub_dir.join(".git/info/exclude"))
+    let excluded = crate::hub_write::read_to_string(hub_dir.join(".git/info/exclude"))
         .is_ok_and(|rules| rules.contains(".mxstate/"));
     if !gitignore.exists() && !excluded {
         crate::hub_write::write(&gitignore, ".mxstate/\n")

@@ -41,6 +41,7 @@ mod hubd_readonly_test;
 mod join_not_found_test;
 mod keys_cluster_test;
 mod keys_test;
+mod hub_reads_test;
 mod lock_poison_test;
 mod secret_files_test;
 mod leak_survey_test;

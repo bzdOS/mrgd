@@ -104,7 +104,7 @@ struct IndexToml {
 // catalog_index_load:end
 impl CatalogIndex {
     pub fn load(path: &Path) -> Result<Self, CatalogError> {
-        let text = std::fs::read_to_string(path).map_err(|e| CatalogError::io(path, e))?;
+        let text = crate::hub_write::read_to_string(path).map_err(|e| CatalogError::io(path, e))?;
         let raw: IndexToml =
             toml::from_str(&text).map_err(|e| CatalogError(format!("index {}: {e}", path.display())))?;
         let mut keys = BTreeMap::new();
@@ -141,7 +141,7 @@ fn collect_files(
     base: &Path,
     out: &mut Vec<(String, PathBuf)>,
 ) -> Result<(), CatalogError> {
-    let entries = std::fs::read_dir(dir).map_err(|e| CatalogError::io(dir, e))?;
+    let entries = crate::hub_write::read_dir(dir).map_err(|e| CatalogError::io(dir, e))?;
     for ent in entries {
         let ent = ent.map_err(|e| CatalogError::io(dir, e))?;
         let path = ent.path();
@@ -183,7 +183,7 @@ pub fn package_digest(dir: &Path) -> Result<String, CatalogError> {
 
     let mut out = String::new();
     for (rel, path) in files {
-        let bytes = std::fs::read(&path).map_err(|e| CatalogError::io(&path, e))?;
+        let bytes = crate::hub_write::read(&path).map_err(|e| CatalogError::io(&path, e))?;
         let mut hasher = Sha256::new();
         hasher.update(&bytes);
         let hex: String = hasher
@@ -265,7 +265,7 @@ pub fn verify_package(
     index: &CatalogIndex,
 ) -> Result<VerifiedPackage, CatalogError> {
     let signer_path = dir.join(SIGNER_FILE);
-    let key_id = std::fs::read_to_string(&signer_path)
+    let key_id = crate::hub_write::read_to_string(&signer_path)
         .map_err(|e| CatalogError::io(&signer_path, e))?
         .trim()
         .to_string();
@@ -277,7 +277,7 @@ pub fn verify_package(
     }
 
     let signature_path = dir.join(SIGNATURE_FILE);
-    let signature_b64 = std::fs::read_to_string(&signature_path)
+    let signature_b64 = crate::hub_write::read_to_string(&signature_path)
         .map_err(|e| CatalogError::io(&signature_path, e))?;
     let signature_bytes = STANDARD.decode(signature_b64.trim()).map_err(|e| {
         CatalogError(format!("{}: base64 decode: {e}", signature_path.display()))
@@ -311,7 +311,7 @@ pub fn verify_package(
 
     let manifest_path = dir.join(MANIFEST_FILE);
     let manifest_text =
-        std::fs::read_to_string(&manifest_path).map_err(|e| CatalogError::io(&manifest_path, e))?;
+        crate::hub_write::read_to_string(&manifest_path).map_err(|e| CatalogError::io(&manifest_path, e))?;
     let manifest = parse_manifest(&manifest_text)?;
 
     Ok(VerifiedPackage {
@@ -384,7 +384,7 @@ where
 // copy_package:end
 fn copy_package(src: &Path, dst: &Path) -> Result<(), CatalogError> {
     std::fs::create_dir_all(dst).map_err(|e| CatalogError::io(dst, e))?;
-    let entries = std::fs::read_dir(src).map_err(|e| CatalogError::io(src, e))?;
+    let entries = crate::hub_write::read_dir(src).map_err(|e| CatalogError::io(src, e))?;
     for ent in entries {
         let ent = ent.map_err(|e| CatalogError::io(src, e))?;
         let from = ent.path();
@@ -393,6 +393,7 @@ fn copy_package(src: &Path, dst: &Path) -> Result<(), CatalogError> {
         if file_type.is_dir() {
             copy_package(&from, &to)?;
         } else if file_type.is_file() {
+            crate::hub_write::plain(&from).map_err(|e| CatalogError::io(&from, e))?;
             std::fs::copy(&from, &to).map_err(|e| {
                 CatalogError(format!("copy {} -> {}: {e}", from.display(), to.display()))
             })?;
@@ -536,7 +537,7 @@ pub fn verify_witness_envelope(env: &WitnessEnvelope) -> Result<VerifyingKey, Ca
 // load_or_create_node_key:end
 pub fn load_or_create_node_key(data_dir: &Path) -> Result<(SigningKey, String), CatalogError> {
     let key_path = data_dir.join("catalog-witness.key");
-    if let Ok(b64) = std::fs::read_to_string(&key_path) {
+    if let Ok(b64) = crate::hub_write::read_to_string(&key_path) {
         let seed = STANDARD
             .decode(b64.trim())
             .map_err(|e| CatalogError(format!("node witness key decode: {e}")))?;

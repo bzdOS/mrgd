@@ -416,6 +416,22 @@ mod tests {
     //   purpose: (d) Without exactly MATRIX_HS_HUBD_READONLY=1 the old behaviour holds: cursors
     //            beside the hub, peer blocks materialise.
     // without_the_flag_behaviour_is_unchanged:end
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_queue_file_that_is_a_link_is_not_mirrored() {
+        let root = tmp("link");
+        seed_hub(&root);
+        std::fs::write(root.join("outside"), "\n## 2026-08-05 11:30 · from andrey\nnot of the hub\n").unwrap();
+        let queue = hub(&root).join("queues/sec.Alpha.queue.md");
+        std::fs::remove_file(&queue).unwrap();
+        std::os::unix::fs::symlink(root.join("outside"), &queue).unwrap();
+        let cfg = bcfg(&ro_env(&root));
+        runtime::hub_write::hold(&cfg.queues_dir);
+        let state = AppState::new();
+        assert_eq!(ingest_role(&state, &cfg, "sec", &mut HashMap::new()).await, 0);
+    }
+
+    // without_the_flag_behaviour_is_unchanged:end
     #[tokio::test]
     async fn without_the_flag_behaviour_is_unchanged() {
         let root = tmp("d");

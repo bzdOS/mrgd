@@ -221,7 +221,7 @@ fn lock(state: &Path) -> Result<std::fs::File, Refusal> {
 // not parse fails the read: it could be a revocation.
 fn rows<T: DeserializeOwned>(state: &Path, name: &str) -> Result<Vec<T>, Refusal> {
     let path = state.join(name);
-    let text = match std::fs::read_to_string(&path) {
+    let text = match crate::hub_write::read_to_string(&path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(storage(&path, e)),

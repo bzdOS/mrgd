@@ -36,7 +36,8 @@ Changes of behaviour:
   replaced whole.
 - Long or unusual names are handled without errors, and a request that fails
   inside the server no longer breaks the ones after it.
-- Links in the hub repository are not followed.
+- Links in the hub repository are not followed, neither when it is written nor
+  when it is read.
 - A hub repository whose files have other than ordinary names (`..`, a slash or
   a backslash in a name, a spelling of `.git`) is refused as a whole, and
   nothing on disk is changed. A project slug must be such a name too.

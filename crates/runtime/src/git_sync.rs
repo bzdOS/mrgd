@@ -243,7 +243,7 @@ fn leave_torn_lines(index: &mut git2::Index, dir: &Path) -> Result<(), String> {
             continue;
         }
         let at = |e: std::io::Error| format!("git add: {}: {e}", path.display());
-        let content = std::fs::read(&path).map_err(at)?;
+        let content = crate::hub_write::read(&path).map_err(at)?;
         let whole = content.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
         let tail = &content[whole..];
         if tail.is_empty() || serde_json::from_slice::<serde::de::IgnoredAny>(tail).is_ok() {
@@ -269,7 +269,7 @@ fn leave_torn_lines(index: &mut git2::Index, dir: &Path) -> Result<(), String> {
 fn ends_open(path: &Path) -> bool {
     use std::io::{Read as _, Seek as _, SeekFrom};
     let mut last = [b'\n'];
-    let read = std::fs::File::open(path).and_then(|mut file| {
+    let read = crate::hub_write::open(path).and_then(|mut file| {
         file.seek(SeekFrom::End(-1))?;
         file.read_exact(&mut last)
     });
@@ -978,7 +978,7 @@ pub(crate) fn end_history(dir: &Path, tip: Oid, boundary: &[Oid]) -> Result<(), 
     let git_dir = repo.path().to_path_buf();
     if !boundary.is_empty() {
         let path = git_dir.join("shallow");
-        let mut ends = std::fs::read_to_string(&path).unwrap_or_default();
+        let mut ends = crate::hub_write::read_to_string(&path).unwrap_or_default();
         for id in boundary {
             let line = format!("{id}\n");
             if !ends.contains(&line) {
