@@ -23,9 +23,9 @@
 //            - m.receipt: m.read and m.read.private, keyed by (room,user,type),
 //              last-writer-wins on ts — safe to merge local + remote without an
 //              ordering guarantee.
-//            - read_markers: m.fully_read is recorded but NODE-LOCAL ONLY (not
-//              replicated across the cluster) — accepted without error, per the
-//              minimal scope requested.  m.read / m.read.private included in the
+//            - read_markers: m.fully_read is room account data of the user's
+//              devices on this node; it is NODE-LOCAL ONLY (not replicated
+//              across the cluster).  m.read / m.read.private included in the
 //              same request ARE replicated (they go through set_receipt same as
 //              post_receipt).
 // DEPENDENCIES: axum, serde_json, AppState, auth, (cluster) crate::substrate::crdt::CrdtSink
@@ -40,7 +40,7 @@ use axum::{
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-use crate::{auth::authenticate, error::HsError, routes::room_state::require_joined_room, state::AppState};
+use crate::{auth::authenticate, error::HsError, routes::room_state::require_joined_room, state::{AppState, TYPING_MAX_MS}};
 
 // ── Request body shapes ───────────────────────────────────────────────────────
 
@@ -129,7 +129,13 @@ pub async fn put_typing(
     #[cfg(feature = "cluster")]
     publish_typing(&state, &room_id).await?;
 
-    state.notify.notify_waiters();
+    if typing {
+        // Nobody may say that it is over: those who see it are told in time.
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(timeout_ms.min(TYPING_MAX_MS) + 1)).await;
+            state.typing_user_ids(&room_id);
+        });
+    }
     Ok(Json(json!({})))
 }
 
@@ -219,7 +225,6 @@ pub async fn post_read_markers(
         }
     }
 
-    state.notify.notify_waiters();
     Ok(Json(json!({})))
 }
 

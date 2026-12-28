@@ -68,6 +68,12 @@ Changes of behaviour:
   `extra` while the task is open; without keys a card has none. Within bounds,
   what was written last stays. A card also carries `review` while a project has
   not yet agreed.
+- What was read on one device is read on the user's others at once: receipts, the
+  fully-read marker (now in `/sync` and `GET .../account_data/m.fully_read`),
+  typing, account data and tags take a place in the sync stream. They wake a
+  waiting `/sync`, move its token and are told once, not repeated in every
+  answer. The end of typing and the removal of the last tag are told too.
+  `PUT .../account_data/m.fully_read` is refused: use `/read_markers`.
 
 ## 0.1.2
 

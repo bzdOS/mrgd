@@ -19,7 +19,8 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
-use crate::routes::room_state::require_joined_room;
+use crate::routes::{room_state::require_joined_room, sync::new_to};
+use mrgd_repl::changes::Change;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
@@ -70,27 +71,8 @@ pub async fn post_sliding_sync(
     let since_pos = q.pos.as_deref().and_then(|p| state.read_token(p));
     let timeout_ms = q.timeout.unwrap_or(0);
 
-    if since_pos.is_some() && timeout_ms > 0 {
-        let current = state.stream_pos.load(Ordering::SeqCst);
-        if current <= since_pos.unwrap_or(0) {
-            let elapsed_ms = start.elapsed().as_millis() as u64;
-            let wait_ms = crate::routes::sync::compute_longpoll_wait_ms(elapsed_ms, timeout_ms);
-
-            if wait_ms > 0 {
-                let notified = state.notify.notified();
-                let timed_out = tokio::time::timeout(
-                    tokio::time::Duration::from_millis(wait_ms),
-                    notified,
-                )
-                .await
-                .is_err();
-
-                if !timed_out {
-                    #[cfg(feature = "cluster")]
-                    crate::routes::sync::drain_all_cluster(&state).await?;
-                }
-            }
-        }
+    if let Some(since) = since_pos {
+        crate::routes::sync::wait_for_news(&state, since, start, timeout_ms).await?;
     }
 
     let current_pos = state.stream_pos.load(Ordering::SeqCst);
@@ -136,7 +118,7 @@ pub async fn post_sliding_sync(
     let caller_user_id = Some(caller.0.as_str());
     let (rooms_map, room_count) =
         build_rooms(&state, &specs, timeline_limit, initial, caller_user_id)?;
-    let (typing_rooms, receipts_rooms) = build_ephemeral_extensions(&state, &caller.0)?;
+    let (typing_rooms, receipts_rooms) = build_ephemeral_extensions(&state, &caller.0, since_pos)?;
 
     let mut lists_resp = Map::new();
     if let Some(lists) = lists_req {
@@ -148,7 +130,7 @@ pub async fn post_sliding_sync(
     // account_data extension (MSC4186 "Extensions" account_data) — see
     // AppState::account_data_global_events / account_data_room_events.
     let (global_account_data, rooms_account_data) =
-        build_account_data_extension(&state, Some(&caller));
+        build_account_data_extension(&state, Some(&caller), since_pos);
 
     // The extension has its own token; only it acknowledges to-device messages,
     // for a client may run a connection that does not read them.
@@ -195,17 +177,20 @@ pub async fn post_sliding_sync(
 // build_ephemeral_extensions:start
 //   purpose: Build the MSC4186 "typing" and "receipts" extension "rooms" maps from
 //            the same AppState ephemeral helpers classic /sync uses (see
-//            routes/sync.rs ephemeral_events_for_room) — one entry per room that
-//            currently has anyone typing / any recorded receipts. Rooms with
-//            neither are omitted (matches the "only send if changed/non-empty"
-//            spirit of these extensions).
-//   input:  state — Arc<AppState>
+//            routes/sync.rs ephemeral_events_for_room) — one entry per room where
+//            who is typing / the receipts changed since the position. The other
+//            rooms are omitted.
+//   input:  state — Arc<AppState>; viewer; since — None for all there is
 //   output: Result<(Map<String,Value>, Map<String,Value>), HsError> —
 //           (typing.rooms, receipts.rooms)
 //   sideEffects: none (read-only; briefly locks state.rooms to enumerate room_ids)
 // build_ephemeral_extensions:end
 type EphemeralExt = (Map<String, Value>, Map<String, Value>);
-fn build_ephemeral_extensions(state: &Arc<AppState>, viewer: &str) -> Result<EphemeralExt, HsError> {
+fn build_ephemeral_extensions(
+    state: &Arc<AppState>,
+    viewer: &str,
+    since: Option<u64>,
+) -> Result<EphemeralExt, HsError> {
     let room_ids: Vec<String> = {
         let guard = state
             .rooms
@@ -219,11 +204,17 @@ fn build_ephemeral_extensions(state: &Arc<AppState>, viewer: &str) -> Result<Eph
 
     // Typing and receipts of the rooms the caller is joined to.
     for room_id in room_ids.iter().filter(|r| require_joined_room(state, r, viewer).is_ok()) {
+        // A room joined since: all of it, as in /sync.
+        let since = since.filter(|&pos| {
+            let timelines = state.room_timeline.lock().unwrap_or_else(|e| e.into_inner());
+            timelines.get(room_id).is_none_or(|t| !new_to(&t[t.partition_point(|e| e.pos < pos)..], viewer))
+        });
         let typing_ids = state.typing_user_ids(room_id);
-        if !typing_ids.is_empty() {
+        if state.changed_since(Change::Typing, room_id, viewer, since) && (since.is_some() || !typing_ids.is_empty()) {
             typing_rooms.insert(room_id.clone(), json!({ "user_ids": typing_ids }));
         }
-        if let Some(content) = state.receipt_event_content(room_id, viewer) {
+        let receipts = state.changed_since(Change::Receipts, room_id, viewer, since);
+        if let Some(content) = receipts.then(|| state.receipt_event_content(room_id, viewer)).flatten() {
             receipts_rooms.insert(
                 room_id.clone(),
                 json!({
@@ -243,11 +234,10 @@ fn build_ephemeral_extensions(state: &Arc<AppState>, viewer: &str) -> Result<Eph
 //            account_data.events array (same per-room content classic /sync
 //            returns — see AppState::account_data_room_events, which also folds
 //            in a synthetic m.tag event when the user has tags on that room).
-//            Rooms with no account_data/tags set are omitted from the map
-//            (matches the "only send if non-empty" spirit of build_ephemeral_
-//            extensions above).
+//            Only what changed since the position; rooms with no
+//            account_data/tags set are omitted from the map.
 //   input:  state — Arc<AppState>; caller — Some((user_id, device_id)) for an
-//           authenticated request, None otherwise
+//           authenticated request, None otherwise; since — None for all
 //   output: (Vec<Value> global events, Map<String, Value> per-room events);
 //           both empty when caller is None
 //   sideEffects: none (read-only; briefly locks state.rooms to enumerate room_ids)
@@ -255,17 +245,19 @@ fn build_ephemeral_extensions(state: &Arc<AppState>, viewer: &str) -> Result<Eph
 fn build_account_data_extension(
     state: &Arc<AppState>,
     caller: Option<&(String, String)>,
+    since: Option<u64>,
 ) -> (Vec<Value>, Map<String, Value>) {
     let Some((user_id, _device_id)) = caller else {
         return (Vec::new(), Map::new());
     };
 
-    let global = state.account_data_global_events(user_id);
+    let changed = |room_id: &str| state.changed_since(Change::Settings, room_id, user_id, since);
+    let global = if changed("") { state.account_data_global_events(user_id) } else { Vec::new() };
 
     let mut rooms = Map::new();
     {
         let guard = state.lock_rooms();
-        for room_id in guard.keys() {
+        for room_id in guard.keys().filter(|room_id| changed(room_id)) {
             let events = state.account_data_room_events(user_id, room_id);
             if !events.is_empty() {
                 rooms.insert(room_id.clone(), json!({ "events": events }));

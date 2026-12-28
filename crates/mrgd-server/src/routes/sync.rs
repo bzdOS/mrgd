@@ -34,6 +34,7 @@ use axum::{
     http::HeaderMap,
     Json,
 };
+use mrgd_repl::changes::Change;
 use mrgd_repl::state::TimelineEntry;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -111,6 +112,40 @@ impl SyncFilter {
     }
 }
 
+// CONTRACT: Return once there is something after position `since`, or when the
+// client's time is over. What other nodes sent is taken in after a wake; on a
+// timeout the client asks again anyway.
+pub(crate) async fn wait_for_news(
+    state: &Arc<AppState>,
+    since: u64,
+    start: Instant,
+    timeout_ms: u64,
+) -> Result<(), HsError> {
+    // Made before the position is read: a change in between wakes it too.
+    let notified = state.notify.notified();
+    let wait_ms = compute_longpoll_wait_ms(start.elapsed().as_millis() as u64, timeout_ms);
+    if timeout_ms == 0 || wait_ms == 0 || state.stream_pos.load(Ordering::SeqCst) > since {
+        return Ok(());
+    }
+    let woken = tokio::time::timeout(tokio::time::Duration::from_millis(wait_ms), notified).await.is_ok();
+    #[cfg(feature = "cluster")]
+    if woken {
+        drain_all_cluster(state).await?;
+    }
+    #[cfg(not(feature = "cluster"))]
+    let _ = woken;
+    Ok(())
+}
+
+// CONTRACT: Whether these entries of a room make it new to `viewer`.
+pub(crate) fn new_to(entries: &[TimelineEntry], viewer: &str) -> bool {
+    entries.iter().any(|e| {
+        &*e.event_type == "m.room.member"
+            && e.state_key.as_deref() == Some(viewer)
+            && e.content["membership"] == "join"
+    })
+}
+
 // compute_longpoll_wait_ms:start
 //   purpose: Compute the long-poll wait timeout respecting the nginx 60s budget.
 //            nginx proxy_read_timeout is 60s; we leave 5s margin for response
@@ -162,35 +197,8 @@ pub async fn get_sync(
     let resumed = asked.is_some() && since_pos.is_none();
     let timeout_ms = params.timeout.unwrap_or(0);
 
-    // Long-poll: if incremental sync with no new events and timeout > 0, wait.
-    if since_pos.is_some() && timeout_ms > 0 {
-        let current = state.stream_pos.load(Ordering::SeqCst);
-        let since_n = since_pos.unwrap_or(0);
-
-        if current <= since_n {
-            let elapsed_ms = start.elapsed().as_millis() as u64;
-            let wait_ms = compute_longpoll_wait_ms(elapsed_ms, timeout_ms);
-
-            if wait_ms > 0 {
-                eprintln!("[syncwake] longpoll wait since={:?} pos={} wait_ms={}", since_pos, current, wait_ms);
-                let notified = state.notify.notified();
-                let timed_out = tokio::time::timeout(
-                    tokio::time::Duration::from_millis(wait_ms),
-                    notified,
-                )
-                .await
-                .is_err();
-                eprintln!("[syncwake] longpoll outcome timed_out={} woken={}", timed_out, !timed_out);
-
-                // Only drain again if we were notified (new events may have arrived).
-                // If we timed out, the client will re-request; a redundant drain just
-                // wastes budget and can push us over the nginx 60s limit.
-                if !timed_out {
-                    #[cfg(feature = "cluster")]
-                    drain_all_cluster(&state).await?;
-                }
-            }
-        }
+    if let Some(since) = since_pos {
+        wait_for_news(&state, since, start, timeout_ms).await?;
     }
 
     let current_pos = state.stream_pos.load(Ordering::SeqCst);
@@ -204,7 +212,11 @@ pub async fn get_sync(
     // used to receive these empty defaults via extract_caller None — now rejected above.
     let account_data_user = &caller.0;
     let ignored = ignored_users(&state, account_data_user);
-    let global_account_data: Vec<Value> = state.account_data_global_events(account_data_user);
+    let global_account_data: Vec<Value> = if state.changed_since(Change::Settings, "", account_data_user, since_pos) {
+        state.account_data_global_events(account_data_user)
+    } else {
+        Vec::new()
+    };
 
     // Parse the sync filter once; it is used only during initial sync (since_pos=None).
     let sync_filter = SyncFilter::parse(params.filter.as_deref());
@@ -559,6 +571,8 @@ fn build_join_rooms(
         let timeline_entries =
             &timeline_entries[..timeline_entries.partition_point(|e| e.pos < until)];
 
+        // Typing, receipts and settings after this; None: all, the room is new.
+        let mut told_since = since_pos;
         let (timeline_events, state_json_events): (Vec<Value>, Vec<Value>) = match since_pos {
             None => {
                 // Initial sync: message events from timeline (filter out state events),
@@ -608,11 +622,7 @@ fn build_join_rooms(
                 // retention-capped, so "all messages" is bounded by the same
                 // cap an initial sync would return. Found live 2026-08-24
                 // driving BareChat's real matrix-rust-sdk against this server.
-                let joined_now = state_evs.iter().any(|ev| {
-                    ev.get("type").and_then(Value::as_str) == Some("m.room.member")
-                        && ev.get("state_key").and_then(Value::as_str) == Some(caller_user_id)
-                        && ev.pointer("/content/membership").and_then(Value::as_str) == Some("join")
-                });
+                let joined_now = new_to(new_entries, caller_user_id);
                 if joined_now && msgs.is_empty() {
                     msgs = timeline_entries
                         .iter()
@@ -627,6 +637,7 @@ fn build_join_rooms(
                 // before the since-token (encryption, power levels, ...) is in
                 // none of the new entries, and the client has never seen it.
                 if joined_now {
+                    told_since = None;
                     state_evs = if sync_filter.lazy_load_members {
                         lazy_room_state(state_events, caller_user_id, &event_senders(&msgs))
                     } else {
@@ -679,16 +690,15 @@ fn build_join_rooms(
             .filter(|ev| !event_from_ignored_user(ev, ignored, caller_user_id))
             .collect();
 
-        let ephemeral_events = ephemeral_events_for_room(state, room_id, caller_user_id);
+        let ephemeral_events = ephemeral_events_for_room(state, room_id, caller_user_id, told_since);
         let room_account_data: Vec<Value> = account_data_user
+            .filter(|uid| state.changed_since(Change::Settings, room_id, uid, told_since))
             .map(|uid| state.account_data_room_events(uid, room_id))
             .unwrap_or_default();
 
         // For incremental sync, only include rooms that have new timeline/state
-        // events, a non-empty ephemeral block (typing/receipts are level-triggered,
-        // not stream-position-gated, so a typing-only update must not be dropped
-        // here), or any account_data/tags set for this room (also level-triggered,
-        // same reasoning). For initial sync, include all rooms.
+        // events, or whose typing, receipts, account data or tags changed since
+        // the token. For initial sync, include all rooms.
         if since_pos.is_some()
             && timeline_events.is_empty()
             && state_json_events.is_empty()
@@ -835,32 +845,32 @@ fn build_invite_rooms(
 }
 
 // ephemeral_events_for_room:start
-//   purpose: Build the room's "ephemeral.events" array: an "m.typing" event when
-//            anyone is currently (non-expired) typing, and an "m.receipt" event
-//            when any read receipts have been recorded.  Both are computed fresh
-//            on every call (ephemeral EDUs are level-triggered state, not part of
-//            the stream_pos-ordered timeline) — cheap in-memory reads, no locks
-//            held across the call boundary.
-//   input:  state — Arc<AppState>; room_id; viewer — the syncing user
+//   purpose: Build the room's "ephemeral.events" array of what changed since a
+//            position: "m.typing" with everyone typing now, nobody included, and
+//            "m.receipt" with the read receipts of the room.
+//   input:  state — Arc<AppState>; room_id; viewer — the syncing user; since —
+//           None for all there is
 //   output: Vec<Value> — 0, 1, or 2 ephemeral ClientEvent-shaped JSON values
-//   sideEffects: none (typing_user_ids prunes expired local entries as a side benefit)
+//   sideEffects: none (typing_user_ids drops those whose time is over)
 // ephemeral_events_for_room:end
-fn ephemeral_events_for_room(state: &Arc<AppState>, room_id: &str, viewer: &str) -> Vec<Value> {
+fn ephemeral_events_for_room(state: &Arc<AppState>, room_id: &str, viewer: &str, since: Option<u64>) -> Vec<Value> {
     let mut events = Vec::new();
 
     let typing_ids = state.typing_user_ids(room_id);
-    if !typing_ids.is_empty() {
+    if state.changed_since(Change::Typing, room_id, viewer, since) && (since.is_some() || !typing_ids.is_empty()) {
         events.push(json!({
             "type":    "m.typing",
             "content": { "user_ids": typing_ids }
         }));
     }
 
-    if let Some(content) = state.receipt_event_content(room_id, viewer) {
-        events.push(json!({
-            "type":    "m.receipt",
-            "content": content
-        }));
+    if state.changed_since(Change::Receipts, room_id, viewer, since) {
+        if let Some(content) = state.receipt_event_content(room_id, viewer) {
+            events.push(json!({
+                "type":    "m.receipt",
+                "content": content
+            }));
+        }
     }
 
     events

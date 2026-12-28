@@ -33,7 +33,7 @@ use axum::{
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-use crate::{auth::authenticate, error::HsError, state::AppState};
+use crate::{auth::authenticate, error::HsError, state::{AppState, FULLY_READ}};
 
 // require_caller_is_user:start
 //   purpose: Verify the Bearer token authenticates as exactly `user_id` (the
@@ -135,6 +135,9 @@ pub async fn put_account_data_room(
 ) -> Result<Json<Value>, HsError> {
     require_caller_is_user(&headers, &state, &user_id)?;
 
+    if event_type == FULLY_READ {
+        return Err(HsError::BadRequest(format!("{FULLY_READ} is set with /read_markers")));
+    }
     let content = body.map(|b| b.0).unwrap_or_else(|| json!({}));
     state
         .set_account_data_room(&user_id, &room_id, &event_type, content)

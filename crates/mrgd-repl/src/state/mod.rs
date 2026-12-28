@@ -117,6 +117,7 @@ pub use pushers::PusherRecord;
 pub use authority::{check_message, check_state, level_of, redacted_id, Source, StateError};
 pub use timeline::RoomTimeline;
 use roomlog::{redactions_max_entries_from_env, roomlog_max_events_from_env, roomlog_ram_window_from_env};
+use crate::changes::Change;
 use crate::persist::PersistCtx;
 use crate::substrate::barrier::ClaimStore;
 use crate::substrate::matrix_events::RoomLog;
@@ -2332,6 +2333,11 @@ pub struct ToDevice {
     pub to_device_delivered_ids: Mutex<HashMap<(String, String), VecDeque<String>>>,
 }
 
+/// The account data type a client sets with /read_markers only.
+pub const FULLY_READ: &str = "m.fully_read";
+/// The longest a user is seen typing after one request, ms.
+pub const TYPING_MAX_MS: u64 = 120_000;
+
 // Ephemeral:start
 //   purpose: Ephemeral EDUs (typing / receipts / read markers) — transient,
 //            never persisted to disk, always cluster-gossiped where noted.
@@ -2512,6 +2518,8 @@ pub struct AppState {
     /// What keeps a position valid across a restart, see stream_log.
     pub stream: crate::stream_log::StreamLog,
     pub account_journal: crate::account_journal::AccountJournal,
+    /// Where in the stream typing, receipts and settings last changed.
+    pub changes: crate::changes::Changes,
     /// Called where two replication passes can cross: "snapshot" (a pass has
     /// noted what the room held) and "append" (before it writes the timeline).
     /// Set by tests to make them cross; unset otherwise.
@@ -2919,6 +2927,7 @@ impl Default for AppState {
             stream_pos: Arc::new(AtomicU64::new(0)),
             stream: Default::default(),
             account_journal: Default::default(),
+            changes: Default::default(),
             room_gates: Default::default(),
             merge_hook: Default::default(),
             hlc: Arc::new(AtomicU64::new(0)),
@@ -3035,6 +3044,7 @@ impl AppState {
             stream_pos: Arc::new(AtomicU64::new(0)),
             stream: Default::default(),
             account_journal: Default::default(),
+            changes: Default::default(),
             room_gates: Default::default(),
             merge_hook: Default::default(),
             hlc: Arc::new(AtomicU64::new(0)),
@@ -3106,6 +3116,7 @@ impl AppState {
             stream_pos: Arc::new(AtomicU64::new(0)),
             stream: Default::default(),
             account_journal: Default::default(),
+            changes: Default::default(),
             room_gates: Default::default(),
             merge_hook: Default::default(),
             hlc: Arc::new(AtomicU64::new(0)),
@@ -3197,6 +3208,7 @@ impl AppState {
             stream_pos: Arc::new(AtomicU64::new(0)),
             stream: Default::default(),
             account_journal: Default::default(),
+            changes: Default::default(),
             room_gates: Default::default(),
             merge_hook: Default::default(),
             hlc: Arc::new(AtomicU64::new(0)),
@@ -4718,9 +4730,8 @@ impl AppState {
     //   safe (commutative/idempotent) regardless.
     //
     // DESIGN NOTE (fully_read):
-    //   `fully_read` is node-local only — NOT replicated across the cluster.  This
-    //   matches the minimal scope requested: read_markers is accepted and recorded
-    //   without error, but cross-node fully_read propagation is not implemented.
+    //   `fully_read` is node-local only — NOT replicated across the cluster. The
+    //   user's devices on this node are told of it as room account data.
 
     // AppState::set_typing:start
     //   purpose: Record (or clear) this node's local view of `user_id` typing in
@@ -4730,7 +4741,8 @@ impl AppState {
     //   input:  room_id, user_id; typing — start/stop; timeout_ms — client-supplied
     //           timeout (only meaningful when typing=true)
     //   output: Ok(()) on success; Err(String) on mutex poison
-    //   sideEffects: mutates self.ephemeral.typing[room_id]
+    //   sideEffects: mutates self.ephemeral.typing[room_id]; a user who starts
+    //            or stops is a change in the stream, one who goes on is not
     // AppState::set_typing:end
     pub fn set_typing(
         &self,
@@ -4741,11 +4753,15 @@ impl AppState {
     ) -> Result<(), String> {
         let mut guard = self.ephemeral.typing.lock().map_err(|e| e.to_string())?;
         let room_map = guard.entry(room_id.to_string()).or_default();
-        if typing {
-            let capped = timeout_ms.clamp(1, 120_000);
-            room_map.insert(user_id.to_string(), now_ms() + capped);
+        let before = if typing {
+            let capped = timeout_ms.clamp(1, TYPING_MAX_MS);
+            room_map.insert(user_id.to_string(), now_ms() + capped)
         } else {
-            room_map.remove(user_id);
+            room_map.remove(user_id)
+        };
+        drop(guard);
+        if before.is_some() != typing {
+            self.note_change(Change::Typing, room_id, "");
         }
         Ok(())
     }
@@ -4758,21 +4774,34 @@ impl AppState {
     //   sideEffects: none (prunes expired entries from self.ephemeral.typing as a side benefit)
     // AppState::typing_snapshot_local:end
     pub fn typing_snapshot_local(&self, room_id: &str) -> HashMap<String, u64> {
+        self.end_typing(room_id);
+        let guard = self.ephemeral.typing.lock();
+        guard.ok().and_then(|g| g.get(room_id).cloned()).unwrap_or_default()
+    }
+
+    // CONTRACT: Drop those whose time to be seen typing in the room is over, here
+    // and on other nodes; that is a change in the stream as a stop is.
+    fn end_typing(&self, room_id: &str) {
         let now = now_ms();
-        match self.ephemeral.typing.lock() {
-            Ok(mut guard) => {
-                if let Some(room_map) = guard.get_mut(room_id) {
-                    room_map.retain(|_, expiry| *expiry > now);
-                    let snapshot = room_map.clone();
-                    if room_map.is_empty() {
-                        guard.remove(room_id);
-                    }
-                    snapshot
-                } else {
-                    HashMap::new()
-                }
+        let mut ended = false;
+        let mut keep = |users: &mut HashMap<String, u64>| {
+            let held = users.len();
+            users.retain(|_, expiry| *expiry > now);
+            ended |= users.len() < held;
+            !users.is_empty()
+        };
+        if let Ok(mut guard) = self.ephemeral.typing.lock() {
+            if guard.get_mut(room_id).is_some_and(|users| !keep(users)) {
+                guard.remove(room_id);
             }
-            Err(_) => HashMap::new(),
+        }
+        if let Ok(mut guard) = self.ephemeral.typing_remote.lock() {
+            if let Some(nodes) = guard.get_mut(room_id) {
+                nodes.retain(|_, users| keep(users));
+            }
+        }
+        if ended {
+            self.note_change(Change::Typing, room_id, "");
         }
     }
 
@@ -4797,48 +4826,35 @@ impl AppState {
             .typing_remote
             .lock()
             .map_err(|e| e.to_string())?;
-        guard
-            .entry(room_id.to_string())
-            .or_default()
-            .insert(node_id.to_string(), users);
+        let who = |users: &HashMap<String, u64>| users.keys().cloned().collect::<HashSet<_>>();
+        let now = who(&users);
+        let before = guard.entry(room_id.to_string()).or_default().insert(node_id.to_string(), users);
+        drop(guard);
+        if before.as_ref().map(who).unwrap_or_default() != now {
+            self.note_change(Change::Typing, room_id, "");
+        }
         Ok(())
     }
 
     // AppState::typing_user_ids:start
     //   purpose: Return the current (non-expired) set of user_ids typing in
     //            `room_id` — the union of this node's local view and every remote
-    //            node's last-published bucket.  Expired entries are filtered out
-    //            at read time (lazy expiry, no background sweep).  Sorted for a
-    //            deterministic response body.
+    //            node's last-published bucket.  Expired entries are dropped at
+    //            read time (see end_typing).  Sorted for a deterministic
+    //            response body.
     //   input:  room_id
     //   output: Vec<String> (empty if nobody is typing / on mutex poison)
     //   sideEffects: none
     // AppState::typing_user_ids:end
     pub fn typing_user_ids(&self, room_id: &str) -> Vec<String> {
-        let now = now_ms();
+        self.end_typing(room_id);
         let mut ids: HashSet<String> = HashSet::new();
-
         if let Ok(guard) = self.ephemeral.typing.lock() {
-            if let Some(room_map) = guard.get(room_id) {
-                ids.extend(
-                    room_map
-                        .iter()
-                        .filter(|(_, &expiry)| expiry > now)
-                        .map(|(u, _)| u.clone()),
-                );
-            }
+            ids.extend(guard.get(room_id).into_iter().flat_map(|users| users.keys().cloned()));
         }
         if let Ok(guard) = self.ephemeral.typing_remote.lock() {
-            if let Some(by_node) = guard.get(room_id) {
-                for room_map in by_node.values() {
-                    ids.extend(
-                        room_map
-                            .iter()
-                            .filter(|(_, &expiry)| expiry > now)
-                            .map(|(u, _)| u.clone()),
-                    );
-                }
-            }
+            let nodes = guard.get(room_id).into_iter().flat_map(|nodes| nodes.values());
+            ids.extend(nodes.flat_map(|users| users.keys().cloned()));
         }
         let mut out: Vec<String> = ids.into_iter().collect();
         out.sort();
@@ -4856,7 +4872,8 @@ impl AppState {
     //   output: Ok(true) if this write was newer and got applied; Ok(false) if a
     //           newer/equal receipt was already stored (no-op); Err(String) on
     //           mutex poison
-    //   sideEffects: mutates self.ephemeral.receipts[room_id][user_id] when applied
+    //   sideEffects: mutates self.ephemeral.receipts[room_id][user_id] when
+    //           applied, a change in the stream: a private one for its author alone
     // AppState::set_receipt:end
     pub fn set_receipt(
         &self,
@@ -4873,7 +4890,7 @@ impl AppState {
             })
         };
         let line = ("receipt", &[room_id, user_id, receipt_type][..], json!([event_id, ts_ms]));
-        self.remember(line, false, newer, || {
+        let applied = self.remember(line, false, newer, || {
             let should_apply = newer();
             if should_apply {
                 let mut guard = self.ephemeral.receipts.lock().map_err(|e| e.to_string())?;
@@ -4881,7 +4898,12 @@ impl AppState {
                 room_map.insert(key.clone(), (receipt_type.to_string(), event_id.to_string(), ts_ms));
             }
             Ok(should_apply)
-        })
+        })?;
+        if applied {
+            let told = if receipt_type == "m.read.private" { user_id } else { "" };
+            self.note_change(Change::Receipts, room_id, told);
+        }
+        Ok(applied)
     }
 
     // AppState::receipt_event_content:start
@@ -4937,7 +4959,8 @@ impl AppState {
     //            section header (cross-node replication is out of scope here).
     //   input:  room_id, user_id, event_id — the event the marker points at
     //   output: Ok(()) on success; Err(String) on mutex poison
-    //   sideEffects: mutates self.ephemeral.fully_read[(room_id, user_id)]
+    //   sideEffects: mutates self.ephemeral.fully_read[(room_id, user_id)], a
+    //            change of the user's settings of the room
     // AppState::set_fully_read:end
     pub fn set_fully_read(
         &self,
@@ -4950,11 +4973,18 @@ impl AppState {
             self.ephemeral.fully_read.lock().is_ok_and(|g| g.get(&key).map(String::as_str) != Some(event_id))
         };
         let line = ("fully_read", &[room_id, user_id][..], json!([event_id]));
-        self.remember(line, false, changes, || {
+        let moved = self.remember(line, false, changes, || {
             let mut guard = self.ephemeral.fully_read.lock().map_err(|e| e.to_string())?;
-            guard.insert(key.clone(), event_id.to_string());
-            Ok(())
-        })
+            Ok(guard.insert(key.clone(), event_id.to_string()).as_deref() != Some(event_id))
+        })?;
+        if moved {
+            self.note_change(Change::Settings, room_id, user_id);
+        }
+        Ok(())
+    }
+
+    fn fully_read(&self, room_id: &str, user_id: &str) -> Option<String> {
+        self.ephemeral.fully_read.lock().ok()?.get(&(room_id.to_string(), user_id.to_string())).cloned()
     }
 
     // ── E2EE device-list change tracking ──────────────────────────────────────
@@ -5853,20 +5883,14 @@ impl AppState {
     ) -> Result<(), String> {
         let changes = || self.get_account_data_global(user_id, event_type) != Ok(Some(content.clone()));
         let line = ("account_data", &[user_id, "", event_type][..], content.clone());
-        self.remember(line, true, changes, || {
+        let changed = self.remember(line, true, changes, || {
             let mut guard = self.account_data.account_data_global.lock().map_err(|e| e.to_string())?;
-            guard
-                .entry(user_id.to_string())
-                .or_default()
-                .insert(event_type.to_string(), content.clone());
-            Ok(())
+            let held = guard.entry(user_id.to_string()).or_default();
+            Ok(held.insert(event_type.to_string(), content.clone()).as_ref() != Some(&content))
         })?;
-        // account_data.events is level-triggered (always the current full snapshot,
-        // see account_data_global_events) so no stream_pos bump is needed for
-        // correctness — but a client long-polling /sync must still be woken
-        // immediately, or it silently sits until its timeout elapses before ever
-        // seeing this change (matches the to_device/device_list wake pattern).
-        self.notify.notify_waiters();
+        if changed {
+            self.note_change(Change::Settings, "", user_id);
+        }
         Ok(())
     }
 
@@ -5981,7 +6005,9 @@ impl AppState {
                 list.push(report.clone());
             }
             Ok(())
-        })
+        })?;
+        self.note_change(Change::Settings, "", moderator);
+        Ok(())
     }
 
     // AppState::set_account_data_room:start
@@ -6002,18 +6028,14 @@ impl AppState {
         let changes =
             || self.get_account_data_room(user_id, room_id, event_type) != Ok(Some(content.clone()));
         let line = ("account_data", &[user_id, room_id, event_type][..], content.clone());
-        self.remember(line, true, changes, || {
+        let changed = self.remember(line, true, changes, || {
             let mut guard = self.account_data.account_data_room.lock().map_err(|e| e.to_string())?;
-            guard
-                .entry(user_id.to_string())
-                .or_default()
-                .entry(room_id.to_string())
-                .or_default()
-                .insert(event_type.to_string(), content.clone());
-            Ok(())
+            let held = guard.entry(user_id.to_string()).or_default().entry(room_id.to_string()).or_default();
+            Ok(held.insert(event_type.to_string(), content.clone()).as_ref() != Some(&content))
         })?;
-        // See set_account_data_global: wake /sync long-poll waiters immediately.
-        self.notify.notify_waiters();
+        if changed {
+            self.note_change(Change::Settings, room_id, user_id);
+        }
         Ok(())
     }
 
@@ -6031,6 +6053,9 @@ impl AppState {
         room_id: &str,
         event_type: &str,
     ) -> Result<Option<Value>, String> {
+        if event_type == FULLY_READ {
+            return Ok(self.fully_read(room_id, user_id).map(|event_id| json!({ "event_id": event_id })));
+        }
         let guard = self
             .account_data
             .account_data_room
@@ -6049,9 +6074,9 @@ impl AppState {
     //            sliding-sync account_data extension's "rooms" map — one
     //            {"type","content"} object per event_type set for this
     //            (user, room), PLUS a synthetic "m.tag" event when the user has
-    //            any tags set on this room (per the Matrix spec, room tags are
-    //            delivered to clients as an m.tag account_data event, not a
-    //            separate sync block).
+    //            set tags on this room and "m.fully_read" when they have read
+    //            it to some event (per the Matrix spec both are delivered to
+    //            clients as account_data events, not a separate sync block).
     //   input:  user_id, room_id
     //   output: Vec<Value> of {"type","content"} objects; empty if nothing set
     //           for this (user, room), or on mutex poison
@@ -6068,10 +6093,14 @@ impl AppState {
             }
         }
 
-        if let Some(tags) = self.room_tags_for(user_id, room_id) {
-            if !tags.is_empty() {
+        // Without tags too, once there were any: that is how the last goes.
+        if let Ok(guard) = self.account_data.room_tags.lock() {
+            if let Some(tags) = guard.get(user_id).and_then(|rooms| rooms.get(room_id)) {
                 events.push(json!({ "type": "m.tag", "content": { "tags": tags } }));
             }
+        }
+        if let Some(event_id) = self.fully_read(room_id, user_id) {
+            events.push(json!({ "type": FULLY_READ, "content": { "event_id": event_id } }));
         }
 
         events
@@ -6096,16 +6125,15 @@ impl AppState {
         let held = || self.room_tags_for(user_id, room_id).unwrap_or_default();
         let changes = || held().get(tag) != Some(&content);
         let line = ("tag", &[user_id, room_id, tag][..], content.clone());
-        self.remember(line, true, changes, || {
+        let changed = self.remember(line, true, changes, || {
             let mut guard = self.account_data.room_tags.lock().map_err(|e| e.to_string())?;
-            guard
-                .entry(user_id.to_string())
-                .or_default()
-                .entry(room_id.to_string())
-                .or_default()
-                .insert(tag.to_string(), content.clone());
-            Ok(())
-        })
+            let held = guard.entry(user_id.to_string()).or_default().entry(room_id.to_string()).or_default();
+            Ok(held.insert(tag.to_string(), content.clone()).as_ref() != Some(&content))
+        })?;
+        if changed {
+            self.note_change(Change::Settings, room_id, user_id);
+        }
+        Ok(())
     }
 
     // AppState::delete_room_tag:start
@@ -6120,14 +6148,18 @@ impl AppState {
     pub fn delete_room_tag(&self, user_id: &str, room_id: &str, tag: &str) -> Result<bool, String> {
         let held = || self.room_tags_for(user_id, room_id).is_some_and(|tags| tags.contains_key(tag));
         let line = ("tag", &[user_id, room_id, tag][..], Value::Null);
-        self.remember(line, true, held, || {
+        let removed = self.remember(line, true, held, || {
             let mut guard = self.account_data.room_tags.lock().map_err(|e| e.to_string())?;
             let removed = guard
                 .get_mut(user_id)
                 .and_then(|rooms| rooms.get_mut(room_id))
                 .is_some_and(|tags| tags.remove(tag).is_some());
             Ok(removed)
-        })
+        })?;
+        if removed {
+            self.note_change(Change::Settings, room_id, user_id);
+        }
+        Ok(removed)
     }
 
     // AppState::room_tags_for:start
