@@ -5,6 +5,8 @@ machine has its own copy of the rooms, the messages and the task hub, works with
 it is alone, and catches up by itself when the others are back. You look into it with an
 ordinary chat app.
 
+![Two machines with the same rooms, files and task hub; a laptop that was asleep catches up; a phone, a computer and agents read and write through them](docs/overview.svg)
+
 **Version 0.1.3**. Interfaces, the wire format
 and the on-disk layout may still change between 0.x releases. See
 [`CHANGELOG.md`](CHANGELOG.md).

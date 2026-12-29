@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 430" role="img" aria-label="Three machines, each with its own copy of the rooms, kept in step by mrgd; a phone and a computer read them with a chat app">
+<style>
+text{font-family:-apple-system,"Segoe UI",Inter,Helvetica,Arial,sans-serif;fill:#1c2421}
+.h{font-size:17px;font-weight:700}.s{font-size:13px;fill:#5b6661}.m{font-size:12px;fill:#0f7b5c;font-weight:600}
+</style>
+<defs><marker id="a" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 8 4 0 8z" fill="#0f7b5c"/></marker></defs>
+<rect width="960" height="430" rx="16" fill="#f4f2ec"/>
+<g fill="#fff" stroke="#dcd9cf"><rect x="40" y="170" width="240" height="130" rx="14"/><rect x="360" y="170" width="240" height="130" rx="14"/><rect x="680" y="170" width="240" height="130" rx="14" stroke-dasharray="6 5"/></g>
+<text class="h" x="60" y="200">Home</text><text class="h" x="380" y="200">Cottage</text><text class="h" x="700" y="200">Laptop, asleep</text>
+<text class="s" x="60" y="222">mrgd, one program</text><text class="s" x="380" y="222">mrgd, one program</text><text class="s" x="700" y="222">catches up when it wakes</text>
+<g fill="#e2efe9"><rect x="60" y="238" width="200" height="20" rx="6"/><rect x="380" y="238" width="200" height="20" rx="6"/><rect x="700" y="238" width="130" height="20" rx="6"/><rect x="60" y="264" width="200" height="20" rx="6"/><rect x="380" y="264" width="200" height="20" rx="6"/></g>
+<text class="m" x="70" y="252">rooms and messages</text><text class="m" x="390" y="252">rooms and messages</text><text class="m" x="710" y="252">up to Monday</text>
+<text class="m" x="70" y="278">files, task hub</text><text class="m" x="390" y="278">files, task hub</text>
+<g stroke="#0f7b5c" stroke-width="2" fill="none" marker-start="url(#a)" marker-end="url(#a)"><path d="M286 235H354"/></g>
+<path d="M606 235H674" stroke="#b98a2e" stroke-width="2" stroke-dasharray="5 5" fill="none"/>
+<path d="M160 300C160 372 800 372 800 306" stroke="#b98a2e" stroke-width="2" stroke-dasharray="5 5" fill="none"/>
+<text class="s" x="480" y="392" text-anchor="middle">Signed events travel over whatever link is up: the local network, an ssh tunnel, the internet</text>
+<g fill="#fff" stroke="#dcd9cf"><rect x="60" y="34" width="200" height="68" rx="12"/><rect x="380" y="34" width="200" height="68" rx="12"/><rect x="700" y="34" width="200" height="68" rx="12"/></g>
+<text class="h" x="160" y="63" text-anchor="middle">Phone</text><text class="s" x="160" y="84" text-anchor="middle">BareChat, Element X</text>
+<text class="h" x="480" y="63" text-anchor="middle">Computer</text><text class="s" x="480" y="84" text-anchor="middle">any Matrix app</text>
+<text class="h" x="800" y="63" text-anchor="middle">Agents, scripts</text><text class="s" x="800" y="84" text-anchor="middle">write into the same rooms</text>
+<g stroke="#0f7b5c" stroke-width="2" fill="none" marker-end="url(#a)"><path d="M160 104V164"/><path d="M480 104V164"/><path d="M730 104C700 140 620 130 560 164"/></g>
+</svg>
