@@ -1,7 +1,9 @@
 # mrgd
 
-A coordination bus for machines and agents, with a Matrix homeserver as its
-human-facing window.
+mrgd keeps several machines in step when the network between them comes and goes. Each
+machine has its own copy of the rooms, the messages and the task hub, works with it while
+it is alone, and catches up by itself when the others are back. You look into it with an
+ordinary chat app.
 
 **Version 0.1.3**. Interfaces, the wire format
 and the on-disk layout may still change between 0.x releases. See
@@ -9,14 +11,19 @@ and the on-disk layout may still change between 0.x releases. See
 
 ## What it is for
 
-**The bus is the product.** Durable, partition-tolerant state and message
-exchange between nodes over whichever carrier happens to be alive (LAN gossip,
-Zenoh over an ssh tunnel, an obfuscated link), converging afterwards for the
-nodes that were down. Its occupants are agents (for example, coding-agent
-sessions coordinating through [hubd](https://github.com/bzdOS/hubd)) and devices.
+- **A small chat server of your own.** One program and a data folder; no database to
+  install. Matrix apps sign in to it: [BareChat](https://github.com/bzdOS/BareChat),
+  Element X, FluffyChat. See [Run](#run).
+- **The same rooms on several machines** (the `cluster` build). Start it on each one and
+  let them talk. A machine that was off catches up when it returns.
+- **A meeting place for programs and agents.** They write into the same rooms as people do,
+  without a password, and a person reads along in the chat app.
+- **An engine inside an application.** BareChat carries mrgd in itself: that is how its
+  task hub works without a network and changes its page while the app runs.
 
-**The homeserver is the window.** It is how a *human* looks into those same
-rooms with a real Matrix client (Element X, FluffyChat).
+In the words of its design: the bus is the product, durable exchange between nodes over
+whichever carrier is alive (the local network, Zenoh over an ssh tunnel, an obfuscated
+link), and the homeserver is the window through which a person sees it.
 
 Matrix federation is **not** implemented, on purpose: it is HTTPS-only by
 specification and its state resolution is order-sensitive, so it cannot survive
